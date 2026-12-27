@@ -51,7 +51,8 @@ kleya daemon <status | stop | fingerprint>
 kleya cap <list [--json] | enable <cap> | disable <cap> [--force] | update [<cap>]> [--node HANDLE]
 kleya launch [--provider NAME] [--name NAME] [--instance-type TYPE] [--disk GIB]
              [--market spot|on-demand] [--dry-run] [--wait-bootstrap] [--no-wait-bootstrap]
-             [--enrollment secret|fingerprint] [--machine FILE] [--remote-job FILE] [--space SPACE [--ws WS] [--shared-write]
+             [--enrollment secret|fingerprint] [--machine FILE] [--library LIBRARY | --no-library]
+             [--remote-job FILE] [--space SPACE [--ws WS] [--shared-write]
              [--lease-mode strict|optimistic] [--site LABEL]] [--connect] [--preset NAME[=VARIABLE]]...
 kleya list [--provider NAME] [--json]
 kleya status [HANDLE...] [--json]
@@ -109,6 +110,7 @@ kleya completions <shell>
   kleya space creds sync NAME --preset NAME[=VARIABLE]... [--ttl-hours HOURS] [--persist-s3] [--node HANDLE]
   ```
 - `kleya library` checks a [Library](changes/2026-12-26-node_library.md#specsnodesspecs06-librarymd-add-new-page) of skills, MCP servers and plugins, attaches it to paired Nodes, compares and removes it. See [Library](cli/specs/01-command-tree.md#library).
+- `kleya launch` attaches the Library of `--library`, or else `default_library`. `--no-library` attaches none. See [Library of a launch](06-launch-and-connect.md#library-of-a-launch).
 
 ### `kleya update` (alias `upgrade`)
 
@@ -160,7 +162,7 @@ SIGINT does not interrupt the local step of `kleya node revoke`. During the noti
 
 `kleya creds store`, `kleya creds remove` and `kleya space creds <sync|revoke>` exit `10` after SIGINT, wherever they wait: for a value or an answer, for another command that changes the stored secrets, for the key store of the root key, for a provider program, which ends with all that it has started, for macOS to ask whether `kleya` may read a value, for the worker or for `kleya-spaced`. A change in the Keychain that has begun is completed first. Once `sync` has begun to send, the receiver can have got the credentials. stderr then says so and names the command that wipes them there, and the entry in the [list of deliveries](11-credentials-and-sso.md#deliveries-of-stored-secrets) stays.
 
-SIGINT during `kleya library attach` or `detach` ends the wait and exits `130`. No further Node is changed, and a Node that has received the whole request completes it.
+SIGINT during `kleya library attach` or `detach` ends the wait and exits `130`. No further Node is changed, and a Node that has received the whole request completes it. The same holds while `kleya launch` attaches a Library. stderr then names the commands that go on.
 
 SIGINT at the first question of `kleya terminate` declines it (`10`). At the second question, or while the Spaces unmount, it ends the command with `130` and the Node is not terminated.
 

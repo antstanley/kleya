@@ -15,7 +15,8 @@ use node_core::{
         config::{is_strict_json, ConfigFile, Edited, Entry, Fields},
         harness::{config_names, rival_keys, second_file, ConfigTable, FileSource, Rendered},
         limits::{LIBRARY_BUNDLE_BYTES_MAX, LIBRARY_CONFIG_BYTES_MAX},
-        HarnessId, Library, LibraryCause, LibraryServerName,
+        machine::{directories_to, managed, moved},
+        Library, LibraryCause, LibraryServerName,
     },
     RemoteMachine,
 };
@@ -186,11 +187,6 @@ pub fn read_config(home: &Tree, path: &str) -> Result<Edited<Option<Vec<u8>>>> {
         Found::Large { .. } => Err(LibraryCause::Size),
         Found::Refused(cause) => Err(cause),
     })
-}
-
-/// Every directory that leads to `path`, without the home directory.
-pub fn directories_to(path: &str) -> impl Iterator<Item = &str> {
-    path.match_indices('/').map(|(at, _)| &path[..at])
 }
 
 fn new_directories(home: &Tree, record: &Record) -> Result<BTreeSet<String>> {
@@ -373,39 +369,6 @@ fn second_servers(bytes: &[u8], keys: &[&str]) -> BTreeSet<String> {
     }
     let names = table.and_then(Value::as_object).into_iter();
     names.flat_map(|table| table.keys().cloned()).collect()
-}
-
-/// Variables of the machine settings that move the files of one of `harnesses`.
-pub fn moved<'a>(
-    harnesses: &'a [HarnessId],
-    machine: &'a RemoteMachine,
-) -> impl Iterator<Item = &'static str> + 'a {
-    let variables = harnesses
-        .iter()
-        .flat_map(|harness| harness.directory_variables().iter().copied());
-    let all = ["HOME"].into_iter().chain(variables);
-    all.filter(|name| machine.env.contains_key(*name))
-}
-
-/// Files of the machine settings that are, or stand in the way of, one of `paths`. Names that
-/// differ only by case are one file on most Macs, and count as one everywhere.
-pub fn managed<'a>(paths: impl Iterator<Item = &'a str>, machine: &RemoteMachine) -> Vec<String> {
-    let mut names: BTreeSet<&str> = BTreeSet::new();
-    for path in paths {
-        names.insert(path);
-        names.extend(config_names(path).unwrap_or_default());
-    }
-    let ways: BTreeSet<&str> = names.iter().copied().flat_map(directories_to).collect();
-    let managed = machine.files.keys().filter(|file| {
-        // Written as in the document, which can have more than one spelling of a path.
-        let file: Vec<_> = file
-            .split('/')
-            .filter(|part| !matches!(*part, "" | "."))
-            .collect();
-        let file = file.join("/").to_ascii_lowercase();
-        names.contains(file.as_str()) || ways.contains(file.as_str())
-    });
-    managed.cloned().collect()
 }
 
 const fn forced(finding: Finding, is_wanted: bool) -> Finding {

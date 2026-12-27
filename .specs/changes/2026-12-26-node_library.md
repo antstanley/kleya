@@ -522,7 +522,7 @@ In the block that [Start an agent on a Node in one step](2026-12-26-node_agents.
 Add below [`kleya node` and `kleya space`](../02-cli-surface.md#kleya-node-and-kleya-space):
 
 > - `kleya library` checks a [Library](#specsnodesspecs06-librarymd-add-new-page) of skills, MCP servers and plugins, and attaches it to paired Nodes. See [Library](#specsclispecs01-command-treemd--library-add).
-> - `kleya launch` attaches the Library of `--library`, or else `default_library`. `--no-library` attaches none. If the Library needs credentials, stderr names the `kleya library creds sync` command.
+> - `kleya launch` attaches the Library of `--library`, or else `default_library`. `--no-library` attaches none. See [Library of a launch](../06-launch-and-connect.md#library-of-a-launch). If the Library needs credentials, stderr names the `kleya library creds sync` command.
 
 ### `.specs/02-cli-surface.md` → Output conventions (Modify)
 
@@ -579,7 +579,9 @@ Becomes:
 
 Append to the paragraph:
 
-> `--library` counts as one of these options. `default_library` does not: with `--no-wait-bootstrap`, it is not attached, and stderr names the `kleya library attach` command. `--enrollment fingerprint` returns before the Node is paired and names that command in both cases. An invalid Library fails before anything is launched, also with `--dry-run`. A conflict stops the launch like any failed stage and exits with `2`. A missing command or credential of an MCP server is a warning here and does not change the exit code.
+> `--library` counts as one of these options. `default_library` does not: with `--no-wait-bootstrap`, it is neither read nor attached, and stderr names the `kleya library attach` command. `--enrollment fingerprint` returns before the Node is paired and names that command in both cases, and does not read `default_library` either. Any other invalid Library fails before anything is launched, also with `--dry-run`, and so do settings of `--machine` with which the Node would refuse the Library. A conflict stops the launch like any failed stage and exits with `2`. A missing command or credential of an MCP server is a warning here and does not change the exit code.
+
+Pull request 3 has applied this as a section of its own, [Library of a launch](../06-launch-and-connect.md#library-of-a-launch), which also says what stderr has when `default_library` is used, and which commands it names if the Library was not attached.
 
 ### `.specs/11-credentials-and-sso.md` → Session provider contract (Modify)
 
@@ -607,7 +609,7 @@ Becomes:
 > - Verify that Library credentials reach `harness`, `terminal` and `connect`, but not `exec`, jobs, files, logs, reports or error messages, and that they are gone after expiry, revocation, detach, another digest and a restart. A packet for another digest or above its limit is refused, and one at the limit passes through both `kleyad`.
 > - Verify stored secrets for servers: the Library changes on the disk while the question waits, and the packet has the digest and servers of the question, or nothing is sent; `library creds sync` with `--ttl-hours` 0, 1, 168 and 169, beside a credential that ends earlier, and with a name without a source; one secret for two servers, which gives two entries in the list of deliveries; the question names each server, and the new URL after the Library was changed and attached again. `variable` is required for `aws` and `azure` and refused for `github` and a stored name. `credential = "agent"` is refused. The copy is gone after its hours with a paused clock. If the name goes to another Node while the question waits, the secret goes to the one that was named, and to none if that one was revoked.
 > - Verify approvals for servers, without a terminal: one that is in force sends; one for programs does not, and the reverse for `--preset`; a new approval of the other kind replaces the first. After a change of the URL, an argument, an environment value, a header, `cwd` or a file of the plugin, and after another server takes the secret, nothing is sent and the exit is `10`. After a change of a skill or the removal of a server it is sent. A Library with an approved secret and `github` sends nothing. `approve --library` with a name that the Library does not use, with `github`, and with an invalid Library is `2`.
-> - Verify that `kleya launch` attaches the Library between machine settings and the job, that it refuses an invalid one before it calls the provider, and that a launch that does not wait names the command instead.
+> - Verify that `kleya launch` attaches the Library between machine settings and the job, that it refuses an invalid one, or one that conflicts with `--machine`, before it calls the provider, and that a launch that does not wait names the command instead.
 
 ---
 
@@ -950,7 +952,7 @@ The blocks on stored secrets and approvals change text that [Start an agent on a
 - Step 5 of the orchestration page keeps everything that the other document adds to it. This one only adds the Library after `RemoteMachine`.
 - In `11-credentials-and-sso.md`, the sentence on the delivery of a `SessionPacket` names three receivers: `kleya-spaced`, `kleya-noded` for the programs of one command, and `kleya-noded` for the MCP servers of a Library.
 
-Pull request 2 has already applied its part to the protocol, machine settings, command tree, CLI surface, architecture and testing pages and to the schemas. Until `06-library.md` exists, these pages link to its block here.
+Pull request 2 has already applied its part to the protocol, machine settings, command tree, CLI surface, architecture and testing pages and to the schemas. Pull request 3 has applied `--library`, `--no-library` and `default_library` to the CLI surface, configuration, launch, orchestration, error and testing pages and to `Config`. The hint on `kleya library creds sync` in the CLI surface is left for pull request 4, because there is no such command before. Until `06-library.md` exists, these pages link to its block here.
 
 1. Create `.specs/nodes/specs/06-library.md` from its block, with the links adjusted, and add it to `.specs/nodes/README.md` and to the specification map of `AGENTS.md`.
 2. Apply the other blocks to the pages named in [Affected spec pages](#affected-spec-pages), and set the date of each to the merge date.
@@ -970,6 +972,8 @@ Pull request 2 has already applied its part to the protocol, machine settings, c
 **Decisions**
 
 - *Order in a launch.* **The Library comes after the machine settings and before the job.** Conflicts with the settings are found, and a job can start a harness that uses the Library.
+- *Conflicts with `--machine`.* **Found before a launch, not only by the Node.** Whether machine settings and a Library exclude each other depends on nothing on the Node, and a launch costs money. The rules are in `node-core::library::machine`, and `kleya` and `kleya-noded` both use them.
+- *An invalid `default_library`.* **It ends the launch, also one that would not attach it.** The message says where the default is set and names `--no-library`. Going on without it would give a Node that lacks what the operator expects.
 - *One Library for each Node.* **No list and no includes.** Merging several sets needs rules for precedence. A shared directory or repository covers the known case.
 - *Credentials are a separate step.* **No option on `launch` or `attach`.** `attach` takes several Nodes and a consent is for one, and the values need the digest that the Node reports. One command does it for new and for existing Nodes, and with an approval it needs nobody at the terminal.
 - *Credentials over `kleya/core/1`.* **Not over `kleya/node/1`.** The former has the post-quantum key exchange and already carries the credentials of a Space.
