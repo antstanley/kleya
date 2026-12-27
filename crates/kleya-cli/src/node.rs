@@ -649,7 +649,7 @@ async fn finish_launch_bootstrap(
     setup: &Setup<'_>,
     cancel: &CancellationToken,
 ) -> Result<i32> {
-    let host_id = pending.host_id.clone();
+    let (host_id, provider) = (pending.host_id.clone(), pending.provider.clone());
     let mut progress = Progress::node_runs(started.since);
     let handle = started.handle;
     let waited =
@@ -662,8 +662,8 @@ async fn finish_launch_bootstrap(
             can_examine,
             possible_cause,
         }) => {
-            let cause = possible_cause.as_deref();
-            return Ok(launch_wait::explain(&error, handle, can_examine, cause));
+            let (node, cause) = ((handle, &provider), possible_cause.as_deref());
+            return Ok(launch_wait::explain(&error, node, can_examine, cause));
         }
     };
     // The Node is set up whether or not anybody reads this.

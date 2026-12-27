@@ -92,9 +92,9 @@ pub(super) fn about_absent(node: &str, provider: &PluginName, is_listed: bool) -
         String::new()
     };
     format!(
-        "It may be starting, stopped or gone. {state}'kleya terminate {node} --provider {provider}' with the --region \
-         and --profile of its launch removes the record if it is gone, and asks before it ends \
-         one that is not"
+        "It may be starting, stopped or gone. {state}'kleya terminate {node} --provider \
+         {provider}' with the --region and --profile of its launch removes the record if it is \
+         gone, and asks before it ends one that is not"
     )
 }
 

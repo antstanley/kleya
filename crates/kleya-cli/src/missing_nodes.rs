@@ -47,8 +47,9 @@ fn describe(provider: &PluginName, missing: &[String]) -> Option<String> {
     };
     Some(format!(
         "paired, but not in this answer: {}{others}. They are in another region or account, or \
-         were ended without kleya. 'kleya terminate NAME --provider {provider}' with the --region and --profile of its \
-         launch removes the record of one that is gone, and asks before it ends one that is not",
+         were ended without kleya. 'kleya terminate NAME --provider {provider}' with the --region \
+         and --profile of its launch removes the record of one that is gone, and asks before it \
+         ends one that is not",
         named.join(", ")
     ))
 }

@@ -481,7 +481,7 @@ async fn a_failed_bootstrap_ends_a_launch_at_once_with_what_can_be_done() {
         [
             "see its log with: kleya node exec new --ignore-readiness -- \
              sudo tail -n 50 /var/log/cloud-init-output.log",
-            "end it with: kleya terminate new",
+            "end it with: kleya terminate new --provider mock",
         ]
     );
 }
@@ -523,7 +523,10 @@ async fn a_launch_ends_at_once_if_its_node_has_another_version() {
         }
         assert!(!run.stderr.contains("see its log"), "{}", run.stderr);
         let last = run.stderr.lines().last();
-        assert_eq!(last, Some("end it with: kleya terminate new"));
+        assert_eq!(
+            last,
+            Some("end it with: kleya terminate new --provider mock")
+        );
     }
 }
 

@@ -98,7 +98,7 @@ The command after `connect with:` and those on stderr repeat the global options 
 ```text
 the Node is not ready: cloud-init failed in stage 'modules-final': <first error>
 see its log with: kleya node exec dev --ignore-readiness -- sudo tail -n 50 /var/log/cloud-init-output.log
-end it with: kleya terminate dev
+end it with: kleya terminate dev --provider aws
 ```
 
 If the Node was never paired, the first line is `the Node did not connect within 15 min: <last error>`, and the line about the log is left out, because `kleya node exec` cannot reach it either. If a program in the `artifacts` of the provider configuration has an `s3://` URL, a line between them says that the role of the instance profile may not be allowed to read it (`s3:GetObject`), and that the console output of the instance shows the error. The Node cannot say so itself, since `kleyad` is one of these programs. `kleya` does not warn before the launch: only rights that a launch does not need, such as `iam:SimulatePrincipalPolicy`, would tell. The line about the log is also left out for a Node of another version, which `kleya node exec` refuses.
