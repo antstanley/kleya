@@ -209,3 +209,28 @@ fn remove_all(path: &Path) -> Result<()> {
 fn damaged() -> kleya_core::Error {
     failure("the stored contents of the Library are damaged")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn everything_is_removed_but_nothing_behind_a_link() {
+        let root = tempfile::tempdir().unwrap();
+        let at = |name: &str| root.path().join(name);
+        fs::create_dir_all(at("directory/below")).unwrap();
+        fs::write(at("directory/below/file"), "x").unwrap();
+        fs::write(at("file"), "x").unwrap();
+        fs::create_dir(at("outside")).unwrap();
+        fs::write(at("outside/kept"), "x").unwrap();
+        symlink(at("outside"), at("link")).unwrap();
+        for name in ["directory", "file", "link", "absent"] {
+            remove_all(&at(name)).unwrap();
+            assert!(fs::symlink_metadata(at(name)).is_err(), "{name}");
+        }
+        assert!(at("outside/kept").exists());
+        // Any other failure is one.
+        remove_all(&at("outside/kept/below")).unwrap_err();
+    }
+}

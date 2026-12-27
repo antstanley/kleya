@@ -416,3 +416,20 @@ fn reason(error: &Error) -> String {
         other => other.to_string(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_size_of_a_record_is_bounded() {
+        // JSON puts the text in quotation marks.
+        for (length, is_valid) in [
+            (LIBRARY_RECORD_BYTES_MAX - 1, true),
+            (LIBRARY_RECORD_BYTES_MAX, true),
+            (LIBRARY_RECORD_BYTES_MAX + 1, false),
+        ] {
+            assert_eq!(encode(&"x".repeat(length - 2)).is_ok(), is_valid);
+        }
+    }
+}

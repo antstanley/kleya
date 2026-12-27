@@ -2,6 +2,7 @@
 
 mod conflicts;
 mod interrupted;
+mod reports;
 
 use super::{tree::Hook, *};
 use kleya_core::Error;

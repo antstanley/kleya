@@ -371,3 +371,20 @@ fn take_name(parent: &OwnedFd, name: &str, is_new: bool) -> Result<bool> {
     let _ = remove_temporary(parent);
     Ok(true)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustix::io::{fcntl_getfd, FdFlags};
+
+    #[test]
+    fn a_tree_is_a_directory_that_no_other_program_inherits() {
+        let root = tempfile::tempdir().unwrap();
+        let tree = Tree::open(root.path()).unwrap();
+        let flags = fcntl_getfd(&tree.root).unwrap();
+        assert!(flags.contains(FdFlags::CLOEXEC));
+        let file = root.path().join("file");
+        std::fs::write(&file, "x").unwrap();
+        assert!(Tree::open(&file).is_err());
+    }
+}

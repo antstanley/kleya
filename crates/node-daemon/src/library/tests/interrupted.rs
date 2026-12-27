@@ -323,3 +323,32 @@ fn a_failed_recovery_keeps_the_journal_and_is_tried_again() {
     node.try_attach(&second(), FORCE).unwrap();
     assert_eq!(node.status().items, []);
 }
+
+#[test]
+fn a_stopped_detach_that_meets_a_change_is_undone() {
+    let entry = format!("{CODEX}#mcp_servers.docs");
+    let mine: [(&str, fn(&Node)); 2] = [
+        (directory_of_test(SKILL), |node| node.write(SKILL, "mine")),
+        (&entry, |node| {
+            node.replace(CODEX, "example.com/1", "example.com/mine");
+        }),
+    ];
+    for (item, change) in mine {
+        let mut node = updated();
+        // The journal is there, and nothing of the Library is gone yet.
+        node.hook = Some(Rc::new(|_, path| {
+            assert!(!path.contains("config.toml"), "stopped by the test");
+            Ok(())
+        }));
+        stop_quietly(|| drop(node.with(|store| store.detach(Options::default()))));
+        node.hook = None;
+        assert!(node.state().join("pending-library.json").exists());
+        change(&node);
+        let changed = node.snapshot();
+        let status = node.status();
+        assert_eq!(status.name.as_ref().unwrap().as_str(), "team");
+        assert_eq!(states(&status), [(item, State::Modified)]);
+        assert!(!node.state().join("pending-library.json").exists());
+        assert_eq!(in_order(&node.snapshot()), in_order(&changed));
+    }
+}
