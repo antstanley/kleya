@@ -520,7 +520,7 @@ async fn an_interrupt_ends_a_command_whose_session_does_not_open() {
     let done = done
         .expect("the interrupt did not end the command")
         .unwrap();
-    assert_eq!(done.status.code(), Some(10), "{done:?}");
+    assert_eq!(done.status.code(), Some(130), "{done:?}");
 }
 
 /// Run `kleya list` with paired Nodes `lost-1` to `lost-<lost>`, `here-1`, which the provider

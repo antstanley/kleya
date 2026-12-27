@@ -1010,6 +1010,13 @@ impl CoreFrame {
         )
     }
 
+    /// Whether the frame only asks, so that nothing is left half done if nobody waits for the
+    /// answer. For an opaque [`Self::CapabilityControl`] that is not known.
+    #[must_use]
+    pub const fn only_asks(&self) -> bool {
+        matches!(self, Self::Park | Self::ListCapabilities)
+    }
+
     /// Whether a controller may send the frame to a Node of another build revision.
     #[must_use]
     pub const fn admits_revision_mismatch(&self) -> bool {
@@ -1438,6 +1445,20 @@ mod tests {
         CoreFrame::Error {
             code: CoreErrorCode::Io,
             reason: reason.to_owned(),
+        }
+    }
+
+    #[test]
+    fn only_requests_without_an_effect_only_ask() {
+        assert!(CoreFrame::Park.only_asks());
+        assert!(CoreFrame::ListCapabilities.only_asks());
+        let control = CoreFrame::CapabilityControl {
+            capability: "nodes".parse().unwrap(),
+            instance: "default".into(),
+            payload_b64: String::new(),
+        };
+        for frame in [CoreFrame::Revoke, CoreFrame::Ok, control] {
+            assert!(!frame.only_asks(), "{frame:?}");
         }
     }
 

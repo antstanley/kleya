@@ -14,7 +14,6 @@ use kleya_core::{
 use kleya_ipc::{CoreFrame, HostBinding, HostBindingState, RemoteCoreOptions};
 use std::{fmt, future::Future, time::Duration};
 use tokio::time::Instant;
-use tokio_util::sync::CancellationToken;
 
 const READY_BUDGET: Duration = Duration::from_secs(CLOUD_INIT_TIMEOUT_SECONDS);
 const POLL_MIN: Duration = Duration::from_millis(200);
@@ -134,18 +133,13 @@ impl Progress {
     }
 
     /// Run one attempt, for no longer than the budget lasts. `None` if that is used up.
-    async fn attempt<T>(
-        &mut self,
-        attempt: impl Future<Output = T>,
-        cancel: &CancellationToken,
-    ) -> Result<Option<T>> {
+    async fn attempt<T>(&mut self, attempt: impl Future<Output = T>) -> Option<T> {
         let mut attempt = std::pin::pin!(attempt);
         loop {
             tokio::select! {
                 biased;
-                () = cancel.cancelled() => return Err(Error::UserAborted),
-                () = tokio::time::sleep_until(self.deadline) => return Ok(None),
-                done = &mut attempt => return Ok(Some(done)),
+                () = tokio::time::sleep_until(self.deadline) => return None,
+                done = &mut attempt => return Some(done),
                 () = tokio::time::sleep(TELL_INTERVAL) => self.tell(),
             }
         }
@@ -156,22 +150,18 @@ impl Progress {
 struct Pause(Duration);
 
 impl Pause {
-    async fn wait(&mut self, cancel: &CancellationToken) -> Result<()> {
+    async fn wait(&mut self) {
         assert!(self.0 >= POLL_MIN && self.0 <= POLL_MAX);
         let pause = self.0;
         self.0 = (pause * 2).min(POLL_MAX);
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => Err(Error::UserAborted),
-            () = tokio::time::sleep(pause) => Ok(()),
-        }
+        tokio::time::sleep(pause).await;
     }
 }
 
 /// Why a launch does not wait any longer. The Node keeps running.
 #[derive(Debug)]
 pub(crate) enum WaitEnd {
-    /// This host cannot go on, or the operator has interrupted it.
+    /// This host cannot go on.
     Failed(Error),
     /// Waiting is useless or has taken too long.
     GaveUp {
@@ -203,7 +193,8 @@ pub(crate) fn explain(error: &Error, handle: &str, can_examine: bool) -> i32 {
     code
 }
 
-/// Pair with the Node of `pending`, and wait until it is ready.
+/// Pair with the Node of `pending`, and wait until it is ready. An interrupt drops this wherever
+/// it waits.
 pub(crate) async fn pair_and_wait(
     cfg: &ParsedConfig,
     store: &BindingStore,
@@ -211,10 +202,9 @@ pub(crate) async fn pair_and_wait(
     provider_config: serde_json::Value,
     alias: &str,
     progress: &mut Progress,
-    cancel: &CancellationToken,
 ) -> std::result::Result<HostBinding, WaitEnd> {
     assert_eq!(pending.state, HostBindingState::Pending);
-    let (binding, revision) = pair(cfg, &pending, &provider_config, progress, cancel).await?;
+    let (binding, revision) = pair(cfg, &pending, &provider_config, progress).await?;
     store.save(&binding, Some(alias))?;
     if revision != LOCAL_REVISION && !mismatch_allowed() {
         return Err(WaitEnd::GaveUp {
@@ -223,7 +213,7 @@ pub(crate) async fn pair_and_wait(
         });
     }
     progress.node_is_paired();
-    wait_ready(cfg, &binding, progress, cancel).await?;
+    wait_ready(cfg, &binding, progress).await?;
     Ok(binding)
 }
 
@@ -241,11 +231,10 @@ async fn pair(
     pending: &HostBinding,
     provider_config: &serde_json::Value,
     progress: &mut Progress,
-    cancel: &CancellationToken,
 ) -> std::result::Result<(HostBinding, String), WaitEnd> {
     let mut pause = Pause(POLL_MIN);
     loop {
-        let Some(bus) = progress.attempt(quiet_bus(cfg), cancel).await? else {
+        let Some(bus) = progress.attempt(quiet_bus(cfg)).await else {
             return Err(never_connected(progress.last_reason()));
         };
         let mut bus = bus?;
@@ -256,7 +245,7 @@ async fn pair(
             ..RemoteCoreOptions::default()
         };
         let asked = bus.try_remote_core(pending.clone(), CoreFrame::Park, options);
-        let Some(answer) = progress.attempt(asked, cancel).await? else {
+        let Some(answer) = progress.attempt(asked).await else {
             return Err(never_connected(progress.last_reason()));
         };
         let reason = match answer {
@@ -268,7 +257,7 @@ async fn pair(
             Err(error) => error.to_string(),
         };
         progress.failed(&reason);
-        pause.wait(cancel).await?;
+        pause.wait().await;
     }
 }
 
@@ -296,17 +285,15 @@ async fn wait_ready(
     cfg: &ParsedConfig,
     binding: &HostBinding,
     progress: &mut Progress,
-    cancel: &CancellationToken,
 ) -> std::result::Result<(), WaitEnd> {
     assert_eq!(binding.state, HostBindingState::Paired);
     let mut pause = Pause(POLL_MIN);
     loop {
         let opened = async {
             let bus = quiet_bus(cfg).await.map_err(WaitEnd::Failed)?;
-            Ok(open_ready_session(bus, cfg, binding, cancel).await)
+            Ok(Box::pin(open_ready_session(bus, cfg, binding)).await)
         };
-        let opened: Option<std::result::Result<_, WaitEnd>> =
-            progress.attempt(opened, cancel).await?;
+        let opened: Option<std::result::Result<_, WaitEnd>> = progress.attempt(opened).await;
         let refusal = match opened.transpose()? {
             Some(Ok((mut bus, session_id, _ctrl))) => {
                 let _ = bus.close_session(&session_id).await;
@@ -317,7 +304,7 @@ async fn wait_ready(
         };
         let reason = keep_waiting(refusal)?;
         progress.failed(&reason);
-        pause.wait(cancel).await?;
+        pause.wait().await;
     }
 }
 
@@ -326,7 +313,6 @@ fn keep_waiting(refusal: Refusal) -> std::result::Result<String, WaitEnd> {
     match refusal {
         Refusal::NotReady(refusal) if refusal.is_final => Err(never_ready(refusal.reason)),
         Refusal::NotReady(refusal) => Ok(refusal.reason),
-        Refusal::Failed(Error::UserAborted) => Err(Error::UserAborted.into()),
         Refusal::Failed(error @ Error::RevisionMismatch { .. }) => Err(WaitEnd::GaveUp {
             error,
             can_examine: false,
@@ -403,11 +389,10 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_node_cannot_hold_an_attempt_beyond_the_budget() {
-        let cancel = CancellationToken::new();
         for (seconds, ends) in [(899, true), (900, false), (901, false)] {
             let mut progress = progress();
             let answer = tokio::time::sleep(at(seconds));
-            let answered = progress.attempt(answer, &cancel).await.unwrap();
+            let answered = progress.attempt(answer).await;
             assert_eq!(answered.is_some(), ends, "{seconds} s");
             assert!(progress.started.elapsed() <= at(900));
         }
@@ -417,16 +402,14 @@ mod tests {
     async fn a_long_attempt_does_not_silence_the_wait() {
         let mut progress = progress();
         progress.failed("no answer");
-        let cancel = CancellationToken::new();
         let long = tokio::time::sleep(at(90));
-        assert!(progress.attempt(long, &cancel).await.unwrap().is_some());
+        assert!(progress.attempt(long).await.is_some());
         let last = progress.report.printed.last().unwrap();
         assert!(last.1 >= at(60) && last.1 < at(62), "{last:?}");
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_node_that_never_answers_does_not_silence_the_wait() {
-        let cancel = CancellationToken::new();
         let mut progress = Progress::node_runs(Instant::now());
         for paired in [false, true] {
             if paired {
@@ -435,23 +418,12 @@ mod tests {
             let began = progress.started.elapsed();
             for (seconds, lines) in [(58, 0), (4, 1)] {
                 let slow = tokio::time::sleep(at(seconds));
-                assert!(progress.attempt(slow, &cancel).await.unwrap().is_some());
+                assert!(progress.attempt(slow).await.is_some());
                 let printed = progress.report.printed.iter();
                 let later = printed.filter(|(_, time)| *time > began).count();
                 assert_eq!(later, lines, "{paired} {seconds}");
             }
         }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn an_interrupt_ends_an_attempt_and_a_pause() {
-        let cancel = CancellationToken::new();
-        cancel.cancel();
-        let never = std::future::pending::<()>();
-        let attempted = progress().attempt(never, &cancel).await;
-        assert!(matches!(attempted, Err(Error::UserAborted)));
-        let paused = Pause(POLL_MIN).wait(&cancel).await;
-        assert!(matches!(paused, Err(Error::UserAborted)));
     }
 
     #[test]
@@ -477,8 +449,6 @@ mod tests {
         assert!(keep_waiting(Refusal::Failed(lost))
             .unwrap()
             .contains("lost"));
-        let aborted = keep_waiting(Refusal::Failed(Error::UserAborted));
-        assert!(matches!(aborted, Err(WaitEnd::Failed(Error::UserAborted))));
         let text = "the Node did not connect within 15 min: no route".to_owned();
         assert_eq!(gave_up(never_connected("no route")), (text, 8, false));
     }

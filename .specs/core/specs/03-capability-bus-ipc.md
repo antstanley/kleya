@@ -52,7 +52,7 @@ SessionAuthenticated(session_id) ──────▶ Raises the connection's r
   - `RevokeHost` — revokes a `HostBinding` on this host: stores the revocation, closes every session with the Node, and returns `BusResponse::HostRevoked` with the stored binding and the number of connections closed. It never contacts the Node. Repeating it is safe. See [Revocation](01-identity-and-enrollment.md#revocation).
 - **Response validation:** `kleya` validates every `BusResponse` before using it, because `RemoteCoreReply` carries a `CoreFrame` that the remote `kleyad` wrote. A `CoreFrame::Error` reason is 1 to `REMOTE_REASON_CHARS_MAX` (200) characters with no control characters. In `CoreFrame::Capabilities`, each descriptor needs a valid instance and revision and a non-empty, NUL-free control socket path. The path length is not checked against the local `SUN_LEN`: it belongs to the remote platform, and a valid Linux path can exceed the macOS bound. A `BusResponse::Error` without a reason is accepted, because its code already says what failed.
 - **Failed remote requests.** When no `RemoteCoreReply` can be given, the error code says what the Node may have done:
-  - `unauthorized` — the binding is revoked, or the handshake was refused: a wrong proof, signature, fingerprint or frame, or nothing to check a new Node against.
+  - `unauthorized` — the binding is revoked, another pairing has replaced it under the same handle, or the handshake was refused: a wrong proof, signature, fingerprint or frame, or nothing to check a new Node against.
   - `io` — the Node cannot have acted on the request. The connection was lost or a time limit passed during the handshake, or the frame or the pushed body was not completely handed to the connection.
   - `revision-mismatch` — the `kleyad` of the Node has another revision and was not asked. The exit code is that of `io` (74).
   - `no-answer` — no connection with the Node was reached in time, so it cannot have acted on the request. The exit code is that of `io` (74), and `kleya` says that the Node did not answer.
@@ -60,6 +60,25 @@ SessionAuthenticated(session_id) ──────▶ Raises the connection's r
 - **Per-stream bridging invariants:** Each QUIC stream bridges 1:1 to a dedicated `UnixStream` on `kleyad-streams.sock` using 256 KiB copy buffers with natural Tokio backpressure. Closing either side propagates FIN/RESET immediately without disturbing sibling streams or the control connection. A relay of an incoming `capability-e2e` session that ends before `SessionAuthenticated` ends with it, and the capability reads the end of the stream.
 
 ---
+
+## Clients that leave
+
+A client has left once it can neither send nor receive: it has closed its connection or ended. `kleyad` finds this out from the state of the socket and reads nothing for it. A client that has only closed its writing half still waits for its answer and gets it, and what a client has sent beyond its request is read when its turn comes.
+
+If a client leaves before `kleyad` has answered its request, the request ends where it waits. It gives back its turns and its place (see [Requests at the same time](02-transport-and-alpn-router.md#inbound-dial-fairness-and-connection-parking)), and closes the connections and streams that it had opened. A part that has begun and must not stop half way is completed first. The requests that the client had sent after this one are then still carried out, each in the same way.
+
+| Request | When its client leaves before the answer |
+|---|---|
+| `RegisterCapability`, `UnregisterCapability`, `ListCapabilities`, `HostInfo`, `SessionAuthenticated`, `CloseSession` | Never waits, so it is completed. What the client had registered then goes with it |
+| `DialPeer` | Ends. A session that had already opened is closed |
+| `OpenStream` | Ends. A session of `kleya` is closed with its client, and a capability daemon closes its own. A stream that nobody claims is given up after 10 seconds |
+| `RevokeHost` | Completed |
+| `RemoteCoreRequest`, until its session with the Node is there | Ends, whatever its frame is, except for the next two rows. It has changed nothing on the Node |
+| `RemoteCoreRequest` that enrolls a Node, or recovers an enrollment | From the moment at which this host stores the pairing, goes on until the Node has confirmed it or the limit of the handshake has passed. Before that it ends |
+| `RemoteCoreRequest` with `Revoke` | Completed, within its limit of 30 seconds |
+| `RemoteCoreRequest` with `Park` or `ListCapabilities` | Ends at any time, because these only ask |
+| `RemoteCoreRequest` with `EnableCapability`, `DisableCapability` or `CapabilityControl` | Goes on once the session is there, until the Node has answered or 60 seconds have passed. `kleyad` does not read what a `CapabilityControl` carries, so it treats each one as a change |
+| `RemoteCoreRequest` with `InstallCore` or `InstallCapability` | The same, within the limit of a push |
 
 ## Assumptions and open questions
 
@@ -74,6 +93,8 @@ SessionAuthenticated(session_id) ──────▶ Raises the connection's r
 - *Three meanings for a failed remote request.* **`io` when the Node cannot have acted, `stale` when it may have, `unauthorized` when it is not the paired Node.** `kleya node update` waits for a restart only if one is possible, and does not abandon a good update because one connection was lost.
 - *The capability reports authentication.* **Trust the local capability's word.** `kleyad` cannot see the inner handshake, and every process that can open the bus already runs as the same user.
 - *Length of a reason.* **Limited to 200 characters for a Node, the limit its daemons already apply; other text only by its frame.** Provider and Space messages can be longer and still useful, and escaped text cannot hide what follows it.
+- *A request ends with its client, except for a change that has begun.* **The request itself marks the parts that must be completed.** An interrupted `kleya` would otherwise hold up every later request to its Node, for up to a minute each. A change that stopped half way would be worse than one that nobody hears of.
+- *Look at the socket, not at its data.* **Only a connection that is closed in both directions counts.** The end of the data alone means only that the client sends nothing more, and older clients may do so while they wait.
 - *Retry `accept` inside the listener.* **Do not leave it to each daemon.** All three daemons then treat the same error in the same way.
 
 **Open questions**

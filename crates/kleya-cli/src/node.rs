@@ -13,6 +13,7 @@ use crate::{
         NodeKindArg, ProviderCommand,
     },
     envelope::{print_json_list, ProviderPluginStatus},
+    interrupt::{give_way, told_apart, wait_or_cancel},
     launch_wait::{self, pair_and_wait, Progress, WaitEnd},
     missing_nodes, node_revoke,
     node_session::{mismatch_allowed, open_session_to_run, open_verified_node_session},
@@ -47,6 +48,7 @@ use node_core::{
 };
 use std::{
     fs::{self, File, OpenOptions},
+    future::Future,
     io::{self, ErrorKind, IsTerminal as _, Read as _, Seek as _, SeekFrom, Write as _},
     os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
@@ -57,10 +59,13 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader},
     net::UnixStream,
     process::Command,
+    signal::unix::{signal, Signal, SignalKind},
     time::Instant,
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
+/// Status of a process that a signal ended, without the number of the signal.
+const SIGNAL_STATUS_BASE: i32 = 128;
 const WAIT_RUNNING_TIMEOUT_SECS: u32 = 600;
 const STREAM_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 const COPY_BUF_BYTES: usize = 256 * 1024;
@@ -302,24 +307,9 @@ pub async fn run_launch(
     let name = args.name.clone().unwrap_or_else(generate_node_name);
     let nonce = random_digest()?;
 
-    let paths = resolve_runtime_paths()?;
-    let controller = if args.dry_run {
-        if let Some(mut bus) = KleyadBus::connect_existing(&paths).await? {
-            bus.host_info().await?.endpoint_id
-        } else {
-            IrohEndpointId::new("0".repeat(64))?
-        }
-    } else {
-        let mut bus = KleyadBus::connect_or_start(cfg, &paths).await?;
-        let waits = enrollment == Enrollment::Secret && !args.no_wait_bootstrap;
-        let info = if waits && !mismatch_allowed() {
-            // Another one would refuse every session with the Node that this launch waits for.
-            bus.require_own_revision().await?
-        } else {
-            bus.host_info().await?
-        };
-        info.endpoint_id
-    };
+    let waits = enrollment == Enrollment::Secret && !args.no_wait_bootstrap;
+    let controller = launch_controller(cfg, args.dry_run, waits);
+    let controller = wait_or_cancel(&name, cancel, controller).await?;
 
     let mut enabled_capabilities: Vec<String> = cfg
         .enabled_capabilities
@@ -432,7 +422,33 @@ pub async fn run_launch(
         machine: machine_bytes.as_deref(),
         job: job_bundle.as_ref(),
     };
-    finish_launch_bootstrap(args, cfg, &store, pending, pcfg, &started, &setup, cancel).await
+    let host_id = pending.host_id.clone();
+    finish_launch_bootstrap(args, cfg, &store, pending, pcfg, &started, &setup, cancel)
+        .await
+        .map_err(|e| map_launch_wait_cancel(told_apart(e, &host_id, cancel), &host_id))
+}
+
+/// The endpoint of this host, whose `kleyad` a launch needs if it `waits` for its Node.
+async fn launch_controller(
+    cfg: &ParsedConfig,
+    dry_run: bool,
+    waits: bool,
+) -> Result<IrohEndpointId> {
+    let paths = resolve_runtime_paths()?;
+    if dry_run {
+        return match KleyadBus::connect_existing(&paths).await? {
+            Some(mut bus) => Ok(bus.host_info().await?.endpoint_id),
+            None => IrohEndpointId::new("0".repeat(64)),
+        };
+    }
+    let mut bus = KleyadBus::connect_or_start(cfg, &paths).await?;
+    let info = if waits && !mismatch_allowed() {
+        // Another one would refuse every session with the Node that this launch waits for.
+        bus.require_own_revision().await?
+    } else {
+        bus.host_info().await?
+    };
+    Ok(info.endpoint_id)
 }
 
 /// A Node that this command has launched and that now runs.
@@ -477,10 +493,11 @@ async fn finish_launch_bootstrap(
     let host_id = pending.host_id.clone();
     let mut progress = Progress::node_runs(started.since);
     let handle = started.handle;
-    let waited = pair_and_wait(cfg, store, pending, pcfg, handle, &mut progress, cancel).await;
-    let binding = match waited {
+    let waited =
+        async { Ok(pair_and_wait(cfg, store, pending, pcfg, handle, &mut progress).await) };
+    let binding = match wait_or_cancel(&host_id, cancel, waited).await? {
         Ok(binding) => binding,
-        Err(WaitEnd::Failed(e)) => return Err(map_launch_wait_cancel(e, &host_id)),
+        Err(WaitEnd::Failed(e)) => return Err(e),
         Err(WaitEnd::GaveUp { error, can_examine }) => {
             return Ok(launch_wait::explain(&error, handle, can_examine));
         }
@@ -508,6 +525,7 @@ async fn set_up_node(
     cancel: &CancellationToken,
 ) -> Result<i32> {
     assert_eq!(binding.state, HostBindingState::Paired);
+    let host_id = &binding.host_id;
     if let Some(space_name) = args.space.as_deref() {
         output::hint(format_args!("attaching space '{space_name}'"));
         let mode = to_space_lease_mode(args.lease_mode.unwrap_or(LeaseModeArg::Strict));
@@ -518,33 +536,35 @@ async fn set_up_node(
     }
     if let Some(bytes) = setup.machine {
         output::hint("applying machine settings");
-        run_node_configure(cfg, binding, bytes, cancel).await?;
+        let configure = run_node_configure(cfg, binding, bytes);
+        wait_or_cancel(host_id, cancel, configure).await?;
     }
     if let Some((job_bytes, script_bytes)) = setup.job {
         output::hint("running the job");
-        let script = script_bytes.as_deref();
-        let status = run_node_apply(cfg, binding, job_bytes, script, cancel).await?;
+        let apply = run_node_apply(cfg, binding, job_bytes, script_bytes.as_deref());
+        let status = wait_or_cancel(host_id, cancel, apply).await?;
         if status != 0 {
             return Ok(status);
         }
     }
     if args.connect {
         let Some(space) = args.space.as_deref() else {
-            return run_node_shell(cfg, binding, false, cancel).await;
+            return wait_or_cancel(host_id, cancel, run_node_shell(cfg, binding, false)).await;
         };
         let shell = space::enter::remote_argv(space, args.ws.as_deref(), &[])?;
         let mode = RunMode {
             pty: true,
             ignore_readiness: false,
         };
-        return run_node_exec(cfg, binding, shell, mode, cancel).await;
+        let run = run_node_exec(cfg, binding, shell, mode);
+        return wait_or_cancel(host_id, cancel, run).await;
     }
     Ok(0)
 }
 
 fn map_launch_wait_cancel(err: Error, host_id: &str) -> Error {
     match err {
-        Error::UserAborted => InstanceId::new(host_id).map_or_else(
+        Error::NodeWaitCancelled { .. } => InstanceId::new(host_id).map_or_else(
             |_| Error::NodeWaitCancelled {
                 node: host_id.to_owned(),
             },
@@ -561,8 +581,9 @@ pub async fn run_connect(
     cfg: &ParsedConfig,
     cancel: &CancellationToken,
 ) -> Result<i32> {
-    let binding = resolve_binding_for_handle(&args.handle, cli, cfg, cancel).await?;
-    run_node_shell(cfg, &binding, args.ignore_readiness, cancel).await
+    let binding = resolve_for_session(&args.handle, cli, cfg, cancel).await?;
+    let shell = run_node_shell(cfg, &binding, args.ignore_readiness);
+    wait_or_cancel(&args.handle, cancel, shell).await
 }
 
 /// Dispatch `kleya node <subcommand>`.
@@ -594,15 +615,17 @@ pub async fn run_node(
         NodeCommand::Configure { handle, file } => {
             let bytes = read_bounded_file(&file, FILE_MAX)?;
             let _ = RemoteMachine::parse(&bytes)?;
-            let binding = resolve_binding_for_handle(&handle, cli, cfg, cancel).await?;
-            run_node_configure(cfg, &binding, &bytes, cancel).await?;
+            let binding = resolve_for_session(&handle, cli, cfg, cancel).await?;
+            let configure = run_node_configure(cfg, &binding, &bytes);
+            wait_or_cancel(&handle, cancel, configure).await?;
             output::line(format_args!("configured {handle}"))?;
             Ok(0)
         }
         NodeCommand::Apply { handle, file } => {
             let (job_bytes, script_bytes) = load_job_bundle(&file)?;
-            let binding = resolve_binding_for_handle(&handle, cli, cfg, cancel).await?;
-            run_node_apply(cfg, &binding, &job_bytes, script_bytes.as_deref(), cancel).await
+            let binding = resolve_for_session(&handle, cli, cfg, cancel).await?;
+            let apply = run_node_apply(cfg, &binding, &job_bytes, script_bytes.as_deref());
+            wait_or_cancel(&handle, cancel, apply).await
         }
         NodeCommand::Exec {
             handle,
@@ -610,12 +633,13 @@ pub async fn run_node(
             argv,
         } => {
             let argv = RemoteArgv::new(argv)?;
-            let binding = resolve_binding_for_handle(&handle, cli, cfg, cancel).await?;
+            let binding = resolve_for_session(&handle, cli, cfg, cancel).await?;
             let mode = RunMode {
                 ignore_readiness,
                 ..RunMode::default()
             };
-            run_node_exec(cfg, &binding, argv, mode, cancel).await
+            let run = run_node_exec(cfg, &binding, argv, mode);
+            wait_or_cancel(&handle, cancel, run).await
         }
         NodeCommand::Harness {
             handle,
@@ -630,18 +654,20 @@ pub async fn run_node(
                 Some(space) => space::enter::remote_argv(space, ws.as_deref(), &argv)?,
                 None => RemoteArgv::new(argv)?,
             };
-            let binding = resolve_binding_for_handle(&handle, cli, cfg, cancel).await?;
+            let binding = resolve_for_session(&handle, cli, cfg, cancel).await?;
             if let Some(space_name) = space_opt.as_deref() {
                 let scope = Scope::to_enter(ws.as_deref(), shared_write)?;
                 let options = AttachOptions::to_enter(scope, site);
                 let node = (handle.as_str(), &binding);
-                space::enter_on_node(cfg, space_name, node, &options, cancel).await?;
+                let entered = space::enter_on_node(cfg, space_name, node, &options, cancel).await;
+                entered.map_err(|e| told_apart(e, &handle, cancel))?;
             }
             let mode = RunMode {
                 pty,
                 ..RunMode::default()
             };
-            run_node_exec(cfg, &binding, argv, mode, cancel).await
+            let run = run_node_exec(cfg, &binding, argv, mode);
+            wait_or_cancel(&handle, cancel, run).await
         }
         NodeCommand::Terminal {
             handle,
@@ -649,11 +675,13 @@ pub async fn run_node(
             argv,
         } => {
             let argv = RemoteArgv::new(argv)?;
-            let binding = resolve_binding_for_handle(&handle, cli, cfg, cancel).await?;
+            let binding = resolve_for_session(&handle, cli, cfg, cancel).await?;
             if let Some(adapter_path) = local_adapter {
-                run_local_terminal_adapter(&adapter_path, &binding, &argv).await
+                let create = run_local_terminal_adapter(&adapter_path, &binding, &argv);
+                wait_or_cancel(&handle, cancel, create).await
             } else {
-                run_remote_terminal(cfg, &binding, argv, cancel).await
+                let create = run_remote_terminal(cfg, &binding, argv);
+                wait_or_cancel(&handle, cancel, create).await
             }
         }
         NodeCommand::Copy {
@@ -663,8 +691,9 @@ pub async fn run_node(
             force,
             resume,
         } => {
-            let binding = resolve_binding_for_handle(&handle, cli, cfg, cancel).await?;
-            run_node_copy(cfg, &binding, &source, &dest, force, resume, cancel).await
+            let binding = resolve_for_session(&handle, cli, cfg, cancel).await?;
+            let copy = run_node_copy(cfg, &binding, &source, &dest, force, resume);
+            wait_or_cancel(&handle, cancel, copy).await
         }
         NodeCommand::Update {
             handle,
@@ -863,25 +892,18 @@ async fn copy_output(
 }
 
 /// Wait for the rest of the output of a process that ended with `status`. If the session failed
-/// instead, only stop copying.
+/// instead, only stop copying. Dropping this stops it too.
 ///
 /// Success is not reported if some of the output was lost.
 async fn finish_output(
-    mut copying: tokio::task::JoinHandle<Result<()>>,
+    copying: AbortOnDropHandle<Result<()>>,
     ended: &CancellationToken,
     status: Result<i32>,
-    cancel: &CancellationToken,
 ) -> Result<i32> {
-    let status = status.inspect_err(|_| copying.abort())?;
+    let status = status?;
     ended.cancel();
-    let copied = tokio::select! {
-        biased;
-        () = cancel.cancelled() => {
-            copying.abort();
-            return Err(Error::UserAborted);
-        }
-        copied = &mut copying => copied.map_err(|e| Error::Io(io::Error::other(e)))?,
-    };
+    let copied = copying.await;
+    let copied = copied.map_err(|e| Error::Io(io::Error::other(e)))?;
     if status == 0 {
         copied?;
     }
@@ -892,9 +914,8 @@ async fn run_node_configure(
     cfg: &ParsedConfig,
     binding: &HostBinding,
     machine_bytes: &[u8],
-    cancel: &CancellationToken,
 ) -> Result<()> {
-    let (mut bus, session_id, mut ctrl) = open_verified_node_session(cfg, binding, cancel).await?;
+    let (mut bus, session_id, mut ctrl) = open_verified_node_session(cfg, binding).await?;
     let op_id = random_digest()?;
     let start = NodeFrame::Start {
         id: op_id.as_str().to_owned(),
@@ -914,7 +935,7 @@ async fn run_node_configure(
     stream.write_all(machine_bytes).await?;
     stream.shutdown().await?;
 
-    let reply: NodeFrame = read_frame_cancellable(&mut ctrl, cancel).await?;
+    let reply: NodeFrame = read_node_frame(&mut ctrl).await?;
     let _ = bus.close_session(&session_id).await;
     match reply {
         NodeFrame::Finished { status: 0 } => Ok(()),
@@ -932,9 +953,8 @@ async fn run_node_apply(
     binding: &HostBinding,
     job_bytes: &[u8],
     script_bytes: Option<&[u8]>,
-    cancel: &CancellationToken,
 ) -> Result<i32> {
-    let (mut bus, session_id, mut ctrl) = open_verified_node_session(cfg, binding, cancel).await?;
+    let (mut bus, session_id, mut ctrl) = open_verified_node_session(cfg, binding).await?;
     let op_id = random_digest()?;
     let script_payload = script_bytes.map(Payload::from_bytes).transpose()?;
     let start = NodeFrame::Start {
@@ -970,7 +990,7 @@ async fn run_node_apply(
     }
 
     loop {
-        let frame: NodeFrame = read_frame_cancellable(&mut ctrl, cancel).await?;
+        let frame: NodeFrame = read_node_frame(&mut ctrl).await?;
         match frame {
             NodeFrame::Step { step } => {
                 output::hint(format_args!("step {step}"));
@@ -980,20 +1000,9 @@ async fn run_node_apply(
                 let err_stream = bus
                     .accept_uni_stream(&session_id, StreamRole::Stderr.as_u8())
                     .await?;
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => {
-                        let _ = write_frame(&mut ctrl, &NodeFrame::Cancel).await;
-                        let _ = bus.close_session(&session_id).await;
-                        return Err(Error::UserAborted);
-                    }
-                    // The Node ends both streams before it says that the step is done.
-                    res = copy_output(
-                        out_stream, Some(err_stream), false, CancellationToken::new(),
-                    ) => {
-                        res?;
-                    }
-                }
+                // The Node ends both streams before it says that the step is done.
+                let ended = CancellationToken::new();
+                copy_output(out_stream, Some(err_stream), false, ended).await?;
             }
             NodeFrame::StepDone => write_frame(&mut ctrl, &NodeFrame::Drained).await?,
             NodeFrame::Finished { status } => {
@@ -1017,15 +1026,13 @@ async fn run_node_shell(
     cfg: &ParsedConfig,
     binding: &HostBinding,
     ignore_readiness: bool,
-    cancel: &CancellationToken,
 ) -> Result<i32> {
-    let size = terminal_dimensions()?;
+    terminal_dimensions()?;
     let term = std::env::var("TERM").ok();
-    let session = open_session_to_run(cfg, binding, ignore_readiness, cancel).await?;
+    let session = open_session_to_run(cfg, binding, ignore_readiness).await?;
     let (mut bus, session_id, mut ctrl) = session;
-    // Until here an interrupt ends the command, and lines for the operator begin at the left.
-    let _raw = RawTerminal::enter()?;
     let op_id = random_digest()?;
+    let size = terminal_dimensions()?;
     write_frame(
         &mut ctrl,
         &NodeFrame::Start {
@@ -1035,7 +1042,7 @@ async fn run_node_shell(
         },
     )
     .await?;
-    pump_interactive_session(&mut bus, &session_id, &mut ctrl, true, false, cancel).await
+    pump_interactive_session(&mut bus, &session_id, &mut ctrl, true, false).await
 }
 
 /// How a program runs on a Node.
@@ -1052,22 +1059,20 @@ async fn run_node_exec(
     binding: &HostBinding,
     argv: RemoteArgv,
     mode: RunMode,
-    cancel: &CancellationToken,
 ) -> Result<i32> {
     let RunMode {
         pty,
         ignore_readiness,
     } = mode;
-    let (size, term) = if pty {
-        (Some(terminal_dimensions()?), std::env::var("TERM").ok())
-    } else {
-        (None, None)
-    };
+    let term = pty.then(|| std::env::var("TERM").ok()).flatten();
+    if pty {
+        terminal_dimensions()?;
+    }
     let zstd = !pty && std::env::var_os("KLEYA_NO_COMPRESSION").as_deref() != Some("1".as_ref());
-    let session = open_session_to_run(cfg, binding, ignore_readiness, cancel).await?;
+    let session = open_session_to_run(cfg, binding, ignore_readiness).await?;
     let (mut bus, session_id, mut ctrl) = session;
-    let _raw = pty.then(RawTerminal::enter).transpose()?;
     let op_id = random_digest()?;
+    let size = pty.then(terminal_dimensions).transpose()?;
     write_frame(
         &mut ctrl,
         &NodeFrame::Start {
@@ -1082,11 +1087,11 @@ async fn run_node_exec(
         },
     )
     .await?;
-    pump_interactive_session(&mut bus, &session_id, &mut ctrl, pty, zstd, cancel).await
+    pump_interactive_session(&mut bus, &session_id, &mut ctrl, pty, zstd).await
 }
 
-fn spawn_stdin_pump(input_raw: UnixStream, zstd: bool) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+fn spawn_stdin_pump(input_raw: UnixStream, zstd: bool) -> AbortOnDropHandle<()> {
+    AbortOnDropHandle::new(tokio::spawn(async move {
         let mut stdin = tokio::io::stdin();
         let mut writer = zstd_writer(input_raw, zstd);
         let mut buf = vec![0u8; PIPE_CHUNK_BYTES];
@@ -1099,16 +1104,19 @@ fn spawn_stdin_pump(input_raw: UnixStream, zstd: bool) -> tokio::task::JoinHandl
             }
         }
         let _ = writer.shutdown().await;
-    })
+    }))
 }
 
+/// Connect the streams of a process on the Node with those of `kleya` until it ends.
+///
+/// The terminal becomes raw only once the process runs. While `kleya` waits for the Node, Ctrl-C
+/// is still an interrupt and not a key that nobody reads.
 async fn pump_interactive_session(
     bus: &mut KleyadBus,
     session_id: &str,
     ctrl: &mut UnixStream,
     pty: bool,
     zstd: bool,
-    cancel: &CancellationToken,
 ) -> Result<i32> {
     let (_, _, input_raw) = bus
         .open_and_claim_stream(
@@ -1129,38 +1137,61 @@ async fn pump_interactive_session(
         )
     };
 
+    let killed = pty.then(told_to_end).transpose()?;
+    let killed = async {
+        match killed {
+            Some(killed) => killed.await,
+            None => std::future::pending().await,
+        }
+    };
+    let _raw = pty.then(RawTerminal::enter).transpose()?;
     let stdin_task = spawn_stdin_pump(input_raw, zstd);
     let ended = CancellationToken::new();
     let copying = tokio::spawn(copy_output(out_raw, err_raw, zstd, ended.clone()));
+    let copying = AbortOnDropHandle::new(copying);
 
     let resized = if pty {
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change()).ok()
+        signal(SignalKind::window_change()).ok()
     } else {
         None
     };
-    let status = follow_process(ctrl, resized, cancel).await;
-
-    stdin_task.abort();
-    let status = finish_output(copying, &ended, status, cancel).await;
+    let work = async {
+        let status = follow_process(ctrl, resized).await;
+        drop(stdin_task);
+        finish_output(copying, &ended, status).await
+    };
+    let status = tokio::select! {
+        biased;
+        status = work => status,
+        // Returned like the status of a process, so that the terminal is restored on the way.
+        status = killed => return Ok(status),
+    };
     let _ = bus.close_session(session_id).await;
     status
 }
 
+/// Ends with the status `128 + signal` once SIGTERM or SIGHUP arrives, which from now on do not
+/// end `kleya` by themselves. They would leave a raw terminal behind. Without one they keep their
+/// effect, because `nohup` has a command ignore SIGHUP.
+fn told_to_end() -> Result<impl Future<Output = i32>> {
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut hangup = signal(SignalKind::hangup())?;
+    Ok(async move {
+        let kind = tokio::select! {
+            _ = terminate.recv() => SignalKind::terminate(),
+            _ = hangup.recv() => SignalKind::hangup(),
+        };
+        SIGNAL_STATUS_BASE + kind.as_raw_value()
+    })
+}
+
 /// Wait for the end of a remote process, and pass on each new size of the terminal until then.
-async fn follow_process(
-    ctrl: &mut UnixStream,
-    mut resized: Option<tokio::signal::unix::Signal>,
-    cancel: &CancellationToken,
-) -> Result<i32> {
+async fn follow_process(ctrl: &mut UnixStream, mut resized: Option<Signal>) -> Result<i32> {
     // A new size drops the read below, which may have taken a part of a frame.
     let mut frames = FrameReader::default();
     loop {
         tokio::select! {
             biased;
-            () = cancel.cancelled() => {
-                let _ = write_frame(ctrl, &NodeFrame::Cancel).await;
-                return Err(Error::UserAborted);
-            }
             Some(()) = async {
                 match resized.as_mut() {
                     Some(signal) => signal.recv().await,
@@ -1185,9 +1216,8 @@ async fn run_remote_terminal(
     cfg: &ParsedConfig,
     binding: &HostBinding,
     argv: RemoteArgv,
-    cancel: &CancellationToken,
 ) -> Result<i32> {
-    let (mut bus, session_id, mut ctrl) = open_verified_node_session(cfg, binding, cancel).await?;
+    let (mut bus, session_id, mut ctrl) = open_verified_node_session(cfg, binding).await?;
     let op_id = random_digest()?;
     write_frame(
         &mut ctrl,
@@ -1198,7 +1228,7 @@ async fn run_remote_terminal(
         },
     )
     .await?;
-    let reply = read_frame_cancellable(&mut ctrl, cancel).await?;
+    let reply = read_node_frame(&mut ctrl).await?;
     let _ = bus.close_session(&session_id).await;
     match reply {
         NodeFrame::Created { reference } => {
@@ -1304,29 +1334,18 @@ async fn run_node_copy(
     dest: &str,
     force: bool,
     resume: bool,
-    cancel: &CancellationToken,
 ) -> Result<i32> {
     let zstd = std::env::var_os("KLEYA_NO_COMPRESSION").as_deref() != Some("1".as_ref());
     match (source.strip_prefix(':'), dest.strip_prefix(':')) {
         (Some(remote), None) => {
-            download_file(
-                cfg,
-                binding,
-                remote,
-                Path::new(dest),
-                force,
-                resume,
-                zstd,
-                cancel,
-            )
-            .await
+            download_file(cfg, binding, remote, Path::new(dest), force, resume, zstd).await
         }
         (None, Some(_)) if resume => Err(Error::ConfigInvalid {
             reason: "--resume applies only to downloads from a Node".into(),
         }),
         (None, Some(remote)) => {
             let remote = if remote.is_empty() { "." } else { remote };
-            upload_file(cfg, binding, Path::new(source), remote, force, zstd, cancel).await
+            upload_file(cfg, binding, Path::new(source), remote, force, zstd).await
         }
         _ => Err(Error::ConfigInvalid {
             reason: "expected exactly one remote path prefixed with ':'".into(),
@@ -1354,7 +1373,7 @@ fn resolve_download_destination(remote: &str, dest: &Path, force: bool) -> Resul
     Ok(final_path)
 }
 
-fn open_locked_part_file(part_path: &Path) -> Result<(File, Option<(blake3::Hasher, Sum)>)> {
+async fn open_locked_part_file(part_path: &Path) -> Result<(File, Option<(blake3::Hasher, Sum)>)> {
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -1392,6 +1411,7 @@ fn open_locked_part_file(part_path: &Path) -> Result<(File, Option<(blake3::Hash
         }
         hasher.update(&buf[..n]);
         size += n as u64;
+        give_way().await;
     }
     let digest = hasher.finalize().to_hex().to_string();
     Ok((
@@ -1415,7 +1435,6 @@ async fn download_file(
     force: bool,
     resume: bool,
     zstd: bool,
-    cancel: &CancellationToken,
 ) -> Result<i32> {
     let final_path = resolve_download_destination(remote, dest, force)?;
     let parent = match final_path.parent() {
@@ -1431,7 +1450,7 @@ async fn download_file(
             .to_owned();
         n.push(".kleya-part");
         let part_path = final_path.with_file_name(n);
-        let (file, prefix) = open_locked_part_file(&part_path)?;
+        let (file, prefix) = open_locked_part_file(&part_path).await?;
         Some((part_path, file, prefix))
     } else {
         None
@@ -1440,7 +1459,7 @@ async fn download_file(
     let resume_sum = part_state
         .as_ref()
         .and_then(|(_, _, p)| p.as_ref().map(|(_, s)| s.clone()));
-    let (mut bus, session_id, mut ctrl) = open_verified_node_session(cfg, binding, cancel).await?;
+    let (mut bus, session_id, mut ctrl) = open_verified_node_session(cfg, binding).await?;
     let op_id = random_digest()?;
     write_frame(
         &mut ctrl,
@@ -1456,7 +1475,7 @@ async fn download_file(
     )
     .await?;
 
-    let (mode, offset) = match read_frame_cancellable(&mut ctrl, cancel).await? {
+    let (mode, offset) = match read_node_frame(&mut ctrl).await? {
         NodeFrame::File { mode, offset, .. } => (mode, offset),
         NodeFrame::Invalid { reason } => {
             let _ = bus.close_session(&session_id).await;
@@ -1502,33 +1521,28 @@ async fn download_file(
 
     let mut buf = vec![0u8; COPY_BUF_BYTES];
     loop {
-        let n = tokio::select! {
-            biased;
-            () = cancel.cancelled() => {
-                let _ = sink_file.sync_all();
-                let _ = bus.close_session(&session_id).await;
-                return Err(Error::UserAborted);
-            }
-            res = reader.read(&mut buf) => res?,
-        };
+        let n = reader.read(&mut buf).await?;
         if n == 0 {
             break;
         }
         sink_file.write_all(&buf[..n])?;
         hasher.update(&buf[..n]);
         total += n as u64;
+        give_way().await;
     }
-    sink_file.sync_all()?;
+    // This can take long. An interrupt ends the wait for it and leaves the destination alone.
+    let synced = tokio::task::spawn_blocking(move || sink_file.sync_all()).await;
+    synced.map_err(io::Error::other)??;
     let actual = Sum {
         size: total,
         blake3: hasher.finalize().to_hex().to_string(),
     };
 
-    let NodeFrame::Sent { sum: expected } = read_frame_cancellable(&mut ctrl, cancel).await? else {
+    let NodeFrame::Sent { sum: expected } = read_node_frame(&mut ctrl).await? else {
         let _ = bus.close_session(&session_id).await;
         return Err(Error::Io(io::Error::other("missing Sent frame from node")));
     };
-    let last = read_frame_cancellable(&mut ctrl, cancel).await;
+    let last = read_node_frame(&mut ctrl).await;
     let _ = bus.close_session(&session_id).await;
     if let Some(e) = last.err().filter(is_invalid_reply) {
         return Err(e);
@@ -1592,11 +1606,10 @@ async fn upload_file(
     remote: &str,
     force: bool,
     zstd: bool,
-    cancel: &CancellationToken,
 ) -> Result<i32> {
     let (mut file, name, mode) = open_upload_source(source)?;
 
-    let (mut bus, session_id, mut ctrl) = open_verified_node_session(cfg, binding, cancel).await?;
+    let (mut bus, session_id, mut ctrl) = open_verified_node_session(cfg, binding).await?;
     let op_id = random_digest()?;
     write_frame(
         &mut ctrl,
@@ -1614,7 +1627,7 @@ async fn upload_file(
     )
     .await?;
 
-    match read_frame_cancellable(&mut ctrl, cancel).await? {
+    match read_node_frame(&mut ctrl).await? {
         NodeFrame::File { offset: 0, .. } => {}
         NodeFrame::Invalid { reason } => {
             let _ = bus.close_session(&session_id).await;
@@ -1652,6 +1665,7 @@ async fn upload_file(
         writer.write_all(&buf[..n]).await?;
         hasher.update(&buf[..n]);
         total += n as u64;
+        give_way().await;
     }
     writer.shutdown().await?;
     let sum = Sum {
@@ -1659,7 +1673,7 @@ async fn upload_file(
         blake3: hasher.finalize().to_hex().to_string(),
     };
     write_frame(&mut ctrl, &NodeFrame::Sent { sum: sum.clone() }).await?;
-    let reply = read_frame_cancellable(&mut ctrl, cancel).await?;
+    let reply = read_node_frame(&mut ctrl).await?;
     let _ = bus.close_session(&session_id).await;
     match reply {
         NodeFrame::Finished { status: 0 } => {
@@ -1679,7 +1693,7 @@ async fn upload_file(
 }
 
 /// Read and validate one frame of `kleya-noded`.
-async fn read_node_frame(ctrl: &mut UnixStream) -> Result<NodeFrame> {
+pub(crate) async fn read_node_frame(ctrl: &mut UnixStream) -> Result<NodeFrame> {
     read_next_node_frame(&mut FrameReader::default(), ctrl).await
 }
 
@@ -1694,17 +1708,6 @@ async fn read_next_node_frame(
         return Err(invalid_reply(sender, &format!("'{}' frame", frame.kind())));
     }
     Ok(frame)
-}
-
-pub(crate) async fn read_frame_cancellable(
-    ctrl: &mut UnixStream,
-    cancel: &CancellationToken,
-) -> Result<NodeFrame> {
-    tokio::select! {
-        biased;
-        () = cancel.cancelled() => Err(Error::UserAborted),
-        frame = read_node_frame(ctrl) => frame,
-    }
 }
 
 fn verify_expected_account(binding: &HostBinding, cli: &Cli) -> Result<()> {
@@ -1733,6 +1736,17 @@ pub async fn resolve_binding_for_handle(
     let binding = resolve_known_binding(handle, cli, cfg, cancel).await?;
     refuse_revoked(&binding)?;
     Ok(binding)
+}
+
+/// [`resolve_binding_for_handle`] for a command that opens a session with the Node.
+async fn resolve_for_session(
+    handle: &str,
+    cli: &Cli,
+    cfg: &ParsedConfig,
+    cancel: &CancellationToken,
+) -> Result<HostBinding> {
+    let binding = resolve_binding_for_handle(handle, cli, cfg, cancel).await;
+    binding.map_err(|e| told_apart(e, handle, cancel))
 }
 
 /// Like [`resolve_binding_for_handle`], but accept a revoked handle.
@@ -1775,12 +1789,11 @@ pub(crate) async fn resolve_provider_node_id(
     cancel: &CancellationToken,
 ) -> Result<ProviderNodeId> {
     if let Ok(id) = ProviderNodeId::new(handle) {
-        if client
-            .describe(id.clone(), pcfg.clone(), cancel)
-            .await
-            .is_ok()
-        {
-            return Ok(id);
+        match client.describe(id.clone(), pcfg.clone(), cancel).await {
+            Ok(_) => return Ok(id),
+            // The provider has ended, so there is nobody to ask for a list.
+            Err(Error::UserAborted) => return Err(Error::UserAborted),
+            Err(_) => {}
         }
     }
     let matches: Vec<ProviderNode> = client
@@ -1899,7 +1912,7 @@ mod tests {
         let length = u32::try_from(json.len()).unwrap().to_be_bytes();
         node.write_all(&length).await.unwrap();
         node.write_all(json.as_bytes()).await.unwrap();
-        read_frame_cancellable(&mut ctrl, &CancellationToken::new()).await
+        read_node_frame(&mut ctrl).await
     }
 
     #[tokio::test]
@@ -1949,16 +1962,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_resize_while_a_frame_arrives_does_not_break_the_session() {
-        let kind = tokio::signal::unix::SignalKind::window_change();
+        let kind = SignalKind::window_change();
         let json = serde_json::to_vec(&NodeFrame::Finished { status: 3 }).unwrap();
         let length = u32::try_from(json.len()).unwrap().to_be_bytes();
         let sent = [&length[..], &json].concat();
         for cut in 1..sent.len() {
             let (mut ctrl, mut node) = UnixStream::pair().unwrap();
-            let resized = tokio::signal::unix::signal(kind).unwrap();
-            let mut seen = tokio::signal::unix::signal(kind).unwrap();
-            let cancel = CancellationToken::new();
-            let follow = follow_process(&mut ctrl, Some(resized), &cancel);
+            let resized = signal(kind).unwrap();
+            let mut seen = signal(kind).unwrap();
+            let follow = follow_process(&mut ctrl, Some(resized));
             let resize = async {
                 node.write_all(&sent[..cut]).await.unwrap();
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1983,7 +1995,7 @@ mod tests {
         let ended = CancellationToken::new();
         let task_ended = ended.clone();
         let copy = async move { copy_stream_to_std(stream, sink, false, &task_ended).await };
-        let copying = tokio::spawn(copy);
+        let copying = AbortOnDropHandle::new(tokio::spawn(copy));
         let sending = tokio::spawn(async move {
             node.write_all(&vec![b'x'; LATE_BYTES]).await.unwrap();
         });
@@ -1998,7 +2010,7 @@ mod tests {
             }
         });
         let started = tokio::time::Instant::now();
-        let status = finish_output(copying, &ended, Ok(0), &CancellationToken::new()).await;
+        let status = finish_output(copying, &ended, Ok(0)).await;
         assert_eq!(status.unwrap(), 0);
         // Not before the reader has taken all but the last piece.
         assert!(started.elapsed() > 20 * STREAM_DRAIN_TIMEOUT);
@@ -2013,27 +2025,15 @@ mod tests {
             let (_node, stream) = UnixStream::pair().unwrap();
             let ended = CancellationToken::new();
             let copying = copy_output(stream, None, false, ended.clone());
-            let copying = tokio::spawn(copying);
+            let copying = AbortOnDropHandle::new(tokio::spawn(copying));
             // While the process runs, silence is no failure.
             tokio::time::sleep(3 * STREAM_DRAIN_TIMEOUT).await;
             assert!(!copying.is_finished());
             let started = tokio::time::Instant::now();
-            let outcome =
-                finish_output(copying, &ended, Ok(status), &CancellationToken::new()).await;
+            let outcome = finish_output(copying, &ended, Ok(status)).await;
             assert_eq!(started.elapsed(), STREAM_DRAIN_TIMEOUT);
             assert_eq!(outcome.unwrap_or_else(|e| code_for(&e)), code);
         }
-    }
-
-    #[tokio::test]
-    async fn an_interrupt_ends_the_wait_for_output() {
-        let (_node, stream) = UnixStream::pair().unwrap();
-        let ended = CancellationToken::new();
-        let copying = tokio::spawn(copy_output(stream, None, false, ended.clone()));
-        let cancel = CancellationToken::new();
-        cancel.cancel();
-        let outcome = finish_output(copying, &ended, Ok(0), &cancel).await;
-        assert!(matches!(outcome, Err(Error::UserAborted)));
     }
 
     #[test]

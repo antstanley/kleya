@@ -4,7 +4,7 @@ use crate::{
     bindings::{refuse_revoked, BindingStore},
     bus::{direct_addrs_from_env, resolve_runtime_paths, KleyadBus, LOCAL_REVISION},
     cap::map_core_error,
-    node::read_frame_cancellable,
+    node::read_node_frame,
     output,
     plugin::build_provider_config,
 };
@@ -21,7 +21,6 @@ use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::UnixStream,
 };
-use tokio_util::sync::CancellationToken;
 
 const REVISION_TIMEOUT: Duration = Duration::from_secs(15);
 const READY_REPLY_LIMIT: Duration = Duration::from_secs(NODE_READY_REPLY_SECONDS_MAX);
@@ -106,7 +105,6 @@ async fn ensure_paired_for_node_session(
     cfg: &ParsedConfig,
     binding: &HostBinding,
     bus: &mut KleyadBus,
-    cancel: &CancellationToken,
 ) -> Result<HostBinding> {
     refuse_revoked(binding)?;
     let provider_config = if binding.state == HostBindingState::Pending {
@@ -128,11 +126,8 @@ async fn ensure_paired_for_node_session(
         ..RemoteCoreOptions::default()
     };
 
-    let (updated, reply) = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Err(Error::UserAborted),
-        res = bus.remote_core_with_options(binding.clone(), CoreFrame::Park, opts) => res?,
-    };
+    let asked = bus.remote_core_with_options(binding.clone(), CoreFrame::Park, opts);
+    let (updated, reply) = asked.await?;
     if let CoreFrame::Error { code, reason } = reply {
         return Err(map_core_error(code, &reason));
     }
@@ -206,9 +201,8 @@ pub(crate) async fn open_ready_session(
     bus: KleyadBus,
     cfg: &ParsedConfig,
     binding: &HostBinding,
-    cancel: &CancellationToken,
 ) -> std::result::Result<NodeSession, Refusal> {
-    let opened = open_node_session(bus, cfg, binding, cancel).await?;
+    let opened = open_node_session(bus, cfg, binding).await?;
     let (mut bus, id, ctrl) = opened.session;
     if let Some(refusal) = opened.refusal {
         let _ = bus.close_session(&id).await;
@@ -221,10 +215,10 @@ pub(crate) async fn open_ready_session(
 pub(crate) async fn open_verified_node_session(
     cfg: &ParsedConfig,
     binding: &HostBinding,
-    cancel: &CancellationToken,
 ) -> Result<NodeSession> {
     let bus = KleyadBus::connect_or_start(cfg, &resolve_runtime_paths()?).await?;
-    let opened = open_ready_session(bus, cfg, binding, cancel).await;
+    // Boxed, because the future is large and part of those of most commands.
+    let opened = Box::pin(open_ready_session(bus, cfg, binding)).await;
     opened.map_err(Error::from)
 }
 
@@ -233,13 +227,12 @@ pub(crate) async fn open_session_to_run(
     cfg: &ParsedConfig,
     binding: &HostBinding,
     ignore_readiness: bool,
-    cancel: &CancellationToken,
 ) -> Result<NodeSession> {
     if !ignore_readiness {
-        return open_verified_node_session(cfg, binding, cancel).await;
+        return open_verified_node_session(cfg, binding).await;
     }
     let bus = KleyadBus::connect_or_start(cfg, &resolve_runtime_paths()?).await?;
-    let opened = open_node_session(bus, cfg, binding, cancel).await?;
+    let opened = Box::pin(open_node_session(bus, cfg, binding)).await?;
     if let Some(refusal) = opened.refusal {
         output::hint(refusal);
     }
@@ -247,12 +240,9 @@ pub(crate) async fn open_session_to_run(
 }
 
 /// Ask whether the Node is ready, and return why not.
-async fn ask_readiness(
-    ctrl: &mut UnixStream,
-    cancel: &CancellationToken,
-) -> Result<Option<NotReady>> {
+async fn ask_readiness(ctrl: &mut UnixStream) -> Result<Option<NotReady>> {
     write_frame(ctrl, &NodeFrame::Check).await?;
-    let answer = read_frame_cancellable(ctrl, cancel);
+    let answer = read_node_frame(ctrl);
     let answer = tokio::time::timeout(READY_REPLY_LIMIT, answer)
         .await
         .map_err(|_| {
@@ -284,28 +274,14 @@ fn is_hang_up(error: &Error) -> bool {
         if matches!(e.kind(), BrokenPipe | ConnectionReset | UnexpectedEof))
 }
 
-/// Open a session and ask whether the Node is ready. An interrupt ends that at once: `kleyad`
-/// closes the session of a client that has left.
+/// Open a session and ask whether the Node is ready. The caller drops this at an interrupt, and
+/// `kleyad` closes the session of a client that has left.
 async fn open_node_session(
-    bus: KleyadBus,
-    cfg: &ParsedConfig,
-    binding: &HostBinding,
-    cancel: &CancellationToken,
-) -> Result<Opened> {
-    tokio::select! {
-        biased;
-        () = cancel.cancelled() => Err(Error::UserAborted),
-        opened = negotiate_session(bus, cfg, binding, cancel) => opened,
-    }
-}
-
-async fn negotiate_session(
     mut bus: KleyadBus,
     cfg: &ParsedConfig,
     binding: &HostBinding,
-    cancel: &CancellationToken,
 ) -> Result<Opened> {
-    let active_binding = ensure_paired_for_node_session(cfg, binding, &mut bus, cancel).await?;
+    let active_binding = ensure_paired_for_node_session(cfg, binding, &mut bus).await?;
     let peer = active_binding
         .node_endpoint
         .clone()
@@ -343,7 +319,7 @@ async fn negotiate_session(
             return Err(e);
         }
     };
-    match ask_readiness(&mut ctrl, cancel).await {
+    match ask_readiness(&mut ctrl).await {
         Ok(refusal) => Ok(Opened {
             session: (bus, session.session_id, ctrl),
             refusal,
@@ -445,7 +421,7 @@ mod tests {
         let length = u32::try_from(json.len()).unwrap().to_be_bytes();
         node.write_all(&length).await.unwrap();
         node.write_all(json.as_bytes()).await.unwrap();
-        ask_readiness(&mut ctrl, &CancellationToken::new()).await
+        ask_readiness(&mut ctrl).await
     }
 
     #[tokio::test]
@@ -475,7 +451,7 @@ mod tests {
     async fn a_node_cannot_keep_the_question_open() {
         let (mut ctrl, _node) = UnixStream::pair().unwrap();
         let started = tokio::time::Instant::now();
-        let asked = ask_readiness(&mut ctrl, &CancellationToken::new()).await;
+        let asked = ask_readiness(&mut ctrl).await;
         assert_eq!(code_for(&asked.unwrap_err()), 74);
         assert_eq!(started.elapsed(), READY_REPLY_LIMIT);
     }
