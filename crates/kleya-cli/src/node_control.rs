@@ -342,4 +342,22 @@ mod tests {
             assert!(end.contains("Node 'box-1' ended before"), "{end}");
         }
     }
+
+    #[tokio::test]
+    async fn a_new_size_reaches_the_node() {
+        let (mut control, mut node) = session();
+        let size = TerminalSize { rows: 7, cols: 9 };
+        control.resize(size).await;
+        drop(control);
+        let sent: NodeFrame = kleya_ipc::read_frame(&mut node).await.unwrap();
+        assert_eq!(sent, NodeFrame::Resize { size });
+    }
+
+    #[tokio::test]
+    async fn an_invalid_frame_is_not_the_end_of_the_connection() {
+        let (mut control, mut node) = session();
+        node.write_all(&[0, 0, 0, 2, b'{', b'}']).await.unwrap();
+        let invalid = control.receive().await.unwrap_err().to_string();
+        assert_eq!(invalid, "io: kleya-noded sent an invalid NodeFrame");
+    }
 }
