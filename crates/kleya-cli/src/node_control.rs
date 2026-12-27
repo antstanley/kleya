@@ -1,7 +1,7 @@
 //! The control stream of a session with a Node, from its request to its end.
 
 use crate::{
-    bus::name_of_node,
+    bus::{is_invalid_reply, name_of_node},
     memory::{SessionEnd, Unsaid},
     node::{random_digest, read_next_node_frame},
     node_session::is_hang_up,
@@ -9,7 +9,7 @@ use crate::{
 use kleya_core::{limits::NODE_REASON_SECONDS_MAX, Error, Result};
 use kleya_ipc::{write_frame, FrameReader};
 use node_core::{NodeFrame, NodeRequest, TerminalSize};
-use std::{future::Future, io, time::Duration};
+use std::{fmt, future::Future, io, time::Duration};
 use tokio::net::UnixStream;
 
 const REASON_LIMIT: Duration = Duration::from_secs(NODE_REASON_SECONDS_MAX);
@@ -70,6 +70,8 @@ impl Control {
     pub async fn send(&mut self, frame: &NodeFrame) -> Result<()> {
         match write_frame(&mut self.stream, frame).await {
             Ok(()) => Ok(()),
+            // The frame is too large, so the Node has got nothing that it could answer.
+            Err(error) if is_invalid_reply(&error) => Err(error),
             Err(error) => Err(self.reason_for(error).await),
         }
     }
@@ -174,10 +176,33 @@ impl Control {
     }
 }
 
-/// Whether `error` is one of the operating system about something else than a connection, such as
-/// a full disk. The Node has nothing to say about that.
+/// An error of a file of this host, whatever its kind. That of a file system whose server has gone
+/// can be the same as that of a connection.
+#[derive(Debug)]
+struct OfFile(io::Error);
+
+impl fmt::Display for OfFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for OfFile {}
+
+/// Mark `error` as one about a file of this host, for work that is done [`Control::beside`].
+pub(crate) fn of_file(error: io::Error) -> Error {
+    Error::Io(io::Error::new(error.kind(), OfFile(error)))
+}
+
+/// Whether the Node has nothing to say about `error`: it is about a file, a wait beside which the
+/// Node could have spoken all the time, or anything else of the operating system but a connection.
 fn is_of_this_host(error: &Error) -> bool {
-    matches!(error, Error::Io(e) if e.raw_os_error().is_some()) && !is_hang_up(error)
+    let Error::Io(e) = error else {
+        return false;
+    };
+    let is_of_file = e.get_ref().is_some_and(|inner| inner.is::<OfFile>());
+    let is_of_system = e.raw_os_error().is_some() && !is_hang_up(error);
+    is_of_file || is_of_system || e.kind() == io::ErrorKind::TimedOut
 }
 
 #[cfg(test)]
@@ -295,6 +320,35 @@ mod tests {
         ] {
             assert!(!is_of_this_host(&Error::Io(errno.into())), "{errno}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_error_of_a_file_is_not_taken_for_one_of_the_connection() {
+        let (mut control, mut node) = session();
+        // The Node misses the rest of the file, and says so.
+        let truncated = encoded(&failed("unexpected end of file")).await;
+        let saying = async {
+            tokio::time::sleep(STEP).await;
+            node.write_all(&truncated).await.unwrap();
+        };
+        let gone = of_file(rustix::io::Errno::NOTCONN.into());
+        let text = gone.to_string();
+        assert!(is_hang_up(&gone), "its kind alone does not tell");
+        let work = control.beside(ready(Err::<(), _>(gone)));
+        let (done, ()) = tokio::join!(work, saying);
+        assert_eq!(done.unwrap_err().to_string(), text);
+        assert!(text.contains("not connected"), "{text}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_that_is_too_large_is_refused_without_a_wait() {
+        let (mut control, _node) = session();
+        let started = Instant::now();
+        let reference = "x".repeat(kleya_ipc::FRAME_MAX);
+        let sent = control.send(&NodeFrame::Created { reference }).await;
+        let refused = sent.unwrap_err().to_string();
+        assert!(refused.contains("exceeds FRAME_MAX"), "{refused}");
+        assert_eq!(started.elapsed(), Duration::ZERO);
     }
 
     #[tokio::test(start_paused = true)]

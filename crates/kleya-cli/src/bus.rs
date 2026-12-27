@@ -412,7 +412,8 @@ impl KleyadBus {
         })
         .await
         .map_err(|_| {
-            Error::Io(std::io::Error::other(
+            Error::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
                 "timed out waiting for inbound capability stream",
             ))
         })?
@@ -810,6 +811,30 @@ mod tests {
             assert_eq!(hint_if_slow(answer, hints, || shown += 1).await, delay);
             assert_eq!(shown, expected, "{delay} s, {hints}");
         }
+    }
+
+    /// The Node could have said why all the time, so nobody waits longer for its reason.
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_that_does_not_come_is_waited_for_once() {
+        let (control, _node) = UnixStream::pair().unwrap();
+        let mut control = crate::node_control::Control::new(control, "box-1", true);
+        let (stream, _kleyad) = UnixStream::pair().unwrap();
+        let mut bus = KleyadBus {
+            stream,
+            paths: RuntimePaths {
+                runtime_dir: PathBuf::new(),
+                kleyad_sock: PathBuf::new(),
+                streams_sock: PathBuf::new(),
+            },
+            pending_uni_claims: VecDeque::new(),
+            claimed_uni_roles: HashMap::new(),
+            announces_waits: false,
+            config: None,
+        };
+        let started = tokio::time::Instant::now();
+        let waited = control.beside(bus.accept_uni_stream("s1", 2)).await;
+        assert!(waited.unwrap_err().to_string().contains("timed out"));
+        assert_eq!(started.elapsed(), INBOUND_STREAM_TIMEOUT);
     }
 
     #[tokio::test]

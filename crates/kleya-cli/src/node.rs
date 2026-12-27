@@ -17,7 +17,7 @@ use crate::{
     launch_wait::{self, pair_and_wait, Progress, WaitEnd},
     memory::{SessionEnd, Unsaid},
     missing_nodes,
-    node_control::Control,
+    node_control::{of_file, Control},
     node_revoke,
     node_secrets::{
         ask_for_launch, deliver, or_say_left_out, secrets_for, secrets_named, LaunchSecrets,
@@ -40,6 +40,7 @@ use async_compression::{
 };
 use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
 use kleya_core::{
+    limits::LOST_OUTPUT_PAUSE_MILLIS,
     model::{instance::InstanceId, market::MarketKind},
     remote::{Enrollment, MemorySize, FILE_MAX, FRAME_MAX},
     Blake3Digest, Error, IrohEndpointId, ParsedConfig, PluginName, Result,
@@ -68,6 +69,7 @@ use tokio::{
     net::UnixStream,
     process::Command,
     signal::unix::{signal, Signal, SignalKind},
+    sync::watch,
     time::Instant,
 };
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
@@ -78,6 +80,7 @@ const CHOICES_SHOWN_MAX: usize = 8;
 const SIGNAL_STATUS_BASE: i32 = 128;
 const WAIT_RUNNING_TIMEOUT_SECS: u32 = 600;
 const STREAM_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+const LOST_OUTPUT_PAUSE: Duration = Duration::from_millis(LOST_OUTPUT_PAUSE_MILLIS);
 const COPY_BUF_BYTES: usize = 256 * 1024;
 const PIPE_CHUNK_BYTES: usize = 16 * 1024;
 const ZSTD_READ_BUF_BYTES: usize = 64 * 1024;
@@ -979,17 +982,20 @@ fn zstd_writer<'a, W: AsyncWrite + Unpin + Send + 'a>(
     }
 }
 
+/// Once a process is over, the longest pause in the rest of its output.
+type RestOfOutput = watch::Receiver<Option<Duration>>;
+
 /// Pass the output of a process on, unchanged, until it ends.
 ///
-/// Once `ended` says that the process is over, the rest is on its way and has to arrive without a
-/// pause of [`STREAM_DRAIN_TIMEOUT`]. However slowly `sink` takes it, nothing is left out.
+/// Once `rest` says that the process is over, the rest is on its way and has to arrive without a
+/// pause of the length that `rest` names. However slowly `sink` takes it, nothing is left out.
 ///
 /// Returns whether it ended within a line.
 async fn copy_stream_to_std<W>(
     stream: UnixStream,
     mut sink: W,
     zstd: bool,
-    ended: &CancellationToken,
+    rest: &RestOfOutput,
 ) -> Result<bool>
 where
     W: AsyncWrite + Unpin,
@@ -999,8 +1005,12 @@ where
     let mut buf = vec![0u8; PIPE_CHUNK_BYTES];
     loop {
         let stalled = async {
-            ended.cancelled().await;
-            tokio::time::sleep(STREAM_DRAIN_TIMEOUT).await;
+            let mut rest = rest.clone();
+            let pause = rest.wait_for(Option::is_some).await.ok().and_then(|p| *p);
+            match pause {
+                Some(pause) => tokio::time::sleep(pause).await,
+                None => std::future::pending().await,
+            }
         };
         let n = tokio::select! {
             biased;
@@ -1026,35 +1036,39 @@ async fn copy_output(
     stdout: UnixStream,
     stderr: Option<UnixStream>,
     zstd: bool,
-    ended: CancellationToken,
+    rest: RestOfOutput,
 ) -> Result<bool> {
     let errors = async {
         match stderr {
-            Some(stream) => {
-                copy_stream_to_std(stream, output::process_stderr(), zstd, &ended).await
-            }
+            Some(stream) => copy_stream_to_std(stream, output::process_stderr(), zstd, &rest).await,
             None => Ok(false),
         }
     };
     let (stdout, stderr) = tokio::join!(
-        copy_stream_to_std(stdout, output::process_stdout(), zstd, &ended),
+        copy_stream_to_std(stdout, output::process_stdout(), zstd, &rest),
         errors
     );
     let on_one_terminal = output::stdout_is_terminal() && output::stderr_is_terminal();
     Ok((stdout? && on_one_terminal) | stderr?)
 }
 
-/// Wait for the rest of the output of a process whose session had this `end`. Dropping this stops
-/// copying.
+/// Wait for the rest of the output of a process whose session had this `end`. If the session
+/// failed instead, what has arrived until then is still passed on. Dropping this stops copying.
 ///
 /// Success is not reported if some of the output was lost.
 async fn finish_output(
     copying: AbortOnDropHandle<Result<bool>>,
-    ended: &CancellationToken,
-    mut end: SessionEnd,
+    rest: &watch::Sender<Option<Duration>>,
+    end: Result<SessionEnd>,
 ) -> Result<SessionEnd> {
-    ended.cancel();
+    let pause = if end.is_ok() {
+        STREAM_DRAIN_TIMEOUT
+    } else {
+        LOST_OUTPUT_PAUSE
+    };
+    rest.send_replace(Some(pause));
     let copied = copying.await;
+    let mut end = end?;
     match copied.map_err(|e| Error::Io(io::Error::other(e)))? {
         Ok(within_line) => end.within_line = within_line,
         Err(error) if end.status == 0 => return Err(error),
@@ -1148,8 +1162,8 @@ async fn follow_job(
                 };
                 let (out_stream, err_stream) = ctrl.beside(opening).await?;
                 // The Node ends both streams before it says that the step is done.
-                let ended = CancellationToken::new();
-                within_line = copy_output(out_stream, Some(err_stream), false, ended).await?;
+                let (_running, rest) = watch::channel(None);
+                within_line = copy_output(out_stream, Some(err_stream), false, rest).await?;
             }
             NodeFrame::StepDone => ctrl.send(&NodeFrame::Drained).await?,
             NodeFrame::Finished { status, memory } => {
@@ -1294,8 +1308,8 @@ async fn pump_interactive_session(
     let mut unsaid = Unsaid::default();
     let _raw = pty.then(RawTerminal::enter).transpose()?;
     let stdin_task = spawn_stdin_pump(input_raw, zstd);
-    let ended = CancellationToken::new();
-    let copying = tokio::spawn(copy_output(out_raw, err_raw, zstd, ended.clone()));
+    let (ended, rest) = watch::channel(None);
+    let copying = tokio::spawn(copy_output(out_raw, err_raw, zstd, rest));
     let copying = AbortOnDropHandle::new(copying);
 
     let resized = if pty {
@@ -1306,17 +1320,19 @@ async fn pump_interactive_session(
     let work = async {
         let end = follow_process(ctrl, resized).await;
         drop(stdin_task);
-        let end = end?;
-        unsaid.hold(end);
-        Ok::<_, Error>(finish_output(copying, &ended, end).await)
+        let failed = end.is_err();
+        let end = end.inspect(|end| unsaid.hold(*end));
+        (failed, finish_output(copying, &ended, end).await)
     };
-    let end = tokio::select! {
+    let (failed, end) = tokio::select! {
         biased;
-        end = work => end?,
+        ended = work => ended,
         // Returned like the status of a process, so that the terminal is restored on the way.
         status = killed => return Ok(SessionEnd::new(status, None)),
     };
-    let _ = bus.close_session(session_id).await;
+    if !failed {
+        let _ = bus.close_session(session_id).await;
+    }
     end.inspect(|_| unsaid.release())
 }
 
@@ -1650,7 +1666,7 @@ async fn download_file(
             if n == 0 {
                 return Ok(());
             }
-            sink_file.write_all(&buf[..n])?;
+            sink_file.write_all(&buf[..n]).map_err(of_file)?;
             hasher.update(&buf[..n]);
             total += n as u64;
             give_way().await;
@@ -1741,7 +1757,7 @@ async fn send_file(
     let mut total = 0u64;
     let mut buf = vec![0u8; COPY_BUF_BYTES];
     loop {
-        let n = file.read(&mut buf)?;
+        let n = file.read(&mut buf).map_err(of_file)?;
         if n == 0 {
             break;
         }
@@ -2148,9 +2164,8 @@ mod tests {
     async fn a_slow_reader_gets_the_whole_output() {
         let (mut node, stream) = UnixStream::pair().unwrap();
         let (sink, mut reader) = tokio::io::duplex(LATE_BYTES / 10);
-        let ended = CancellationToken::new();
-        let task_ended = ended.clone();
-        let copy = async move { copy_stream_to_std(stream, sink, false, &task_ended).await };
+        let (ended, rest) = watch::channel(None);
+        let copy = async move { copy_stream_to_std(stream, sink, false, &rest).await };
         let copying = AbortOnDropHandle::new(tokio::spawn(copy));
         let sending = tokio::spawn(async move {
             node.write_all(&vec![b'x'; LATE_BYTES]).await.unwrap();
@@ -2166,7 +2181,7 @@ mod tests {
             }
         });
         let started = tokio::time::Instant::now();
-        let end = finish_output(copying, &ended, SessionEnd::new(0, None)).await;
+        let end = finish_output(copying, &ended, Ok(SessionEnd::new(0, None))).await;
         assert_eq!(end.unwrap().status, 0);
         // Not before the reader has taken all but the last piece.
         assert!(started.elapsed() > 20 * STREAM_DRAIN_TIMEOUT);
@@ -2176,19 +2191,24 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn output_whose_end_is_missing_is_not_success() {
-        for (status, code) in [(0, 74), (3, 3)] {
+        let lost = || Err(Error::ConfigInvalid { reason: "x".into() });
+        let ended_with = |status| Ok(SessionEnd::new(status, None));
+        for (end, code, pause) in [
+            (ended_with(0), 74, STREAM_DRAIN_TIMEOUT),
+            (ended_with(3), 3, STREAM_DRAIN_TIMEOUT),
+            (lost(), 2, LOST_OUTPUT_PAUSE),
+        ] {
             // The other end stays open and sends nothing.
             let (_node, stream) = UnixStream::pair().unwrap();
-            let ended = CancellationToken::new();
-            let copying = copy_output(stream, None, false, ended.clone());
+            let (ended, rest) = watch::channel(None);
+            let copying = copy_output(stream, None, false, rest);
             let copying = AbortOnDropHandle::new(tokio::spawn(copying));
             // While the process runs, silence is no failure.
             tokio::time::sleep(3 * STREAM_DRAIN_TIMEOUT).await;
             assert!(!copying.is_finished());
             let started = tokio::time::Instant::now();
-            let end = SessionEnd::new(status, None);
             let outcome = finish_output(copying, &ended, end).await;
-            assert_eq!(started.elapsed(), STREAM_DRAIN_TIMEOUT);
+            assert_eq!(started.elapsed(), pause);
             let outcome = outcome.map_or_else(|e| code_for(&e), |end| end.status);
             assert_eq!(outcome, code);
         }
