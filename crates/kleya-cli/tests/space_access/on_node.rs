@@ -317,6 +317,7 @@ async fn a_harness_works_in_its_workspace_with_what_was_synced() {
     let out = node.kleya(machine, &[&HARNESS[..], &run].concat()).await;
     let out = out.exits(3);
     assert_eq!(out.stdout, format!("{root}\nagent-1 kleya-space-agent-1\n"));
+    assert!(!out.stderr.contains("does not say"), "{out:?}");
 
     // The grant is kept, and the Space stays mounted.
     node.sync(&bench, "GH_TOKEN", "synced").await;

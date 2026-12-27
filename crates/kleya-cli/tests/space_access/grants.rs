@@ -246,8 +246,17 @@ async fn a_node_that_does_not_say_what_it_has_gets_a_new_grant_and_the_reason_is
     let says = "does not say what it has of space 'alpha', so it gets a new grant: another";
     assert!(out.stderr.contains(says), "{out:?}");
     assert_eq!(asked.grants.len(), 1);
-    let (out, _) = harness(&bench, &member, not_attached(), &["--ws", "main"]).await;
-    assert!(!out.stderr.contains("does not say"), "{out:?}");
+
+    // A first grant is nothing to explain, whether or not the daemon of the Space runs already.
+    let without_space = said(&SpaceIpcResponse::Error {
+        code: SpaceIpcErrorCode::NotFound,
+        reason: "not found: 'attached space 'alpha''".into(),
+    });
+    for first in [not_attached(), without_space] {
+        let (out, asked) = harness(&bench, &member, first, &["--ws", "main"]).await;
+        assert!(!out.stderr.contains("does not say"), "{out:?}");
+        assert_eq!(asked.grants.len(), 1);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

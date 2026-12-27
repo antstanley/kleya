@@ -20,8 +20,8 @@ use space_core::{
     crypto::verify_space_grant,
     limits::{GRANT_WORKSPACES_MAX, IPC_VERSION_V1},
     model::{
-        GrantRole, LeaseMode, SiteLabel, SpaceGrant, SpaceIpcRequest, SpaceIpcResponse, SpaceName,
-        WorkspaceDurability, WorkspaceFlushState, WorkspaceName,
+        GrantRole, LeaseMode, SiteLabel, SpaceGrant, SpaceIpcErrorCode, SpaceIpcRequest,
+        SpaceIpcResponse, SpaceName, WorkspaceDurability, WorkspaceFlushState, WorkspaceName,
     },
 };
 use tokio_util::sync::CancellationToken;
@@ -338,6 +338,11 @@ impl<'a> Attaching<'a> {
                 workspaces: durability.map_or_else(Vec::new, |all| all.workspaces),
                 unrestored,
             }),
+            // Its daemon can run without the Space, for example after an attach that failed.
+            SpaceIpcResponse::Error {
+                code: SpaceIpcErrorCode::NotFound,
+                ..
+            } => Err(NOT_ATTACHED.to_owned()),
             SpaceIpcResponse::Error { reason, .. } => Err(reason),
             _ => Err("the answer cannot be read".to_owned()),
         })
