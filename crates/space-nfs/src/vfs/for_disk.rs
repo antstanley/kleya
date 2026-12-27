@@ -1,6 +1,6 @@
 //! Files of the store that go to the disk of a [local copy](space_core::local_copy).
 
-use super::{validate_entry_name, SpaceVfs};
+use super::{attribute_files::last_name, validate_entry_name, SpaceVfs};
 use crate::{
     limits::{DISK_PIECE_BYTES, PATH_DEPTH_MAX},
     proto::FType3,
@@ -8,6 +8,7 @@ use crate::{
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use space_core::{
+    attribute_files::{is_attribute_file, is_attribute_name},
     local_copy::{Part, TreeRules},
     model::{Blake3Digest, InodePayload},
     slices::SpaceIgnore,
@@ -31,6 +32,23 @@ impl StoredFile {
         let chunks = self.inode.placed_chunks();
         chunks.filter(|_| self.inode.is_remote()).collect()
     }
+
+    /// Whether the beginning of its content decides if it belongs on the disk. That is so for the
+    /// files of `tree` that can be attribute files of macOS in a repository. No listing of a mount
+    /// shows those to Git, and on the disk nothing could hide them.
+    #[must_use]
+    pub fn is_decided_by_content(&self, tree: &DiskTree) -> bool {
+        let dir = self.path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        self.inode.ftype == FType3::Reg
+            && is_attribute_name(last_name(&self.path))
+            && SpaceVfs::hides_attribute_files(&format!("{}/{dir}", tree.path()))
+    }
+
+    /// Whether it stays in the store only, if its content begins with `head`.
+    #[must_use]
+    pub fn stays_in_store(&self, tree: &DiskTree, head: &[u8]) -> bool {
+        self.is_decided_by_content(tree) && is_attribute_file(last_name(&self.path), head)
+    }
 }
 
 fn changed(path: &str) -> SpaceError {
@@ -48,7 +66,8 @@ impl SpaceVfs {
 
     /// The files of `tree` that belong on the disk, as they are at one moment, with directories
     /// before what is in them. Those that passes skip or that have no place there are not among
-    /// them, and neither are those with more names in their path than a store takes back.
+    /// them, and neither are those with more names in their path than a store takes back. The
+    /// content of some decides whether they [stay in the store](StoredFile::stays_in_store).
     ///
     /// Fails with `Validation` for a name that would lead out of its directory. On a mount the
     /// kernel stands behind that check, and on a disk nothing does.
