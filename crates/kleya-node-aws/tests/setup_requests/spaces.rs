@@ -1,7 +1,7 @@
 //! The bucket for Spaces, and the access of the Nodes to it.
 
 use crate::{
-    buckets::{inner, tagging, Bucket},
+    buckets::{inner, tagging, Bucket, MINIMUM},
     fake::{FakeAws, Until, REGION},
     world::{is_write, own_tags, Fault, Tags, World, ACCOUNT},
 };
@@ -201,9 +201,17 @@ async fn settings_of_others_survive_an_update() {
         settings.insert("policy", r#"{"Statement":{"Sid":"Audit"}}"#.into());
         let kms = settings["encryption"].replace("AES256", "aws:kms");
         settings.insert("encryption", kms);
+        world.calls.clear();
     });
     fake.setup_for(REGION, &space("work", None)).await.unwrap();
     fake.with(|world| {
+        let mut calls = world.calls.iter();
+        let rules = calls.find(|(action, _)| action == "PutBucketLifecycleConfiguration");
+        assert_eq!(
+            rules.unwrap().1["Minimum"],
+            MINIMUM,
+            "it is written as a whole"
+        );
         let settings = &own_bucket(world).settings;
         assert!(
             settings["lifecycle"].contains("<ID>team</ID>"),
@@ -467,6 +475,23 @@ async fn too_many_spaces_change_nothing() {
     };
     assert!(why.contains("17 Spaces"), "{why}");
     assert_eq!(fake.with(|world| world.writes()), [] as [String; 0]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn versioning_that_may_not_be_read_is_said_and_any_other_failure_stops_the_plan() {
+    let fake = FakeAws::default();
+    let mine = Bucket::new(ACCOUNT, REGION);
+    fake.with(|world| world.buckets.all.insert("mine".into(), mine));
+    for (code, planned) in [("AccessDenied", true), ("ExpiredToken", false)] {
+        let refused = Some(Fault::Refused(code));
+        fake.with(|world| world.faults.insert("GetBucketVersioning", [refused].into()));
+        let plan = fake.prepare_for(REGION, &access("mine", "work")).await;
+        assert_eq!(plan.is_ok(), planned, "{code}");
+        if let Ok((_, plan)) = plan {
+            let detail = &plan.steps.last().unwrap().detail;
+            assert!(detail.contains("has versioning on"), "{detail}");
+        }
+    }
 }
 
 /// S3 refuses the second of two missing settings for a moment. The first is written by then.
