@@ -1,12 +1,28 @@
 //! Single quarantines: what is listed of them, how their edits come back to a workspace, and what
 //! is left once one is deleted.
 
-use super::*;
-use space_core::model::{
-    QuarantineContent, QuarantineId, QuarantineInfo, RestoreOutcome, RestoreReport, RestoredFile,
+use super::{costs::setting, orders::Random, *};
+use crate::nfs_client::{
+    kernel::can_mount,
+    volume::{fill, Volume},
 };
-use std::time::Duration;
-use tokio::sync::{watch, Notify};
+use space_core::{
+    limits::HYDRATION_PREFETCH_INFLIGHT_MAX,
+    model::{
+        InodePayload, QuarantineContent, QuarantineId, QuarantineInfo, RestoreOutcome,
+        RestoreReport, RestoreState, RestoredFile,
+    },
+};
+use space_daemon::limits::{RESTORE_CHUNKS_AHEAD, RESTORE_FETCHES_MAX};
+use space_nfs::NewFile;
+use std::{
+    sync::atomic::{AtomicUsize, Ordering},
+    time::{Duration, Instant},
+};
+use tokio::{
+    sync::{watch, Notify},
+    time::sleep,
+};
 
 const PATIENCE: Duration = Duration::from_secs(30);
 
@@ -852,8 +868,19 @@ async fn edits_are_stored_while_a_restore_fetches_files() {
             Act::Go
         }
     });
+    let is_under_way = async || {
+        let answer = b.progress(&listed).await;
+        matches!(answer, SpaceIpcResponse::RestoreProgress { .. })
+    };
+    assert!(!is_under_way().await);
     let edit = async {
         reached.notified().await;
+        let expected = SpaceIpcResponse::RestoreProgress {
+            state: RestoreState::Copying,
+            done_bytes: 0,
+            total_bytes: 4 * content(1).len() as u64,
+        };
+        assert_eq!(b.progress(&listed).await, expected);
         b.write("agent-1/ours", &content(41)).await;
         let flushed = tokio::time::timeout(PATIENCE, b.flush()).await;
         flushed.expect("the restore does not hold it up").unwrap();
@@ -861,6 +888,7 @@ async fn edits_are_stored_while_a_restore_fetches_files() {
         go_on.send(true).unwrap();
     };
     let (report, ()) = tokio::join!(b.restore(&listed, false), edit);
+    assert!(!is_under_way().await);
     let files = b.files().await;
     assert_eq!(files["ours"], content(41));
     let copy = format!("ours.conflict-{}", listed.id.host.short_hex());
@@ -912,4 +940,326 @@ async fn requests_for_one_quarantine_at_the_same_time_lose_nothing() {
         a.stop().await;
         b.stop().await;
     }
+}
+
+/// The host that made the edits has them on its disk, and asks nobody for them. So they come back
+/// even if the bucket has lost them, and are in it again afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_restores_its_own_edits_from_its_disk() {
+    let (lab, a, b) = fenced(0xF9).await;
+    let listed = a.listed().await;
+    // Nor would the other one send them.
+    b.stop().await;
+    a.hold(true).await;
+    let edits = [(22, "ours"), (23, "both"), (26, "new"), (27, "deep")];
+    for (seed, _) in edits {
+        // Files that were edited after one flush are in one packlet.
+        if lab
+            .chunks()
+            .await
+            .contains_key(&Blake3Digest::hash(&content(seed)))
+        {
+            lab.delete(&lab.packlet_with(&content(seed)).await).await;
+        }
+    }
+    assert_eq!(a.restore(&listed, true).await.missing, 0);
+    let report = a.restore(&listed, false).await;
+    assert_eq!((report.missing, report.not_stored.as_ref()), (0, None));
+    let files = a.files().await;
+    for (seed, name) in edits {
+        assert!(files.values().any(|file| *file == content(seed)), "{name}");
+    }
+    assert_eq!(lab.committed_files().await.unwrap(), files);
+    a.stop().await;
+}
+
+/// The files of a quarantine come side by side, and leave places for what programs read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_host_reads_a_quarantine_with_many_requests_at_once() {
+    const FILES: u64 = 150;
+    let lab = Lab::new(0xFA).await;
+    let (a, b) = (lab.host().await, lab.host().await);
+    a.hold(false).await;
+    a.write("agent-1/first", b"1").await;
+    a.flush().await.unwrap();
+    b.hold(true).await;
+    // Large enough that a request brings one of them.
+    let large = |seed| {
+        (0..13)
+            .flat_map(|part| content(100 * seed + part))
+            .collect::<Vec<u8>>()
+    };
+    for seed in 1..=FILES {
+        a.write(&format!("agent-1/{seed}"), &large(seed)).await;
+    }
+    a.flush().await.unwrap_err();
+    a.stop().await;
+    let listed = b.listed().await;
+    let most = delay_requests(&b, Duration::from_millis(100));
+    let report = b.restore(&listed, false).await;
+    assert_eq!((report.written, report.is_complete()), (FILES, true));
+    let most = most.load(Ordering::SeqCst);
+    // A chunk that is waited for need not wait for one of the places for prefetch.
+    let bound = HYDRATION_PREFETCH_INFLIGHT_MAX + RESTORE_FETCHES_MAX;
+    assert!(most >= HYDRATION_PREFETCH_INFLIGHT_MAX, "{most}");
+    assert!(most <= bound, "{most} of {bound}");
+    b.stop().await;
+}
+
+impl Host {
+    /// How far the restore to `agent-1` is.
+    async fn progress(&self, of: &QuarantineInfo) -> SpaceIpcResponse {
+        self.ipc(SpaceIpcRequest::RestoreProgress {
+            ipc_version: IPC_VERSION_V1,
+            id: of.id.clone(),
+            workspace: WorkspaceName::new("agent-1").unwrap(),
+        })
+        .await
+    }
+
+    /// Quarantines that the status names as not restored.
+    async fn unrestored(&self) -> Vec<String> {
+        let ipc_version = IPC_VERSION_V1;
+        match self.ipc(SpaceIpcRequest::Status { ipc_version }).await {
+            SpaceIpcResponse::Status {
+                quarantines: Some(all),
+                ..
+            } => {
+                assert_eq!(all.names.len() as u64, all.count);
+                all.names.iter().map(ToString::to_string).collect()
+            }
+            other => panic!("expected a status with quarantines, got {other:?}"),
+        }
+    }
+}
+
+/// Only this host is told of it, until everything is back, and also after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_status_names_a_quarantine_until_it_is_restored() {
+    let (lab, mut a, b) = fenced(0xF6).await;
+    let listed = a.listed().await;
+    let name = [listed.id.name.to_string()];
+    assert_eq!(a.unrestored().await, name);
+    assert_eq!(b.unrestored().await, [""; 0]);
+    // What another host restores does not say that this one has it.
+    let side = WorkspaceName::new("side").unwrap();
+    assert_eq!(b.attach(&side, false).await, SpaceIpcResponse::Ok);
+    let restored = b.ask_restore(&listed, "side", false).await;
+    assert!(matches!(
+        restored,
+        SpaceIpcResponse::QuarantineRestored { .. }
+    ));
+    assert_eq!(a.unrestored().await, name);
+
+    a.hold(true).await;
+    a.restore(&listed, true).await;
+    assert_eq!(a.unrestored().await, name);
+    a.crash().await;
+    a.start().await;
+    a.hold(false).await;
+    assert_eq!(a.unrestored().await, name);
+
+    // A restore that is not stored leaves the only copy in the workspace of this host.
+    a.line.before_each(|request| async move {
+        if request.op == Op::Put {
+            Act::Fail
+        } else {
+            Act::Go
+        }
+    });
+    assert!(a.restore(&listed, false).await.not_stored.is_some());
+    assert_eq!(a.unrestored().await, name);
+    a.line.clear();
+    assert!(a.restore(&listed, false).await.is_complete());
+    assert_eq!(a.unrestored().await, [""; 0]);
+    a.deliver_grant().await;
+    assert_eq!(a.unrestored().await, [""; 0]);
+    assert_eq!(a.listed().await.id, listed.id);
+    a.stop().await;
+    b.stop().await;
+    drop(lab);
+}
+
+/// How long a restore takes if each request to the bucket takes `COST_DELAY_MS`, on the host that
+/// has the quarantine and on another one:
+///
+/// ```text
+/// cargo test -p space-daemon --test daemon_e2e cost_of_a_restore -- --ignored --nocapture
+/// ```
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement"]
+async fn cost_of_a_restore() {
+    tokio::join!(cost_of_one_restore(true), cost_of_one_restore(false));
+}
+
+#[allow(clippy::print_stdout)] // The measurement is what this prints.
+async fn cost_of_one_restore(is_own: bool) {
+    let delay = Duration::from_millis(setting("DELAY_MS", 236));
+    let large: usize = setting("LARGE_MIB", 8);
+    let small: usize = setting("SMALL_FILES", 128);
+    let lab = Lab::new(if is_own { 0xF7 } else { 0xF8 }).await;
+    let (a, b) = (lab.host().await, lab.host().await);
+    a.hold(false).await;
+    a.write("agent-1/first", b"1").await;
+    a.flush().await.unwrap();
+    b.hold(true).await;
+    let mut random = Random(7);
+    let mut bytes = |len: usize| -> Vec<u8> {
+        let words = (0..len / 8).flat_map(|_| random.below(u64::MAX).to_le_bytes());
+        words.collect()
+    };
+    a.write("agent-1/large", &bytes(large << 20)).await;
+    for number in 0..small {
+        let path = format!("agent-1/small/{number}");
+        a.write(&path, &bytes(16 << 10)).await;
+    }
+    a.flush().await.unwrap_err();
+    let listed = b.listed().await;
+    let (host, other) = if is_own { (a, b) } else { (b, a) };
+    host.hold(true).await;
+    // Or it could send what it has.
+    other.stop().await;
+    let most = delay_requests(&host, delay);
+    let begun = Instant::now();
+    let report = host.restore(&listed, false).await;
+    println!(
+        "{} MiB on {} host: {} files in {:.1?}, {} range requests, at most {} at once",
+        listed.bytes.unwrap() >> 20,
+        if is_own { "their own" } else { "another" },
+        report.written,
+        begun.elapsed(),
+        host.line.count(Op::Range, "packlets/"),
+        most.load(Ordering::SeqCst)
+    );
+    assert!(report.is_complete(), "{report:?}");
+    host.line.clear();
+    host.stop().await;
+}
+
+/// Have each request of `host` take `delay`, and count the most of them at the same time.
+fn delay_requests(host: &Host, delay: Duration) -> Arc<AtomicUsize> {
+    let running = Arc::new(AtomicUsize::new(0));
+    let most = Arc::new(AtomicUsize::new(0));
+    let top = Arc::clone(&most);
+    host.line.before_each(move |_| {
+        let (now, top) = (Arc::clone(&running), Arc::clone(&top));
+        async move {
+            top.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            sleep(delay).await;
+            now.fetch_sub(1, Ordering::SeqCst);
+            Act::Go
+        }
+    });
+    most
+}
+
+/// The disk can have lost or damaged what the tree of a quarantine has. That is neither restored nor
+/// taken for the content of the edit, by a dry run either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_that_is_damaged_in_the_quarantine_comes_from_the_bucket() {
+    let (lab, a, b) = fenced(0xFB).await;
+    let listed = a.listed().await;
+    b.stop().await;
+    a.hold(true).await;
+    let vfs = a.daemon().daemon().vfs().await.unwrap();
+    for name in ["new", "ours"] {
+        // The size is the same.
+        let path = format!("ws/.quarantine/{}/{name}", listed.id.name);
+        let new = NewFile {
+            mode: 0o644,
+            mtime_ns: 1,
+            payload: InodePayload::SingleChunk {
+                blake3: Blake3Digest::hash(&content(99)),
+            },
+            manifest: None,
+        };
+        let mut damaged = vfs.begin_object().unwrap();
+        vfs.append_object(&mut damaged, &content(99)).unwrap();
+        vfs.change_shared(|change| {
+            change.remove(&path)?;
+            change.put_object(&path, &damaged, new)?;
+            Ok(Some(()))
+        })
+        .unwrap();
+    }
+    // While the bucket has lost the edits, those that are whole here come back.
+    let packlet = lab.packlet_with(&content(26)).await;
+    let stored = lab.disk.get(&packlet).await.unwrap().unwrap().bytes;
+    lab.delete(&packlet).await;
+    let preview = a.restore(&listed, true).await;
+    let done = a.restore(&listed, false).await;
+    assert_eq!((&done.files, done.missing), (&preview.files, 2));
+    let missing = [("new", "missing"), ("ours", "missing")];
+    let missing = missing.map(|(path, outcome)| (path.to_owned(), outcome.to_owned()));
+    assert!(missing.iter().all(|one| outcomes(&done).contains(one)));
+    assert_eq!(a.unrestored().await, [listed.id.name.to_string()]);
+
+    let any = PutCondition::Unconditional;
+    lab.disk.put(&packlet, stored, any).await.unwrap();
+    let done = a.restore(&listed, false).await;
+    assert_eq!((done.missing, done.is_complete()), (0, true));
+    let files = a.files().await;
+    for seed in [22, 23, 26, 27] {
+        assert!(files.values().any(|file| *file == content(seed)), "{seed}");
+    }
+    assert!(files.values().all(|file| *file != content(99)));
+    a.stop().await;
+}
+
+/// Ahead of what they need, all files together ask for so many chunks and no more, or the cache
+/// drops some before they are used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn large_files_share_the_chunks_that_are_asked_for_ahead() {
+    const FILES: usize = 4;
+    let lab = Lab::new(0xFC).await;
+    let (a, b) = (lab.host().await, lab.host().await);
+    a.hold(false).await;
+    a.write("agent-1/first", b"1").await;
+    a.flush().await.unwrap();
+    b.hold(true).await;
+    let mut random = Random(11);
+    for number in 0..FILES {
+        let words = (0..5 << 17).flat_map(|_| random.below(u64::MAX).to_le_bytes());
+        a.write(&format!("agent-1/{number}"), &words.collect::<Vec<u8>>())
+            .await;
+    }
+    a.flush().await.unwrap_err();
+    a.stop().await;
+    let listed = b.listed().await;
+    delay_requests(&b, Duration::from_millis(50));
+    let vfs = b.daemon().daemon().vfs().await.unwrap();
+    let most = AtomicUsize::new(0);
+    let looking = async {
+        loop {
+            most.fetch_max(vfs.flights().len(), Ordering::SeqCst);
+            sleep(Duration::from_millis(2)).await;
+        }
+    };
+    let report = tokio::select! {
+        report = b.restore(&listed, false) => report,
+        () = looking => unreachable!(),
+    };
+    assert_eq!((report.written, report.is_complete()), (FILES as u64, true));
+    let (most, ahead) = (most.load(Ordering::SeqCst), RESTORE_CHUNKS_AHEAD);
+    assert!(most <= ahead + RESTORE_FETCHES_MAX, "{most} of {ahead}");
+    assert!(most >= ahead / 2, "{most} of {ahead}");
+    b.stop().await;
+}
+
+/// Whoever has to make room asks for the status first, and that changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_status_names_a_quarantine_although_the_volume_is_full() {
+    if !can_mount() {
+        return;
+    }
+    let volume = Volume::mounted().await;
+    let lab = Lab::new(0xFD).await;
+    let (mut a, b) = (lab.idle_host().await, lab.host().await);
+    std::os::unix::fs::symlink(volume.path(), a.node.state_dir()).unwrap();
+    a.start().await;
+    fence(&lab, &a, &b).await;
+    fill(&volume.path().join("other"));
+    assert_eq!(a.unrestored().await, ["agent-1@epoch-1"]);
+    a.stop().await;
+    b.stop().await;
 }

@@ -235,7 +235,7 @@ async fn a_space_that_turns_out_to_be_complete_is_not_made_again() {
     for options in [&[][..], &["--vcs", "jj"]] {
         let again = [&AGAIN[..], options].concat();
         let out = ends_without_a_change(&bench, &machine, &again, 2).await;
-        let said = "space 'alpha' is complete. To use it, run: kleya space mount alpha";
+        let said = "space 'alpha' is complete. To use it, run: kleya space mount alpha --config ";
         assert!(out.stderr.contains(said), "{out:#?}");
     }
     assert_eq!(stored_vcs(&bench, &machine).await, VcsMode::Both);

@@ -4,7 +4,7 @@ use super::{
     super::{
         load_space_config_in, map_key_store_arg, unlock_key_envelope_in, INTERRUPT_NOTICE_TIMEOUT,
     },
-    config_path, first_keys, missing_key, prefix, to_bucket, usable_spaced, Existing,
+    command, config_path, first_keys, missing_key, prefix, to_bucket, usable_spaced, Existing,
 };
 use crate::{clap_args::SpaceInitArgs, output};
 use kleya_core::{Error, ParsedConfig, Result};
@@ -55,6 +55,7 @@ pub(super) async fn run(
         return Ok(super::interrupted());
     }
     let name = &config.space_name;
+    let config_file = args.config_file.as_deref();
     let refusal = match looked?.0 {
         InitState::Empty | InitState::Unfinished => {
             output::hint(format_args!(
@@ -64,12 +65,15 @@ pub(super) async fn run(
         }
         InitState::Occupied => return Err(prefix::taken(args, dir, config)),
         InitState::Complete => {
-            format!("space '{name}' is complete. To use it, run: kleya space mount {name}")
+            format!(
+                "space '{name}' is complete. To use it, run: {}",
+                command::mount(name, config_file)
+            )
         }
         InitState::KeysChanged => format!(
             "space '{name}' has changed its keys since it was made, so init cannot store a \
-             manifest for it. It can be used without one, with default settings: kleya space \
-             mount {name}"
+             manifest for it. It can be used without one, with default settings: {}",
+            command::mount(name, config_file)
         ),
     };
     Err(Error::ConfigInvalid { reason: refusal })
