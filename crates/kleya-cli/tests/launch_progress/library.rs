@@ -134,7 +134,7 @@ impl Desk {
 
     /// Check that `run` ended with this hint, and with these commands and nothing else.
     #[track_caller]
-    fn assert_left_out(&self, run: &Ended, commands: &[String]) {
+    fn assert_left_out(run: &Ended, commands: &[String]) {
         let at = run.lines.iter().position(|line| line == LEFT_OUT);
         let at = at.unwrap_or_else(|| panic!("{:?}", run.lines));
         let named: Vec<_> = run.lines[at + 1..]
@@ -418,7 +418,7 @@ async fn a_launch_that_does_not_wait_names_the_command() {
             desk.config().display()
         );
         assert_eq!(run.lines[0], why);
-        desk.assert_left_out(&run, &[desk.attach()]);
+        Desk::assert_left_out(&run, &[desk.attach()]);
         assert_eq!(desk.kinds(), [""; 0]);
     }
     // Who names a Library wants it attached.
@@ -436,7 +436,7 @@ async fn a_launch_that_does_not_wait_names_the_command() {
         .launch(&["--library", "team", "--enrollment", "fingerprint"])
         .await;
     assert_eq!(run.code, Some(0), "{:?}", run.lines);
-    desk.assert_left_out(&run, &[desk.attach()]);
+    Desk::assert_left_out(&run, &[desk.attach()]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -457,7 +457,7 @@ async fn a_default_library_that_is_not_attached_cannot_stop_a_launch() {
             let run = desk.launch(flags).await;
             assert_eq!(run.code, Some(0), "{:?}", run.lines);
             assert_eq!(desk.state(), Some(HostBindingState::Pending));
-            desk.assert_left_out(&run, &[desk.attach()]);
+            Desk::assert_left_out(&run, &[desk.attach()]);
         }
     }
 }
@@ -516,7 +516,7 @@ async fn a_launch_that_ends_before_the_library_names_all_that_is_left() {
             desk.attach(),
             desk.command(&format!("node apply new {}", desk.job)),
         ];
-        desk.assert_left_out(&run, &left);
+        Desk::assert_left_out(&run, &left);
     }
 }
 
@@ -530,7 +530,7 @@ async fn an_interrupt_names_what_the_node_does_not_have() {
     let is_waiting = |_: &Desk, shown: &str| shown.contains("cloud-init is running");
     let run = desk.launch_until(&flags, is_waiting).await;
     assert_eq!((run.code, run.stdout.as_str()), (Some(130), ""));
-    desk.assert_left_out(&run, &[desk.attach()]);
+    Desk::assert_left_out(&run, &[desk.attach()]);
     assert_eq!(desk.state(), Some(HostBindingState::Paired));
 
     // While the Node writes the Library, which it then completes on its own.
