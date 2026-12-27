@@ -59,6 +59,17 @@ pub(super) enum SpaceState {
     Suspended(Box<SuspendedSpace>),
 }
 
+impl SpaceState {
+    /// The local copy of the Space. It outlives the grant.
+    pub(super) fn copy(&self) -> Option<&Arc<LocalCopy>> {
+        match self {
+            Self::Attached(space) => space.copy.as_ref(),
+            Self::Suspended(space) => space.copy.as_ref(),
+            Self::Detached => None,
+        }
+    }
+}
+
 impl DaemonState {
     /// The attached Space, or why requests that need one are refused.
     pub(super) fn attached_mut(

@@ -22,5 +22,7 @@ mod git;
 mod large;
 #[path = "local_copy/placing.rs"]
 mod placing;
+#[path = "local_copy/recovering.rs"]
+mod recovering;
 #[path = "local_copy/volumes.rs"]
 mod volumes;

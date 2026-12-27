@@ -202,3 +202,43 @@ fn a_link_and_a_file_that_its_owner_may_not_write_go_as_well() {
     assert_eq!(ending.delete(Fate::Delete, || {}, || {}), [""; 0]);
     assert!(!ending.at("sub").exists());
 }
+
+#[test]
+fn a_directory_is_set_aside_with_what_is_left_in_it() {
+    let ending = Ending::new();
+    let kept = |disk: &Disk| -> Vec<String> {
+        let problems = kept_aside(disk).unwrap();
+        let named = problems.named().iter();
+        named.map(|problem| problem.path.clone()).collect()
+    };
+    assert_eq!(kept(&ending.disk()), [""; 0]);
+    let place = ".kleya/ended/ws/dev";
+    set_dir_aside(&ending.disk(), place).unwrap();
+    assert!(!ending.root().join(place).exists());
+    assert_eq!(kept(&ending.disk()), [".kleya/ended/kept-1/sub/a"]);
+    // It is no error if nothing is there.
+    set_dir_aside(&ending.disk(), place).unwrap();
+    assert!(!ending.root().join(".kleya/ended/kept-2").exists());
+
+    // Its directories go once the user has taken the last file out of them.
+    fs::remove_file(ending.root().join(".kleya/ended/kept-1/sub/a")).unwrap();
+    assert_eq!(kept(&ending.disk()), [""; 0]);
+    assert!(!ending.root().join(".kleya/ended/kept-1").exists());
+    fs::remove_dir_all(ending.root().join(".kleya/ended")).unwrap();
+    assert_eq!(kept(&ending.disk()), [""; 0]);
+}
+
+#[test]
+fn a_directory_that_finds_no_free_name_stays_where_it_is() {
+    let ending = Ending::new();
+    for number in 1..=COPY_KEPT_ASIDE_MAX {
+        let aside = ending.root().join(format!(".kleya/ended/kept-{number}"));
+        symlink("x", aside).unwrap();
+    }
+    assert!(set_dir_aside(&ending.disk(), ".kleya/ended/ws/dev").is_err());
+    assert_eq!(fs::read(ending.at("sub/a")).unwrap(), b"old");
+    let last = format!(".kleya/ended/kept-{COPY_KEPT_ASIDE_MAX}");
+    fs::remove_file(ending.root().join(last)).unwrap();
+    set_dir_aside(&ending.disk(), ".kleya/ended/ws/dev").unwrap();
+    assert!(!ending.at("sub").exists());
+}

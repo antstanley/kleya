@@ -112,12 +112,20 @@ fn end_and_set_aside(vfs: &SpaceVfs, disk: &Disk, tree: &DiskTree) -> Result<()>
     Ok(())
 }
 
-/// Note that nothing is left of a tree, whose `state` is noted. The store keeps all that it has of it.
+/// Note that nothing is left of a tree, whose `state` is noted. The store keeps all that it has of
+/// it.
 pub(super) fn forget(vfs: &SpaceVfs, tree: &DiskTree, state: TreeState) -> Result<()> {
     if state.is_read() {
         vfs.set_disk_tree(tree, Some(TreeState::Ended))?;
     }
     vfs.set_disk_tree(tree, None)
+}
+
+/// The same for a tree that was deleted or moved away while no daemon looked after it.
+fn forget_missing(vfs: &SpaceVfs, tree: &DiskTree, state: TreeState) -> Result<()> {
+    let path = tree.path();
+    warn!(%path, "files of the local copy are gone; the store has what the last pass has read");
+    forget(vfs, tree, state)
 }
 
 /// Goes on with a copy whose daemon has ended.
@@ -180,9 +188,7 @@ impl Recovery<'_> {
             TreeStep::PassInQuarantine => return quarantine_place(&self.disk, tree),
             TreeStep::MoveToEnded | TreeStep::Delete | TreeStep::Forget => self.end(tree, state)?,
             TreeStep::Missing => {
-                warn!(tree = %tree.path(), "files of the local copy are gone; the store has the last \
-                                            version that a pass has read");
-                forget(self.vfs, tree, state)?;
+                forget_missing(self.vfs, tree, state)?;
             }
             TreeStep::Blocked => {
                 return Err(SpaceError::Validation {
@@ -258,7 +264,7 @@ impl Recovery<'_> {
 /// are, or `None` if there is no copy any more. `held` are the leases of this host.
 ///
 /// The store is synced. If this fails, it can be repeated.
-pub(super) fn recover(
+pub fn recover(
     vfs: &SpaceVfs,
     space_dir: &Path,
     record: &LocalCopyRecord,
@@ -266,9 +272,7 @@ pub(super) fn recover(
 ) -> Result<Option<BTreeMap<DiskTree, String>>> {
     let Some(disk) = open_left(record)? else {
         for (tree, state) in &vfs.disk_trees()? {
-            warn!(tree = %tree.path(), "files of the local copy are gone; the store has the last \
-                                        version that a pass has read");
-            forget(vfs, tree, *state)?;
+            forget_missing(vfs, tree, *state)?;
         }
         delete_record(space_dir)?;
         return Ok(None);
