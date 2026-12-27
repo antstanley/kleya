@@ -147,7 +147,7 @@ impl Host {
         let mut command = Command::new(kleya_bin());
         // What the caller of the tests has chosen for these tools would count as a choice here.
         for (name, _) in std::env::vars_os() {
-            let tools = ["UV_", "PNPM_", "npm_config_", "CARGO_"];
+            let tools = ["UV_", "PNPM_", "pnpm_", "npm_config_", "CARGO_"];
             if tools
                 .iter()
                 .any(|tool| name.to_string_lossy().starts_with(tool))
