@@ -6,7 +6,7 @@
 
 A Linux host that cannot mount NFSv3 holds a Space as a **local copy**: ordinary files on its disk. `kleya-spaced` keeps the copy and its encrypted local store in step. The store has the same content and the same rules as under a mount, so flushes and leases work from it without a change. Only the way between programs and the store is another one.
 
-A copy is made only on request, with the option `--copy`, which the help does not show. It is for tests so far, because [parts of it are missing](#assumptions-and-open-questions): it brings nothing of other hosts to the disk.
+A copy is made only on request, with the option `--copy`, which the help does not show. It is for tests so far, because [parts of it are missing](#assumptions-and-open-questions).
 
 ```text
   mount:  program ── kernel ── NFSv3 server ──┐
@@ -21,8 +21,9 @@ A copy is made only on request, with the option `--copy`, which the help does no
 1. Find out whether the host can mount, before a grant is signed.
 2. Write the repository and the leased workspaces to the disk, completely or not at all.
 3. Bring what programs change into the local store within seconds, and say when it is stored.
-4. Go on after a crash, and take a workspace away from programs once another host has it.
-5. Delete the files at the end, except those that are not in the store.
+4. Bring new commits of other hosts to the disk, and touch no branch and no file that a program uses.
+5. Go on after a crash, and take a workspace away from programs once another host has it.
+6. Delete the files at the end, except those that are not in the store.
 
 ---
 
@@ -76,7 +77,7 @@ The directory must be empty or be the copy in the record. It must not be inside 
 
 ## Copying in
 
-**Whole, not on demand.** Without a file system of its own the daemon does not learn that a program opens a file. So everything is copied before a program starts: first `repo/`, then the workspace. The listings give the size in advance. If the volume would then have less than the [reserve](03-sparse-storage-and-s3.md#local-cache-reclamation) left, or if there were more than `COPY_FILES_MAX` files, copying in fails with both numbers, and nothing is written. The limit on files applies only here. A partial or shallow clone would make the repository smaller, but [such a repository cannot be shared](02-namespace-and-vcs.md#contributions). A repository that is too large needs a Node with a larger disk or one that can mount.
+**Whole, not on demand.** Without a file system of its own the daemon does not learn that a program opens a file. So everything is copied before a program starts: first `repo/`, then the workspace. The listings give the size of each in advance. If the volume would then have less than the [reserve](03-sparse-storage-and-s3.md#local-cache-reclamation) left, or if there were more than `COPY_FILES_MAX` files, copying in fails with both numbers, and nothing is written. The limit on files applies only here. A partial or shallow clone would make the repository smaller, but [such a repository cannot be shared](02-namespace-and-vcs.md#contributions). A repository that is too large needs a Node with a larger disk or one that can mount.
 
 **Each tree has a state in the local store.** The trees are `repo/` and each `ws/<ws>/`. The state says where a tree is and what its files mean, also after a crash:
 
@@ -96,15 +97,22 @@ A tree that is `placed` or `lost` and nowhere on the disk is forgotten with a wa
 1. Take the lease as for a mount, and load the snapshot into the local store. If the store was kept, its tree with its edits is the source and not the snapshot in the bucket.
 2. Write the files to `.kleya/new/`, up to `COPY_FETCHES_MAX` chunks at a time, in the order in which packlets hold them, so that [neighbours share a request](03-sparse-storage-and-s3.md#hydration-and-locality-prefetch-flow). Each chunk is checked as always. It passes through the chunk cache, because only chunks that wait for the cache share a request, and the cache gives it up when the volume needs the space.
 3. Set modes and modification times from the store. Links are created as they are. Every path is opened name by name below the root and no link is followed, also when files are read or deleted later.
-4. Sync the files (`syncfs`), note in the local store the state of every file as it is on the disk, rename the tree to its path, and note it as `placed`. `repo/` comes first and `ws/<ws>/` last.
+4. Sync the files (`syncfs`), note in the local store the state of every file as it is on the disk, rename the tree to its path, and note it as `placed`.
+5. Do steps 2 to 4 for `repo/` first. Passes read it from then on, and Git can use it. Then [take over](02-namespace-and-vcs.md#contributions) what the last holder left with the workspace, which needs Git. Only then follow `worktrees/<ws>/` and `ws/<ws>/`. If this fails before the first workspace is there, the whole copy fails.
 
-`AttachGrant` answers once the lease is held. `kleya` then follows `Status`, shows files and bytes on stderr, and ends when the workspace is there. An interrupt ends only the waiting, with exit `130`. Until then, other commands for the workspace exit `74` and say that it is still being copied in.
+`AttachGrant` answers once the lease is held. `kleya` then follows `Status`, shows files and bytes on stderr, and ends when the workspace is there. An interrupt ends only the waiting, with exit `130`. Until then, other commands for the workspace exit `74` and say that it is still being copied in. The files and bytes in `status` are those of the step that runs: of the repository, or of one workspace with its worktree.
 
 **A further workspace** is copied in while programs use the others.
 
 **The worktree comes with its workspace**, also for the first one: `repo/` is copied in without any `worktrees/<ws>/`, and each workspace brings its own just before `ws/<ws>/`. So copying in can stop after any step and go on with another workspace. If the worktree is there already from an earlier try, it stays if it is what the store has. If not, it is written again, unless it has something that the store lacks: then the workspace is refused with `Validation`, and the file is named.
 
-**What other hosts have committed stays out.** A workspace is refused with `Validation`, and its lease given back, if its last holder left branches and commits with it that this host has not [taken over](02-namespace-and-vcs.md#contributions). That includes a workspace that was committed to in an earlier copy on the same host. A host with a mount can attach it.
+**Branches that come with a workspace** are taken over like on a [mount](02-namespace-and-vcs.md#contributions), with one difference. They are changed on the disk, by Git, after a pass has read what programs have. The next pass brings the result into the store, and only then is the takeover complete. So a crash in between repeats it, and finds the branches that are there already.
+
+- While no worktree is on the disk, no program can have a branch checked out. A branch then moves as on a mount.
+- As soon as there is one, branches are only created. One that exists with another value stays where it is, also if only the last holder has moved it. The other value becomes a branch below `space-diverged/`, and `status` names it under `diverged_refs`. The worktree that was copied in has the commit of its last holder checked out, without a branch if it was one of these.
+- If Git has a lock, or a program changes a branch meanwhile, it is tried again.
+
+If the takeover fails, for example because the bucket has no answer for a commit, the workspace waits and `status` says why. It is tried again after `COPY_PASS_GAP_MAX_SECONDS`. Other workspaces are copied in meanwhile, and passes and flushes run.
 
 **After a failure or a stop.** A bucket that does not answer is asked again every `COPY_FETCH_RETRY_MS` until the grant ends, and `status` says why the workspace is not there yet. Any other failure, such as a full disk, removes `.kleya/new/`, and a tree that was already renamed but could not be noted as `placed`, gives the lease back as a [failed attach](05-loopback-nfs-and-recovery.md#nfsv3-correctness-and-mount-parameters) does, and appears in `status`, which names the workspace under `failed`. A workspace whose edits are in a store that was kept is not given back. If nothing of the copy is left, the next attach of a workspace, also with `ws attach`, begins it again at the same path. What a killed daemon has left is seen to at [the next attach](#restarts). No path of a workspace ever shows part of it, and the bucket is unchanged.
 
@@ -189,10 +197,13 @@ Each write to a settled file changes its time: the write-back has made its pages
 
 ### Git
 
-**The daemon never moves a branch that is on the disk.** After copying in, everything in `repo/.git/` goes from the disk to the store, except what belongs to the daemon:
+**The daemon never moves a branch that a program can have checked out.** It writes to the repository of the copy only new objects, `refs/remotes/space/`, `refs/remotes/space-shared/`, `kleya-space/allowed_signers`, and the branches that [come with a workspace](#copying-in). Everything else in `repo/.git/` goes from the disk to the store.
 
-- **`refs/remotes/space/`, `refs/remotes/space-shared/` and `kleya-space/`** on the disk are as they were when they were copied in. Changes that programs make to them are not taken over. `git verify-commit` on such a host proves as little as the file it reads. `kleya space verify-commit` does not use it.
-- **Config** gets its [managed settings](02-namespace-and-vcs.md#git-git-worktree-mechanics) when it is copied in. After that only programs change it.
+- **What others contribute** comes to the store as on a mount, and then to the disk: first the checked objects, then the refs. An object is written below `.kleya/new/` and gets its name with one rename, a pack before its index. It gets the time of that moment, so that `git gc` does not delete it as an old one before the refs are there. Objects wait while a workspace is being copied in.
+- **The daemon's refs** are changed by `git update-ref --stdin`, under Git's own locks: one transaction deletes, and a second one writes, because `a` can only take the place of `a/b` once that is gone. If Git has a lock, the change waits for the next look. The store has the right values, so the refs on the disk are compared with it each time the host looks for changes of others, at least every `SHARED_POLL_SECONDS`. That undoes what programs have changed there. Neither such a change nor one of `kleya-space/` is ever taken over. `git verify-commit` on such a host proves as little as the file it reads. `kleya space verify-commit` does not use it.
+- **A commit that was deleted here**, by `git gc --prune=now` before a ref led to it, is noticed when its ref is to be written. The ref waits, and the contribution is applied again from the bucket.
+- **Every branch counts as checked out** when a [shared slice](02-namespace-and-vcs.md#shared-slices) is applied. If a shared branch moves, its value appears at `refs/remotes/space-shared/<branch>`, and the local branch stays where it is, like one beside its `origin`. An agent merges it or rebases onto it. A new shared branch appears there only. Shared tags are not created.
+- **Config** gets its [managed settings](02-namespace-and-vcs.md#git-git-worktree-mechanics) and the shared keys before it is copied in. The daemon waits for the shared data for at most `SHARED_FIRST_TIMEOUT` (10 s), and goes on without it. After that only programs change the file. Shared keys that others change come with the next copying in.
 - **Deleted objects**, for example after `git gc`, leave the store under the rule for two listings, and only if step 5 has stored the refs of the same pass and step 7 finds them unchanged. Otherwise a branch that is deleted after step 3 would stay in the store without the objects that `git gc` has removed with it.
 - **Host-local data** goes to the store too, as on a mount: hooks, reflogs, `config.worktree` and submodule repositories. So a stash, with all its older entries, keeps the local store at the end and is named under `local_only`. Lock files, unfinished files of Git and commit-graphs are not read. A submodule whose name ends in `.lock` cannot be told from a lock by its path. It is not stored, and `status` names it as `unsupported-name`.
 
@@ -200,7 +211,9 @@ Commits are signed as on a mount, because `kleya space sign-commit` talks to the
 
 ### `jj`
 
-A copy is for Git. `repo/.jj/` and `ws/<ws>/.jj/` stay in the store as they are, are not written to the disk, and do not count as deleted. A workspace that has a Git worktree beside its `.jj/`, as `jj workspace add --colocate` makes it, can be used with Git alone. A host with a mount goes on with `jj`, whose first command takes over the commits and files that Git has made. A workspace with `.jj/` and without a Git worktree is refused with `Validation`, which says so. A new, empty workspace is not: `git worktree add` can fill it. 
+A copy is for Git. `repo/.jj/` and `ws/<ws>/.jj/` stay in the store as they are, are not written to the disk, and do not count as deleted. A workspace that has a Git worktree beside its `.jj/`, as `jj workspace add --colocate` makes it, can be used with Git alone. A host with a mount goes on with `jj`, whose first command takes over the commits and files that Git has made. A workspace with `.jj/` and without a Git worktree is refused with `Validation`, which says so. A new, empty workspace is not: `git worktree add` can fill it.
+
+The daemon never runs `jj` on a copy, so it cannot tell which of two operations is newer. If a workspace comes with operations that this host lacks, both stay in the store as concurrent ones, up to `JJ_HEADS_MAX` (16), and the next command of `jj` on a host with a mount merges them. With more, those of the last holder are not used, and `status` says so.
 
 ---
 
@@ -331,12 +344,15 @@ If the directory of a copy is gone, or nothing but its own empty directories is 
 - `jj` 0.48 goes on in a colocated workspace in which Git alone has committed and edited meanwhile: it moved to the new `HEAD` and showed the edit.
 - The clock of the host does not matter. Times of files are compared only for equality. After the clock was set back, a later write could get exactly the noted time again only by an accident of nanoseconds.
 
+- `git pack-refs` can lose a ref that somebody changes twice at the same time. It lists a ref first and deletes its file later if that still has the same value. With Git 2.50, a ref that the daemon deleted and soon wrote again with the value from before was missing once, after 214 rounds of a test. With values that did not come again soon, none was missing in 1,000 rounds. The next look brings such a ref of the daemon back.
+
 **Decisions**
 
 - *Another way into the same store.* **The files are a second front of the local store.** Everything that is hard about Spaces stays in one place and has its tests. Uploading straight from the disk would save the detour, but needs a second flush, fence and recovery.
 - *Look, do not watch.* **Compare the whole tree every few seconds.** `inotify` has a limit on watches that a container cannot raise, drops events when its queue is full, says nothing about mapped writes, and misses files in directories that are created quickly. A full comparison is needed to repair all of that, and is cheap enough to be the only way.
 - *Everything is copied.* **No files on demand and no partial clones.** An agent reads most of a source tree within its first commands, and Git itself needs a complete repository to be shared.
-- *Branches belong to the programs.* **The daemon never moves one.** Moving a branch safely would mean to hold `HEAD.lock` in every worktree, which breaks a `git switch` halfway.
+- *Branches belong to the programs.* **The daemon moves none once a worktree is there, and shows other values beside them.** Moving a branch safely would mean to hold `HEAD.lock` in every worktree, which breaks a `git switch` halfway. The cost is that a local `main` does not follow the shared one by itself.
+- *The repository comes first.* **It is copied in alone, and what the last holder left is taken over on the disk.** Doing that in the store before would be one way less, but only for the first workspace: for a further one, programs already use the repository. Git also needs a repository to answer which commit contains which.
 - *A deletion needs proof.* **Two listings, a placed tree and the right `copy-id`.** The absence of a file is the one change that a scan can see by mistake, and the one that destroys work.
 - *Never delete what is not stored.* **Leave the file and fail.** A copy exists because of what programs write there, so the end is where a silent loss would hurt most.
 - *Deleted out of reach.* **A file leaves its path before the last look at it.** Stopping the programs first would need to know them all. Files that are only renamed would stay as plaintext until somebody else deletes them.
@@ -348,5 +364,4 @@ If the directory of a copy is gone, or nothing but its own empty directories is 
 **Open questions**
 
 - Several parts of the design are in the change spec [Use a Space on a host that cannot mount it](../../changes/2026-12-26-space_without_mount.md) and not built. Until they are, a copy is for tests:
-  - commits and branches of other hosts on the disk,
   - `shared/`, a copy without `--copy` where a mount is impossible, and `exec` that waits for its workspace and warns when the daemon does not answer.
