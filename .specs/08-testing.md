@@ -94,6 +94,10 @@ The separate `floci` job in [ci.yml](../.github/workflows/ci.yml) starts Floci a
 - Verify that text from a fake provider plugin, a fake `kleyad`, a fake Node control stream and a fake `kleya-spaced` cannot put a control or bidirectional character on `kleya`'s stdout or stderr, in text and JSON, for results, prompts and logs. The same tests check that non-English text is unchanged, that `--json` parses back to the original strings, and that process streams are not altered, in a pipe and on a terminal.
 - Verify that `kleya` rejects invalid received frames with status 74, and test the `REMOTE_REASON_CHARS_MAX` bound at 199, 200 and 201 characters. Close stdout or stderr before a result, a question and a hint, and check that only the hint is given up. Verify that a launch, a Node update and an unacknowledged revocation do the same without a reader as with one.
 - Verify the bytes of `connect`, `node exec`, `node harness`, `node apply` and `space exec` over real daemons where they exist, on a pipe, a terminal and a shared file, and that lost output of a process that succeeded gives status 74.
+- Merge into configuration files with comments, foreign keys, inline tables, a BOM, other line endings and unusual formatting. After attach and detach, the file is as before. A field that a harness added to an entry survives an update and is no drift.
+- Verify attach on a loopback Node: a first attach, an unchanged one, an update, a replacement by another Library, a dry run, a detach, and two attaches at once. End the store of `kleya-noded` before each step that changes the disk, let one step fail, and let every step from one on fail as on a full disk. The next request ends in the old or the new state, no user setting is lost, and a failed recovery does not block `exec`.
+- Verify every conflict of a Library with and without `--force`, a configuration file that a second process writes during the merge, links and special files at each place, and the two-way refusal between `RemoteMachine` and the Library.
+- Verify that `kleya` refuses a `LibraryReport` that does not fit the request, and the exit code of each situation.
 
 ## Snapshot tests (`insta`)
 

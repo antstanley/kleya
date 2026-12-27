@@ -315,7 +315,8 @@ async fn echo(node: &Loopback, id: u64) -> String {
 /// Bring the Node into the state that a stop after the first write leaves behind.
 fn interrupt(state: &Path) {
     let record = fs::read_to_string(state.join("library.json")).unwrap();
-    let journal = format!("{{\"version\":1,\"next\":{record},\"seen\":{{\"files\":{{}},\"entries\":{{}}}}}}");
+    let journal =
+        format!("{{\"version\":1,\"next\":{record},\"seen\":{{\"files\":{{}},\"entries\":{{}}}}}}");
     fs::write(state.join("pending-library.json"), journal).unwrap();
     fs::remove_file(state.join("library.json")).unwrap();
 }

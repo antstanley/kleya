@@ -34,7 +34,7 @@ use tokio::{io::AsyncWriteExt as _, sync::Semaphore, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
 /// Exit code of a command that was interrupted.
-const INTERRUPTED: i32 = 130;
+pub(super) const INTERRUPTED: i32 = 130;
 const CHANGE_TIMEOUT: Duration = Duration::from_secs(LIBRARY_CHANGE_TIMEOUT_SECONDS);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(LIBRARY_STATUS_TIMEOUT_SECONDS);
 /// Wait for the reason of a Node that no longer reads the bundle.

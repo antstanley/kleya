@@ -27,6 +27,19 @@ pub async fn run(
     cfg: &ParsedConfig,
     cancel: &CancellationToken,
 ) -> Result<i32> {
+    match execute(action, cli, cfg, cancel).await {
+        // No command here asks a question that the operator could decline.
+        Err(Error::UserAborted) if cancel.is_cancelled() => Ok(nodes::INTERRUPTED),
+        done => done,
+    }
+}
+
+async fn execute(
+    action: &LibraryCommand,
+    cli: &Cli,
+    cfg: &ParsedConfig,
+    cancel: &CancellationToken,
+) -> Result<i32> {
     match action {
         LibraryCommand::Check { library, json } => {
             let (library, notes) = load(library)?;
