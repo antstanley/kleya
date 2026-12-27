@@ -575,6 +575,24 @@ fn the_state_of_git_does_not_fail_for_a_foreign_worktree() {
     assert_eq!(areas, [UnpublishedArea::Repo].into());
 }
 
+/// On the mount only macOS can put a file there. One on the disk is no reason to take nothing over.
+#[test]
+fn the_state_of_git_does_not_fail_for_a_file_beside_the_worktrees() {
+    let (_dir, vfs) = placed();
+    let repo = || DiskTree::Repository;
+    let beside = [".git/worktrees/._mine", ".git/worktrees/._main"];
+    let files = [
+        dir(".git"),
+        dir(".git/worktrees"),
+        file(&vfs, &repo(), beside[0], b"mine", 1),
+        file(&vfs, &repo(), beside[1], &[0, 5, 0x16, 7], 1),
+        file(&vfs, &repo(), ".git/HEAD", b"ref: y\n", 1),
+    ];
+    let done = store(&vfs, repo(), files).unwrap();
+    assert_eq!(done.left_out, beside);
+    assert_eq!(done.edited, [".git/HEAD"]);
+}
+
 #[test]
 fn links_between_a_worktree_and_the_repository_do_not_name_the_host() {
     let (_dir, vfs) = placed();

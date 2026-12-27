@@ -768,7 +768,8 @@ impl SpaceVfs {
         rel_path: &str,
         kind: WriteKind,
     ) -> std::result::Result<(), NfsStat3> {
-        if is_beside_containers(rel_path) {
+        // What is there on the disk of a local copy is not taken over.
+        if kind != WriteKind::TakenOver && is_beside_containers(rel_path) {
             return Ok(());
         }
         let ignore = self
