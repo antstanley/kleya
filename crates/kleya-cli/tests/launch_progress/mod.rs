@@ -276,24 +276,26 @@ async fn launch(script: Script, flags: &[&str]) -> Launched {
 }
 
 /// Let the compute provider launch the Node `new`, and leave a file `called` when it is started.
-fn provide_new_node(host: &Host, with_preflight: bool) {
+/// The shell command `meanwhile` runs before a launch is answered.
+fn provide_new_node(host: &Host, meanwhile: &str) {
     let node = json!({
         "provider": "mock", "scope": "lab", "node_id": "new-1", "name": "new",
         "state": "running", "managed": true,
     });
-    let preflight = json!({"kind": "preflight", "id": 0, "scope": "lab", "delivery_key": "key"});
-    let launched = json!({"kind": "launched", "id": 0, "dry_run_summary": null, "node": node});
-    let running = json!({"kind": "node", "id": 0, "node": node});
-    let mut answers = vec![launched, running];
-    if with_preflight {
-        answers.insert(0, preflight);
-    }
-    let answers = answers.iter().map(|a| format!("read -r _; echo '{a}'\n"));
-    let called = host.tmp.path().join("called");
     let script = format!(
-        ": > '{}'\n{}",
-        called.display(),
-        answers.collect::<String>()
+        r#"cd '{}'; : > called
+while read -r line; do case "$line" in
+*'"kind":"list"'*) echo '{}' ;;
+*'"kind":"enrollment-preflight"'*) echo '{}' ;;
+*'"kind":"launch"'*) {meanwhile}
+echo '{}' ;;
+*) echo '{}' ;;
+esac; done"#,
+        host.tmp.path().display(),
+        json!({"kind": "nodes", "id": 0, "nodes": []}),
+        json!({"kind": "preflight", "id": 0, "scope": "lab", "delivery_key": "key"}),
+        json!({"kind": "launched", "id": 0, "dry_run_summary": null, "node": node}),
+        json!({"kind": "node", "id": 0, "node": node}),
     );
     write_exec(&host.bin_dir.join("kleya-node-mock"), &script);
 }
@@ -323,7 +325,12 @@ fn serve(
 
 async fn launch_with(script: Script, flags: &[&str], env: &[(&str, &str)]) -> Launched {
     let host = Host::new();
-    provide_new_node(&host, !flags.contains(&"fingerprint"));
+    provide_new_node(&host, "");
+    launch_on(&host, script, &[&["--name", "new"], flags].concat(), env).await
+}
+
+/// Run `kleya launch <flags>` on `host`, whose compute provider has a Node to give.
+async fn launch_on(host: &Host, script: Script, flags: &[&str], env: &[(&str, &str)]) -> Launched {
     let script = Arc::new(Mutex::new(script));
     let stdout = host.tmp.path().join("stdout");
     let args = [&["--provider", "mock", "launch"], flags].concat();
@@ -331,14 +338,14 @@ async fn launch_with(script: Script, flags: &[&str], env: &[(&str, &str)]) -> La
     command.envs(env.iter().copied());
     command.stdout(fs::File::create(&stdout).unwrap());
     command.stderr(Stdio::piped());
-    let kleyad = serve(&host, Arc::clone(&script), stdout.clone());
+    let kleyad = serve(host, Arc::clone(&script), stdout.clone());
     let child = tokio::process::Command::from(command).spawn().unwrap();
     let done = tokio::select! {
         done = tokio::time::timeout(SOON, child.wait_with_output()) => done.unwrap().unwrap(),
         () = kleyad => unreachable!(),
     };
     let store = BindingStore::open_at(host.tmp.path().join("bindings")).unwrap();
-    let binding = store.resolve("new").unwrap();
+    let binding = store.read_by_id("new-1").unwrap();
     let started = script.lock().unwrap().started.clone();
     let stderr = String::from_utf8(done.stderr).unwrap();
     assert_safe(&stderr);
@@ -472,6 +479,45 @@ async fn a_ready_node_is_reported_although_its_setup_fails() {
     assert_eq!(run.code, Some(74), "{}", run.stderr);
     assert_eq!(run.stdout, READY);
     assert_eq!(stages(&run.stderr)[3], "applying machine settings");
+}
+
+/// Another launch on this host has asked for the same name, and its Node was there first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_that_is_taken_while_the_node_starts_stays_with_the_other_node() {
+    let host = Host::new();
+    // The host comes with a paired Node, which becomes that of the other launch.
+    let store = BindingStore::open_at(host.tmp.path().join("bindings")).unwrap();
+    let mut other = store.resolve(UPDATED_NODE).unwrap().unwrap();
+    other.host_id = "new-0".into();
+    let theirs = BindingStore::open_at(host.tmp.path().join("theirs")).unwrap();
+    assert!(theirs.save(&other, Some("new")).unwrap());
+    provide_new_node(&host, "cp theirs/*.json bindings/");
+
+    let script = Script::new([NodeFrame::ready()]);
+    let run = launch_on(&host, script, &["--name", "new"], &[]).await;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let by_id = "ready: id=new-1 name=new-1\nconnect with: kleya connect new-1\n";
+    assert_eq!(run.stdout, by_id);
+    let told = "the name 'new' was taken on this host while the Node started: it is known here \
+                only as new-1";
+    assert_eq!(stages(&run.stderr)[1], told);
+    assert_eq!(run.state, Some(HostBindingState::Paired));
+    assert_eq!(store.resolve("new").unwrap(), Some(other));
+}
+
+/// The operator types the name that they have given.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_is_known_by_the_name_that_was_asked_for() {
+    let host = Host::new();
+    provide_new_node(&host, "");
+    let script = Script::new([NodeFrame::ready()]);
+    let run = launch_on(&host, script, &["--name", "mine"], &[]).await;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let mine = "ready: id=new-1 name=mine\nconnect with: kleya connect mine\n";
+    assert_eq!(run.stdout, mine);
+    let store = BindingStore::open_at(host.tmp.path().join("bindings")).unwrap();
+    assert!(store.resolve("mine").unwrap().is_some());
+    assert_eq!(store.resolve("new").unwrap(), None);
 }
 
 const ALLOWED: [(&str, &str); 1] = [("KLEYA_ALLOW_REVISION_MISMATCH", "1")];

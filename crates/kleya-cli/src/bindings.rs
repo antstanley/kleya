@@ -136,17 +136,29 @@ impl BindingStore {
     /// Persist a validated [`HostBinding`] atomically with `0600` permissions,
     /// optionally recording a human-friendly alias handle. A `revoked` binding is never replaced
     /// with another state under the same `nonce`.
-    pub fn save(&self, binding: &HostBinding, alias: Option<&str>) -> Result<()> {
+    ///
+    /// Returns `false` if the binding is stored without `alias`, because that means another Node
+    /// of this host. A name does not move as long as the record of its Node is there.
+    pub fn save(&self, binding: &HostBinding, alias: Option<&str>) -> Result<bool> {
         let _lock = self.lock()?;
         self.write(binding)?;
-        if let Some(name) = alias {
-            if !name.is_empty() && name != binding.host_id {
-                let mut aliases = self.load_aliases()?;
-                aliases.insert(name.to_owned(), binding.host_id.clone());
-                self.save_aliases(&aliases)?;
-            }
+        let id = &binding.host_id;
+        let Some(name) = alias.filter(|name| !name.is_empty() && name != id) else {
+            return Ok(true);
+        };
+        let mut aliases = self.load_aliases()?;
+        // Also a record that cannot be read keeps its name.
+        let known = self.host_ids()?;
+        let owner = aliases.get(name).filter(|owner| *owner != id);
+        if known
+            .iter()
+            .any(|known| known == name || Some(known) == owner)
+        {
+            return Ok(false);
         }
-        Ok(())
+        aliases.insert(name.to_owned(), id.clone());
+        self.save_aliases(&aliases)?;
+        Ok(true)
     }
 
     /// The first name that was given to the Node `host_id`, if any.
@@ -585,6 +597,62 @@ mod tests {
         assert!(store.resolve("dev")?.is_none() && store.resolve("one")?.is_none());
         // Another command was faster.
         assert!(!store.remove_settled(&record, asked_at)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_name_does_not_move_while_the_record_of_its_node_is_there() -> Result<()> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let dir = tmp.path().join("bindings");
+        let store = BindingStore::open_at(dir.clone())?;
+        let (one, two) = (paired("one", 'b')?, paired("two", 'c')?);
+        assert!(store.save(&one, Some("dev"))?);
+        // A second time is the same, and `one` is its name anyway.
+        assert!(store.save(&one, Some("dev"))? && store.save(&one, Some("one"))?);
+        for taken in ["dev", "one"] {
+            assert!(!store.save(&two, Some(taken))?, "{taken}");
+            assert_eq!(store.resolve(taken)?.as_ref(), Some(&one));
+        }
+        assert_eq!(store.resolve("two")?.as_ref(), Some(&two));
+        assert_eq!(store.name_of("two")?, None);
+        // Another case is another name, also where files ignore it.
+        assert!(store.save(&two, Some("Dev"))? && store.save(&two, Some("ONE"))?);
+
+        fs::write(dir.join("one.json"), b"{")?;
+        assert!(!store.save(&two, Some("dev"))?, "it may still run");
+        // By hand, which leaves the name.
+        fs::remove_file(dir.join("one.json"))?;
+        assert!(store.save(&two, Some("dev"))?);
+        assert_eq!(store.resolve("dev")?, Some(two));
+        Ok(())
+    }
+
+    #[test]
+    fn of_two_launches_at_one_time_one_gets_the_name() -> Result<()> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let dir = tmp.path().join("bindings");
+        let writers: Vec<_> = (0..8)
+            .map(|n| {
+                let (dir, id) = (dir.clone(), format!("n-{n}"));
+                std::thread::spawn(move || {
+                    let store = BindingStore::open_at(dir)?;
+                    store.save(&paired(&id, 'b')?, Some("dev"))
+                })
+            })
+            .collect();
+        let mut named = Vec::new();
+        for (n, writer) in writers.into_iter().enumerate() {
+            let Ok(saved) = writer.join() else {
+                return Err(std::io::Error::other("a writer panicked").into());
+            };
+            if saved? {
+                named.push(format!("n-{n}"));
+            }
+        }
+        let store = BindingStore::open_at(dir)?;
+        assert_eq!(store.list()?.len(), 8, "no record is lost");
+        let owner = store.resolve("dev")?.map(|record| record.host_id);
+        assert_eq!(named, owner.into_iter().collect::<Vec<_>>());
         Ok(())
     }
 

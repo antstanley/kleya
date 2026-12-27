@@ -1,6 +1,6 @@
 # Change: One name, one Node, and an end for the record of a machine that is gone
 
-**Status:** Proposed · **Date:** 2026-12-27 · **Owner:** Kleya maintainers · **Target:** Repo-wide (cli, nodes)
+**Status:** Merged · **Merged:** 2026-12-27 · **Date:** 2026-12-27 · **Owner:** Kleya maintainers · **Target:** Repo-wide (cli, nodes)
 
 `kleya launch` will refuse a name that already belongs to a Node, on this host or at the provider, instead of moving the name to the new one. A Node that has ended will give up its name at once. `kleya terminate` will also finish the job for a machine that is already gone: if the provider says so for the right account and region, it removes the record on this host. In every other case the record stays, and the message says what to do. There is no new command and no new option.
 
@@ -18,16 +18,16 @@ The end of a Node is loose too. A spot instance that AWS took back leaves its re
 
 | Canonical page | Nature of change |
 |---|---|
-| [`06-launch-and-connect.md`](../06-launch-and-connect.md) | New section on names; ended Nodes in the lookup; first step, last step and output of `terminate`; decisions |
-| [`02-cli-surface.md`](../02-cli-surface.md) | `launch`, `list` and `terminate` in short |
-| [`07-error-model.md`](../07-error-model.md) | A taken name is `2` |
-| [`01-domain-model.md`](../01-domain-model.md) | A name belongs to one Node on a host; `terminating` in the lifecycle |
-| [`08-testing.md`](../08-testing.md) | Regression coverage |
-| [`cli/specs/03-provisioning-and-orchestration.md`](../cli/specs/03-provisioning-and-orchestration.md) | When `terminate` removes the record |
-| [`nodes/specs/05-compute-provider-plugins.md`](../nodes/specs/05-compute-provider-plugins.md) | State `terminating`; `scope` in a `not-found` answer; `launch` needs the account; `terminate` for an instance that has ended |
-| [`nodes/specs/canonical-types.schema.json`](../nodes/specs/canonical-types.schema.json) | Fold in [Type changes](#type-changes) |
+| [`06-launch-and-connect.md`](../../06-launch-and-connect.md) | New section on names; ended Nodes in the lookup; first step, last step and output of `terminate`; decisions |
+| [`02-cli-surface.md`](../../02-cli-surface.md) | `launch`, `list` and `terminate` in short |
+| [`07-error-model.md`](../../07-error-model.md) | A taken name is `2` |
+| [`01-domain-model.md`](../../01-domain-model.md) | A name belongs to one Node on a host; `terminating` in the lifecycle |
+| [`08-testing.md`](../../08-testing.md) | Regression coverage |
+| [`cli/specs/03-provisioning-and-orchestration.md`](../../cli/specs/03-provisioning-and-orchestration.md) | When `terminate` removes the record |
+| [`nodes/specs/05-compute-provider-plugins.md`](../../nodes/specs/05-compute-provider-plugins.md) | State `terminating`; `scope` in a `not-found` answer; `launch` needs the account; `terminate` for an instance that has ended |
+| [`nodes/specs/canonical-types.schema.json`](../../nodes/specs/canonical-types.schema.json) | Fold in [Type changes](#type-changes) |
 
-User documentation: [`docs/cli-reference.md`](../../docs/cli-reference.md) (`launch`, `list`, `terminate` with its output and exit codes, `node enroll`), [`docs/nodes.md`](../../docs/nodes.md) (names, the end of a Node, the wire contract for plugins), [`docs/troubleshooting.md`](../../docs/troubleshooting.md) ("A handle finds no Node", which says today that the record of a gone machine stays, and an entry for a taken name) and [`skills/using-kleya/SKILL.md`](../../skills/using-kleya/SKILL.md).
+User documentation: [`docs/cli-reference.md`](../../../docs/cli-reference.md) (`launch`, `list`, `terminate` with its output and exit codes, `node enroll`), [`docs/nodes.md`](../../../docs/nodes.md) (names, the end of a Node, the wire contract for plugins), [`docs/troubleshooting.md`](../../../docs/troubleshooting.md) ("A handle finds no Node", which says today that the record of a gone machine stays, and an entry for a taken name) and [`skills/using-kleya/SKILL.md`](../../../skills/using-kleya/SKILL.md).
 
 ---
 
@@ -44,7 +44,7 @@ A new section before "Handle resolution":
 > **A name belongs to one Node, and nothing moves it.** `kleya launch` refuses a name that is taken with `ConfigInvalid` (2), before it starts a Node and also with `--dry-run`. It looks in two places:
 >
 > 1. **This host.** The name is that of any record here, or the ID in one: `pending`, `paired` or `revoked`, of any provider, account and region, or enrolled by hand.
-> 2. **The provider.** `list` for the name shows a Node with exactly that name which has not [ended](../06-launch-and-connect.md#handle-resolution-connect-node-terminate). This covers the account and region of the launch, and so the Nodes of other hosts there. If the provider cannot be asked, the launch fails with that error. This is left out for a name that `kleya` makes up because `--name` is missing: it is random, and nobody else types it.
+> 2. **The provider.** `list` for the name shows a Node with exactly that name which has not [ended](../../06-launch-and-connect.md#handle-resolution-connect-node-terminate). This covers the account and region of the launch, and so the Nodes of other hosts there. If the provider cannot be asked, the launch fails with that error. This is left out for a name that `kleya` makes up because `--name` is missing: it is random, and nobody else types it.
 >
 > ```text
 > the name 'dev' is taken on this host by i-0123456789abcdef0 (aws, 123456789012/eu-west-1). Choose another --name. If that Node is gone, 'kleya terminate dev' removes its record
@@ -176,7 +176,7 @@ Under Decisions:
 
 Add to the bullets:
 
-> - `kleya launch` refuses a `--name` that a Node on this host or at the provider already has, with `ConfigInvalid` (2) and before it starts a Node. See [Names of Nodes](../06-launch-and-connect.md).
+> - `kleya launch` refuses a `--name` that a Node on this host or at the provider already has, with `ConfigInvalid` (2) and before it starts a Node. See [Names of Nodes](../../06-launch-and-connect.md).
 
 Current text:
 
@@ -192,7 +192,7 @@ Current text:
 
 Becomes:
 
-> then invokes `Terminate` on `kleya-node-<provider>` and removes the local `HostBinding` upon authoritative confirmation. If the machine is [gone](../06-launch-and-connect.md), it only removes the `HostBinding`. stdout has `terminated: id=<id> name=<name>` or `gone: id=<id> name=<name>`.
+> then invokes `Terminate` on `kleya-node-<provider>` and removes the local `HostBinding` upon authoritative confirmation. If the machine is [gone](../../06-launch-and-connect.md), it only removes the `HostBinding`. stdout has `terminated: id=<id> name=<name>` or `gone: id=<id> name=<name>`.
 
 ### `.specs/07-error-model.md` → Exit-code mapping (Modify)
 
@@ -212,7 +212,7 @@ Current text:
 
 Becomes:
 
-> supplies post-quantum trust state only. On one host, a name belongs to at most one `HostBinding` and never moves to another while that exists (see [Names of Nodes](../06-launch-and-connect.md)).
+> supplies post-quantum trust state only. On one host, a name belongs to at most one `HostBinding` and never moves to another while that exists (see [Names of Nodes](../../06-launch-and-connect.md)).
 
 ### `.specs/01-domain-model.md` → Lifecycle: cloud Node (Modify)
 
@@ -230,7 +230,7 @@ Becomes:
 
 ### `.specs/08-testing.md` → Regression coverage (Add)
 
-> - Exercise names with a fake plugin (`handles`): a launch with a name that a record of each state, a record of another provider, an enrolled Node or a Node at the provider has must send no `launch`, also with `--dry-run`; one that only ended Nodes have, or that `kleya` made up, must send it. Save two records with one name at the same time, and check that one of them has it and that the other launch goes on with its ID. Check each condition and each row for a [machine that is gone](../06-launch-and-connect.md), with and without `--yes`, and that the record is unchanged, byte by byte, wherever it stays.
+> - Exercise names with a fake plugin (`handles`): a launch with a name that a record of each state, a record of another provider, an enrolled Node or a Node at the provider has must send no `launch`, also with `--dry-run`; one that only ended Nodes have, or that `kleya` made up, must send it. Save two records with one name at the same time, and check that one of them has it and that the other launch goes on with its ID. Check each condition and each row for a [machine that is gone](../../06-launch-and-connect.md), with and without `--yes`, and that the record is unchanged, byte by byte, wherever it stays.
 > - Exercise `terminate` of `kleya-node-aws` for an instance that has ended, with and without its tags (`ec2_requests`): an open spot request of kleya is cancelled, a replacement is named, and no `TerminateInstances` is sent. A launch for which STS names no account sends no `RunInstances`.
 
 ### `.specs/cli/specs/03-provisioning-and-orchestration.md` → Cross-capability workflows (Modify)
@@ -241,7 +241,7 @@ Current text:
 
 Becomes:
 
-> removes `HostBinding` upon authoritative termination confirmation, or without `Terminate` if the machine is [gone](../06-launch-and-connect.md),
+> removes `HostBinding` upon authoritative termination confirmation, or without `Terminate` if the machine is [gone](../../06-launch-and-connect.md),
 
 ### `.specs/nodes/specs/05-compute-provider-plugins.md` → Wire protocol (`node-provider/v1`) (Modify)
 
@@ -253,7 +253,7 @@ Becomes:
 
 > After any other error it does not. An answer about another Node to `wait-running` is `Io` (74).
 >
-> **The end of a Node.** `terminating` and `terminated` mean that a machine will never run again, and `kleya` gives its name to the next one. A machine that is only being stopped is `stopping`. A `not-found` answer to `describe` can carry `scope`, in the form that `ProviderNode` has. It says that this account and region were asked, that they were verified, and that no machine there has this ID. `kleya` may then [remove the record](../06-launch-and-connect.md) of the Node with its key. A plugin that is not sure leaves `scope` out. `kleya` ignores it with any other code or request, and in an answer with `id` 0. An ID names one machine in all scopes of a provider and is never used again; where the provider's own IDs do not have this property, the plugin puts the place into the ID. `terminate` for a Node that has ended settles what it leaves behind and answers `ok`, also if the Node is not shown as managed any more.
+> **The end of a Node.** `terminating` and `terminated` mean that a machine will never run again, and `kleya` gives its name to the next one. A machine that is only being stopped is `stopping`. A `not-found` answer to `describe` can carry `scope`, in the form that `ProviderNode` has. It says that this account and region were asked, that they were verified, and that no machine there has this ID. `kleya` may then [remove the record](../../06-launch-and-connect.md) of the Node with its key. A plugin that is not sure leaves `scope` out. `kleya` ignores it with any other code or request, and in an answer with `id` 0. An ID names one machine in all scopes of a provider and is never used again; where the provider's own IDs do not have this property, the plugin puts the place into the ID. `terminate` for a Node that has ended settles what it leaves behind and answers `ok`, also if the Node is not shown as managed any more.
 
 ### `.specs/nodes/specs/05-compute-provider-plugins.md` → Reference AWS provider (`kleya-node-aws`) (Modify)
 
@@ -286,7 +286,7 @@ Becomes:
 
 ## Type changes
 
-[`nodes/specs/canonical-types.schema.json`](../nodes/specs/canonical-types.schema.json): one more state, and an optional field in the `error` variant of `NodeProviderResponse`, which is shown alone. `HostBinding` does not change.
+[`nodes/specs/canonical-types.schema.json`](../../nodes/specs/canonical-types.schema.json): one more state, and an optional field in the `error` variant of `NodeProviderResponse`, which is shown alone. `HostBinding` does not change.
 
 ```json
 {
@@ -325,20 +325,20 @@ Becomes:
 Each is useful alone. The third comes last, because a refused name needs a way to free it.
 
 1. **An ended Node gives up its name.**
-   - `ProviderNodeState::Terminating` in [`node-core/src/provider.rs`](../../crates/node-core/src/provider.rs), with a method that says whether a state is an end.
-   - [`kleya-node-aws/src/mapping.rs`](../../crates/kleya-node-aws/src/mapping.rs) maps `ShuttingDown` to it, and `wait_running` in [`ec2.rs`](../../crates/kleya-node-aws/src/ec2.rs) gives up on it as on `Terminated`.
-   - `only_named` in [`kleya-cli/src/node.rs`](../../crates/kleya-cli/src/node.rs) leaves ended Nodes out.
+   - `ProviderNodeState::Terminating` in [`node-core/src/provider.rs`](../../../crates/node-core/src/provider.rs), with a method that says whether a state is an end.
+   - [`kleya-node-aws/src/mapping.rs`](../../../crates/kleya-node-aws/src/mapping.rs) maps `ShuttingDown` to it, and `wait_running` in [`ec2.rs`](../../../crates/kleya-node-aws/src/ec2.rs) gives up on it as on `Terminated`.
+   - `only_named` in [`kleya-cli/src/node.rs`](../../../crates/kleya-cli/src/node.rs) leaves ended Nodes out.
 2. **`kleya terminate` finishes what is gone.**
-   - `resolve_provider_node_id` returns the whole `ProviderNode`, so a Node without a record needs no second `describe`, and [`terminate.rs`](../../crates/kleya-cli/src/terminate.rs) checks its scope against `--expected-account`. With a record, `describe` is called also with `--yes`.
+   - `resolve_provider_node_id` returns the whole `ProviderNode`, so a Node without a record needs no second `describe`, and [`terminate.rs`](../../../crates/kleya-cli/src/terminate.rs) checks its scope against `--expected-account`. With a record, `describe` is called also with `--yes`.
    - `NodeProviderClient::describe` tells `not-found` with its scope from an error. In `kleya-node-aws`, `build_ec2` keeps whether STS named the account, because its `scope` falls back to the region.
-   - Whether the Node has ended is checked before whether it is managed, if there is a record. `terminate` in `ec2.rs` does the same, with `has_ended` of [`spot.rs`](../../crates/kleya-node-aws/src/spot.rs), and then leaves out `TerminateInstances`, which a policy that asks for the tag would refuse.
-   - `launch` in [`rpc.rs`](../../crates/kleya-node-aws/src/rpc.rs) fails if `build_ec2` has no account.
+   - Whether the Node has ended is checked before whether it is managed, if there is a record. `terminate` in `ec2.rs` does the same, with `has_ended` of [`spot.rs`](../../../crates/kleya-node-aws/src/spot.rs), and then leaves out `TerminateInstances`, which a policy that asks for the tag would refuse.
+   - `launch` in [`rpc.rs`](../../../crates/kleya-node-aws/src/rpc.rs) fails if `build_ec2` has no account.
    - The age is the time since the last modification of the record's file. `NODE_RECORD_SETTLE_SECONDS` goes into `limits.rs` of `kleya-core`.
    - The record is read again after the question, and removed only if nothing in it has changed and it is still old enough, all under one lock of the store. A Node that was paired meanwhile has a new time.
-   - The output line, and the hint in [`missing_nodes.rs`](../../crates/kleya-cli/src/missing_nodes.rs).
+   - The output line, and the hint in [`missing_nodes.rs`](../../../crates/kleya-cli/src/missing_nodes.rs).
 3. **A taken name is refused.**
-   - One function in `node.rs` for both places, called in `run_launch` before `enrollment_preflight`, and with `--dry-run`. The look at this host comes before `launch_controller`, which can start `kleyad`. The provider is asked only if `--name` is given.
-   - `BindingStore::save` in [`bindings.rs`](../../crates/kleya-cli/src/bindings.rs) checks under its lock whether the name is an ID or a name of another record. If so, it stores the record without the name and says so to its caller. A name whose record does not exist is free. `run_launch` passes the name that was asked for, and not that of the reply as now, and then uses the ID as the handle, also for `pair_and_wait`, which saves the name a second time.
+   - `node_names.rs` looks at both places. `run_launch` calls it before `enrollment_preflight`, and with `--dry-run`. The look at this host comes before `launch_controller`, which can start `kleyad`. The provider is asked only if `--name` is given.
+   - `BindingStore::save` in [`bindings.rs`](../../../crates/kleya-cli/src/bindings.rs) checks under its lock whether the name is an ID or a name of another record. If so, it stores the record without the name and says so to its caller. A name whose record does not exist is free. `run_launch` passes the name that was asked for, and not that of the reply as now, and then uses the ID as the handle, also for `pair_and_wait`, which saves the name a second time.
    - `run_node_enroll` compares `--endpoint` with that of a paired record. It ignores the option there now, and reports the Node of the record as enrolled.
 
 ### Tests
@@ -368,11 +368,11 @@ The record and the rules for names are the same on Linux and macOS, and nothing 
 
 ### Proposals that touch the same text
 
-- [`node_health`](2026-12-26-node_health.md): `kleya status` suggests `kleya node revoke` for a Node that does not answer. Whichever is merged second changes that line. For a Node with a provider it becomes `'kleya terminate dev-3' with the --region and --profile of its launch removes the record if it is gone, and asks before it ends one that is not`. For an enrolled one, `kleya node revoke` stays.
-- [`aws_compute_backends`](2026-12-26-aws_compute_backends.md): its table of states gets a row `terminating`, with `shutting-down` for EC2, `DEACTIVATING`, `STOPPING` and `DEPROVISIONING` for Fargate and `TERMINATING` for MicroVMs. These leave the row `stopping`. For each backend it says which answer of AWS proves that a machine is gone; a missing cluster or a backend in `unread` proves nothing. A MicroVM has no name at AWS, so only the check on this host finds it. A backend in `unread` does not stop a launch.
-- [`node_agent_jobs`](2026-12-26-node_agent_jobs.md): `kleya terminate` asks a Node for its tasks before the question. It leaves this out for a Node that has ended or is gone.
-- [`aws_resource_setup`](2026-12-26-aws_resource_setup.md): `teardown` refuses while a Node is not `terminated`. `terminating` counts as not terminated there, as `shutting-down` does now.
-- [`launch_progress`](2026-12-26-launch_progress.md) is built. This change replaces the end of its line for `kleya list`.
+- [`node_health`](../2026-12-26-node_health.md): `kleya status` suggests `kleya node revoke` for a Node that does not answer. Whichever is merged second changes that line. For a Node with a provider it becomes `'kleya terminate dev-3' with the --region and --profile of its launch removes the record if it is gone, and asks before it ends one that is not`. For an enrolled one, `kleya node revoke` stays.
+- [`aws_compute_backends`](../2026-12-26-aws_compute_backends.md): its table of states gets a row `terminating`, with `shutting-down` for EC2, `DEACTIVATING`, `STOPPING` and `DEPROVISIONING` for Fargate and `TERMINATING` for MicroVMs. These leave the row `stopping`. For each backend it says which answer of AWS proves that a machine is gone; a missing cluster or a backend in `unread` proves nothing. A MicroVM has no name at AWS, so only the check on this host finds it. A backend in `unread` does not stop a launch.
+- [`node_agent_jobs`](../2026-12-26-node_agent_jobs.md): `kleya terminate` asks a Node for its tasks before the question. It leaves this out for a Node that has ended or is gone.
+- [`aws_resource_setup`](../2026-12-26-aws_resource_setup.md): `teardown` refuses while a Node is not `terminated`. `terminating` counts as not terminated there, as `shutting-down` does now.
+- [`launch_progress`](../2026-12-26-launch_progress.md) is built. This change replaces the end of its line for `kleya list`.
 
 ### References
 

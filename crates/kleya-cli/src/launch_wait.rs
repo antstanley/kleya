@@ -205,6 +205,7 @@ pub(crate) async fn pair_and_wait(
 ) -> std::result::Result<HostBinding, WaitEnd> {
     assert_eq!(pending.state, HostBindingState::Pending);
     let (binding, revision) = pair(cfg, &pending, &provider_config, progress).await?;
+    // The name is its own since the launch, or `alias` is its ID.
     store.save(&binding, Some(alias))?;
     if revision != LOCAL_REVISION && !mismatch_allowed() {
         return Err(WaitEnd::GaveUp {

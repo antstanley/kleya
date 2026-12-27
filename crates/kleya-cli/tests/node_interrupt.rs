@@ -491,6 +491,7 @@ async fn an_interrupt_ends_a_launch_wherever_it_waits() {
         "managed": true,
     });
     let answers = [
+        json!({"kind": "nodes", "id": 0, "nodes": []}),
         json!({"kind": "preflight", "id": 0, "scope": "lab", "delivery_key": "key"}),
         json!({"kind": "launched", "id": 0, "dry_run_summary": null, "node": node}),
         json!({"kind": "node", "id": 0, "node": node}),

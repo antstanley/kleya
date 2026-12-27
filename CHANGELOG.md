@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+**`kleya launch` refuses a name that is taken.** A second `kleya launch --name dev` moved the name to the new Node without a word, so `kleya terminate dev` ended the newer one. Now nothing is started, and the command exits `2`, if a Node on your host has the name, or one in the account and region that has not ended. Choose another name. If the Node on your host is gone, `kleya terminate dev` frees it. See [Names of Nodes](docs/cli-reference.md#names-of-nodes). `kleya node enroll` refuses a handle that is paired with another endpoint, which it ignored before.
+
 **A Node that has ended gives up its name at once.** AWS lists a terminated instance for about an hour. If a new Node had the same name, a command that named it on another host failed with exit status 4. It now finds the new one, and `kleya list` shows `Terminating` for an instance that shuts down, which was `Stopping`. Update `kleya` and `kleya-node-aws` together with `kleya update`: an older `kleya` cannot read the new state and fails with 74.
 
 **`kleya terminate` also finishes a Node that is gone.** If its machine does not exist any more, for example because AWS took a spot instance back, the command asks whether to remove the record on your host, and the name is free again. It keeps the record if the provider looked in another account or region, or if the record is less than 10 minutes old, and [says why](docs/troubleshooting.md#kleya-terminate-keeps-the-record-of-a-node-exit-3). `kleya list` and `kleya status` suggest this command in place of `kleya node revoke`.

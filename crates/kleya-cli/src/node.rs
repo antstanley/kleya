@@ -16,7 +16,7 @@ use crate::{
     interrupt::{give_way, told_apart, wait_or_cancel},
     launch_wait::{self, pair_and_wait, Progress, WaitEnd},
     memory::{SessionEnd, Unsaid},
-    missing_nodes, node_revoke,
+    missing_nodes, node_names, node_revoke,
     node_secrets::{
         ask_for_launch, deliver, or_say_left_out, secrets_for, secrets_named, LaunchSecrets,
     },
@@ -315,6 +315,7 @@ pub async fn run_launch(
         EnrollmentArg::Fingerprint => Enrollment::Fingerprint,
     };
     let name = args.name.clone().unwrap_or_else(generate_node_name);
+    node_names::refuse_known_here(&name)?;
     // The sources and the consent come before anything that costs money.
     let named = secrets_named(&args.secrets.presets, args.space.as_deref(), cfg)?;
     let plan = named.as_ref().map(Named::plan).transpose()?;
@@ -332,6 +333,10 @@ pub async fn run_launch(
     let controller = wait_or_cancel(&name, cancel, controller).await?;
 
     let mut client = NodeProviderClient::spawn(provider.clone(), &binary)?;
+    // Nobody else types a name that is made up.
+    if args.name.is_some() {
+        node_names::refuse_known_at(&mut client, &provider, &name, &pcfg, cancel).await?;
+    }
     let delivery_key = if enrollment == Enrollment::Secret {
         let (_scope, key) = client.enrollment_preflight(pcfg.clone(), cancel).await?;
         Some(key)
@@ -392,7 +397,17 @@ pub async fn run_launch(
         revoke_acknowledged: false,
     };
     let store = BindingStore::open_default()?;
-    store.save(&pending, launched.name.as_deref().or(Some(&name)))?;
+    // Another launch on this host can have been faster.
+    let handle = if store.save(&pending, Some(&name))? {
+        name
+    } else {
+        output::hint(format_args!(
+            "the name '{name}' was taken on this host while the Node started: it is known here \
+             only as {}",
+            pending.host_id
+        ));
+        pending.host_id.clone()
+    };
 
     let running = client
         .wait_running(
@@ -406,10 +421,7 @@ pub async fn run_launch(
 
     let started = Started {
         node: &running,
-        handle: running
-            .name
-            .as_deref()
-            .unwrap_or_else(|| running.node_id.as_str()),
+        handle: &handle,
         since: started,
     };
     if enrollment == Enrollment::Fingerprint {
@@ -878,6 +890,7 @@ async fn run_node_enroll(
     let known = store.resolve(handle)?;
     if let Some(existing) = &known {
         refuse_revoked(existing)?;
+        refuse_other_endpoint(handle, existing, target_endpoint.as_ref())?;
     }
     let paths = resolve_runtime_paths()?;
     let mut bus = KleyadBus::connect_or_start(cfg, &paths).await?;
@@ -951,6 +964,22 @@ async fn run_node_enroll(
         handle, paired.host_id
     ))?;
     Ok(0)
+}
+
+/// Refuse to enroll the machine behind `asked` as `handle` if that is another one here.
+fn refuse_other_endpoint(
+    handle: &str,
+    known: &HostBinding,
+    asked: Option<&IrohEndpointId>,
+) -> Result<()> {
+    match (asked, &known.node_endpoint) {
+        (Some(asked), Some(paired)) if asked != paired => Err(Error::ConfigInvalid {
+            reason: format!(
+                "'{handle}' is paired with another endpoint on this host. Choose another handle"
+            ),
+        }),
+        _ => Ok(()),
+    }
 }
 
 fn zstd_reader<'a, R: AsyncRead + Unpin + Send + 'a>(
@@ -2050,7 +2079,7 @@ fn former_owners(ended: &[ProviderNode]) -> String {
 }
 
 /// The first [`CHOICES_SHOWN_MAX`] of `nodes`, each as `show` writes it, and how many more.
-fn some_of(nodes: &[ProviderNode], show: impl Fn(&ProviderNode) -> String) -> String {
+pub(crate) fn some_of(nodes: &[ProviderNode], show: impl Fn(&ProviderNode) -> String) -> String {
     let shown: Vec<_> = nodes.iter().take(CHOICES_SHOWN_MAX).map(show).collect();
     let more = nodes.len() - shown.len();
     let rest = if more == 0 {
