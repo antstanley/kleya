@@ -14,7 +14,9 @@ Every operator and agent workflow enters through `kleya` ([`crates/kleya-cli/src
 | **Capabilities (local)** | `kleya cap list\|enable\|disable\|update` | No | Local `kleyad` (for `list`) |
 | **Capabilities (remote)** | `kleya cap ... --node HANDLE` | Only if cloud lookup | Local `kleyad` + remote `kleyad` |
 | **Compute providers** | `kleya node provider list\|enable\|disable\|update` | No | None |
+| **Provider resources** | `kleya node provider setup <provider>` | Yes | None |
 | **Node lifecycle** | `kleya launch`, `kleya list`, `kleya connect`, `kleya terminate` | Yes (for cloud Nodes) | Local `kleyad` + remote `kleyad` + `kleya-noded` |
+| **Status** | `kleya status [HANDLE...] [--json]` | No | Local `kleyad` if a Node is paired + remote `kleyad`; `kleya-noded` and `kleya-spaced` for their parts |
 | **Nodes execution** | `kleya node configure\|apply\|exec\|harness\|terminal\|copy\|enroll\|update` | Only if cloud lookup | Local `kleyad` + remote `kleyad` + `kleya-noded` |
 | **Node revocation** | `kleya node revoke HANDLE [--spaces] [--json]` | Only if cloud lookup | Local `kleyad`; the Node is told if it can be reached. Ending its access to Spaces also needs `kleya-spaced`, the root key and the bucket of each |
 | **Spaces (local)** | `kleya space init\|mount\|unmount\|status\|store\|ws\|quarantine\|scratch\|artifact\|creds\|verify-commit\|sign-commit\|exec\|gc\|recover\|members\|revoke\|rotate-keys\|daemon` | No | Local `kleya-spaced` (+ `kleyad` when mounted or copied) |
@@ -34,6 +36,113 @@ Every operator and agent workflow enters through `kleya` ([`crates/kleya-cli/src
 - Text lines, prompts and logs are escaped as described in [Text from other hosts](../../design-guidelines.md#text-from-other-hosts). `--json` writes the same characters as JSON `\u` escapes and loses nothing.
 - Child bytes are written unchanged, including any control sequences: `kleya connect`, `kleya node exec`, `kleya node harness`, the step output of `kleya node apply`, and `kleya space exec`. An operator who does not trust the program on the other end redirects its output to a file.
 - `kleya` validates a frame when it receives it: every `NodeFrame`, `BusResponse` (including the `CoreFrame` of a remote `kleyad`), `SpaceIpcResponse` and `NodeProviderResponse`. An invalid frame ends the command with `Io` (74), and is not taken for a daemon that is not running. Where a command goes on without the peer's consent, it counts as no confirmation: `kleya terminate` asks whether edits may be lost, and `kleya node revoke` exits with `76`. If the answer of a compute provider to `launch` or `terminate` is missing or invalid, the message says that the Node may be running or gone all the same.
+
+---
+
+## Provider setup
+
+```text
+kleya node provider setup <provider> [--backend NAME]... [--account ID] [--dry-run] [--yes] [--json]
+```
+
+It makes what Nodes need in the account of the operator. `--profile` and `--region` are the global flags. With them, no config file is needed. The word "account" means what the provider says it means. A provider without setup answers `config-invalid`, and the command exits `2`.
+
+1. **Plan.** `kleya` starts the plugin and sends `setup-plan`. The plugin reads the account and answers with a `SetupPlan`: the account and region, the caller, and one `SetupStep` for each resource, in the order in which they are carried out. Reading changes nothing.
+2. **Show.** `kleya` prints the plan to stderr, and to stdout with `--dry-run`, unless `--json` needs stdout. Each line has the action, the kind, the name and what changes. Actions are `create`, `update`, `keep` and `conflict`. Steps that cost money while idle say so.
+3. **Stop on conflict.** A plan with a `conflict` is never applied. The command exits `2`, and the plan names each such resource, why it is not kleya's, and what the operator can do.
+4. **Confirm.** The question names the account, the region and the number of changes, and defaults to no. What was typed before it appeared does not count. `--yes` answers it, but only if the account is pinned by `--account` or `[providers.<name>] account_id`; otherwise the command exits `2` before it starts the plugin. A plan without changes asks nothing and exits `0`. Without a terminal and without `--yes` the command exits `2` and changes nothing.
+5. **Apply.** `kleya` sends one `setup-step` for each step that changes something, in order, and prints a line on stderr when it is done. A step that finds its work already done, because another operator was faster, is done too. A step that answers `pending` is sent again after `SETUP_STEP_POLL_SECONDS` (5), for at most `SETUP_STEP_WAIT_SECONDS_MAX` (1,800).
+6. **Finish.** One line on stdout says how many changes were made. The lines of the plugin on what to do next go to stderr. A plugin does not know which configuration file `kleya` has read, so it speaks of "the configuration file of kleya". Before its lines, `kleya` names that file, or `~/.config/kleya/config.toml` with the home directory written out if there is none. It adds that other commands need `--config` or `KLEYA_CONFIG` if they would not find the file by themselves.
+
+**Pinned account.** `--account` and `account_id` must agree if both are given. The plugin compares the pin with the account of its credentials before any other call and refuses a difference with `config-invalid`. `account_id` also applies to `launch`, `list` and `terminate`.
+
+**Interruption and failure.** The first step that fails ends the command. It names the step, says how many changes were made, and repeats the command that continues. Nothing is rolled back. A repeated `setup` plans again from what exists, so finished steps become `keep`. SIGINT ends the wait and starts no further step. A call that the provider has already accepted takes effect. If the plugin still says within two seconds why the interrupted step failed, `kleya` prints that on stderr.
+
+**JSON.** With `--json`, stdout carries one `SetupReport` in a `data` envelope: the plan, and the outcome of each step that changes something. It is printed also after a conflict, a declined question, a failed step and SIGINT, with `not-started` for each step that was not sent. `pending` stands for a step whose end `kleya` did not learn. If nobody could be asked, `result` is `planned`. If no plan could be made, stdout stays empty. Everything else goes to stderr.
+
+---
+
+## Status of all hosts
+
+`kleya status [HANDLE...] [--json]` shows how this host and the Nodes that it has paired are now. It needs no provider and no cloud credentials. Without a `HANDLE` it covers this host and every `paired` binding, with one only the Nodes named. A `pending` or `revoked` binding is left out. On a Node, which has paired nobody, it shows that Node itself. It changes nothing.
+
+```text
+$ kleya status
+problem	this-host	disk of /home/me: 3.9 GiB of 100 GiB free. Delete what is not needed, for example the output of old builds
+problem	dev	space 'work': access ends in 1h 40m. Before that, run kleya space attach work --node dev with the --ws or --shared-write that it should have
+unknown	dev-3	did not answer within 15 s. It may be starting, stopped or gone. 'kleya list --provider aws' shows its state. Only if it is gone for good, forget it with 'kleya node revoke dev-3', which cannot be undone
+host	this-host	problem	disk 97%	memory 48%	load 2.1/10	-
+host	dev	problem	-	-	-	-
+host	dev-2	ok	-	-	-	-
+host	dev-3	unknown	-	-	-	-
+space	this-host	work	9h 5m left	main clean
+space	dev	work	1h 40m left	api pending 3 files, web clean
+$ echo $?
+1
+```
+
+The first word of a line says what it is. All `problem` lines come first, then all `unknown` lines, then the hosts, then the Spaces. If there is nothing to report, the output begins with the hosts. Hosts are in the order of their names, with this host first. Columns are separated by single tabs, and `-` stands for something that is not known or does not apply. The disk column shows the volume with the smallest share free. Disk, memory and load are those of this host: a Node does not report its own yet, and the last column, for its running work, is `-` for every host.
+
+The fourth column of a `space` line is the time for which the host still has access. It is `ended` if the access has ended and a local store is kept, `stopped` if a store is kept and no daemon runs, and `-` for a daemon without a Space.
+
+**Names.** A machine that is paired under several names is asked once, under the first name that it accepts, and has one line. `other_names` in `--json` has the others. An alias is only shown if a printed command can use it. The host ID stands for one that is `this-host`, the word for this host, for one that begins with `-`, and for one that is also the host ID of another binding, because every command would take it for that one.
+
+### What is a problem
+
+| `kind` | Condition |
+|---|---|
+| `disk` | Of a volume, less than `STATUS_DISK_FREE_PERCENT_MIN` (10) percent and less than `STATUS_DISK_FREE_BYTES_MIN` (20 GiB) is free |
+| `memory` | On Linux, less than `STATUS_MEMORY_FREE_PERCENT_MIN` (10) percent is free |
+| `access-ends` | The grant of a Space ends in less than `STATUS_END_SECONDS` (7,200), or has ended while the daemon still holds a local store |
+| `bucket` | A Space with access has heard nothing complete from its bucket for `STATUS_BUCKET_SILENT_SECONDS` (300) or longer, and its daemon names an error |
+| `edits` | A workspace is `failing`, `paused`, `fenced` or `suspended`; the shared data is `failing`; edits are in quarantine that are not restored; a retained store may have edits that are not stored; a [local copy](../../spaces/specs/08-local-copy.md) is `failing`, `failed`, `kept` or `left`, or lacks a workspace that could not be copied in; or `lost_writes` is set |
+| `mount` | A Space with access has a mountpoint and is not mounted, or `stuck_mount` is set |
+| `revision` | `kleyad` or `kleya-noded` is of another build than this `kleya`, so that commands are refused |
+| `nodes-stopped` | On a Node, `kleya-noded` is not registered |
+
+The text of each names the command that helps, if there is one. Only a Node that did not answer may be gone, so only then the line names `kleya node revoke`, and says that it cannot be undone. An access that a daemon no longer has may also have been revoked on purpose, and the line says so. For a Space that a Node has without a mount, the command to renew the access has `--no-mount`. For one that a host has as a local copy, it has `--copy`. While files of a copy are `left`, no attach is accepted, so the line about them, which names `kleya space unmount --discard`, stands for those about the access and the kept store. `pending` and `flushing` are normal, because every edit is flushed soon. Load is shown and is never a problem: a Node is there to be busy. A `kleya-spaced` of another build is shown in `--json` only, because a mounted Space [keeps the build that it was mounted with](../../core/specs/04-supervision-and-updates.md). So is a `kleyad` of another build that `kleya status` finds on the Node that it runs on, because the commands there are not refused.
+
+**A bucket that is silent.** `kleya-spaced` looks at its bucket every `SHARED_POLL_SECONDS` (30), with or without a mount and also if there is nothing to store. `last_applied_at` of the shared data is the time at which it last succeeded, or the begin of the grant if it never did. On a host with a mount that may only contribute, it is [the earlier of two times](../../spaces/specs/06-ipc-and-daemon.md#kleya-space-command-mapping), so that a failure of one half shows. While an expired login or a broken network stops this, `state` stays `clean` until there is something to store. That is why the age of `last_applied_at` decides, and not `state`. Without an error the reason is not known, for example just after a laptop has woken up, and the line is an `unknown` one. A pass that is `publishing` is given its time, but after `STATUS_PUBLISHING_SECONDS_MAX` (3,600) the line is an `unknown` one, because a bucket that takes a request and never answers looks the same.
+
+**A clock that is wrong.** The time left is counted by the clock of this host, which has signed the grants that it gave. A grant or a contact with the bucket that begins more than `RECORD_TIME_SKEW_SECONDS` (300) in the future is an `unknown` line that names the clock, and not a Space that is well.
+
+A fact that a host should have given and did not, such as the status of one Space, is an `unknown` line of its own. The other facts of that host are shown. A binding that cannot be read is an `unknown` host.
+
+### Asking
+
+`kleya` asks up to `NODES_ASKED_AT_ONCE` (16) Nodes at the same time, and gives each `NODES_ASKED_SECONDS` (15) for everything. What has arrived by then counts, and the rest is `unknown`. After `NODE_WAIT_HINT_SECONDS` (3), stderr names the Nodes that it still waits for, once. The output is printed when all have answered or their time is over, so that problems can come first. The requests to one Node are, over `kleya/core/1`:
+
+1. `Park`, admitting another revision. The answer has the revision of `kleyad`. If it is another one, nothing more is asked, because the Node would be refused, and the `problem` line names `kleya node update`.
+2. `ListCapabilities`, for the revisions and the Spaces with a running daemon.
+3. `Status` to each Space listed, and to each Space configured on this host. The latter finds a Space whose daemon should run and does not: `kleyad` answers `io` for it and not `not-found`. At most `STATUS_SPACES_MAX` (16) Spaces are asked, those with a daemon first. A line says how many were left out.
+
+This works on a Node that is not ready, starts no program, and does not wait for a session of `kleya/node/1`.
+
+**This host** is measured by `kleya` itself, within `HEALTH_MEASURE_SECONDS` (3): the volumes of the home directory and `/tmp`, the memory and the load (see [`node_core::health`](../../../crates/node-core/src/health.rs)). Its Spaces are those that are registered with `kleyad`, have a control socket or have left a local store, at most `STATUS_SPACES_MAX`. If no daemon runs, `kleya` reads `store.json`, as `kleya space status` does. The store is where this host [has recorded it](../../spaces/specs/05-loopback-nfs-and-recovery.md#place-of-the-local-store). If that place is missing, for example because its disk is not connected, the Space has an `unknown` line that says what to do. The disk of a store at another place is not measured. `kleyad` is asked if it runs, and started only if there is a Node to ask. If it is of another build than `kleya`, the line says `kleya daemon stop`, after which the next command starts the new one, and no Node is asked. A shell on a Node that lacks `KLEYA_RUNTIME_DIR` finds no daemons; an `unknown` line then says how to set it.
+
+### Exit code
+
+| Result | Exit |
+|---|---|
+| Everything was asked, and there is no problem | `0` |
+| At least one problem, also if something else could not be asked | `1` |
+| No problem was found, but there is at least one `unknown` | `74` |
+| A `HANDLE` is not paired | `3`, or `2` if it is revoked. Nothing is asked |
+| The output cannot be written | `74` |
+| SIGINT. Nothing is printed on stdout, unless printing had begun | `130` |
+
+`--json` emits an `items` envelope with one [`HostStatus`](canonical-types.schema.json) for each host, also with `1` and `74`. It has the problems, all measured values, every workspace, and times as Unix seconds.
+
+### What a Node can do
+
+Everything in the answer is a claim of the Node. A Node can hide a problem or invent one. So nothing in Kleya acts on the answer, and the output is no proof that a Node is safe or that edits are stored: `kleya terminate` still asks each Space to unmount.
+
+- **No command from a claim.** A printed command contains only names that this host has itself, quoted for the shell. A Space that is not configured on this host appears in no command. The grant in `Status` is not checked, because that needs the root key. The line about access therefore never repeats the workspaces or the `--shared-write` that the Node says it has: an operator who copies the command would otherwise give a Node what it asks for.
+- **Marked.** A text from the Node only follows words of `kleya` that say what it is, because agents act on these lines. The text of `stuck_mount`, which ends with a command, is shown for this host only, and whole. For a Node, the line names `kleya space status`.
+- **Bounded.** An answer has at most the size of a frame. One that is too large, not valid or for another Space is `unknown` for that part. A text from the Node, such as a reason, is cut after `REMOTE_REASON_CHARS_MAX` (200) characters and [escaped](../../design-guidelines.md#text-from-other-hosts). A `space` line names at most `STATUS_WORKSPACES_SHOWN` (8) workspaces and the number of the others.
+- **Its own lines only.** Names of Nodes are those of this host, so a Node cannot speak for another.
+
+**Who may ask.** Only the paired controller of a Node, over `kleya/core/1`, and programs of the same user on the Node. The other hosts of a Space learn nothing from this: disk, memory, load, builds and the names of Nodes are never sent over `kleya/space/1` and never stored in a bucket.
 
 ---
 
@@ -124,6 +233,18 @@ A key store that waits for its user, such as 1Password, is given up when the tim
 - *Leave Spaces alone in which the Node is not listed.* **Name them with the command instead.** A change of keys interrupts every host that cannot be told, and the operator can judge whether the Node was ever attached there.
 - *One exit code for two results.* **The Node's code wins, and `1` stands for the Spaces.** `76` stays visible to scripts that know it. `0` after a yes means that its access has ended in every Space in which it was found, and that every other one was read and did not list it. A script that needs both results reads `spaces` in the JSON document.
 - *An interrupted or declined question is no failure.* **It leaves the Node's exit code.** The command has done all that it was certain to be asked for.
+- *A command of its own.* **`kleya status`, not an option of `kleya list`.** `list` asks one provider, needs its login, and its rows are instances. The hosts here are those that are paired, some without a provider, and one is the operator's own machine. An option would change the meaning, the columns, the JSON and the exit codes of `list`.
+- *`1` wins over `74`.* **A known problem is never hidden behind a Node that does not answer.** A script may take `74` for a passing fault and ask again later. A spot Node that is gone would then hide a full disk for as long as nobody forgets it. `1` always means that there is something to read, and the output and `--json` name what could not be asked too.
+- *This host belongs in it.* **Its disk and its own grant end the work too.** The local store of a Space is on it, and the mount of the owner ends after 24 hours like any other.
+- *Two conditions for a disk.* **A share and an amount.** 10 % of 2 TB is plenty, and 20 GiB is more than some Nodes have in all.
+- *Five minutes without the bucket.* **Four polls that each run into their time limit, and some more.** One lost request is no problem, and an expired login is seen long before the grant ends.
+- *Fixed limits.* **No setting.** The exact values are in `--json` for a script with other needs.
+- *Memory of macOS.* **Shown, and never a problem.** macOS compresses memory and swaps before it ends a program, so a low share says little there.
+
+- *Plan, then ask, then apply.* **The plan is made by the plugin and shown by `kleya`.** Only the plugin has the cloud SDK. Only `kleya` has the terminal. One plugin process serves the whole command, so the plan that is applied is the one that was shown.
+- *One request for each step.* **`node-provider/v1` has one reply for each request.** Progress and SIGINT then work without a new kind of message.
+- *No lock between operators.* **Two setups may run at once.** Each step reads the resource again, and every create call either fails for the second caller or, for the KMS key, leaves a spare that the same step removes. A lock would need a resource of its own and a rule for a holder that died.
+- *`--yes` needs a pinned account.* **A script must say which account it means.** On a terminal the question shows the account. Without the question nobody would see that a profile points elsewhere.
 
 **Open questions**
 

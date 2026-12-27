@@ -69,7 +69,14 @@ impl Planned<'_> {
 #[derive(Debug, Clone, Copy)]
 pub enum Receiver<'a> {
     ThisMachine,
-    Node { handle: &'a str, host_id: &'a str },
+    Node {
+        handle: &'a str,
+        host_id: &'a str,
+    },
+    /// A Node that is launched after the question.
+    NewNode {
+        name: &'a str,
+    },
 }
 
 impl fmt::Display for Receiver<'_> {
@@ -77,17 +84,29 @@ impl fmt::Display for Receiver<'_> {
         match self {
             Self::ThisMachine => f.write_str("this machine"),
             Self::Node { handle, host_id } => write!(f, "node '{handle}' ({host_id})"),
+            Self::NewNode { name } => write!(f, "the new node '{name}'"),
         }
     }
+}
+
+/// Which programs get the packet.
+#[derive(Debug, Clone, Copy)]
+pub enum Purpose<'a> {
+    /// All that start in a Space.
+    Space {
+        name: &'a str,
+        /// Longest life of the copy in the daemon. `None` leaves it to the source.
+        ttl_hours: Option<u64>,
+    },
+    /// Those of one command, as in `one program`.
+    Command(&'a str),
 }
 
 /// What the operator is asked to agree to.
 #[derive(Debug, Clone, Copy)]
 pub struct Terms<'a> {
     pub receiver: Receiver<'a>,
-    pub space: &'a str,
-    /// Longest life of the copy in the daemon. `None` leaves it to the source.
-    pub ttl_hours: Option<u64>,
+    pub purpose: Purpose<'a>,
 }
 
 /// A packet that may be sent.
@@ -96,6 +115,15 @@ pub struct Authorized {
     pub bytes: Zeroizing<Vec<u8>>,
     /// Stored secrets in the packet, each with the variable that it has there.
     pub stored: Vec<SecretInfo>,
+}
+
+/// What the operator has agreed to. No value has been read yet.
+pub struct Consented<'p, 'a> {
+    plan: &'p Plan<'a>,
+    agreed: Vec<Agreed<'p, 'a>>,
+    stored: Vec<SecretInfo>,
+    until: u64,
+    may_ask: bool,
 }
 
 /// A session that the operator has agreed to.
@@ -161,6 +189,15 @@ impl<'a> Plan<'a> {
         terms: &Terms<'_>,
         consent: &mut impl Consent,
     ) -> Result<Authorized> {
+        self.ask(terms, consent).await?.issue()
+    }
+
+    /// Ask for everything. An operator who declines one thing declines all.
+    pub async fn ask(
+        &self,
+        terms: &Terms<'_>,
+        consent: &mut impl Consent,
+    ) -> Result<Consented<'_, 'a>> {
         let stored = self.stored();
         if !consent.can_ask() {
             self.explain_silence(terms, &stored);
@@ -172,7 +209,11 @@ impl<'a> Plan<'a> {
                 agreed.push(ask_for_session(planned, choice, terms, consent).await?);
             }
         }
-        let hours = match terms.ttl_hours {
+        let ttl_hours = match terms.purpose {
+            Purpose::Space { ttl_hours, .. } => ttl_hours,
+            Purpose::Command(_) => None,
+        };
+        let hours = match ttl_hours {
             None if !stored.is_empty() => Some(SECRET_COPY_HOURS),
             hours => hours,
         };
@@ -183,12 +224,12 @@ impl<'a> Plan<'a> {
         if !stored.is_empty() {
             ask_for_stored(&stored, terms, until, consent).await?;
         }
-        let packet = self.issue(agreed, until, consent.can_ask())?;
-        let bytes = encode(&packet)?;
-        Ok(Authorized {
-            packet,
-            bytes,
+        Ok(Consented {
+            plan: self,
+            agreed,
             stored,
+            until,
+            may_ask: consent.can_ask(),
         })
     }
 
@@ -210,27 +251,40 @@ impl<'a> Plan<'a> {
             names.join(", ")
         ));
     }
+}
 
-    fn issue(
-        &self,
-        agreed: Vec<Agreed<'_, '_>>,
-        until: u64,
-        may_ask: bool,
-    ) -> Result<SessionPacket> {
+impl<'a> Consented<'_, 'a> {
+    /// Where the stored secrets are.
+    pub(crate) fn store(&self) -> &'a SecretStore {
+        self.plan.store
+    }
+
+    /// Get the values, either all of them or none. Each call gets them anew.
+    pub fn issue(&self) -> Result<Authorized> {
+        let packet = self.packet()?;
+        let bytes = encode(&packet)?;
+        Ok(Authorized {
+            packet,
+            bytes,
+            stored: self.stored.clone(),
+        })
+    }
+
+    fn packet(&self) -> Result<SessionPacket> {
         let mut packet = SessionPacket {
             generation: now_unix()?,
-            expires: until,
+            expires: self.until,
             values: BTreeMap::new(),
         };
         let mut taken = Taken::default();
-        for session in agreed {
+        for session in &self.agreed {
             session.issue(&mut packet, &mut taken)?;
         }
-        for planned in &self.entries {
+        for planned in &self.plan.entries {
             let Source::Stored(info) = &planned.source else {
                 continue;
             };
-            let value = self.store.value(info, may_ask)?;
+            let value = self.plan.store.value(info, self.may_ask)?;
             let variable = planned.variable.unwrap_or(&info.variable).as_str();
             taken.add(planned.name, variable)?;
             let value = value.expose().to_owned();
@@ -309,12 +363,16 @@ async fn ask_for_session<'p, 'a>(
         name
     };
     let renamed = planned.variable.map(|it| format!(" as {it}"));
+    let purpose = match terms.purpose {
+        Purpose::Space { name, .. } => format!("space:{name}"),
+        Purpose::Command(programs) => programs.to_owned(),
+    };
     let question = format!(
-        "Authorize {label} {}{} via {} for space:{} on {}?",
+        "Authorize {label} {}{} via {} for {} on {}?",
         public.identity,
         renamed.unwrap_or_default(),
         choice.name(),
-        terms.space,
+        purpose,
         terms.receiver
     );
     if !consent.ask(&[], &question).await? {
@@ -362,7 +420,7 @@ async fn ask_for_stored(
 ) -> Result<()> {
     let place = match terms.receiver {
         Receiver::ThisMachine => "this machine",
-        Receiver::Node { .. } => "the Node",
+        Receiver::Node { .. } | Receiver::NewNode { .. } => "the Node",
     };
     let mut facts = vec![format!(
         "Programs on {place} can read and keep these secrets, and each works until its issuer \
@@ -378,12 +436,14 @@ async fn ask_for_stored(
             it.fingerprint
         )
     }));
-    let question = format!(
-        "Send them to {} for programs in space '{}', until {}?",
-        terms.receiver,
-        terms.space,
-        utc_minutes(until)
-    );
+    let purpose = match terms.purpose {
+        Purpose::Space { name, .. } => {
+            let until = utc_minutes(until);
+            format!("programs in space '{name}', until {until}")
+        }
+        Purpose::Command(programs) => programs.to_owned(),
+    };
+    let question = format!("Send them to {} for {purpose}?", terms.receiver);
     if consent.ask(&facts, &question).await? {
         Ok(())
     } else {
@@ -393,7 +453,7 @@ async fn ask_for_stored(
 
 impl Agreed<'_, '_> {
     /// Get the values of this session and put them into `packet`.
-    fn issue(self, packet: &mut SessionPacket, taken: &mut Taken) -> Result<()> {
+    fn issue(&self, packet: &mut SessionPacket, taken: &mut Taken) -> Result<()> {
         let (name, choice) = (self.planned.name, self.choice);
         let is_own_git = name.as_str() == "git" && !choice.is_external();
         if name.as_str() == "git"
@@ -402,7 +462,7 @@ impl Agreed<'_, '_> {
             return Err(choice.diagnostic(invalid("SSH agent identity changed")));
         }
         let grant = choice
-            .issue(&self.identity, self.author)
+            .issue(&self.identity, self.author.clone())
             .map_err(|e| choice.diagnostic(e))?;
         if !grant.verified
             || grant.identity != self.identity

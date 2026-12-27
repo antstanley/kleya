@@ -34,8 +34,8 @@ pub use protocol::{
     ENROLL_PROVIDER_PROTOCOL_V1,
 };
 pub use socket::{
-    claim_stream, close_inherited_fds, connect_verified, forbid_core_dumps, verify_peer_uid,
-    PrivateUnixListener,
+    claim_stream, close_inherited_fds, connect_verified, forbid_core_dumps, hide_memory,
+    verify_peer_uid, PrivateUnixListener,
 };
 pub use store_place::{has_local_store, store_place, StoreLocation, StorePlace};
 pub use trust::{verify_trusted_bin_dir, verify_trusted_executable};

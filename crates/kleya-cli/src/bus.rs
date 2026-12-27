@@ -2,16 +2,16 @@
 //!
 //! `kleya` links zero `iroh` crates and delegates all mesh transport to `kleyad`.
 
-use crate::{bindings::BindingStore, output};
+use crate::{bindings::BindingStore, output, plugin::build_provider_config};
 use kleya_core::{
-    limits::NODE_WAIT_HINT_SECONDS, AlpnName, Blake3Digest, Error, IpcVersion, IrohEndpointId,
-    ParsedConfig, Result,
+    limits::NODE_WAIT_HINT_SECONDS, remote::Enrollment, AlpnName, Blake3Digest, Error, IpcVersion,
+    IrohEndpointId, ParsedConfig, Result,
 };
 use kleya_ipc::{
     claim_stream, connect_verified, is_system_runtime_dir, resolve_runtime_dir,
     verify_trusted_bin_dir, verify_trusted_executable, write_frame, BusClientKind, BusErrorCode,
     BusHello, BusRequest, BusResponse, CapabilityDescriptor, CoreFrame, FrameReader, HostBinding,
-    RemoteCoreOptions, StreamClaimToken, StreamDirection, KLEYAD_SOCKET_NAME,
+    HostBindingState, RemoteCoreOptions, StreamClaimToken, StreamDirection, KLEYAD_SOCKET_NAME,
     KLEYAD_STREAMS_SOCKET_NAME,
 };
 use rustix::process::{kill_process, Pid, Signal};
@@ -220,6 +220,9 @@ pub struct KleyadBus {
     /// Whether a request to a Node that takes long says so, and names a Node that does not
     /// answer. A caller that waits for its Node turns this off and says so itself.
     pub(crate) announces_waits: bool,
+    /// The configuration of this command, from which `kleyad` gets that of the provider when it
+    /// has to pair a Node first.
+    config: Option<Box<ParsedConfig>>,
 }
 
 impl KleyadBus {
@@ -244,6 +247,7 @@ impl KleyadBus {
             pending_uni_claims: VecDeque::new(),
             claimed_uni_roles: HashMap::new(),
             announces_waits: true,
+            config: None,
         }))
     }
 
@@ -252,6 +256,12 @@ impl KleyadBus {
     /// On a Node only systemd starts it. Another one would replace its sockets, with an identity
     /// that the controller does not know.
     pub async fn connect_or_start(cfg: &ParsedConfig, paths: &RuntimePaths) -> Result<Self> {
+        let mut bus = Self::connect_or_spawn(cfg, paths).await?;
+        bus.config = Some(Box::new(cfg.clone()));
+        Ok(bus)
+    }
+
+    async fn connect_or_spawn(cfg: &ParsedConfig, paths: &RuntimePaths) -> Result<Self> {
         if let Some(bus) = Self::connect_existing(paths).await? {
             return Ok(bus);
         }
@@ -574,6 +584,15 @@ impl KleyadBus {
         Ok((answer.binding, answer.frame))
     }
 
+    /// The configuration with which the provider of `binding` seals the secret of a Node that is
+    /// not paired yet. `kleyad` pairs such a Node before it sends any frame.
+    fn config_to_pair(&self, binding: &HostBinding) -> Option<serde_json::Value> {
+        let is_sealed =
+            binding.state == HostBindingState::Pending && binding.enrollment == Enrollment::Secret;
+        let config = self.config.as_deref().filter(|_| is_sealed)?;
+        Some(build_provider_config(config, &binding.provider))
+    }
+
     /// Send a `kleya/core/1` control frame and return the whole answer, or the failure with the
     /// code that tells whether the Node may have acted on the frame.
     pub async fn try_remote_core(
@@ -584,6 +603,9 @@ impl KleyadBus {
     ) -> Result<std::result::Result<RemoteAnswer, BusFailure>> {
         if options.direct_addrs.is_empty() {
             options.direct_addrs = direct_addrs_from_env();
+        }
+        if options.provider_config.is_none() {
+            options.provider_config = self.config_to_pair(&binding);
         }
         let node = binding.host_id.clone();
         // A binary takes its time. Its Node has answered before.
