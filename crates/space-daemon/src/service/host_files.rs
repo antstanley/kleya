@@ -317,7 +317,8 @@ mod tests {
                 let _ = hangs.lock().unwrap().recv();
             }));
             assert_eq!(late.await.unwrap_err().kind(), io::ErrorKind::TimedOut);
-            let is_started = has_begun.try_recv().is_ok();
+            // The work that got no turn is gone, and with it the sender.
+            let is_started = has_begun.recv_timeout(Duration::from_secs(20)).is_ok();
             assert_eq!(is_started, asked <= HOST_FILES_TURNS_MAX, "{asked}");
         }
         drop(ended);
