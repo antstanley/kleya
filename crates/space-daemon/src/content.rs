@@ -230,6 +230,12 @@ impl ContentStore {
         creds.values.clone()
     }
 
+    /// Wipe the packet in memory once its time is over.
+    pub fn wipe_expired_creds(&self, now_unix: u64) {
+        let mut guard = self.creds.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = guard.take_if(|creds| now_unix >= creds.expires);
+    }
+
     /// Whether an unrevoked credential packet is currently resident in memory.
     #[must_use]
     pub fn has_active_creds(&self) -> bool {
@@ -432,5 +438,17 @@ mod tests {
         keep(&store, "d", &d);
         assert_eq!(kept(&store, &b), [false]);
         assert!([&a, &c, &d].iter().all(|it| kept(&store, it) == [true]));
+    }
+
+    /// The timer of the daemon calls this, so a value does not wait for the next program.
+    #[test]
+    fn credentials_are_wiped_at_their_end_without_a_question() {
+        let store = ContentStore::new();
+        let values = BTreeMap::from([("NPM_TOKEN".to_owned(), "example".to_owned())]);
+        store.install_creds(1, 100, values).unwrap();
+        store.wipe_expired_creds(99);
+        assert!(store.has_active_creds());
+        store.wipe_expired_creds(100);
+        assert!(!store.has_active_creds());
     }
 }

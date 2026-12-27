@@ -8,7 +8,7 @@ use crate::{
 use kleya_core::{
     model::instance::InstanceId,
     remote::{Enrollment, FRAME_MAX},
-    Error, ParsedConfig, PluginName, Result,
+    Error, ParsedConfig, PluginName, ProviderOverrides, Result,
 };
 use kleya_ipc::{verify_trusted_bin_dir, verify_trusted_executable};
 use node_core::{
@@ -108,21 +108,16 @@ pub fn resolve_active_provider(
         })
 }
 
-/// Build the provider configuration JSON object forwarded to `kleya-node-<provider>`,
-/// applying optional `--region` / `--profile` CLI overrides when provided.
+/// Build the provider configuration JSON object forwarded to `kleya-node-<provider>`, with the
+/// `--region` and `--profile` of this command.
 #[must_use]
-pub fn build_provider_config(
-    cfg: &ParsedConfig,
-    provider: &PluginName,
-    region_override: Option<&str>,
-    profile_override: Option<&str>,
-) -> serde_json::Value {
+pub fn build_provider_config(cfg: &ParsedConfig, provider: &PluginName) -> serde_json::Value {
     let mut obj = cfg.providers.get(provider).cloned().unwrap_or_default();
-    if let Some(region) = region_override {
-        obj.insert("region".into(), serde_json::Value::String(region.into()));
-    }
-    if let Some(profile) = profile_override {
-        obj.insert("profile".into(), serde_json::Value::String(profile.into()));
+    let ProviderOverrides { region, profile } = &cfg.provider_overrides;
+    for (key, value) in [("region", region), ("profile", profile)] {
+        if let Some(value) = value {
+            obj.insert(key.into(), serde_json::Value::String(value.clone()));
+        }
     }
     serde_json::Value::Object(obj)
 }

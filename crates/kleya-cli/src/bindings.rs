@@ -14,6 +14,8 @@ use zeroize::Zeroizing;
 
 const ALIASES_FILE: &str = "aliases.json";
 const LOCK_FILE: &str = "lock";
+/// Begin of the name of a file that is not in its place yet.
+pub(crate) const TEMPORARY_PREFIX: &str = ".kleya-tmp-";
 
 /// Refuse a binding that this host has revoked.
 pub(crate) fn refuse_revoked(binding: &HostBinding) -> Result<()> {
@@ -109,6 +111,13 @@ impl BindingStore {
         Ok(())
     }
 
+    /// The first name that was given to the Node `host_id`, if any.
+    pub fn name_of(&self, host_id: &str) -> Result<Option<String>> {
+        let mut aliases = self.load_aliases()?.into_iter();
+        let found = aliases.find(|(_, id)| id == host_id);
+        Ok(found.map(|(name, _)| name))
+    }
+
     /// Mark every paired binding of the machine behind `binding` as revoked. Goes on after a
     /// failure and returns the first one. Changes nothing for a binding that was never paired.
     pub fn revoke_machine(&self, binding: &HostBinding) -> Result<()> {
@@ -188,8 +197,8 @@ impl BindingStore {
         Ok(None)
     }
 
-    /// The first name in alphabetical order by which this host knows a Node of `provider`.
-    pub fn name_of(&self, provider: &str, host_id: &str) -> Result<Option<String>> {
+    /// The name that [`Self::name_of`] gives, if the Node is one of `provider`.
+    pub fn name_at(&self, provider: &str, host_id: &str) -> Result<Option<String>> {
         // An ID that no binding can have is not one of this host.
         if validate_host_id(host_id).is_err() {
             return Ok(None);
@@ -198,8 +207,7 @@ impl BindingStore {
         if known.is_none_or(|binding| binding.provider.as_str() != provider) {
             return Ok(None);
         }
-        let mut aliases = self.load_aliases()?.into_iter();
-        Ok(aliases.find_map(|(name, id)| (id == host_id).then_some(name)))
+        self.name_of(host_id)
     }
 
     /// Load a [`HostBinding`] by exact `host_id`.
@@ -343,6 +351,17 @@ pub(crate) fn write_private_atomic(dir: &Path, dest: &Path, bytes: &[u8]) -> Res
 /// Then the error is `Io` of the kind `AlreadyExists`, also for a symbolic link that leads nowhere.
 /// After every other error the name is free again.
 pub(crate) fn create_private(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<()> {
+    place_private(dir, dest, bytes)?;
+    sync_entry(dir).map_err(|e| {
+        // This call has created the file, and nobody has been told that it is there.
+        let _ = fs::remove_file(dest);
+        Error::Io(e)
+    })
+}
+
+/// [`create_private`] without its last step: a crash of the host can take the name away again
+/// until [`sync_entry`] has succeeded for `dir`.
+pub(crate) fn place_private(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<()> {
     let staged = stage_private(dir, dest, bytes)?;
     match staged.persist_noclobber(dest) {
         Ok(_) => {}
@@ -350,12 +369,12 @@ pub(crate) fn create_private(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<()
         Err(e) if e.error.kind() == ErrorKind::Unsupported => link_new(e.file.path(), dest)?,
         Err(e) => return Err(Error::Io(e.error)),
     }
-    let synced = File::open(dir).and_then(|dir| dir.sync_all());
-    synced.map_err(|e| {
-        // This call has created the file, and nobody has been told that it is there.
-        let _ = fs::remove_file(dest);
-        Error::Io(e)
-    })
+    Ok(())
+}
+
+/// Write a file, or the names in a directory, to the disk.
+pub(crate) fn sync_entry(path: &Path) -> std::io::Result<()> {
+    File::open(path)?.sync_all()
 }
 
 /// Give the file `staged` the second name `dest`, unless something has it.
@@ -368,7 +387,7 @@ fn link_new(staged: &Path, dest: &Path) -> Result<()> {
 fn stage_private(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
     debug_assert_eq!(dest.parent(), Some(dir));
     let mut staged = tempfile::Builder::new()
-        .prefix(".kleya-tmp-")
+        .prefix(TEMPORARY_PREFIX)
         .tempfile_in(dir)?;
     fs::set_permissions(staged.path(), fs::Permissions::from_mode(0o600))?;
     staged.write_all(bytes)?;
@@ -407,13 +426,13 @@ mod tests {
         let store = BindingStore::open_at(tmp.path().join("bindings"))?;
         let binding = paired("box-1", 'b')?;
         store.save(&binding, None)?;
-        assert_eq!(store.name_of("manual", "box-1")?, None);
+        assert_eq!(store.name_at("manual", "box-1")?, None);
         store.save(&binding, Some("zoo"))?;
         store.save(&binding, Some("attic"))?;
-        assert_eq!(store.name_of("manual", "box-1")?.as_deref(), Some("attic"));
-        assert_eq!(store.name_of("aws", "box-1")?, None);
+        assert_eq!(store.name_at("manual", "box-1")?.as_deref(), Some("attic"));
+        assert_eq!(store.name_at("aws", "box-1")?, None);
         for unknown in ["box-2", "", "../aliases", "a/b"] {
-            assert_eq!(store.name_of("manual", unknown)?, None, "{unknown}");
+            assert_eq!(store.name_at("manual", unknown)?, None, "{unknown}");
         }
         Ok(())
     }

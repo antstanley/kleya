@@ -5,13 +5,14 @@
 //! deleted. All content is on this host before the first file changes, and one transaction gives
 //! the files their names, so the workspace never depends on the quarantine.
 
-use super::{Edits, Files, SnapshotFile};
+use super::{progress::Progress, Edits, Files, SnapshotFile};
 use crate::limits::{RESTORE_CHUNKS_AHEAD, RESTORE_FETCHES_MAX};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use space_core::{
     limits::{LOCAL_EXTENT_BYTES, MODE_MASK},
     model::{
-        InodePayload, IrohEndpointId, RestoreOutcome, RestoreReport, RestoredFile, WorkspaceName,
+        Blake3Digest, ChunkRef, InodePayload, IrohEndpointId, RestoreOutcome, RestoreReport,
+        RestoredFile, WorkspaceName,
     },
     shared::conflict_name,
     Result, SpaceError,
@@ -25,9 +26,11 @@ use space_nfs::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    ops::Range,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 use tokio::task::JoinSet;
+use tracing::debug;
 
 /// One restore. Paths are relative to the workspace, unless something else is said.
 pub(crate) struct Restore<'a> {
@@ -39,6 +42,9 @@ pub(crate) struct Restore<'a> {
     pub(crate) files: &'a Files,
     pub(crate) base: Option<&'a Files>,
     pub(crate) edits: &'a Edits,
+    /// Where this host has the tree of the quarantine, if it is its own. Path in the Space.
+    pub(crate) tree_here: Option<String>,
+    pub(crate) progress: &'a Arc<Progress>,
 }
 
 /// Content that is on this host, and has no name yet.
@@ -372,19 +378,90 @@ impl Restore<'_> {
         Ok(report)
     }
 
-    /// Bring the content of the files at `paths` to this host.
+    /// Those of `paths` whose content is in the tree of the quarantine on this host, and the
+    /// inodes there. Whoever reads them checks the content.
+    fn find_here(&self, paths: &BTreeSet<String>) -> Result<BTreeMap<String, u64>> {
+        let mut here = BTreeMap::new();
+        let Some(tree) = &self.tree_here else {
+            return Ok(here);
+        };
+        self.vfs.change_shared(|change| {
+            for path in paths {
+                let size = self.file(path)?.size;
+                let inode = change.inode(&format!("{tree}/{path}"))?;
+                let is_here =
+                    |it: &StoredInode| it.ftype == FType3::Reg && it.has_extents && it.size == size;
+                here.extend(inode.filter(is_here).map(|it| (path.clone(), it.ino)));
+            }
+            Ok(None::<()>)
+        })?;
+        Ok(here)
+    }
+
+    /// Those of `paths` whose `missing` chunks the tree of the quarantine on this host has not
+    /// either. They are read, because the disk may have lost or damaged them.
+    pub(crate) fn not_here(
+        &self,
+        mut paths: BTreeSet<String>,
+        missing: &BTreeSet<Blake3Digest>,
+    ) -> Result<BTreeSet<String>> {
+        let here = self.find_here(&paths)?;
+        for (path, ino) in here {
+            let chunks = self.file(&path)?.chunk_refs();
+            let mut chunks = chunks
+                .iter()
+                .filter(|chunk| missing.contains(&chunk.blake3));
+            if chunks.all(|chunk| matches!(self.vfs.read_chunk_here(ino, chunk), Ok(Some(_)))) {
+                paths.remove(&path);
+            }
+        }
+        Ok(paths)
+    }
+
+    /// Bring the content of the files at `paths` to where the workspace has its own.
     async fn fetch(&self, paths: Vec<String>, contents: &mut Contents) -> Result<()> {
-        let mut waiting = paths.into_iter();
+        let paths: BTreeSet<String> = paths.into_iter().collect();
+        let here = beside_tasks(|| self.find_here(&paths))?;
+        let mut files = Vec::with_capacity(paths.len());
+        let mut elsewhere = Vec::new();
+        for path in paths {
+            let file = self.file(&path)?.clone();
+            let source = match here.get(&path) {
+                Some(ino) => Source::Here(*ino),
+                None => Source::Elsewhere(elsewhere.len()),
+            };
+            if matches!(source, Source::Elsewhere(_)) {
+                elsewhere.extend(file.chunks());
+            }
+            if !file.chunks().is_empty() {
+                self.progress.expect(file.size);
+            }
+            files.push((path, file, source));
+        }
+        let fetcher = Fetcher {
+            vfs: Arc::clone(self.vfs),
+            progress: Arc::clone(self.progress),
+            ahead: Mutex::new(Ahead::new(&elsewhere)),
+        };
+        self.fetch_all(&Arc::new(fetcher), files, contents).await
+    }
+
+    async fn fetch_all(
+        &self,
+        fetcher: &Arc<Fetcher>,
+        files: Vec<(String, SnapshotFile, Source)>,
+        contents: &mut Contents,
+    ) -> Result<()> {
+        let mut waiting = files.into_iter();
         let mut fetching = JoinSet::new();
         let mut failed = None;
         loop {
             while fetching.len() < RESTORE_FETCHES_MAX && failed.is_none() {
-                let Some(path) = waiting.next() else { break };
-                let (vfs, file) = (Arc::clone(self.vfs), self.file(&path)?.clone());
-                fetching.spawn(async move {
-                    let content = fetch_file(&vfs, &file).await;
-                    (path, content)
-                });
+                let Some((path, file, source)) = waiting.next() else {
+                    break;
+                };
+                let fetcher = Arc::clone(fetcher);
+                fetching.spawn(async move { (path, fetcher.file(&file, source).await) });
             }
             let Some(done) = fetching.join_next().await else {
                 break;
@@ -431,53 +508,166 @@ fn wrong_size() -> SpaceError {
     }
 }
 
-/// Bring the content of `file` here. `None` says that a part of it is nowhere.
-async fn fetch_file(vfs: &SpaceVfs, file: &SnapshotFile) -> Result<Option<Fetched>> {
-    if file.chunks().is_empty() {
-        return small(file).map(|_| Some(Fetched::Here));
-    }
-    let mut object = beside_tasks(|| vfs.begin_object())?;
-    let copied = copy_chunks(vfs, file, &mut object).await;
-    if !matches!(copied, Ok(true)) {
-        beside_tasks(|| vfs.drop_object(&object))?;
-    }
-    Ok(copied?.then_some(Fetched::Object(object)))
+/// Where the content of a file comes from.
+#[derive(Debug, Clone, Copy)]
+enum Source {
+    /// From this file of the quarantine on this host. A chunk that it has not after all comes from
+    /// elsewhere.
+    Here(u64),
+    /// From the cache, a peer or the bucket. This is the number of its first chunk among all
+    /// those.
+    Elsewhere(usize),
 }
 
-/// Copy the content of `file` chunk by chunk, because it need not fit into memory. Returns `false`
-/// if a chunk is nowhere.
-async fn copy_chunks(vfs: &SpaceVfs, file: &SnapshotFile, object: &mut NewObject) -> Result<bool> {
-    let chunks = file.chunks();
-    let mut buffer: Vec<u8> = Vec::new();
-    let mut copied = 0;
-    for (at, digest) in chunks.iter().enumerate() {
-        let ahead = chunks.iter().skip(at + 1).take(RESTORE_CHUNKS_AHEAD);
-        vfs.flights().prefetch(&ahead.copied().collect::<Vec<_>>());
-        let chunk = match vfs.flights().read_for_flush(digest).await {
-            Ok(Some(chunk)) => chunk,
-            Ok(None) => return Ok(false),
-            Err(error) => return Err(SpaceError::Io(std::io::Error::other(error))),
-        };
-        copied += chunk.len() as u64;
-        buffer.extend_from_slice(&chunk);
-        let whole = buffer.len() - buffer.len() % LOCAL_EXTENT_BYTES;
-        let rest = buffer.split_off(whole);
-        append(vfs, object, &std::mem::replace(&mut buffer, rest))?;
+/// What has become of a chunk that is not in the tree of the quarantine here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    Not,
+    /// Its file has not come to it yet.
+    Ahead,
+    /// Its file waits for it, has it, or has been given up.
+    Settled,
+}
+
+/// Decides which chunks are asked for ahead of those that are needed.
+///
+/// All files share [`RESTORE_CHUNKS_AHEAD`]. If each had as many, the cache could drop chunks
+/// before they are used, and they would be fetched twice.
+struct Ahead {
+    /// In the order in which they are needed.
+    chunks: Vec<(Blake3Digest, Asked)>,
+    /// How many are [`Asked::Ahead`].
+    count: usize,
+}
+
+impl Ahead {
+    fn new(chunks: &[Blake3Digest]) -> Self {
+        Self {
+            chunks: chunks.iter().map(|digest| (*digest, Asked::Not)).collect(),
+            count: 0,
+        }
     }
-    append(vfs, object, &buffer)?;
-    if copied == file.size {
-        Ok(true)
-    } else {
-        Err(wrong_size())
+
+    /// Note that nobody has to ask for the chunks at `range` any more.
+    fn settle(&mut self, range: Range<usize>) {
+        for (_, asked) in &mut self.chunks[range] {
+            let before = std::mem::replace(asked, Asked::Settled);
+            self.count -= usize::from(before == Asked::Ahead);
+        }
+    }
+
+    /// Note that the chunk at `at` is needed now, and return those behind it to ask for.
+    fn need(&mut self, at: usize) -> Vec<Blake3Digest> {
+        self.settle(at..at + 1);
+        let free = RESTORE_CHUNKS_AHEAD - self.count;
+        let behind = self.chunks[at + 1..].iter_mut().take(RESTORE_CHUNKS_AHEAD);
+        let open = behind.filter(|(_, asked)| *asked == Asked::Not);
+        let mut new = Vec::new();
+        for (digest, asked) in open.take(free) {
+            *asked = Asked::Ahead;
+            new.push(*digest);
+        }
+        self.count += new.len();
+        assert!(self.count <= RESTORE_CHUNKS_AHEAD);
+        new
     }
 }
 
-/// Append whole extents, or the end of the object.
-fn append(vfs: &SpaceVfs, object: &mut NewObject, data: &[u8]) -> Result<()> {
-    beside_tasks(|| {
-        let mut extents = data.chunks(LOCAL_EXTENT_BYTES);
-        extents.try_for_each(|extent| vfs.append_object(object, extent))
-    })
+/// Brings the content of files to objects without a name.
+struct Fetcher {
+    vfs: Arc<SpaceVfs>,
+    progress: Arc<Progress>,
+    ahead: Mutex<Ahead>,
+}
+
+impl Fetcher {
+    fn ahead(&self) -> MutexGuard<'_, Ahead> {
+        self.ahead.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Bring the content of `file` here. `None` says that a part of it is nowhere.
+    async fn file(&self, file: &SnapshotFile, source: Source) -> Result<Option<Fetched>> {
+        if file.chunks().is_empty() {
+            return small(file).map(|_| Some(Fetched::Here));
+        }
+        let mut object = beside_tasks(|| self.vfs.begin_object())?;
+        let copied = self.copy_chunks(file, source, &mut object).await;
+        if !matches!(copied, Ok(true)) {
+            if let Source::Elsewhere(first) = source {
+                // Or the other files could ask for fewer.
+                self.ahead().settle(first..first + file.chunks().len());
+            }
+            beside_tasks(|| self.vfs.drop_object(&object))?;
+        }
+        Ok(copied?.then_some(Fetched::Object(object)))
+    }
+
+    /// Copy the content of `file` piece by piece, because it need not fit into memory. `false` says
+    /// that a part of it is nowhere.
+    async fn copy_chunks(
+        &self,
+        file: &SnapshotFile,
+        source: Source,
+        object: &mut NewObject,
+    ) -> Result<bool> {
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut copied = 0;
+        // One after another: those that are asked for ahead come side by side, and several with one
+        // request, which each that is waited for would have for itself.
+        for (at, chunk) in file.chunk_refs().iter().enumerate() {
+            let Some(chunk) = self.chunk(source, at, chunk).await? else {
+                // Nobody waits for the rest.
+                self.progress.advance(file.size.saturating_sub(copied));
+                return Ok(false);
+            };
+            copied += chunk.len() as u64;
+            buffer.extend_from_slice(&chunk);
+            let whole = buffer.len() - buffer.len() % LOCAL_EXTENT_BYTES;
+            let rest = buffer.split_off(whole);
+            self.append(object, &buffer)?;
+            buffer = rest;
+            self.progress.advance(chunk.len() as u64);
+        }
+        self.append(object, &buffer)?;
+        if copied == file.size {
+            Ok(true)
+        } else {
+            Err(wrong_size())
+        }
+    }
+
+    /// Append whole extents, or the end of the object.
+    fn append(&self, object: &mut NewObject, data: &[u8]) -> Result<()> {
+        beside_tasks(|| {
+            let mut extents = data.chunks(LOCAL_EXTENT_BYTES);
+            extents.try_for_each(|extent| self.vfs.append_object(object, extent))
+        })
+    }
+
+    /// Get the chunk with the number `at` of a file. `None` says that it is nowhere.
+    async fn chunk(
+        &self,
+        source: Source,
+        at: usize,
+        chunk: &ChunkRef,
+    ) -> Result<Option<Arc<Vec<u8>>>> {
+        match source {
+            Source::Here(ino) => {
+                let found = beside_tasks(|| self.vfs.read_chunk_here(ino, chunk));
+                match found {
+                    Ok(Some(found)) => return Ok(Some(Arc::new(found))),
+                    Ok(None) => {}
+                    Err(error) => debug!(%error, "a chunk of a quarantine cannot be read here"),
+                }
+            }
+            Source::Elsewhere(first) => {
+                let new = self.ahead().need(first + at);
+                self.vfs.flights().prefetch(&new);
+            }
+        }
+        let read = self.vfs.flights().read_for_flush(&chunk.blake3).await;
+        read.map_err(|error| SpaceError::Io(std::io::Error::other(error)))
+    }
 }
 
 #[cfg(test)]

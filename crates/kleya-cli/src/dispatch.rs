@@ -1,7 +1,7 @@
 //! Unified CLI command dispatcher with zero-provider bypass guarantees.
 
 use clap::CommandFactory as _;
-use kleya_core::{Config, Error, ParsedConfig, Result};
+use kleya_core::{Config, Error, ParsedConfig, ProviderOverrides, Result};
 use nix::{
     errno::Errno,
     sys::{
@@ -89,9 +89,12 @@ pub async fn run(cli: Cli, cancel: CancellationToken) -> Result<i32> {
                 verbose: cli.verbose,
                 log_format: cli.log_format,
             };
-            crate::node::run_node(action, &cli_ctx, &cfg, &cancel).await
+            Box::pin(crate::node::run_node(action, &cli_ctx, &cfg, &cancel)).await
         }
-        Cmd::Space { action } => crate::space::run_space(action, &cfg, &cancel).await,
+        Cmd::Space { action } => {
+            crate::space::run_space(action.with_config_file(cli.config), &cfg, &cancel).await
+        }
+        Cmd::Creds { action } => crate::creds::run(action, &cfg, &cancel).await,
         Cmd::Library { action } => crate::library::run(&action),
         Cmd::Config { .. } | Cmd::Completions(_) => Ok(0),
     }
@@ -108,11 +111,12 @@ fn config_for(cli: &Cli) -> Result<ParsedConfig> {
     {
         return Config::default().parse();
     }
-    config_loader::load(cli.config.as_deref())
-}
-
-pub(crate) fn confirm(action: &str) -> Result<bool> {
-    confirm_question(&format!("{action}?"))
+    let mut cfg = config_loader::load(cli.config.as_deref())?;
+    cfg.provider_overrides = ProviderOverrides {
+        region: cli.region.clone(),
+        profile: cli.profile.clone(),
+    };
+    Ok(cfg)
 }
 
 /// Ask `question`, which defaults to no.
@@ -152,12 +156,6 @@ pub(crate) fn can_ask() -> bool {
     io::stdin().is_terminal() && output::stderr_is_terminal()
 }
 
-/// Forget what was typed before a question appears. The mode of the terminal is not changed.
-pub(crate) fn discard_typed_ahead() -> Result<()> {
-    tcflush(io::stdin(), FlushArg::TCIFLUSH).map_err(io::Error::from)?;
-    Ok(())
-}
-
 /// Ask `question`, which means no unless it is answered within `limit`.
 ///
 /// What was typed before the question appeared does not count. The mode of the terminal is
@@ -171,12 +169,27 @@ pub async fn ask_within(
     if !can_ask() {
         return Ok(Answer::NotAsked);
     }
-    discard_typed_ahead()?;
+    tcflush(io::stdin(), FlushArg::TCIFLUSH).map_err(io::Error::from)?;
     output::prompt(format_args!(
         "{question} [y/N] ({} s, then no) ",
         limit.as_secs()
     ))?;
-    let deadline = Instant::now() + limit;
+    wait_for_answer(Some(Instant::now() + limit), cancel).await
+}
+
+/// Ask `question` for as long as it takes. An interrupt ends the wait.
+///
+/// What was typed before the question appeared does not count.
+pub(crate) async fn ask_person(question: &str, cancel: &CancellationToken) -> Result<Answer> {
+    if !can_ask() {
+        return Ok(Answer::NotAsked);
+    }
+    tcflush(io::stdin(), FlushArg::TCIFLUSH).map_err(io::Error::from)?;
+    output::prompt(format_args!("{question} [y/N] "))?;
+    wait_for_answer(None, cancel).await
+}
+
+async fn wait_for_answer(deadline: Option<Instant>, cancel: &CancellationToken) -> Result<Answer> {
     let cancel = cancel.clone();
     let answer = tokio::task::spawn_blocking(move || read_answer(deadline, &cancel))
         .await
@@ -189,14 +202,16 @@ pub async fn ask_within(
 }
 
 /// Read one line from stdin, without ever blocking for longer than [`ANSWER_POLL`].
-fn read_answer(deadline: Instant, cancel: &CancellationToken) -> Result<Answer> {
+fn read_answer(deadline: Option<Instant>, cancel: &CancellationToken) -> Result<Answer> {
     let stdin = io::stdin();
     let mut line = Vec::with_capacity(ANSWER_BYTES_MAX);
     loop {
         if cancel.is_cancelled() {
             return Ok(Answer::Cancelled);
         }
-        let left = deadline.saturating_duration_since(Instant::now());
+        let left = deadline.map_or(ANSWER_POLL, |deadline| {
+            deadline.saturating_duration_since(Instant::now())
+        });
         if left.is_zero() {
             return Ok(Answer::Late);
         }

@@ -227,7 +227,7 @@ pub(crate) fn add_local_names(nodes: &mut [ProviderNode]) {
         }
     };
     for node in nodes.iter_mut().filter(|node| node.name.is_none()) {
-        let found = store.name_of(&node.provider, node.node_id.as_str());
+        let found = store.name_at(&node.provider, node.node_id.as_str());
         node.name = found.unwrap_or_else(|err| {
             tracing::warn!(node = %node.node_id, error = %err, "its binding cannot be read");
             None

@@ -85,16 +85,17 @@ kleya space init work \
 ```
 
 What `init` does:
-1. Generates a hybrid `ML-DSA-65 + Ed25519` root signing keypair (`space_id = BLAKE3(root_public_key)`) and a 32-byte Space Master AEAD key.
-2. Saves `~/.config/kleya/spaces/work.json` (`0600`) and stores the root `KeyEnvelope` (`< 400` bytes JSON) in the selected `--key-store`:
+1. Looks whether the prefix is free, before it writes anything here or there. It refuses a prefix that holds a Space or parts of one (exit `2`) and one that it may not list (exit `74`). Other files, such as a `README`, and Spaces under prefixes of their own do not matter. This needs `kleya-spaced` on this machine (`kleya cap enable spaces`). See [the prefix is in use](troubleshooting.md#the-prefix-of-a-new-space-is-in-use-or-unknown-exit-2-or-74).
+2. Generates a hybrid `ML-DSA-65 + Ed25519` root signing keypair (`space_id = BLAKE3(root_public_key)`) and a 32-byte Space Master AEAD key.
+3. Saves `~/.config/kleya/spaces/work.json` (`0600`) and stores the root `KeyEnvelope` (`< 400` bytes JSON) in the selected `--key-store`:
    - `file` *(default)*: written directly by `space init` to `~/.config/kleya/spaces/<name>.key` (`0600` in a `0700` directory)
    - `macos-keychain` *(macOS only)*: written directly by `space init` as a generic password under service `dev.kleya.space.<name>`, account `<space_id>`
    - `op`: initialize with `--key-store file`, import the `KeyEnvelope` JSON into 1Password, then set `"key_store": "op"` and `"key_selector": "op://..."` in `<name>.json` (subsequent unlocks run `op read <key_selector>`; passing `--key-store op` directly to `space init` exits `2`)
    - `windows-credential-manager`: reserved in schema (`space init` and unlock currently reject it with exit `2`)
-3. Invokes `kleya-spaced worker` to upload the signed and encrypted `manifest.sealed` to S3. If `kleya-spaced` is not installed or cannot be used, `init` still exits `0`, but nothing is in the bucket. stderr then says why and how to go on.
-4. Prints the [author](#author-of-commits) that commits will have. Without `--author-name` and `--author-email` it takes `user.name` and `user.email` from your global Git settings and the files that they include.
+4. Uploads the signed and encrypted `manifest.sealed` to S3. `init` says `initialized space` and exits `0` only when it is stored. If that fails, run the same command again: it finishes the Space with the same root key.
+5. Prints the [author](#author-of-commits) that commits will have. Without `--author-name` and `--author-email` it takes `user.name` and `user.email` from your global Git settings and the files that they include.
 
-**Keep a copy of the root key.** Nobody can open a Space as its owner without it. `init` never replaces one: if this machine has a configuration, a root key or an access record of that name, it exits `2` and changes nothing here or in the bucket, whatever its other options are. To use the Space, run `kleya space mount <name>`. To change its settings, edit `<name>.json`. For a new Space, choose another name. If an earlier `init` did not finish, see [`this host already has a Space`](troubleshooting.md#this-host-already-has-a-space-exit-2).
+**Keep a copy of the root key.** Nobody can open a Space as its owner without it. `init` never replaces one: if this machine has a configuration, a root key or an access record of that name, it exits `2` and changes nothing here or in the bucket. The one exception is a Space whose `init` did not finish: the same command finishes it with the key that is there. To use the Space, run `kleya space mount <name>`. To change its settings, edit `<name>.json`. For a new Space, choose another name. A Space of which nothing is in the bucket or on the host cannot be mounted: see [there is nothing of the Space](troubleshooting.md#there-is-nothing-of-the-space-or-the-space-has-no-manifest). See also [`this host already has a Space`](troubleshooting.md#this-host-already-has-a-space-exit-2).
 
 ### Mount (`kleya space mount`)
 
@@ -111,6 +112,12 @@ kleya space mount work --mountpoint ~/work-space --ws main --lease-mode strict
 - **Linux:** `mount -t nfs -o vers=3,tcp,port=<P>,mountport=<P>,nolock,local_lock=all,noresvport,noacl,nosuid,nodev,acregmin=1,acregmax=3,acdirmin=1,acdirmax=3,lookupcache=positive 127.0.0.1:/<space>/<token> <mountpoint>` (uses `sudo -n` when non-root)
 
 `<token>` is a random value that works for this one mount.
+
+The first mount on a host creates the [local store](#what-stays-on-a-host) of the Space, and says where. To have it on another disk, [name the disk](#put-the-local-store-on-another-disk) before you mount:
+
+```text
+made a new local store for space 'work' at '/Users/me/.config/kleya/spaces/work' (volume '/', apfs, 212 GiB free)
+```
 
 If the directory for the mount has files in it, nothing is mounted and the command exits `2`. A Space that is mounted already stays where it is. To move it, unmount it first.
 
@@ -467,7 +474,7 @@ A Node or person has two things that must both end: the right to take part in th
    ```
    If you no longer trust a Node at all, [`kleya node revoke dev`](nodes.md#revoking-a-node) revokes the Node and then offers to do this for every Space in which it has access.
 3. Remove its bucket credentials or role with your storage provider. Steps 2 and 3 can be done in either order. Do not wait for one before you do the other.
-4. Replace session credentials that it received through `kleya space creds`, at whoever issued them.
+4. Replace the credentials that it received through `kleya space creds`, at whoever issued them. `kleya space revoke --node` names the [stored secrets](credentials.md#stored-secrets) among them, and `kleya creds status` lists them for every Node.
 5. Run [`kleya space recover work`](#checking-and-repairing-stored-records) to see whether anything was damaged.
 6. Run `kleya space members work` on every other machine that has the root key. Each then remembers the revocation. Otherwise it could be shown an older state of the bucket and, without noticing, give the former member access again or accept what the member stores. `kleya space gc` could then delete files that others still need. If you have only one such machine, write down whom you revoke: if its copy is damaged, there may be no other record of it.
 
@@ -584,6 +591,9 @@ kleya space creds sync work --preset github --preset agent
 # Push directly to a paired remote Node
 kleya space creds sync work --preset github --preset aws --node dev
 
+# Secrets that you have stored with `kleya creds store`, one of them under another variable
+kleya space creds sync work --preset agent --preset npm=NODE_AUTH_TOKEN --node dev
+
 # Optionally also persist the root-signed SealedCredentials packet to S3
 kleya space creds sync work --preset github --persist-s3
 
@@ -597,7 +607,7 @@ kleya space creds revoke work --node dev
 
 `creds revoke` ends the session credentials and not the host's access to the Space. For that, see [Removing a member](#removing-a-member).
 
-See the [Credentials Guide](credentials.md) for preset allowlists, provider bindings, and issuer signature setup.
+See the [Credentials Guide](credentials.md) for preset allowlists, [stored secrets](credentials.md#stored-secrets), provider bindings, and issuer signature setup.
 
 ## Offline writes, epoch fencing (exit `75`), and quarantine recovery
 
@@ -625,7 +635,7 @@ Time in which the host sleeps counts too. When a `strict` workspace has reached 
 
 `kleya space exec work --ws agent-1 -- <cmd>` starts `<cmd>` in `ws/agent-1` of the mount. If you are in a directory inside that workspace already, it starts there. Without `-- <cmd>` it opens your login shell. If the Space is not mounted, it starts nothing, exits `2` and says which command mounts it.
 
-The variables of [synced credentials](#space-credentials-kleya-space-creds) replace those that you have set. If the Space has one of `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `CLAUDE_CODE_OAUTH_TOKEN`, the other two are removed, so that a coding agent never finds two logins.
+The variables of [synced credentials](#space-credentials-kleya-space-creds) replace those that you have set. If the Space has one of `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `CODEX_API_KEY` and `OPENAI_API_KEY`, the others are removed, so that a coding agent never finds two logins.
 
 ### Programs in a workspace that was lost
 
@@ -663,6 +673,7 @@ If another host takes over a workspace (`kleya space ws attach <space> <ws> --ta
    ```
    This includes edits made while `kleya-spaced` finds the other host. They are stored in the bucket before the other host's version appears in `ws/<ws>/`. If you had no unstored edits, there may be no quarantine. `ws/<ws>/` then shows the other host's version.
 3. The quarantine stays, on this host and in the bucket, also after an unmount or a restart, until you delete it.
+4. Every `kleya space mount`, `ws attach` and `attach` names the quarantines of that host that you have not restored, with the command that brings each back. `kleya space status` does too.
 
 The quarantine always has every edit that was not stored in the workspace before the other host took it. Files without such edits can be only references to the last snapshot that your host stored, which the other host started from. They are certain to be readable only if your host published its quarantine record within 17 hours of that snapshot being replaced, because [garbage collection](#garbage-collection-unmounting-and-daemon-lifecycle) may remove them later.
 
@@ -688,6 +699,7 @@ kleya space quarantine delete work main@epoch-3
 - A file goes to its path if the workspace has nothing there, or still has the version that the edit started from.
 - Otherwise the present file stays, and yours is put beside it as `<file>.conflict-<host>`. Compare the two and delete the copy.
 - Files that you had deleted are named, and stay.
+- On the host where you made the edits, they are read from its disk. Another host reads them from the bucket. If it takes long, `restore` says how far it is.
 - If a program has a file open that `restore` replaces and still writes to it within 10 minutes, its version gets the path back, and the restored one is put beside it.
 
 Restore into another workspace with `--ws <WS>` if you want to look at the edits on their own. A workspace without the other files then gets only those that were edited.
@@ -818,6 +830,46 @@ Edits are [stored in the bucket](#when-edits-are-stored) soon after you make the
 **To delete a store**, run `kleya space unmount work --discard`. It stores what it can, says what would be lost and asks. It deletes whatever is on this host only, so rescue that first. Apart from terminating a Node and [`kleya space quarantine delete`](#getting-edits-back-from-a-quarantine), nothing else deletes edits that are stored nowhere else.
 
 **After a power failure**, or a crash of the operating system, everything is there that a program has synced with `fsync`, as `git` and `jj` do, and every file that was created, renamed or removed. What was written last without a sync can be lost, as on a local disk. This was tested with ext4 and XFS on Linux, and not on macOS. The same is true if `kleya-spaced` crashes or is killed. Each of these waits for the disk, so work that creates very many small files, such as the checkout of a large repository, depends on how fast the disk syncs. If the disk reports an error while Kleya syncs, writes to the Space fail until you [mount it again](troubleshooting.md#every-write-to-a-space-fails-with-inputoutput-error).
+
+### Put the local store on another disk
+
+The local store has the chunk cache and every edit that is not in the bucket yet, so it can grow large. It is in `~/.config/kleya/spaces/<name>/` unless you name another directory in `~/.config/kleya/config.toml`:
+
+```toml
+[spaces]
+# For all Spaces. Each gets a directory of its own in it, such as /Volumes/usb/kleya/work.
+store_dir = "/Volumes/usb/kleya"
+
+[spaces.docs]
+# For the Space "docs" alone.
+store_dir = "~/kleya-stores"
+```
+
+Create the directory yourself, and mount the Space. Kleya creates only the directory of the Space in it, so that a mistyped path or a disk that is not connected makes no store on the wrong disk. The disk must have APFS on macOS, and ext4 or XFS on Linux. FAT, exFAT, network file systems and `tmpfs` are refused, because the store relies on what they lack. The rest of what Kleya keeps for a Space, such as its lock and its keys, stays in `~/.config/kleya/spaces/`.
+
+**To move a store that exists,** change the line, unmount the Space and run `kleya space store move`. It takes no path, because the line names the place. To go back to the default place, remove the line and do the same.
+
+```bash
+kleya space unmount work --offline
+kleya space store move work
+kleya space mount work
+```
+
+Edits that are not in the bucket move with the store, also stashes and quarantines, so `--offline` loses nothing. Kleya copies the store, reads the copy back from the disk and compares it, and deletes the old store only then. The new disk needs room for the whole store without its chunk cache, which is fetched again. If the command is interrupted or the computer crashes, one whole store is left and counts. Repeat the command to finish. If the Space is still mounted, the command exits `2` and shows the three commands with the options of your mount.
+
+**Changing the line alone does not move a store.** Kleya remembers where the store is. If the configuration names another place, or no longer names one, `kleya space mount` exits `2`, names both places and changes nothing. If the Space is mounted and you only renew its grant, the command prints the same and renews it. `kleya space status` shows the place as `store_dir=`, and `configured_store_dir=` beside it if the two differ. Without a store, for example after a clean `kleya space unmount`, the next mount makes one at the place that the line names.
+
+**Connect the disk before you mount.** If it is not there, every command says so and nothing is created elsewhere. If it has another path now, change `store_dir` to that path. If it is lost, `kleya space unmount work --discard` gives the store up, with every edit that was only there. If you unplug the disk while the Space is mounted, programs get `Input/output error`. Connect it, run `kleya space unmount work --offline`, and mount again.
+
+**Who can read the disk.** File contents, names and attributes are encrypted. The name and ID of the Space, and the number, sizes and times of the encrypted files, are not. macOS lets every user of the Mac change the files on an external disk unless you turn ownership on, and `mount` tells you when that is so. The others still cannot read what is encrypted, but they can delete it, with edits that are nowhere else. `sudo diskutil enableOwnership /Volumes/usb` changes that.
+
+**On a Node**, the line belongs in `~/.config/kleya/config.toml` of the Node, not of your own machine, and counts only after a command there. For an instance volume at `/mnt/fast`, for example:
+
+1. In `kleya connect`, create a directory such as `/mnt/fast/kleya` that belongs to the user of the daemons, and name it as `store_dir` in that file.
+2. If the Space is attached, run `kleya space unmount <name> --offline` there. Then run `kleya space store move <name>`, also if the Space was never attached on this Node.
+3. Attach the Space from your machine, again if it was attached before.
+
+What is on an instance volume is lost when the instance is stopped, with every edit that is not in the bucket. The Space then says that its store is not there, and `kleya space unmount <name> --discard` on the Node gives it up.
 
 ### When the grant expires
 

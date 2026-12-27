@@ -297,6 +297,8 @@ fn a_list_shows_both_backends_local_names_and_what_is_missing() {
     ];
     let lab = Lab::new(&[("list", nodes(&both, &["cell"]))]);
     lab.bind("n-2", "sandbox");
+    // It can be on the backend that was not read, so nobody is told that it is gone.
+    lab.bind("n-9", "away");
     let shown = lab.run(&["list"]);
     assert_eq!(shown.code, 0);
     let rest = "lab\t2026-12-27T08:00:00Z\t2026-12-27T16:00:00Z\n";
@@ -316,6 +318,12 @@ fn a_list_shows_both_backends_local_names_and_what_is_missing() {
     assert_eq!(list["items"][1]["name"], "sandbox");
     assert_eq!(list["items"][1]["backend"], "box");
     assert_eq!(list["items"][1]["expires_at"], "2026-12-27T16:00:00Z");
+
+    let lab = Lab::new(&[("list", nodes(&both, &[]))]);
+    lab.bind("n-9", "away");
+    let shown = lab.run(&["list"]);
+    let gone = "paired, but not in this answer: away (";
+    assert!(shown.err.starts_with(gone), "{}", shown.err);
 }
 
 #[test]
@@ -387,7 +395,7 @@ async fn a_reply_that_does_not_fit_the_launch_never_hides_the_node() {
     let (lab, shown) = launched(started(&vm), is_node(&vm)).await;
     assert_eq!(
         (shown.code, shown.out.as_str()),
-        (0, "ready: id=n-1 name=dev\n")
+        (0, "running: id=n-1 name=dev\n")
     );
     assert_eq!(lab.bound("dev"), Some("n-1".into()));
 

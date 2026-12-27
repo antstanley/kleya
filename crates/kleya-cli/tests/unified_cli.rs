@@ -34,6 +34,7 @@ use std::{
 
 mod backends;
 mod display_text;
+mod launch_progress;
 mod on_terminal;
 mod provider_setup;
 mod space_exec;
@@ -284,6 +285,9 @@ async fn space_status_sign_commit_and_exit_code_75_on_fenced_lease() {
                 grant: None,
                 stuck_mount: None,
                 lost_writes: None,
+                store_dir: None,
+                quarantines: None,
+                manifest_missing: false,
             },
         )
         .await
@@ -1318,6 +1322,7 @@ case "$request" in
 esac
 printf '%s\n' "$request" >> '{dir}/requests'
 case "$request" in
+  '{{"kind":"init-check"'*) echo '{{"kind":"init-state","state":"empty","found":null}}' ;;
   '{{"kind":"init"'*) echo '{{"kind":"ok"}}' ;;
   '{{"kind":"recover-check"'*) cat '{dir}/check' ;;
   '{{"kind":"recover-copied"'*) cat '{dir}/copied' ;;
@@ -1864,7 +1869,12 @@ fn space_init_refuses_a_directory_bucket() {
 #[test]
 fn space_init_takes_the_author_from_the_options_or_from_git() {
     let init = |settings: &str, options: &[&str]| {
-        let (tmp, _, _, cfg_path) = setup_env_dir();
+        let (tmp, bin_dir, _, cfg_path) = setup_env_dir();
+        let worker = r#"case "$(cat)" in
+  '{"kind":"init-check"'*) echo '{"kind":"init-state","state":"empty","found":null}' ;;
+  *) echo '{"kind":"ok"}' ;;
+esac"#;
+        write_exec(&bin_dir.join("kleya-spaced"), worker);
         fs::write(tmp.path().join(".gitconfig"), settings).unwrap();
         let included = "[user]\nname = A B\nemail = a@example.com\n";
         fs::write(tmp.path().join("included"), included).unwrap();
@@ -2097,6 +2107,7 @@ async fn node_update_replaces_kleyad_then_noded_and_outlasts_failed_attempts() {
             node_answers(CoreFrame::Parked, "old-rev"),
             node_answers(CoreFrame::Ok, "old-rev"),
             node_fails(BusErrorCode::Io),
+            node_fails(BusErrorCode::NoAnswer),
             node_fails(BusErrorCode::Stale),
             node_answers(CoreFrame::Parked, new),
             node_answers(CoreFrame::Ok, new),
@@ -2110,6 +2121,7 @@ async fn node_update_replaces_kleyad_then_noded_and_outlasts_failed_attempts() {
     let kinds = [
         "park",
         "install-core",
+        "park",
         "park",
         "park",
         "park",
