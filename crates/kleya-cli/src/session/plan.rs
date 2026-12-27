@@ -1,7 +1,9 @@
 //! From the names on the command line to one packet: find each source, ask, get the values.
 
 use super::{
-    allowed, fingerprint, invalid, io, now_unix,
+    allowed,
+    approval::{self, NotCovered, Use},
+    fingerprint, invalid, io, now_unix,
     providers::{Choice, Git},
     variables_of, verify_identity, Consent, Error, Result, SessionPacket, SESSION_PACKET_MAX,
 };
@@ -12,9 +14,11 @@ use crate::{
 use kleya_core::{
     limits::{PRESETS_MAX, SECRET_COPY_HOURS},
     model::primitives::SecretName,
+    remote::Enrollment,
     secrets::{PresetUse, SecretVariable, AGENT_VARIABLES},
     sources::SessionSources,
 };
+use kleya_ipc::HostBinding;
 use std::{
     collections::BTreeMap,
     fmt,
@@ -72,19 +76,43 @@ pub enum Receiver<'a> {
     Node {
         handle: &'a str,
         host_id: &'a str,
+        enrollment: Enrollment,
     },
     /// A Node that is launched after the question.
     NewNode {
         name: &'a str,
+        enrollment: Enrollment,
     },
+}
+
+impl<'a> Receiver<'a> {
+    /// The Node behind `binding`, which the operator calls `handle`.
+    #[must_use]
+    pub fn node(handle: &'a str, binding: &'a HostBinding) -> Self {
+        Self::Node {
+            handle,
+            host_id: &binding.host_id,
+            enrollment: binding.enrollment,
+        }
+    }
+
+    /// How this machine came to trust the Node. `None` for this machine itself.
+    pub(super) const fn enrollment(&self) -> Option<Enrollment> {
+        match self {
+            Self::ThisMachine => None,
+            Self::Node { enrollment, .. } | Self::NewNode { enrollment, .. } => Some(*enrollment),
+        }
+    }
 }
 
 impl fmt::Display for Receiver<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ThisMachine => f.write_str("this machine"),
-            Self::Node { handle, host_id } => write!(f, "node '{handle}' ({host_id})"),
-            Self::NewNode { name } => write!(f, "the new node '{name}'"),
+            Self::Node {
+                handle, host_id, ..
+            } => write!(f, "node '{handle}' ({host_id})"),
+            Self::NewNode { name, .. } => write!(f, "the new node '{name}'"),
         }
     }
 }
@@ -109,19 +137,49 @@ pub struct Terms<'a> {
     pub purpose: Purpose<'a>,
 }
 
+impl Terms<'_> {
+    /// Life of the copy of a stored secret in the daemon, if one keeps it.
+    fn copy_hours(&self) -> Option<u64> {
+        match self.purpose {
+            Purpose::Space { ttl_hours, .. } => Some(ttl_hours.unwrap_or(SECRET_COPY_HOURS)),
+            Purpose::Command(_) => None,
+        }
+    }
+
+    /// What did not happen, because nobody has agreed.
+    const fn left_undone(&self) -> &'static str {
+        match (self.purpose, self.receiver) {
+            (Purpose::Space { .. }, _) => "Nothing was sent",
+            (Purpose::Command(_), Receiver::NewNode { .. }) => "Nothing was launched",
+            (Purpose::Command(_), _) => "No program was started",
+        }
+    }
+}
+
+/// A stored secret that may be sent, with the variable that it gets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredUse {
+    pub info: SecretInfo,
+    /// Whether an approval in advance covered it, so that nobody was asked.
+    pub approved: bool,
+}
+
 /// A packet that may be sent.
 pub struct Authorized {
     pub packet: SessionPacket,
     pub bytes: Zeroizing<Vec<u8>>,
-    /// Stored secrets in the packet, each with the variable that it has there.
-    pub stored: Vec<SecretInfo>,
+    /// Stored secrets in the packet.
+    pub stored: Vec<StoredUse>,
+    /// Life of the copy in a daemon. `None` for the programs of one command.
+    pub copy_hours: Option<u64>,
 }
 
 /// What the operator has agreed to. No value has been read yet.
 pub struct Consented<'p, 'a> {
     plan: &'p Plan<'a>,
     agreed: Vec<Agreed<'p, 'a>>,
-    stored: Vec<SecretInfo>,
+    stored: Vec<StoredUse>,
+    copy_hours: Option<u64>,
     until: u64,
     may_ask: bool,
 }
@@ -192,15 +250,29 @@ impl<'a> Plan<'a> {
         self.ask(terms, consent).await?.issue()
     }
 
-    /// Ask for everything. An operator who declines one thing declines all.
+    /// Ask for everything that no approval in advance covers. An operator who declines one thing
+    /// declines all.
     pub async fn ask(
         &self,
         terms: &Terms<'_>,
         consent: &mut impl Consent,
     ) -> Result<Consented<'_, 'a>> {
         let stored = self.stored();
-        if !consent.can_ask() {
-            self.explain_silence(terms, &stored);
+        let copy_hours = terms.copy_hours();
+        let what = Use {
+            enrollment: terms.receiver.enrollment(),
+            copy_hours,
+        };
+        let covered = approval::check(self.store, &stored, what)?;
+        assert_eq!(covered.len(), stored.len());
+        let open: Vec<Open<'_>> = stored
+            .iter()
+            .zip(&covered)
+            .filter_map(|(info, covered)| Some((info, covered.as_ref().err()?)))
+            .collect();
+        let needs_answer = !open.is_empty() || stored.len() < self.entries.len();
+        if needs_answer && !consent.can_ask() {
+            self.explain_silence(terms, &open);
             return Err(Error::UserAborted);
         }
         let mut agreed = Vec::new();
@@ -221,35 +293,41 @@ impl<'a> Plan<'a> {
             Some(hours) => now_unix()?.saturating_add(hours * HOUR_SECONDS),
             None => u64::MAX,
         };
-        if !stored.is_empty() {
-            ask_for_stored(&stored, terms, until, consent).await?;
+        if !open.is_empty() {
+            ask_for_stored(&open, terms, until, consent).await?;
         }
+        let uses = stored
+            .iter()
+            .zip(&covered)
+            .map(|(info, covered)| StoredUse {
+                info: info.clone(),
+                approved: covered.is_ok(),
+            });
         Ok(Consented {
             plan: self,
             agreed,
-            stored,
+            stored: uses.collect(),
+            copy_hours,
             until,
             may_ask: consent.can_ask(),
         })
     }
 
     /// Say why nothing is sent although nobody has said no.
-    fn explain_silence(&self, terms: &Terms<'_>, stored: &[SecretInfo]) {
-        let names = self.entries.iter().map(|entry| {
-            let print = stored.iter().find(|info| info.name == *entry.name);
-            print.map_or_else(
-                || entry.name.to_string(),
-                |info| format!("{} ({})", entry.name, info.fingerprint),
-            )
-        });
-        let names: Vec<_> = names.collect();
-        output::hint(format_args!(
-            "nothing was sent to {}: {}. Somebody has to agree to that, and nobody can be asked, \
-             because stdin or stderr is not a terminal. The operator can repeat the command at a \
-             terminal",
-            terms.receiver,
-            names.join(", ")
-        ));
+    fn explain_silence(&self, terms: &Terms<'_>, open: &[Open<'_>]) {
+        let left_undone = terms.left_undone();
+        for entry in &self.entries {
+            if let Source::Session(choice) = &entry.source {
+                output::hint(format_args!(
+                    "{} was not sent to {}: it comes from {}, which no approval covers. \
+                     {left_undone}. The operator can repeat the command at a terminal",
+                    entry.name,
+                    terms.receiver,
+                    choice.name()
+                ));
+            }
+        }
+        explain_not_sent(open, terms.receiver, left_undone);
     }
 }
 
@@ -267,6 +345,7 @@ impl<'a> Consented<'_, 'a> {
             packet,
             bytes,
             stored: self.stored.clone(),
+            copy_hours: self.copy_hours,
         })
     }
 
@@ -295,6 +374,28 @@ impl<'a> Consented<'_, 'a> {
         }
         assert!(!packet.values.is_empty() && packet.expires < u64::MAX);
         Ok(packet)
+    }
+}
+
+/// A stored secret about which a person has to be asked, and why.
+type Open<'a> = (&'a SecretInfo, &'a NotCovered);
+
+/// Say why each of `open` was not sent, and what helps.
+pub(super) fn explain_not_sent(open: &[Open<'_>], receiver: Receiver<'_>, left_undone: &str) {
+    let mut named = Vec::new();
+    for (info, why) in open {
+        // One secret can have two variables.
+        if named.contains(&&info.name) {
+            continue;
+        }
+        named.push(&info.name);
+        output::hint(format_args!(
+            "{} ({}) was not sent to {receiver}: {}. {left_undone}. {}",
+            info.name,
+            info.fingerprint,
+            why.reason,
+            why.way_out(info)
+        ));
     }
 }
 
@@ -411,9 +512,9 @@ async fn ask_for_author(
     Ok(fields)
 }
 
-/// One question for all stored secrets.
+/// One question for all stored secrets that no approval covers.
 async fn ask_for_stored(
-    stored: &[SecretInfo],
+    open: &[Open<'_>],
     terms: &Terms<'_>,
     until: u64,
     consent: &mut impl Consent,
@@ -422,20 +523,21 @@ async fn ask_for_stored(
         Receiver::ThisMachine => "this machine",
         Receiver::Node { .. } | Receiver::NewNode { .. } => "the Node",
     };
-    let mut facts = vec![format!(
+    // Whoever has approved a secret can wonder why there is a question.
+    let mut facts = Vec::new();
+    for (info, why) in open.iter().filter(|(_, why)| why.was_approved) {
+        let (name, print) = (&info.name, &info.fingerprint);
+        let fact = format!("{name} ({print}) needs an answer: {}", why.reason);
+        // One secret can have two variables.
+        if !facts.contains(&fact) {
+            facts.push(fact);
+        }
+    }
+    facts.push(format!(
         "Programs on {place} can read and keep these secrets, and each works until its issuer \
          ends it:"
-    )];
-    let widest = |of: fn(&SecretInfo) -> usize| stored.iter().map(of).max().unwrap_or(0);
-    let name_width = widest(|it| it.name.as_str().len());
-    let variable_width = widest(|it| it.variable.as_str().len());
-    facts.extend(stored.iter().map(|it| {
-        let (name, variable) = (it.name.as_str(), it.variable.as_str());
-        format!(
-            "  {name:name_width$}  {variable:variable_width$}  {}",
-            it.fingerprint
-        )
-    }));
+    ));
+    facts.extend(creds::table(open.iter().map(|(info, _)| *info)));
     let purpose = match terms.purpose {
         Purpose::Space { name, .. } => {
             let until = utc_minutes(until);

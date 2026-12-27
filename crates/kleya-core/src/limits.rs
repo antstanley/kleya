@@ -50,6 +50,12 @@ pub const PRESETS_MAX: usize = 16;
 pub const SECRET_COPY_HOURS: u64 = 24;
 /// Longest life that the operator can give the copy of a secret in a daemon, in hours.
 pub const SECRET_COPY_HOURS_MAX: u64 = 168;
+/// Length of an approval in advance, unless the operator says another, in hours.
+pub const APPROVAL_HOURS: u64 = 12;
+/// Longest approval in advance that the operator can give, in hours. The shortest is 1.
+pub const APPROVAL_HOURS_MAX: u64 = 168;
+/// CLI: wait for the answer to the question of `kleya creds approve`, in seconds.
+pub const APPROVAL_PROMPT_SECONDS: u64 = 60;
 /// How long a Node waits for the request that names the secrets of a run, before it wipes them.
 pub const RUN_CREDENTIALS_SECONDS: u64 = 60;
 /// Packets with secrets of runs that wait on a Node at the same time.
@@ -202,6 +208,8 @@ const _: () = assert!(SECRET_NAME_BYTES_MAX <= PLUGIN_NAME_BYTES_MAX);
 const _: () = assert!(SECRET_VARIABLE_BYTES_MAX > "DATABASE_URL".len());
 const _: () = assert!(SECRET_BYTES_MAX < IPC_FRAME_BYTES_MAX && PRESETS_MAX <= SECRETS_MAX);
 const _: () = assert!(0 < SECRET_COPY_HOURS && SECRET_COPY_HOURS <= SECRET_COPY_HOURS_MAX);
+const _: () = assert!(0 < APPROVAL_HOURS && APPROVAL_HOURS <= APPROVAL_HOURS_MAX);
+const _: () = assert!(APPROVAL_PROMPT_SECONDS > 0);
 const _: () = assert!(DELIVERIES_BYTES_MAX == 67_108_864);
 const _: () = assert!(RUN_CREDENTIALS_SECONDS > 0 && RUN_CREDENTIALS_MAX > 0);
 const _: () = assert!(RUN_CREDENTIALS_BYTES_MAX > SECRET_BYTES_MAX);
