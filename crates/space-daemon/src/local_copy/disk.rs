@@ -64,6 +64,9 @@ fn seen(stat: &FileStat) -> Seen {
         seconds,
         nanos: u32::try_from(nanos).unwrap_or(0),
     };
+    // On macOS it is an `i32`. It is only compared, so the sign does not matter.
+    #[allow(clippy::cast_sign_loss)]
+    let device = stat.st_dev as u64;
     Seen {
         state: DiskState {
             ino: stat.st_ino as u64,
@@ -73,7 +76,7 @@ fn seen(stat: &FileStat) -> Seen {
             mtime: time(i64::from(stat.st_mtime), i64::from(stat.st_mtime_nsec)),
             ctime: time(i64::from(stat.st_ctime), i64::from(stat.st_ctime_nsec)),
         },
-        device: stat.st_dev as u64,
+        device,
     }
 }
 
