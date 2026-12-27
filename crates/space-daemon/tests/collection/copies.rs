@@ -3,6 +3,7 @@
 use super::*;
 use crate::disk_support::{disk_dir, git_in, DiskDir, Mapped};
 use space_core::{
+    limits::COPY_PASS_GAP_MIN_SECONDS,
     local_copy::CopyProblemReason,
     model::{LocalCopyState, LocalCopyStatus},
 };

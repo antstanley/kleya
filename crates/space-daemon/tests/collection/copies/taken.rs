@@ -134,6 +134,46 @@ async fn a_workspace_that_was_taken_while_it_waits_is_copied_in_as_it_is_now() {
     other.stop().await;
 }
 
+/// Nothing says that others wait when the takeover ends the copying in of one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_next_workspace_is_copied_in_soon_after_one_was_taken_meanwhile() {
+    let lab = Lab::new(0xcc).await;
+    let first = lab.host().await;
+    first.hold(false).await;
+    first.write("agent-1/a", &content(7)).await;
+    is_retained(&first.unmount().await);
+
+    let copied = Copied::idle(&lab, &["agent-1", "agent-2"]).await;
+    assert_eq!(copied.mount("agent-1").await, SpaceIpcResponse::Ok);
+    copied.host.line.before_each(|request| async move {
+        if request.key.contains("packlets/") {
+            return Act::Fail;
+        }
+        Act::Go
+    });
+    let daemon = Arc::clone(copied.host.daemon().daemon());
+    let copying = tokio::spawn(async move { daemon.tend_local_copy().await });
+    while copied.copy().await.last_error.is_none() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(copied.mount("agent-2").await, SpaceIpcResponse::Ok);
+    let other = lab.host().await;
+    other.hold(true).await;
+    copied.find_out().await;
+
+    let gap = copying.await.unwrap();
+    assert_eq!(gap, Duration::from_secs(COPY_PASS_GAP_MIN_SECONDS));
+    let waiting = BTreeSet::from([name("agent-2")]);
+    assert_eq!(copied.copy().await.copying, waiting);
+    copied.tend().await;
+    assert_eq!(copied.copy().await.state, LocalCopyState::Ready);
+    assert!(copied.file("agent-2").exists());
+    assert!(!copied.file("agent-1").exists());
+    copied.stop().await;
+    first.stop().await;
+    other.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_takeover_of_one_workspace_does_not_stop_the_others() {
     let lab = Lab::new(0xc5).await;
