@@ -256,3 +256,24 @@ async fn a_mounted_space_does_not_become_a_copy() {
     assert_eq!(copied.copy_if_any().await, None);
     copied.stop().await;
 }
+
+/// Its passes would take the files for edits, and store them for whoever reads that Space.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_is_not_made_inside_another_one() {
+    let lab = Lab::new(0x79).await;
+    let copied = Copied::ready(&lab).await;
+    let inside = copied.file("agent-1/deep");
+    fs::create_dir(&inside).unwrap();
+    let link = copied.dir.path().join("link");
+    std::os::unix::fs::symlink(&inside, &link).unwrap();
+    let second = Lab::new(0x7a).await;
+    let mut nested = Copied::idle(&second, &["agent-1"]).await;
+    for place in [inside.join("work"), inside, link.join("work")] {
+        nested.at = Some(place.clone());
+        let said = error_of(nested.mount("agent-1").await, SpaceIpcErrorCode::Invalid);
+        assert!(said.contains("inside the local copy"), "{said}");
+        assert_eq!(second.stored_lease().await, None);
+    }
+    nested.stop().await;
+    copied.stop().await;
+}

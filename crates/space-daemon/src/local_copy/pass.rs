@@ -70,6 +70,8 @@ pub struct Report {
     pub edits: u64,
     /// The first edit of each tree that has any, relative to the Space.
     pub edited: BTreeMap<DiskTree, String>,
+    /// The trees that it has read.
+    pub trees: BTreeSet<DiskTree>,
     /// The problems of each tree that has any.
     pub problems_of: BTreeMap<DiskTree, CopyProblems>,
     /// Whether the store has the state of Git that this pass has seen. If not, it did not keep
@@ -494,6 +496,7 @@ impl<'c> Pass<'c> {
 
     fn end(self) -> (Report, PassOrder) {
         let mut report = self.report;
+        report.trees = self.trees.iter().map(|of| of.tree.clone()).collect();
         let mut problems = self.problems;
         for of in &self.trees {
             // The first listing says nothing any more once there was a second.

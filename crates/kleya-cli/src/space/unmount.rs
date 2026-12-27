@@ -12,8 +12,8 @@ use kleya_core::{Error, ParsedConfig, Result};
 use space_core::{
     limits::IPC_VERSION_V1,
     model::{
-        DurabilityStatus, SpaceIpcRequest, SpaceIpcResponse, SpaceName, UnpublishedArea,
-        WorkspaceDurability,
+        DurabilityStatus, LocalCopyRecord, SpaceIpcRequest, SpaceIpcResponse, SpaceName,
+        UnpublishedArea, WorkspaceDurability,
     },
 };
 use std::{fmt, io, path::Path};
@@ -143,8 +143,28 @@ pub(super) fn hint_each(notes: [Option<String>; 2]) {
     }
 }
 
-/// Say that the local store is kept, which is no failure.
+/// Say that files of a local copy are left. An unmount that is forced, or that stores nothing, does
+/// not touch those of an earlier daemon or an earlier grant.
+fn hint_left_copy(space: &SpaceName, copy: &LocalCopyRecord) {
+    output::hint(format_args!(
+        "files of the local copy at '{}' are left. They are not encrypted, and edits in them may \
+         be stored nowhere else",
+        copy.path.display()
+    ));
+    output::hint(format_args!(
+        "save what you need of them, and delete them and the local store with `kleya space \
+         unmount {space} --discard`"
+    ));
+}
+
+/// Say what is kept on this host, which is no failure.
 fn hint_kept(space: &str, kept: Option<&Kept>) {
+    let name = SpaceName::new(space).ok();
+    let copy = name.and_then(|name| Some((left_copy(&name).ok().flatten()?, name)));
+    if let Some((copy, name)) = &copy {
+        // The Space cannot be mounted again before they are gone.
+        return hint_left_copy(name, copy);
+    }
     if let Some(kept) = kept {
         output::hint(format_args!(
             "the local store of space '{space}' is kept: {kept}"

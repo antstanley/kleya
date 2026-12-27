@@ -219,8 +219,7 @@ impl SpaceDaemon {
         attached.vfs.flights().close();
         if let Some(copy) = &attached.copy {
             // Its files stay, and nothing reads them until the Space is attached again.
-            copy.hold();
-            copy.interrupt();
+            copy.abandon();
         }
         if let Some(server) = &attached.nfs {
             server.refuse_reads();

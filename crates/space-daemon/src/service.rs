@@ -1004,8 +1004,7 @@ impl SpaceDaemon {
     ) -> Result<SpaceIpcResponse> {
         let (of_space, copied_to) = {
             let attached = self.lock_attached().await?;
-            let copy = attached.live_copy();
-            (attached.lease_mode, copy.map(|copy| copy.path().to_owned()))
+            (attached.lease_mode, attached.copied_to())
         };
         let mode = mode.or(of_space);
         let mut attached = match copied_to {

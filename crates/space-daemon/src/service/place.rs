@@ -83,7 +83,7 @@ impl SpaceDaemon {
         })
     }
 
-    /// Where a copy is made, with the links on the way there resolved: the daemon follows none.
+    /// Where a copy is made.
     pub(super) fn copy_path(&self, path: Option<&Path>) -> Result<PathBuf> {
         match path {
             Some(path) => Ok(path.to_path_buf()),

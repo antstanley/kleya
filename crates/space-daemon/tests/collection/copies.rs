@@ -24,6 +24,8 @@ struct Copied {
     host: Host,
     /// Deleted after the daemon has ended.
     dir: DiskDir,
+    /// Where it asks for the copy, if not at the usual place.
+    at: Option<PathBuf>,
 }
 
 fn name(workspace: &str) -> WorkspaceName {
@@ -53,7 +55,11 @@ impl Copied {
         host.limited_to = workspaces.iter().map(|ws| name(ws)).collect();
         host.spawn();
         let dir = disk_dir();
-        Self { host, dir }
+        Self {
+            host,
+            dir,
+            at: None,
+        }
     }
 
     /// A daemon with the workspace of the lab in its copy.
@@ -65,7 +71,8 @@ impl Copied {
     }
 
     fn path(&self) -> PathBuf {
-        self.dir.path().join("work")
+        let usual = || self.dir.path().join("work");
+        self.at.clone().unwrap_or_else(usual)
     }
 
     /// The request that `kleya space mount --copy --ws` makes.

@@ -76,7 +76,18 @@ pub fn check_place(path: &Path) -> Result<()> {
     if there != path && nix::unistd::access(there, AccessFlags::W_OK).is_err() {
         return Err(refused(format!("{} is not writable", there.display())));
     }
+    if let Some(copy) = copy_around(&fs::canonicalize(there)?) {
+        let around = copy.display();
+        return Err(refused(format!("it is inside the local copy at {around}")));
+    }
     file_system::check(there).map_err(refused)
+}
+
+/// The copy of any Space that `dir`, a path without links, is in. Its passes would store what is
+/// written there for everybody who reads that Space.
+fn copy_around(dir: &Path) -> Option<&Path> {
+    dir.ancestors()
+        .find(|above| fs::symlink_metadata(above.join(COPY_ID_FILE)).is_ok())
 }
 
 /// Create the directories of the copy in `record`, at a place that [`check_place`] has passed.

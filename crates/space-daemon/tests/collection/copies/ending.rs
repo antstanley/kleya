@@ -1,6 +1,7 @@
 //! How a copy ends, and what is left of it.
 
 use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 impl Copied {
     /// Have the grant end, which leaves the files where they are.
@@ -257,4 +258,132 @@ async fn a_workspace_that_was_taken_while_it_waits_is_not_attached_again() {
     is_retained(&copied.end(true, false, true).await);
     copied.stop().await;
     other.stop().await;
+}
+
+/// A program goes on writing, and somebody flushes, while an unmount releases the workspaces. What
+/// is written then is in no snapshot, so it has to stay on the disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_edit_during_the_release_of_an_unmount_is_not_deleted() {
+    let lab = Lab::new(0x9c).await;
+    let copied = Copied::ready(&lab).await;
+    let second = name("agent-2");
+    assert_eq!(
+        copied.host.attach(&second, false).await,
+        SpaceIpcResponse::Ok
+    );
+    copied.copy_in().await;
+    for workspace in ["agent-1", "agent-2"] {
+        assert_eq!(copied.flush(workspace).await, SpaceIpcResponse::Ok);
+    }
+    let last = lab.lease_key(&second);
+    let late = copied.file("agent-1/late");
+    let daemon = Arc::clone(copied.host.daemon().daemon());
+    let looks = AtomicUsize::new(0);
+    copied.host.line.before_each(move |request| {
+        // Both workspaces are looked at once before the last pass, and once after it. The first
+        // one is done by then, and not released yet.
+        let is_look = request.is(Op::Get, &last);
+        let is_due = is_look && looks.fetch_add(1, Ordering::SeqCst) == 1;
+        let (late, daemon) = (late.clone(), Arc::clone(&daemon));
+        async move {
+            if is_due {
+                fs::write(&late, b"late").unwrap();
+                let flush = SpaceIpcRequest::WsFlush {
+                    ipc_version: IPC_VERSION_V1,
+                    workspace: name("agent-1"),
+                };
+                tokio::spawn(async move { daemon.handle_ipc(flush).await });
+                tokio::time::sleep(Duration::from_millis(700)).await;
+            }
+            Act::Go
+        }
+    });
+    let ended = copied.end(false, false, false).await;
+    let is_stored = committed(&lab).await.get("late") == Some(&b"late".to_vec());
+    let kept = copied.path().join(".kleya/ended/ws/agent-1/late");
+    let is_kept = fs::read(&kept).is_ok_and(|bytes| bytes == b"late");
+    assert!(is_stored || is_kept, "it is lost: {ended:?}");
+    let said = io_error(ended);
+    assert!(said.contains(".kleya/ended/ws/agent-1/late"), "{said}");
+    copied.host.line.clear();
+    is_retained(&copied.end(true, false, true).await);
+    copied.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_of_one_workspace_does_not_stop_the_others() {
+    let lab = Lab::new(0x9d).await;
+    let copied = Copied::ready(&lab).await;
+    let second = name("agent-2");
+    assert_eq!(
+        copied.host.attach(&second, false).await,
+        SpaceIpcResponse::Ok
+    );
+    copied.copy_in().await;
+    copied.write_edits();
+    copied.tend().await;
+    let other = lab.host().await;
+    other.hold(true).await;
+    lab.clock.advance(60);
+    copied.host.heartbeat().await;
+    copied.write("agent-1/a.txt", b"unseen");
+    copied.write("agent-2/mine", b"mine");
+    copied.tend().await;
+    assert_eq!(copied.copy().await.state, LocalCopyState::Ready);
+    assert_eq!(copied.flush("agent-2").await, SpaceIpcResponse::Ok);
+    error_of(copied.flush("agent-1").await, SpaceIpcErrorCode::Fenced);
+    assert_eq!(copied.release("agent-2").await, SpaceIpcResponse::Ok);
+
+    // Only what is on the disk alone keeps the copy.
+    let said = io_error(copied.end(false, false, false).await);
+    assert!(said.contains(".kleya/ended/ws/agent-1/a.txt"), "{said}");
+    let kept = copied.path().join(".kleya/ended/ws/agent-1/a.txt");
+    assert_eq!(fs::read(kept).unwrap(), b"unseen");
+    is_retained(&copied.end(true, false, true).await);
+    copied.stop().await;
+    other.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_flush_does_not_succeed_for_files_that_no_pass_reads_any_more() {
+    let lab = Lab::new(0x9e).await;
+    let copied = Copied::ready(&lab).await;
+    copied.write_edits();
+    set_mode(&copied.file("agent-1/b.txt"), 0);
+    copied.host.line.before_each(|_| async { Act::Fail });
+    io_error(copied.end(true, false, false).await);
+    copied.host.line.clear();
+    assert_eq!(copied.copy().await.state, LocalCopyState::Kept);
+    let said = io_error(copied.flush("agent-1").await);
+    assert!(said.contains("not read"), "{said}");
+    // What the store has is in the bucket now.
+    assert_eq!(committed(&lab).await, files(&EDITS[..1]));
+    is_retained(&copied.end(true, false, true).await);
+    copied.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_release_that_leaves_a_file_says_what_to_do() {
+    let lab = Lab::new(0x9f).await;
+    let copied = Copied::ready(&lab).await;
+    copied.write_edits();
+    let late = copied.file("agent-1/late");
+    let lease = lab.lease_key(&lab.ws);
+    let puts = AtomicUsize::new(0);
+    copied.host.line.before_each(move |request| {
+        // The flush comes first, and the release once no pass reads the files any more.
+        if request.is(Op::Put, &lease) && puts.fetch_add(1, Ordering::SeqCst) == 1 {
+            fs::write(&late, b"late").unwrap();
+        }
+        async { Act::Go }
+    });
+    let said = io_error(copied.release("agent-1").await);
+    copied.host.line.clear();
+    assert!(said.contains("was released"), "{said}");
+    assert!(said.contains(".kleya/ended/ws/agent-1/late"), "{said}");
+    // `ws release` has no such option.
+    assert!(!said.contains("--discard"), "{said}");
+    assert_eq!(copied.copy().await.state, LocalCopyState::Ready);
+    is_retained(&copied.end(true, false, true).await);
+    copied.stop().await;
 }

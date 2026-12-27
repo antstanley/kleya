@@ -91,7 +91,7 @@ struct Shown {
     kept: BTreeMap<DiskTree, Vec<CopyProblem>>,
     last_error: Option<String>,
     has_failed_pass: bool,
-    /// Whether no pass runs unless somebody waits for it.
+    /// Whether the copy is about to end: no pass runs but the last one, and nothing is copied in.
     is_held: bool,
 }
 
@@ -126,6 +126,9 @@ pub struct LocalCopy {
 fn io_error(kind: io::ErrorKind, text: String) -> SpaceError {
     SpaceError::Io(io::Error::new(kind, text))
 }
+
+/// How often work is told again to end. What has just begun may not have heard it.
+const INTERRUPT_AGAIN: Duration = Duration::from_secs(1);
 
 /// Whether work ended because somebody wanted that.
 fn is_interrupted(err: &SpaceError) -> bool {
@@ -186,10 +189,16 @@ impl LocalCopy {
         !matches!(self.shown().phase, Phase::Failed | Phase::Gone)
     }
 
-    /// Whether workspaces can be added.
+    /// Whether passes read it, or will once it is there.
     #[must_use]
     pub fn is_open(&self) -> bool {
         self.shown().phase == Phase::Open
+    }
+
+    /// Whether copying in has failed, and nothing is on the disk. Another one can take its place.
+    #[must_use]
+    pub fn has_failed(&self) -> bool {
+        self.shown().phase == Phase::Failed
     }
 
     /// Whether programs can work in it.
@@ -219,10 +228,14 @@ impl LocalCopy {
         why.filter(|_| shown.failed.contains(workspace))
     }
 
-    /// Have `workspaces` copied in, unless they are there. The store has their trees.
-    pub fn add(&self, workspaces: impl IntoIterator<Item = WorkspaceName>) {
+    /// Have `workspaces` copied in, unless they are there. The store has their trees. Returns
+    /// whether that is still possible: a copy that ends takes in nothing.
+    #[must_use]
+    pub fn add(&self, workspaces: impl IntoIterator<Item = WorkspaceName>) -> bool {
         let mut shown = self.shown();
-        debug_assert_eq!(shown.phase, Phase::Open);
+        if shown.phase != Phase::Open {
+            return false;
+        }
         for workspace in workspaces {
             shown.failed.remove(&workspace);
             if !shown.placed.contains(&workspace) {
@@ -232,6 +245,7 @@ impl LocalCopy {
         if shown.failed.is_empty() {
             shown.why_failed = None;
         }
+        true
     }
 
     /// What the status says of it, if anything is left of it or there never was anything.
@@ -285,6 +299,13 @@ impl LocalCopy {
         std::mem::take(&mut *stop).store(true, Ordering::SeqCst);
     }
 
+    /// End what is under way, and let nothing begin any more. The keys of the store are gone.
+    pub fn abandon(&self) {
+        self.hold();
+        let stop = self.stop.lock().unwrap_or_else(PoisonError::into_inner);
+        stop.store(true, Ordering::SeqCst);
+    }
+
     /// Do `work`, which blocks, beside the tasks of the runtime.
     async fn beside<T: Send + 'static>(
         self: &Arc<Self>,
@@ -310,15 +331,50 @@ impl LocalCopy {
         Ok((Turn(turn), deadline))
     }
 
-    /// Bring what programs have changed into the store. `limit` includes the wait for the turn.
-    pub async fn pass(
+    /// Bring what programs have changed into the store, for a command that waits for it. `limit`
+    /// includes the wait for the turn.
+    ///
+    /// Fails if the copy is about to end. Its workspaces may be flushed for the last time already,
+    /// and an edit in the store would then be released as if it were in the bucket.
+    pub async fn pass(self: &Arc<Self>, limit: Duration) -> Result<Report> {
+        let (turn, deadline) = self.turn(Some(limit)).await?;
+        if self.shown().is_held {
+            return Err(SpaceError::Io(io::Error::other(
+                "the local copy is about to end, and takes no more edits",
+            )));
+        }
+        self.pass_by_turn(turn, deadline).await
+    }
+
+    /// The last pass before the copy ends. No other one runs after it, unless the copy
+    /// [goes on](Self::go_on).
+    pub async fn last_pass(self: &Arc<Self>, limit: Duration) -> Result<Report> {
+        self.hold();
+        let (turn, deadline) = self.turn(Some(limit)).await?;
+        self.pass_by_turn(turn, deadline).await
+    }
+
+    async fn pass_by_turn(
         self: &Arc<Self>,
-        purpose: PassPurpose,
-        limit: Option<Duration>,
+        mut turn: Turn,
+        deadline: Option<Duration>,
     ) -> Result<Report> {
-        let (mut turn, deadline) = self.turn(limit).await?;
-        self.beside(move |copy| copy.run_pass(&mut turn.0, purpose, deadline))
+        self.beside(move |copy| copy.run_pass(&mut turn.0, PassPurpose::Awaited, deadline))
             .await
+    }
+
+    /// The trees that a pass reads. A workspace that this host has lost is none of them: the store
+    /// shows the files of its new holder, and takes nothing for it. What programs change there
+    /// stays on the disk until the end, which names it.
+    fn readable(&self, engine: &Engine) -> BTreeMap<DiskTree, String> {
+        let is_readable = |tree: &DiskTree| match tree {
+            DiskTree::Repository => true,
+            DiskTree::Workspace(workspace) => self.vfs.takes_edits(workspace),
+        };
+        let trees = engine.trees.iter().filter(|(tree, _)| is_readable(tree));
+        trees
+            .map(|(tree, place)| (tree.clone(), place.clone()))
+            .collect()
     }
 
     fn run_pass(
@@ -335,11 +391,12 @@ impl LocalCopy {
         }
         let began = (self.clock)();
         let is_wanted = self.current_stop();
+        let trees = self.readable(engine);
         let context = PassContext {
             vfs: &self.vfs,
             root: &self.record.path,
             copy_id: &self.record.copy_id,
-            trees: &engine.trees,
+            trees: &trees,
             purpose,
             stop: &Stop {
                 is_wanted,
@@ -379,12 +436,18 @@ impl LocalCopy {
         }
     }
 
-    /// Run no pass from now on that nobody waits for.
-    pub fn hold(&self) {
+    /// Begin no pass from now on but the last one, and copy nothing in.
+    fn hold(&self) {
         self.shown().is_held = true;
     }
 
-    /// Run them again.
+    /// The same, and wait for the one that is under way.
+    pub async fn hold_still(&self) -> Result<()> {
+        self.hold();
+        self.turn(None).await.map(drop)
+    }
+
+    /// Go on after a [`last_pass`](Self::last_pass) that was not the last one after all.
     pub fn go_on(&self) {
         self.shown().is_held = false;
     }
@@ -425,11 +488,12 @@ impl LocalCopy {
 
     fn settle(&self, engine: &mut Engine) -> Result<()> {
         engine.settled_at = (self.clock)();
+        let trees = self.readable(engine);
         let context = PassContext {
             vfs: &self.vfs,
             root: &self.record.path,
             copy_id: &self.record.copy_id,
-            trees: &engine.trees,
+            trees: &trees,
             purpose: PassPurpose::Awaited,
             stop: &Stop {
                 is_wanted: self.current_stop(),
@@ -455,8 +519,13 @@ impl LocalCopy {
     /// Keep workspaces from being copied in for as long as the guard is there, and end what is
     /// under way.
     pub async fn stop_placing(&self) -> OwnedMutexGuard<()> {
-        self.interrupt();
-        Arc::clone(&self.placing).lock_owned().await
+        loop {
+            self.interrupt();
+            let placing = Arc::clone(&self.placing).lock_owned();
+            if let Ok(placing) = timeout(INTERRUPT_AGAIN, placing).await {
+                return placing;
+            }
+        }
     }
 
     /// Copy in the next workspace that waits. `None` if there is none.
@@ -465,7 +534,7 @@ impl LocalCopy {
         let workspace = {
             let shown = self.shown();
             let next = shown.waiting.first().cloned();
-            next.filter(|_| shown.phase == Phase::Open)?
+            next.filter(|_| shown.phase == Phase::Open && !shown.is_held)?
         };
         let (name, tasks) = (workspace.clone(), Handle::current());
         let done = self.beside(move |copy| {
@@ -565,6 +634,8 @@ impl LocalCopy {
             shown.waiting.remove(workspace);
             if !shown.has_repository {
                 given_up.append(&mut shown.waiting);
+                // Nothing may be added to a copy that is about to go.
+                shown.phase = Phase::Ending;
             }
             shown.failed.extend(given_up.iter().cloned());
             shown.why_failed = Some(why);
@@ -586,8 +657,8 @@ impl LocalCopy {
             }
             return given_up;
         }
-        match self.end().await {
-            Ok(None) => self.shown().phase = Phase::Failed,
+        match self.end_as(Phase::Failed).await {
+            Ok(None) => {}
             Ok(Some(files)) => warn!(files, "files of the local copy that has failed are left"),
             Err(err) => warn!(error = %err, "the local copy that has failed is not deleted"),
         }
@@ -649,9 +720,14 @@ impl LocalCopy {
     /// Delete the copy, except for files that the store does not have. Names those. No pass reads
     /// it any more, and this can be repeated.
     pub async fn end(self: &Arc<Self>) -> Result<Option<String>> {
+        self.end_as(Phase::Gone).await
+    }
+
+    /// The same. If nothing is left, the copy is `gone_as` from then on.
+    async fn end_as(self: &Arc<Self>, gone_as: Phase) -> Result<Option<String>> {
         let _alone = self.stop_placing().await;
         let (mut turn, _) = self.turn(None).await?;
-        self.shown().phase = Phase::Ending;
+        self.begin_ending();
         let ended = async {
             self.vfs.store().synced().await?;
             self.beside(move |copy| copy.end_trees(&mut turn.0)).await
@@ -659,7 +735,7 @@ impl LocalCopy {
         let ended = ended.await;
         let mut shown = self.shown();
         shown.phase = match &ended {
-            Ok(None) => Phase::Gone,
+            Ok(None) => gone_as,
             Ok(Some(_)) => Phase::Kept,
             Err(err) => {
                 shown.last_error = Some(first_chars(&err.to_string()));
@@ -667,6 +743,13 @@ impl LocalCopy {
             }
         };
         ended
+    }
+
+    fn begin_ending(&self) {
+        let mut shown = self.shown();
+        shown.phase = Phase::Ending;
+        // Whoever follows the status would wait for them for ever.
+        shown.waiting.clear();
     }
 
     fn end_trees(&self, engine: &mut Engine) -> Result<Option<String>> {
@@ -706,7 +789,7 @@ impl LocalCopy {
     pub async fn discard(self: &Arc<Self>) -> Result<()> {
         let _alone = self.stop_placing().await;
         let (mut turn, _) = self.turn(None).await?;
-        self.shown().phase = Phase::Ending;
+        self.begin_ending();
         let discarded = self.beside(move |copy| {
             turn.0.trees.clear();
             copy.shown().placed.clear();

@@ -248,6 +248,13 @@ async fn what_an_ended_daemon_has_left_is_shown_without_one() {
     let out = owner.mount().await.exits(2);
     assert!(out.stderr.contains("--discard"), "{out:?}");
     assert!(owner.dir.copy().exists());
+    // It leaves the files, says so, and names the command that works.
+    let out = owner.run(&["unmount", "alpha", "--force"]).await.exits(0);
+    let said = format!("local copy at '{}' are left", owner.dir.copy().display());
+    assert!(out.stderr.contains(&said), "{out:?}");
+    assert!(out.stderr.contains("unmount alpha --discard"), "{out:?}");
+    assert!(!out.stderr.contains("mount the Space again"), "{out:?}");
+    assert!(owner.dir.copy().exists());
     owner.end().await;
 }
 

@@ -22,7 +22,7 @@ use space_core::{
     limits::{
         COPY_FLUSH_PASS_TIMEOUT_SECONDS, COPY_LAST_PASS_TIMEOUT_SECONDS, COPY_PASS_GAP_MAX_SECONDS,
     },
-    local_copy::{CopyProblems, PassPurpose},
+    local_copy::CopyProblems,
     model::{
         Blake3Digest, LocalCopyRecord, LocalCopyStatus, SpaceGrant, SpaceIpcResponse, WorkspaceName,
     },
@@ -52,8 +52,15 @@ fn failed(text: String) -> SpaceError {
     SpaceError::Io(io::Error::other(text))
 }
 
-/// Fail if a pass has left out content of one of `trees`, or the state of Git.
+/// Fail if a pass has left out one of `trees`, content of it, or the state of Git.
 fn check_stored(report: &Report, trees: &[DiskTree]) -> Result<()> {
+    if let Some(unread) = trees.iter().find(|tree| !report.trees.contains(tree)) {
+        return Err(failed(format!(
+            "'{}' of the local copy was not read, because it ends, or because this host does not \
+             hold the workspace; what programs have changed there may be on the disk only",
+            unread.path()
+        )));
+    }
     let mut of = trees.iter().filter_map(|tree| report.problems_of.get(tree));
     if let Some(lost) = of.find_map(CopyProblems::lost) {
         return Err(failed(format!("not everything can be stored: {lost}")));
@@ -81,10 +88,28 @@ fn kept_files(path: &Path, files: &str) -> SpaceError {
     ))
 }
 
+/// The same after the release of one workspace. The rest of the copy goes on.
+fn kept_after_release(path: &Path, workspace: &WorkspaceName, files: &str) -> SpaceError {
+    failed(format!(
+        "workspace '{workspace}' was released, but these files are not in the Space and stay in \
+         the local copy at '{}': {files}; move them away, and unmount the Space before you attach \
+         the workspace here again",
+        path.display()
+    ))
+}
+
 impl AttachedSpace {
     /// The copy of the Space, if this host has it as one.
     pub(super) fn live_copy(&self) -> Option<&Arc<LocalCopy>> {
         self.copy.as_ref().filter(|copy| copy.is_there())
+    }
+
+    /// Where the copy is, or where it was to be if copying in has failed. A workspace that is
+    /// attached then begins it again.
+    pub(super) fn copied_to(&self) -> Option<PathBuf> {
+        let copy = self.copy.as_ref();
+        let copy = copy.filter(|copy| copy.is_there() || copy.has_failed());
+        copy.map(|copy| copy.path().to_path_buf())
     }
 
     /// Where programs find the files of the Space now.
@@ -256,13 +281,12 @@ impl SpaceDaemon {
             Some(copy) => Arc::clone(copy),
             None => self.create_copy(attached, path)?,
         };
-        if !copy.is_open() {
+        if !copy.add(held) {
             return Err(refused(format!(
                 "the local copy at '{}' is ending",
                 copy.path().display()
             )));
         }
-        copy.add(held);
         self.copy_wanted.notify_one();
         Ok(())
     }
@@ -286,7 +310,9 @@ impl SpaceDaemon {
         let dir = self.space_dir();
         write_record(&dir, &record)?;
         if let Err(err) = create_root(&record) {
-            if let Ok(None) = open_left(&record) {
+            // The directory is as it was before, unless it has become the copy after all. If it
+            // is something else by now, a record of it would be in the way for good.
+            if !matches!(open_left(&record), Ok(Some(_))) {
                 delete_record(&dir)?;
             }
             return Err(err);
@@ -387,9 +413,7 @@ impl SpaceDaemon {
         if copy.is_copying(workspace) || copy.why_failed(workspace).is_some() {
             return Err(not_there(&copy, workspace));
         }
-        let report = copy
-            .pass(PassPurpose::Awaited, Some(FLUSH_PASS_TIMEOUT))
-            .await?;
+        let report = copy.pass(FLUSH_PASS_TIMEOUT).await?;
         let trees = [DiskTree::Repository, DiskTree::Workspace(workspace.clone())];
         Ok(check_stored(&report, &trees))
     }
@@ -403,8 +427,7 @@ impl SpaceDaemon {
     ) -> Result<()> {
         self.pass_for_flush(workspace).await??;
         Box::pin(self.flush_by_turn(progress, workspace)).await?;
-        let limit = Some(FLUSH_PASS_TIMEOUT);
-        let report = copy.pass(PassPurpose::Awaited, limit).await?;
+        let report = copy.pass(FLUSH_PASS_TIMEOUT).await?;
         let tree = DiskTree::Workspace(workspace.clone());
         if let Some(path) = report.edited.get(&tree) {
             return Err(still_written(path));
@@ -426,7 +449,7 @@ impl SpaceDaemon {
         }
         match copy.end_workspace(workspace).await? {
             None => Ok(()),
-            Some(files) => Err(kept_files(copy.path(), &files)),
+            Some(files) => Err(kept_after_release(copy.path(), workspace, &files)),
         }
     }
 
@@ -442,7 +465,13 @@ impl SpaceDaemon {
             return Ok(());
         }
         let goes_on = teardown.force || teardown.discard;
-        self.store_twice(&copy, teardown, goes_on).await
+        let stored = self.store_twice(&copy, teardown, goes_on).await;
+        if goes_on {
+            // Also if the last pass was not reached. An edit that a later one finds would be in
+            // the store after the last flush, and be released as if it were in the bucket.
+            copy.hold_still().await?;
+        }
+        stored
     }
 
     /// Go on with the copy after a teardown that has failed before it deleted anything.
@@ -475,7 +504,7 @@ impl SpaceDaemon {
             let trees: Vec<DiskTree> = report.problems_of.keys().cloned().collect();
             check_stored(report, &trees)
         };
-        let report = copy.pass(PassPurpose::Awaited, Some(limit())).await?;
+        let report = copy.pass(limit()).await?;
         if !goes_on && !teardown.offline {
             everything(&report)?;
         }
@@ -493,9 +522,7 @@ impl SpaceDaemon {
                 }
             }
         }
-        // An edit that a later pass finds would be in the store after its last flush.
-        copy.hold();
-        let report = copy.pass(PassPurpose::Awaited, Some(limit())).await?;
+        let report = copy.last_pass(limit()).await?;
         if goes_on || teardown.offline {
             return Ok(());
         }

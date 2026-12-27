@@ -143,3 +143,36 @@ async fn a_copy_that_is_gone_deletes_nothing() {
     assert_eq!(committed(&lab).await, files(&EDITS));
     copied.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_that_has_failed_begins_again_with_the_next_attach() {
+    let lab = Lab::new(0x86).await;
+    let other = lab.host().await;
+    other.hold(false).await;
+    other.write("agent-1/a", &content(7)).await;
+    assert!(matches!(
+        other.unmount().await,
+        SpaceIpcResponse::Unmounted { .. }
+    ));
+    let backup = lab.backup().await;
+    let copied = Copied::idle(&lab, &["agent-1"]).await;
+    assert_eq!(copied.mount("agent-1").await, SpaceIpcResponse::Ok);
+    let packlet = lab.packlet_with(&content(7)).await;
+    lab.delete(&packlet).await;
+    copied.tend().await;
+    let status = copied.copy().await;
+    assert_eq!(status.state, LocalCopyState::Failed, "{status:?}");
+    assert!(!copied.path().exists());
+    assert_eq!(copied.host.leased().await, []);
+
+    let (meta, bytes) = backup.iter().find(|(meta, _)| meta.key == packlet).unwrap();
+    lab.put_back(meta, bytes).await;
+    assert_eq!(
+        copied.host.attach(&lab.ws, false).await,
+        SpaceIpcResponse::Ok
+    );
+    copied.copy_in().await;
+    assert_eq!(fs::read(copied.file("agent-1/a")).unwrap(), content(7));
+    copied.stop().await;
+    other.stop().await;
+}
