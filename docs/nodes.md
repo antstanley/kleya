@@ -295,6 +295,12 @@ Validation rules enforced strictly by `node-core` (`#[serde(deny_unknown_fields)
 - `files` *(optional)*: UTF-8 file contents keyed by paths strictly under `.config/` and outside `.config/kleya/` (no path traversal, no NUL bytes, no file/directory path collisions). Unchanged omitted files are removed on reconfiguration; failures roll back to the prior revision.
 - `terminal` *(optional)*: remote `TerminalAdapter` JSON object or `null`.
 
+### Skills and MCP servers
+
+To give the coding harnesses on a Node the same skills and MCP servers as elsewhere, attach a [Library](library.md) with `kleya library attach`. Machine settings and the Library do not depend on each other, with one exception: settings that manage a file of the attached Library, or that set `HOME` or the directory of one of its harnesses (such as `CODEX_HOME`), are refused. To use them, first remove the Library with `kleya library detach --node <handle>`.
+
+---
+
 ## Running jobs (`RemoteJob`)
 
 Run a versioned, snapshotted job with `kleya node apply HANDLE job.json` (or `kleya launch --remote-job job.json`). Job JSON limit: **64 KiB** (`FRAME_MAX`); optional script limit: **1 MiB** (`FILE_MAX`).

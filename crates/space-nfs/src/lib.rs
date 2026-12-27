@@ -57,7 +57,7 @@ pub use storage::{DiskTree, EncryptedLocalStore, OnDisk, Room, StoreTx, SyncStat
 pub use tasks::beside_tasks;
 pub use vfs::{
     Capture, Carrier, DiskContent, DiskFile, EditTimes, FlushedFile, HeldFile, Kept, NewFile,
-    NewObject, OnDiskAs, Reclaimed, RemoteFile, Returned, SharedChange, SpaceVfs, Staged, TakeOver,
-    TakenOver, UnflushedContent, WrittenFile, QUARANTINE_PATH,
+    NewObject, OnDiskAs, Reclaimed, RemoteFile, Returned, SharedChange, SpaceVfs, Staged,
+    StoredFile, TakeOver, TakenOver, UnflushedContent, WrittenFile, QUARANTINE_PATH,
 };
 pub use volume::{is_out_of_space, VolumeSpace};
