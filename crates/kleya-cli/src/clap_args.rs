@@ -534,6 +534,17 @@ pub struct SpaceInitArgs {
     pub config_file: Option<String>,
 }
 
+impl SpaceCommand {
+    /// Tell a command that prints other commands which `--config` the user gave.
+    #[must_use]
+    pub fn with_config_file(mut self, config_file: Option<String>) -> Self {
+        if let Self::Init(args) = &mut self {
+            args.config_file = config_file;
+        }
+        self
+    }
+}
+
 #[derive(Subcommand, Debug)]
 pub enum SpaceCommand {
     /// Initialize a new encrypted Space and store its root KeyEnvelope
