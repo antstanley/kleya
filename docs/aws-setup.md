@@ -30,13 +30,15 @@ Each resource has the tags `kleya:managed=true`, `kleya:setup=v1` and `kleya:reg
 kleya --region eu-west-1 node provider setup aws --space work
 ```
 
-This makes the bucket if it is missing, and gives every Node of the region access to the prefix `work/` in it. Running Nodes get it too, usually within a minute. At the end it prints the command that makes the Space:
+This makes the bucket if it is missing, and gives every Node of the region access to the prefix `work/` in it. Running Nodes get it too, usually within a minute.
+
+**If the bucket is new, wait 15 minutes now.** S3 can take that long to [turn versioning on](https://docs.aws.amazon.com/AmazonS3/latest/userguide/manage-versioning-examples.html) everywhere, and until then it can say that a new object does not exist. Then make the Space, with the command that the setup printed at its end:
 
 ```bash
 kleya space init work --bucket kleya-spaces-eu-west-1-<hash> --prefix work --region eu-west-1
 ```
 
-`kleya space` commands do not use `--profile`. Set `AWS_PROFILE` for them. After the bucket was made, wait 15 minutes before you make the Space: S3 can take that long to [turn versioning on](https://docs.aws.amazon.com/AmazonS3/latest/userguide/manage-versioning-examples.html) everywhere, and until then it can say that a new object does not exist. The setup reminds you.
+`kleya space` commands do not use `--profile`. Set `AWS_PROFILE` for them.
 
 - **More Spaces** share the bucket. Repeat `--space`, or run the command again with another name. A region can have 16.
 - **Another region for the bucket:** add `--space-region us-east-1` when it is made. A bucket cannot move later.

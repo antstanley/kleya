@@ -1,8 +1,10 @@
 # Library Guide
 
-A **Library** is one definition of the skills, MCP servers and plugins that your coding harnesses should have. Without it, you repeat the same setup for every harness on every machine, because each one has its own place and format for MCP servers.
+A **Library** is one definition of the skills, MCP servers and plugins that your coding agents should have. Without it, you repeat the same setup for each agent on every machine, because each one has its own place and format for MCP servers.
 
-You write a Library once, check it with `kleya library check`, and put it on your Nodes with `kleya library attach` or while you [launch](#attach-it-at-launch) them.
+It works for Claude Code, Codex, OpenCode, Grok Build, Antigravity CLI, Kiro CLI and OMP. This page calls these programs **harnesses**: a harness is the program in which an agent runs. **Kiro CLI has not been checked with a login yet**: see [what is not checked](#what-is-not-checked-yet).
+
+You write a Library once, check it with `kleya library check`, and put it on your Nodes with `kleya library attach` or while you [launch](#attach-it-at-launch) them. Kleya sets a Library up only on Nodes, and not on the machine on which you run `kleya`.
 
 ## Quick start
 
@@ -162,6 +164,8 @@ harnesses = ["claude-code", "codex", "opencode", "grok", "kiro", "omp"]
 
 ### Credentials
 
+**This release cannot give a credential to an MCP server yet.** You can name one in a Library, and `attach` installs the server and says what is missing. The server then starts without it. A server that needs none works.
+
 Never write a secret into a Library. Write `{ credential = "NAME" }` instead, where `NAME` is one of these:
 
 | Name | Meaning |
@@ -170,7 +174,7 @@ Never write a secret into a Library. Write `{ credential = "NAME" }` instead, wh
 | `aws`, `azure` | One value of this session preset. It needs a `variable`, such as `{ credential = "aws", variable = "AWS_SESSION_TOKEN" }` |
 | Any other name, such as `docs` | A secret that you store on your own machine under this name. Lower-case letters, digits and `-`, a letter first, at most 32 |
 
-`variable` is an error for every name except `aws` and `azure`, because the others stand for one value. The presets `agent` and `git` are refused. You can [store](credentials.md#stored-secrets) such a secret with `kleya creds store`, but this release has no command that delivers one to a server. `check` accepts the names, and does not look whether a secret exists. `attach` installs the server and names what is missing.
+`variable` is an error for every name except `aws` and `azure`, because the others stand for one value. The presets `agent` and `git` are refused. `check` accepts the names, and does not look whether a [secret](credentials.md#stored-secrets) exists.
 
 A literal value is refused if the name of the variable, header or query parameter ends with `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY` or `PRIVATE_KEY`, and for `Authorization`, `Proxy-Authorization` and `Cookie`. `args` are not checked. They show in the list of processes, so keep secrets out of them.
 
