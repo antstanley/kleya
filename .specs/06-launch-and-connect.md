@@ -27,9 +27,57 @@ Provider-specific compute defaults (`region`, `instance_type`, `disk_gib`, `mark
 
 `kleya launch` does **not** auto-attach by default.
 
-Validate local inputs (`RemoteMachine`, `RemoteJob`, `SpaceConfig`, terminal requirement for `--connect`) before spawning provisioning. With `--dry-run`, `kleya-node-<provider>` returns `dry_run_summary` without mutating cloud state or creating bindings. On a real launch, `kleya` verifies enrollment preflight (for `--enrollment secret`), generates a 32-byte random `launch_nonce`, invokes `Launch` + `WaitRunning` on `kleya-node-<provider>`, persists the pending `HostBinding`, and prints the Node summary (plus an `enroll with:` hint on `--enrollment fingerprint` without readiness).
+Validate local inputs (`RemoteMachine`, `RemoteJob`, `SpaceConfig`, terminal requirement for `--connect`) before spawning provisioning. With `--dry-run`, `kleya-node-<provider>` returns `dry_run_summary` without mutating cloud state or creating bindings. On a real launch, `kleya` verifies enrollment preflight (for `--enrollment secret`), generates a 32-byte random `launch_nonce`, invokes `Launch` + `WaitRunning` on `kleya-node-<provider>`, persists the pending `HostBinding`, and reports its progress as described in [Progress of a launch](#progress-of-a-launch).
 
 Machine settings, jobs, `--space`, `--wait-bootstrap`, and `--connect` on a Node launch require authenticated Core enrollment over `kleya/core/1` and positive readiness reported by `kleya-noded` over `kleya/node/1`. Reject `--no-wait-bootstrap` with these options. Wait up to 900 seconds after `Running` for Core enrollment and Node readiness, then attach any requested Space via `kleyad`, apply `RemoteMachine`, run `RemoteJob`, and open the interactive shell in that order, skipping omitted stages. Stopping on failure or cancellation leaves the Node running and preserves confirmed settings.
+
+---
+
+## Progress of a launch
+
+stderr gets one line for each stage. Times count from the start of the command:
+
+```text
+launched: id=i-0123456789abcdef0 name=dev provider=aws scope=<scope>
+running: 0 min 21 s; waiting for the Node to connect, for at most 15 min
+paired: 1 min 40 s; waiting until the Node is ready
+waiting: 1 min 41 s; cloud-init is running: stage 'modules-final'
+waiting: 2 min 41 s; cloud-init is running: stage 'modules-final'
+```
+
+A `waiting:` line is printed when the reason changes, and otherwise every `LAUNCH_PROGRESS_SECONDS` (60). A reason that had a line within that time gets no other, so reasons that alternate do not fill the screen. If the first attempt of a stage takes that long, the reason is `it has not answered yet`. Before the Node is paired, the reason is the error of the last attempt to reach it. If a Space, `--machine` or `--remote-job` follows, a line `attaching space '<space>'`, `applying machine settings` or `running the job` says so.
+
+stdout gets the result. `ready:` is printed as soon as the Node is ready, before a Space, machine settings or a job, whose failure does not make the Node less ready:
+
+| Launch | stdout |
+|---|---|
+| Waited until the Node was ready | `ready: id=<id> name=<name>`, and at the end `connect with: kleya connect <name>` unless `--connect` is given |
+| `--no-wait-bootstrap` | `running: id=<id> name=<name>`, then `connect with: kleya connect <name>` |
+| `--enrollment fingerprint` | `running: id=<id> name=<name>`. The hints for the enrollment stay on stderr |
+
+`kleya` stops waiting when the budget is used up, or at once when `Ready` has `is_final`. Both are `CloudInitFailed` (8). The Node keeps running. stderr then shows the reason and what can be done:
+
+```text
+the Node is not ready: cloud-init failed in stage 'modules-final': <first error>
+see its log with: kleya node exec dev --ignore-readiness -- sudo tail -n 50 /var/log/cloud-init-output.log
+end it with: kleya terminate dev
+```
+
+If the Node was never paired, the first line is `the Node did not connect within 15 min: <last error>`, and the line about the log is left out, because `kleya node exec` cannot reach it either. It is also left out for a Node of another version, which `kleya node exec` refuses.
+
+---
+
+## A Node of another version
+
+A launch pairs with `Park` and `allow_revision_mismatch`, because `kleya node update` needs a paired Node. If `kleyad` or `kleya-noded` on the Node has another revision than `kleya`, the launch ends at once with `RevisionMismatch` (74), which names both and `kleya node update`. The Node keeps running. `KLEYA_ALLOW_REVISION_MISMATCH=1` lets the launch go on.
+
+A local `kleyad` of another revision than `kleya` refuses every Node of this release, so a launch that waits fails with `Io` (74) and names `kleya daemon stop` before it launches anything, unless that variable is set.
+
+---
+
+## Commands on a Node that is not ready
+
+Every command that opens a `kleya/node/1` session fails with `CloudInitFailed` (8) and `the Node is not ready: <reason>`. `kleya node exec` and `kleya connect` accept `--ignore-readiness`, which runs the program or shell all the same. stderr then begins with `the Node is not ready: <reason>`. Pairing and the check of the build revision are still required. The flag also passes over the check that SSH is off, so the line on stderr is the only sign of an open port.
 
 ---
 
@@ -41,6 +89,18 @@ Machine settings, jobs, `--space`, `--wait-bootstrap`, and `--connect` on a Node
   - 1 match → verify `managed == true` (else `Error::UnmanagedNode`, 9) and match its local `HostBinding`
   - >1 matches → `Error::AmbiguousNodeHandle` (4)
 - A handle whose `HostBinding` is `revoked` is refused with `ConfigInvalid` (2), before `kleyad` or a plugin is contacted, by every command that needs a paired Node, including `kleya cap --node` and `kleya space --node`. `kleya node revoke`, `kleya terminate` and `kleya space revoke --node` still accept it. `kleya node revoke` also offers to end the Node's access to Spaces (see [Spaces of the Node](cli/specs/01-command-tree.md#spaces-of-the-node)).
+
+---
+
+## Commands on a Node that does not answer
+
+If the Node has not answered after `NODE_WAIT_HINT_SECONDS` (3), the command prints `waiting for Node 'dev' to answer` on stderr. A request that carries a binary gets no such line, because the transfer itself can take minutes, and neither does a wait that says itself what it waits for. If the Node does not answer in time, the command fails with `Io` (74) and:
+
+```text
+Node 'dev' did not answer within 30 s. It may be starting, stopped or without a network. 'kleya list' shows its state
+```
+
+The time is the one that the command has waited: `kleyad` dials the Node for up to 15 seconds and then waits 15 seconds for the Node to dial. The command does not wait for longer: only `kleya launch` knows that a Node is about to come up.
 
 ---
 
@@ -99,6 +159,9 @@ The command has no `--json` output; stdout carries only `terminated <id>`. When 
 - *Unmount Spaces before termination.* **Unmount each Space without force first, and ask if one does not confirm.** A forced unmount would cut off programs that use the mount before the operator has decided. The first attempt also avoids `--takeover` quarantines for a healthy Node.
 - *A separate flag for losing edits.* **`--discard-unflushed`, not `--yes`.** `--yes` says that the right Node was named, and scripts pass it by habit. That edits would be lost is known only after the Spaces have answered.
 - *Silence means no.* **After 60 seconds the Node is kept.** An unattended terminal must not hold the command for ever, and a Node that runs a little longer can still be terminated, while lost edits cannot be recovered.
+
+- *A failed bootstrap ends the wait.* **Yes, for `cloud-init` errors only.** The other findings can end by themselves, for example when `kleya-check-ssh` succeeds on the next try.
+- *Provisional results.* **stdout has `ready:` only for a ready Node.** Scripts read it.
 
 **Open questions**
 

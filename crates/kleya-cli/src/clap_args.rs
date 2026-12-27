@@ -328,6 +328,9 @@ pub struct ListArgs {
 pub struct ConnectArgs {
     /// Managed Node name or provider ID
     pub handle: String,
+    /// Open the shell although the Node is not ready, to examine a failed or unfinished bootstrap
+    #[arg(long)]
+    pub ignore_readiness: bool,
 }
 
 #[derive(Args, Debug)]
@@ -367,6 +370,9 @@ pub enum NodeCommand {
     Exec {
         /// Paired Node name or host ID
         handle: String,
+        /// Run it although the Node is not ready, to examine a failed or unfinished bootstrap
+        #[arg(long)]
+        ignore_readiness: bool,
         /// Remote executable and literal arguments
         #[arg(last = true, required = true)]
         argv: Vec<String>,

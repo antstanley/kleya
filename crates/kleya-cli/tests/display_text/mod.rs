@@ -62,10 +62,10 @@ pub fn assert_escaped(shown: &str) {
     }
 }
 
-struct Host {
-    tmp: tempfile::TempDir,
-    bin_dir: PathBuf,
-    run_dir: PathBuf,
+pub struct Host {
+    pub tmp: tempfile::TempDir,
+    pub bin_dir: PathBuf,
+    pub run_dir: PathBuf,
     cfg_path: PathBuf,
 }
 
@@ -81,7 +81,7 @@ fn shown(output: Output) -> Shown {
 }
 
 impl Host {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let (tmp, bin_dir, run_dir, cfg_path) = setup_env_dir();
         save_paired_binding(&tmp.path().join("bindings"));
         Self {
@@ -92,7 +92,7 @@ impl Host {
         }
     }
 
-    fn command(&self, args: &[&str]) -> Command {
+    pub fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(kleya_bin());
         command
             .env("HOME", self.tmp.path())
@@ -107,7 +107,7 @@ impl Host {
     }
 
     /// Let the compute provider `mock` answer every request with `reply`.
-    fn provider(&self, reply: &str) {
+    pub fn provider(&self, reply: &str) {
         let file = self.tmp.path().join("reply");
         fs::write(&file, format!("{reply}\n")).unwrap();
         let script = format!("while read -r _; do cat '{}'; done", file.display());
@@ -262,7 +262,7 @@ fn a_malformed_reply_of_a_provider_is_an_io_error_that_does_not_quote_it() {
 #[tokio::test]
 async fn a_lost_answer_to_a_launch_or_termination_says_what_may_have_happened() {
     let host = Host::new();
-    let info = value(&super::own_host_info("rev1"));
+    let info = value(&super::own_host_info(kleya_cli::bus::LOCAL_REVISION));
     let launch = ["launch", "--enrollment", "fingerprint"];
     let launch = [&["--provider", "mock"], &launch[..]].concat();
     // No answer, one that is not JSON, and the answer to another question.
@@ -300,6 +300,7 @@ async fn reasons_from_kleyad_and_from_a_node_are_escaped() {
     let list = ["cap", "list", "--node", UPDATED_NODE];
     for (code, status) in [
         (BusErrorCode::Io, 74),
+        (BusErrorCode::RevisionMismatch, 74),
         (BusErrorCode::Stale, 74),
         (BusErrorCode::Invalid, 2),
     ] {
@@ -698,7 +699,7 @@ async fn a_launched_node_is_enrolled_although_nobody_reads_that_it_runs() {
         let mut stream = next.await.unwrap();
         let _hello: BusHello = read_frame(&mut stream).await.unwrap();
         asked.push(read_frame::<_, BusRequest>(&mut stream).await.unwrap());
-        let info = super::own_host_info("rev1");
+        let info = super::own_host_info(kleya_cli::bus::LOCAL_REVISION);
         write_frame(&mut stream, &info).await.unwrap();
     }
     child.kill().unwrap();
@@ -743,7 +744,7 @@ async fn an_interrupted_launch_names_the_node_that_has_started() {
         let mut stream = accept().await.unwrap();
         let _hello: BusHello = read_frame(&mut stream).await.unwrap();
         let _info: BusRequest = read_frame(&mut stream).await.unwrap();
-        let info = super::own_host_info("rev1");
+        let info = super::own_host_info(kleya_cli::bus::LOCAL_REVISION);
         write_frame(&mut stream, &info).await.unwrap();
         // Then nobody answers any more.
         let mut silent = None;
