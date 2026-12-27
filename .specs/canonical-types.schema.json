@@ -1154,6 +1154,18 @@
       "minLength": 1,
       "maxLength": 200,
       "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*$"
+    },
+    "VolumeSpace": {
+      "type": "object",
+      "description": "How full a volume is, by one directory on it.",
+      "additionalProperties": false,
+      "required": ["path", "device", "total_bytes", "free_bytes"],
+      "properties": {
+        "path": { "type": "string", "pattern": "^/", "maxLength": 1024, "description": "The directory that was measured. At most 1,024 bytes, which the code checks." },
+        "device": { "type": "integer", "minimum": 0, "description": "Tells whether two paths are on one volume." },
+        "total_bytes": { "type": "integer", "minimum": 1 },
+        "free_bytes": { "type": "integer", "minimum": 0, "description": "What an unprivileged user can still write. At most total_bytes, which the code checks." }
+      }
     }
   }
 }

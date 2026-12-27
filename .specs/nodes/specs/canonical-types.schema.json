@@ -394,6 +394,27 @@
         "credentials_expire": {"anyOf": [{"type": "null"}, {"type": "integer", "minimum": 0}]}
       }
     },
-    "LibraryVariable": {"type": "string", "maxLength": 180, "pattern": "^KLEYA_MCP_[A-Z0-9_]+$"}
+    "LibraryVariable": {"type": "string", "maxLength": 180, "pattern": "^KLEYA_MCP_[A-Z0-9_]+$"},
+    "NodeHealth": {
+      "description": "State of a host when it was measured. An absent field is not known. kleya status measures its own host with this; Nodes do not send it yet.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["volumes"],
+      "properties": {
+        "volumes": {"description": "Those of the home directory and /tmp. One volume is listed once.", "type": "array", "maxItems": 2, "items": {"$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/VolumeSpace"}},
+        "memory": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["scope", "limit_bytes", "used_bytes"],
+          "properties": {
+            "scope": {"description": "Whether the machine or a control group sets the limit.", "enum": ["machine", "group"]},
+            "limit_bytes": {"type": "integer", "minimum": 1},
+            "used_bytes": {"description": "Without what the kernel gives up before it ends a process.", "type": "integer", "minimum": 0}
+          }
+        },
+        "processors": {"type": "integer", "minimum": 1},
+        "load": {"description": "Average over one minute.", "type": "number", "minimum": 0}
+      }
+    }
   }
 }
