@@ -56,6 +56,14 @@ export KLEYA_RUNTIME_DIR=/run/kleya
 
 A Node whose `kleya-noded` is older than this behavior needs the same line, or `kleya node update <HANDLE>`.
 
+### `program '...' not found in ...` (exit `74`)
+
+The Node has no such program in the directories that the message lists. These are not the ones of your login shell: `~/.zshrc` and `~/.profile` do not count. Install the program into `~/.local/bin` on the Node, for example with a job, or give its full path. A Node that was launched with an earlier release has no Codex. On a newer one, look for `Codex was not installed` in the log of its first boot:
+
+```bash
+kleya node exec dev -- sudo grep 'kleya: warning' /var/log/cloud-init-output.log
+```
+
 ### `the kleyad of this Node does not answer` (exit `74`)
 
 With `KLEYA_RUNTIME_DIR=/run/kleya`, `kleya` uses the `kleyad` that systemd runs. It never starts one of its own there, which would cut the Node off from the paired machine. It waits up to 10 seconds for a restart, and then fails. `systemctl status kleyad` shows the reason, and `sudo systemctl restart kleyad` starts it again.
