@@ -255,6 +255,10 @@ async fn edits_that_could_not_be_read_yet_are_not_given_up_with_the_workspace() 
     copied.find_out().await;
     assert_eq!(copied.copy().await.state, LocalCopyState::Left);
     assert_eq!(copied.read("agent-1/late"), b"late");
+    // Nothing is copied in beside it, and no lease is taken for that.
+    let refused = io_error(copied.host.attach(&name("agent-2"), false).await);
+    assert!(refused.contains("was not read yet"), "{refused}");
+    assert_eq!(copied.host.leased().await.len(), 1);
 
     fs::remove_dir(&second).unwrap();
     let refused = copied.mount("agent-1").await;

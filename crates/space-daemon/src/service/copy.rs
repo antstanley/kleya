@@ -352,7 +352,8 @@ impl SpaceDaemon {
             attached.live_copy().filter(|_| !is_held).cloned()
         };
         match copy {
-            Some(copy) if copy.is_open() => copy.clear(workspace).await,
+            // One that is left has to be read first, so this fails for it.
+            Some(copy) if copy.is_open() || copy.is_left() => copy.clear(workspace).await,
             _ => Ok(()),
         }
     }
