@@ -36,6 +36,9 @@ use tokio::{io::AsyncReadExt as _, process::Command, sync::oneshot, try_join};
 const LOOK_TIMEOUT: Duration = Duration::from_millis(HOST_FILES_LOOK_TIMEOUT_MS);
 /// Largest list of tracked files that is read: each one that counts, with a long path.
 const LIST_BYTES_MAX: usize = 4 * HOST_FILES_PROJECT_FILES_MAX * 4096;
+/// Directories with a `Cargo.lock` in which to look for settings that are not tracked. With more,
+/// Cargo is left alone, because one that is not looked at can have a choice.
+const CARGO_PLACES_MAX: usize = 2 * HOST_FILES_PROJECT_FILES_MAX;
 const VERSION_BYTES_MAX: usize = 1024;
 /// First uv that reads the feature from the file of the system.
 const UV_NEEDED: semver::Version = semver::Version::new(0, 11, 25);
@@ -506,6 +509,11 @@ impl Look {
     }
 
     fn judge_cargo(&self, tracked: &[PathBuf], host: &Path) -> Finding {
+        if self.cargo_places(tracked).len() > CARGO_PLACES_MAX {
+            return Finding::Doubt(format!(
+                "the project has more than {CARGO_PLACES_MAX} directories with a Cargo.lock"
+            ));
+        }
         let found = self.judge_files(HostFilesTool::Cargo, tracked, &mut Moves::default());
         let host = host.to_string_lossy();
         if host.contains(['{', '}']) {
@@ -598,8 +606,7 @@ impl Look {
         let root = self.root();
         let locks = tracked.iter().filter(|file| file.ends_with(CARGO_LOCK));
         let places = locks.filter_map(|file| file.parent());
-        let places = places.map(|dir| root.join(dir));
-        places.take(2 * HOST_FILES_PROJECT_FILES_MAX).collect()
+        places.map(|dir| root.join(dir)).collect()
     }
 
     /// What the files of projects and of the user say for `tool`.

@@ -269,6 +269,30 @@ async fn many_crates_are_no_reason_to_leave_cargo_alone_and_many_settings_are() 
     );
 }
 
+#[tokio::test]
+async fn more_cargo_projects_than_are_looked_at_are_a_reason_to_leave_cargo_alone() {
+    let host = Host::new();
+    let add = |number: usize| {
+        put(&host.root.join(format!("p{number:04}/Cargo.lock")), "");
+        git(&host.root, &["add", "."]);
+    };
+    for number in 1..CARGO_PLACES_MAX - 1 {
+        put(&host.root.join(format!("p{number:04}/Cargo.lock")), "");
+    }
+    add(CARGO_PLACES_MAX - 1);
+    assert_eq!(host.cargo().await, Finding::Free);
+    add(CARGO_PLACES_MAX);
+    assert_eq!(host.cargo().await, Finding::Free);
+    // The last one counts too, though Git does not know its settings.
+    let last = format!("p{CARGO_PLACES_MAX:04}/.cargo/config.toml");
+    put(&host.root.join(&last), "build.target-dir = 'x'");
+    assert_eq!(host.cargo().await, Finding::Choice);
+    fs::remove_file(host.root.join(last)).unwrap();
+    add(CARGO_PLACES_MAX + 1);
+    let found = host.cargo().await;
+    assert!(is_doubt(&found, "more than 512 directories"), "{found:?}");
+}
+
 /// Nothing of the project is started, and Cargo itself is not either.
 #[tokio::test]
 async fn a_look_for_cargo_starts_neither_cargo_nor_a_compiler() {
