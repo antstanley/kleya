@@ -28,6 +28,8 @@ Rather than multiplexing unrelated workloads inside a single QUIC connection, `k
 | Heartbeat / silence | `10 s` / `30 s` | Detects half-open paths cleanly across network transitions. |
 | Parked controller sessions | Up to `16` (`3 s` `Park`/`Parked` probe) | Reuses authenticated sessions across rapid CLI calls; idle workstation `kleyad` exits after 15 minutes when no capability is registered. |
 
+Commands to different Nodes run side by side: a Node that is switched off holds up only the commands to itself. `kleyad` opens sessions with at most **32** Nodes at the same time, and further commands wait until one of these answers or its time is over. Commands to the same Node, and enrollments, follow one another.
+
 ### Inbound DoS defense, pre-auth limits, and held-dial fairness
 
 Because `kleyad` accepts unsolicited QUIC dials over the internet before authentication completes, `kleya-net` bounds what any unauthenticated peer or source can make `kleyad` hold:

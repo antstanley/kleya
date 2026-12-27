@@ -86,6 +86,8 @@ struct Shared {
     uncached: AtomicU64,
     /// Whether the last chunk could not be stored, which is logged once and not for each chunk.
     failing: AtomicBool,
+    #[cfg(test)]
+    has_no_room_for_sync: Arc<AtomicBool>,
 }
 
 struct State {
@@ -179,7 +181,19 @@ impl ChunkCache {
     /// that is kept for that only if it is told that somebody waits.
     pub(crate) fn makes_room_for_sync(&self) -> Box<dyn Fn(bool) -> Result<()> + Send + Sync> {
         let shared = Arc::clone(&self.shared);
-        Box::new(move |is_awaited| shared.free_space(STORE_RECORDS_BYTES, is_awaited))
+        Box::new(move |is_awaited| {
+            #[cfg(test)]
+            if shared.has_no_room_for_sync.load(Ordering::SeqCst) {
+                return Err(out_of_space());
+            }
+            shared.free_space(STORE_RECORDS_BYTES, is_awaited)
+        })
+    }
+
+    /// While this is set, no sync finds any room, as when another program fills the volume.
+    #[cfg(test)]
+    pub(crate) fn has_no_room_for_sync(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.shared.has_no_room_for_sync)
     }
 
     pub(crate) fn space_for_files(&self) -> Result<VolumeSpace> {
@@ -273,6 +287,8 @@ impl Shared {
             evicted: AtomicU64::new(0),
             uncached: AtomicU64::new(0),
             failing: AtomicBool::new(false),
+            #[cfg(test)]
+            has_no_room_for_sync: Arc::default(),
         })
     }
 

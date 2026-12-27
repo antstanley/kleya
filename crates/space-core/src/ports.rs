@@ -151,6 +151,17 @@ pub trait ObjectStore: Send + Sync {
 
     /// List all objects whose keys begin with `prefix` in lexicographical order.
     async fn list(&self, prefix: &str) -> Result<Vec<ObjectMeta>>;
+
+    /// The first `max` objects, in the order of the store, whose keys begin with `prefix`.
+    ///
+    /// - An empty answer MUST mean that there is none. A store that cannot tell MUST fail.
+    /// - A store that passes requests on MUST pass this one on as well. Otherwise it lists
+    ///   everything.
+    async fn list_first(&self, prefix: &str, max: usize) -> Result<Vec<ObjectMeta>> {
+        let mut listed = self.list(prefix).await?;
+        listed.truncate(max);
+        Ok(listed)
+    }
 }
 
 /// Port for the newest lease this host has accepted for each workspace.

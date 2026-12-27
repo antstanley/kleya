@@ -847,8 +847,14 @@ impl Host {
         let auth = &self.lab.auth;
         let named = self.limited_to.clone();
         let mut attach = build_custom_attach_request(auth, &enroll, role, named, now, until);
-        if let SpaceIpcRequest::AttachGrant { mountpoint, .. } = &mut attach {
+        if let SpaceIpcRequest::AttachGrant {
+            mountpoint,
+            headless,
+            ..
+        } = &mut attach
+        {
             *mountpoint = mountpoint.take().or_else(|| self.mountpoint.clone());
+            *headless = mountpoint.is_none();
         }
         self.ipc(attach).await
     }

@@ -1284,8 +1284,10 @@ async fn work_on_machine(
 /// Histories to try. `KLEYA_TEST_ORDERS=<first>..<end>` tries those seeds instead.
 const WORLDS: u64 = 48;
 /// Later histories that need a revocation judged by the store's time, and a record that hosts
-/// put back. None of the first ones fails without these.
-const TELLING: [u64; 2] = [98, 197];
+/// put back. None of the first ones fails without these. The last three, one for each part, still
+/// delete snapshots if each step takes a second longer, when daemons already give up on requests
+/// that are held back. On a much slower host, no history is sure to delete any.
+const TELLING: [u64; 5] = [98, 197, 51, 253, 212];
 /// Tests that share the histories, so that they run side by side.
 const PARTS: u64 = 3;
 const STEPS: usize = 80;

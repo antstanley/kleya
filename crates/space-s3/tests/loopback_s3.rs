@@ -21,7 +21,7 @@ use std::{
     collections::BTreeMap,
     fmt::Write as _,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, RwLock,
     },
 };
@@ -83,6 +83,15 @@ enum Listings {
     CutOff,
     /// Objects have no size.
     NoSize,
+    /// This many pages without an object come first, as after many deletions in a bucket with
+    /// versions.
+    EmptyFirst(usize),
+    /// The first object of the bucket is sent, whatever was asked for.
+    Stray,
+    /// Every listing has this status and this code.
+    Refused(&'static str, &'static str),
+    /// Every listing is answered with `200 OK` and this body.
+    Body(&'static str),
 }
 
 /// How the server treats `If-None-Match` in a `GET`.
@@ -105,6 +114,8 @@ struct MockS3State {
     times: RwLock<Times>,
     listings: RwLock<Listings>,
     conditions: RwLock<ReadConditions>,
+    /// Whether every request for one object is refused.
+    refuses_objects: AtomicBool,
     objects: RwLock<BTreeMap<String, MockObj>>,
     etag_seq: AtomicU64,
     requests: RwLock<Vec<RequestLog>>,
@@ -399,6 +410,29 @@ fn dispatch_s3(
         let prefix = query("prefix").unwrap_or_default();
         let after = query("continuation-token").unwrap_or_default();
         let listings = *state.listings.read().unwrap();
+        if let Listings::Refused(status, code) = listings {
+            return xml_error(status, code, "words of the store");
+        }
+        if let Listings::Body(body) = listings {
+            return http_response("200 OK", &[], body.as_bytes());
+        }
+        let skipped: usize = after
+            .strip_prefix("skip-")
+            .map_or(0, |n| n.parse().unwrap());
+        if matches!(listings, Listings::EmptyFirst(pages) if skipped < pages) {
+            let next = skipped + 1;
+            let xml = format!(
+                "<ListBucketResult><IsTruncated>true</IsTruncated>\
+                 <NextContinuationToken>skip-{next}</NextContinuationToken></ListBucketResult>"
+            );
+            return http_response("200 OK", &[], xml.as_bytes());
+        }
+        let after = if skipped > 0 { String::new() } else { after };
+        let prefix = match listings {
+            Listings::Stray => String::new(),
+            _ => prefix,
+        };
+        let max_keys = query("max-keys").map_or(usize::MAX, |max| max.parse().unwrap());
         let guard = state.objects.read().unwrap();
         let full_bucket_prefix = format!("{bucket}/");
         let matching = guard.iter().filter_map(|(full_key, obj)| {
@@ -407,8 +441,10 @@ fn dispatch_s3(
         });
         let matching: Vec<_> = matching.collect();
         let paged = matches!(listings, Listings::Paged | Listings::CutOff);
-        let page = &matching[..matching.len().min(if paged { 1 } else { usize::MAX })];
+        let page = &matching[..matching.len().min(if paged { 1 } else { max_keys })];
         let truncated = page.len() < matching.len();
+        let escaped = |text: &str| text.replace('&', "&amp;").replace('<', "&lt;");
+        let prefix = escaped(&prefix);
         let mut xml = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>{bucket}</Name><Prefix>{prefix}</Prefix><IsTruncated>{truncated}</IsTruncated>"
         );
@@ -424,6 +460,7 @@ fn dispatch_s3(
                 Listings::NoSize => String::new(),
                 _ => format!("<Size>{}</Size>", obj.bytes.len()),
             };
+            let key_in_bucket = escaped(key_in_bucket);
             let _ = write!(
                 xml,
                 "<Contents><Key>{key_in_bucket}</Key>{modified}<ETag>{}</ETag>{size}</Contents>",
@@ -438,6 +475,9 @@ fn dispatch_s3(
         );
     }
 
+    if state.refuses_objects.load(Ordering::SeqCst) {
+        return xml_error("403 Forbidden", "AccessDenied", "words of the store");
+    }
     match method {
         "PUT" => {
             let mut guard = state.objects.write().unwrap();
@@ -1032,4 +1072,161 @@ async fn s3_directory_buckets_are_refused() {
         let refused = S3ObjectStore::from_config(&config).await;
         assert!(matches!(refused, Err(SpaceError::Validation { .. })));
     }
+}
+
+/// The keys of the first `max` objects whose keys begin with `prefix`.
+async fn first_keys(
+    store: &S3ObjectStore,
+    prefix: &str,
+    max: usize,
+) -> Result<Vec<String>, String> {
+    let listed = store.list_first(prefix, max).await;
+    let listed = listed.map_err(|err| err.to_string())?;
+    Ok(listed.into_iter().map(|meta| meta.key).collect())
+}
+
+#[tokio::test]
+async fn the_first_objects_are_listed_with_one_small_request() {
+    let server = MockS3Server::start().await;
+    let store = server.store("b", "team/work/").await;
+    for key in ["leases/a", "leases/b", "leases/c", "manifest.sealed.bak"] {
+        let any = PutCondition::Unconditional;
+        store.put(key, b"x".to_vec(), any).await.unwrap();
+    }
+    for (max, found) in [(1, 1), (2, 2), (3, 3), (4, 3)] {
+        let keys = first_keys(&store, "leases/", max).await.unwrap();
+        assert_eq!(keys, ["leases/a", "leases/b", "leases/c"][..found]);
+        let asked = server.logged_requests().pop().unwrap().target;
+        assert!(asked.contains(&format!("max-keys={max}")), "{asked}");
+        assert!(asked.contains("prefix=team%2Fwork%2Fleases%2F"), "{asked}");
+    }
+    let keys = first_keys(&store, "manifest.sealed", 1).await.unwrap();
+    assert_eq!(keys, ["manifest.sealed.bak"]);
+    let keys = first_keys(&store, "roots/", 1).await.unwrap();
+    assert_eq!(keys, Vec::<String>::new());
+    assert_eq!(server.logged_requests().len(), 4 + 4 + 2);
+}
+
+/// S3 may send fewer objects than `max-keys` on a page and say that there are more.
+#[tokio::test]
+async fn a_short_page_does_not_end_the_list_of_the_first_objects() {
+    let server = MockS3Server::start().await;
+    let store = server.store("b", "work").await;
+    let all = ["leases/a", "leases/b", "leases/c"];
+    for key in all {
+        let any = PutCondition::Unconditional;
+        store.put(key, b"x".to_vec(), any).await.unwrap();
+    }
+    *server.state.listings.write().unwrap() = Listings::Paged;
+    for (max, found, requests) in [(1, 1, 1), (2, 2, 2), (3, 3, 3), (4, 3, 3)] {
+        let before = server.logged_requests().len();
+        let keys = first_keys(&store, "leases/", max).await.unwrap();
+        assert_eq!(keys, all[..found], "{max}");
+        assert_eq!(server.logged_requests().len() - before, requests, "{max}");
+    }
+    // The rest is known to exist, but cannot be asked for.
+    *server.state.listings.write().unwrap() = Listings::CutOff;
+    assert_eq!(first_keys(&store, "leases/", 1).await.unwrap(), all[..1]);
+    let said = first_keys(&store, "leases/", 2).await.unwrap_err();
+    assert!(said.contains("stops before its end"), "{said}");
+}
+
+#[tokio::test]
+async fn a_prefix_with_odd_characters_is_listed_where_its_objects_are() {
+    let server = MockS3Server::start().await;
+    let odd = "te am/a+b&c=<d>%2F'\u{e9}?#";
+    let store = server.store("b", odd).await;
+    let beside = server.store("b", &format!("{odd}-2")).await;
+    let above = server.store("b", "te am").await;
+    let key = "manifest.sealed";
+    for other in [&beside, &above] {
+        let any = PutCondition::Unconditional;
+        other.put(key, b"x".to_vec(), any).await.unwrap();
+    }
+    let nothing = first_keys(&store, key, 1).await.unwrap();
+    assert_eq!(nothing, Vec::<String>::new());
+    let any = PutCondition::Unconditional;
+    store.put(key, b"x".to_vec(), any).await.unwrap();
+    assert_eq!(first_keys(&store, key, 1).await.unwrap(), [key]);
+}
+
+#[tokio::test]
+async fn pages_without_an_object_do_not_hide_the_first_one() {
+    let server = MockS3Server::start().await;
+    let store = server.store("b", "work").await;
+    let any = PutCondition::Unconditional;
+    store.put("leases/a", b"x".to_vec(), any).await.unwrap();
+    for (pages, is_known) in [(98, true), (99, true), (100, false)] {
+        *server.state.listings.write().unwrap() = Listings::EmptyFirst(pages);
+        let found = first_keys(&store, "leases/", 1).await;
+        let nothing = first_keys(&store, "roots/", 1).await;
+        if is_known {
+            assert_eq!((found.unwrap().len(), nothing.unwrap().len()), (1, 0));
+        } else {
+            assert!(found.is_err() && nothing.unwrap_err().contains("goes on"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_refused_request_for_an_object_says_the_reason_of_the_store() {
+    let server = MockS3Server::start().await;
+    let store = server.store("b", "work").await;
+    server.state.refuses_objects.store(true, Ordering::SeqCst);
+    let put = store.put("a", b"x".to_vec(), PutCondition::IfNoneMatchStar);
+    let refusals = [
+        put.await.unwrap_err(),
+        store.get("a").await.unwrap_err(),
+        store.delete("a").await.unwrap_err(),
+    ];
+    *server.state.listings.write().unwrap() = Listings::Refused("403 Forbidden", "AccessDenied");
+    let listing = store.list("").await.unwrap_err();
+    for refusal in refusals.into_iter().chain([listing]) {
+        assert!(matches!(refusal, SpaceError::Storage { .. }), "{refusal}");
+        assert_eq!(
+            refusal.to_string(),
+            "storage adapter s3: AccessDenied (HTTP status 403)"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_listing_that_tells_nothing_is_an_error_with_its_reason() {
+    let server = MockS3Server::start().await;
+    let other = server.store("b", "").await;
+    let any = PutCondition::Unconditional;
+    other.put("README", b"x".to_vec(), any).await.unwrap();
+    let store = server.store("b", "work").await;
+    for (listings, reason) in [
+        (
+            Listings::Refused("403 Forbidden", "AccessDenied"),
+            "AccessDenied (HTTP status 403)",
+        ),
+        (
+            Listings::Refused("404 Not Found", "NoSuchBucket"),
+            "NoSuchBucket (HTTP status 404)",
+        ),
+        (Listings::Stray, "not asked for"),
+        // Something else than an object store answers at the endpoint.
+        (Listings::Body(""), "not one of an S3-compatible store"),
+        (
+            Listings::Body("<html>words of the store</html>"),
+            "not one of an S3-compatible store",
+        ),
+        (Listings::Body("{}"), "not one of an S3-compatible store"),
+    ] {
+        *server.state.listings.write().unwrap() = listings;
+        let said = first_keys(&store, "leases/", 1).await.unwrap_err();
+        assert!(said.contains(reason), "{said}");
+        // The message of the store is not repeated.
+        assert!(!said.contains("words of the store"), "{said}");
+    }
+    let url = server.endpoint_url.clone();
+    server.handle.abort();
+    drop(server);
+    let said = first_keys(&store, "leases/", 1).await.unwrap_err();
+    assert!(
+        said.len() > "storage adapter s3: dispatch failure".len(),
+        "{url}: {said}"
+    );
 }

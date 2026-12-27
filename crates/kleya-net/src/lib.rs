@@ -14,6 +14,7 @@ pub mod dials;
 pub mod enroll_helper;
 pub mod handshake;
 pub mod identity;
+pub mod leaving;
 pub mod peers;
 pub mod records;
 pub mod revision;
@@ -35,6 +36,7 @@ pub use identity::{
     ML_KEM_768_CT_BYTES, ML_KEM_768_EK_BYTES, ML_KEM_768_SS_BYTES,
 };
 pub use iroh::{endpoint::Connection, Endpoint, EndpointId};
+pub use leaving::{Commitment, Commitments};
 pub use peers::{CoreRegistration, PeerRole};
 pub use records::{TrustRecord, TrustRecords};
 pub use router::{BusRouter, BusServer, CoreSessionHandler, RemoteCoreAnswer, RevokedHost};

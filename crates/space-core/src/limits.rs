@@ -101,12 +101,39 @@ pub const FLUSH_INTERVAL_MAX_SECONDS: u64 = 300;
 /// Age of the oldest unflushed edit at which a workspace that is never quiet is flushed, in
 /// seconds.
 pub const FLUSH_DELAY_MAX_SECONDS: u64 = 30;
+/// Local copy: shortest time between two passes, in seconds.
+pub const COPY_PASS_GAP_MIN_SECONDS: u64 = 2;
+/// Local copy: that time as a multiple of the last pass, and the time between two readings of a
+/// file as a multiple of the last one.
+pub const COPY_PASS_GAP_FACTOR: u32 = 10;
+/// Local copy: longest time between two passes, in seconds.
+pub const COPY_PASS_GAP_MAX_SECONDS: u64 = 30;
+/// Local copy: shortest time between two write-backs in the background, in seconds.
+pub const COPY_SETTLE_SECONDS: u64 = 60;
+/// Local copy: readings of a file, or of the state of Git, that changes, in one pass.
+pub const COPY_READ_ATTEMPTS_MAX: u32 = 3;
+/// Local copy: time after which a file that never keeps still is stored as it was read, in seconds.
+pub const COPY_UNSTEADY_SECONDS: u64 = 60;
+/// Local copy: files that the status names because they are not stored.
+pub const COPY_PROBLEMS_MAX: usize = 64;
+/// Local copy: length of the paths of these files together, in bytes (8 KiB).
+pub const COPY_PROBLEMS_BYTES_MAX: usize = 8_192;
 /// Longest wait before a failed background flush is repeated, in seconds. It starts at one second
 /// and doubles.
 pub const FLUSH_RETRY_MAX_SECONDS: u64 = 60;
 /// Time since the last change of a flushed file after which its local extents are given up, in
 /// seconds.
 pub const RECLAIM_QUIET_SECONDS: u64 = 600;
+/// Longest time that `kleya space init` waits for each of its two worker requests, in seconds.
+pub const INIT_WORKER_SECONDS: u64 = 60;
+/// Longest time that the worker spends on storing the manifest of a new Space, in seconds.
+pub const INIT_UPLOAD_SECONDS: u64 = 30;
+/// Longest time that it then spends on reading what is there, if the upload was not confirmed,
+/// in seconds.
+pub const INIT_READ_BACK_SECONDS: u64 = 15;
+/// Records under each of `roots/`, `leases/` and `peers/` that the worker opens to find out
+/// whether a prefix without a manifest is of the Space that `init` is to finish.
+pub const INIT_RECORDS_READ_MAX: usize = 8;
 /// Interval at which a holder checks each of its stored leases, and limit on one check, in
 /// seconds.
 pub const LEASE_HEARTBEAT_SECONDS: u64 = 20;
@@ -410,6 +437,10 @@ pub const QUARANTINE_PAGE_BYTES_MAX: usize = 32_768;
 pub const REFUSED_QUARANTINES_MAX: usize = 16;
 /// Longest reason in an answer about a quarantine, in characters.
 pub const QUARANTINE_REASON_CHARS_MAX: usize = 256;
+/// Longest reason why a host cannot mount a Space, in characters.
+pub const MOUNT_REASON_CHARS_MAX: usize = 1_024;
+/// Limit on the trial whether a host can mount a Space, in seconds.
+pub const COPY_PROBE_TIMEOUT_SECONDS: u64 = 5;
 /// Files that the answer to a restore lists, in bytes of JSON (32 KiB).
 pub const RESTORED_PATHS_BYTES_MAX: usize = 32_768;
 /// Decimal digits of the largest epoch.
@@ -420,6 +451,9 @@ pub const ARTIFACT_STAGED_AGE_MAX_SECONDS: u64 = 86_400;
 
 /// Longest path of the signing program in an `exec-env` request, in bytes (`PATH_MAX` of Linux).
 pub const SIGN_PROGRAM_BYTES_MAX: usize = 4096;
+
+/// Longest path of the mountpoint in an `exec-env` response, in bytes (`PATH_MAX` of Linux).
+pub const MOUNTPOINT_BYTES_MAX: usize = 4096;
 
 /// Current Space local IPC protocol version.
 pub const IPC_VERSION_V1: u32 = 1;
@@ -469,6 +503,9 @@ const _: () = assert!(3 * LEASE_HEARTBEAT_SECONDS <= LEASE_STRICT_GRACE_SECONDS)
 // The check of a host that wakes past the limit is not cut short by the next one.
 const _: () = assert!(COLD_READ_JUKEBOX_SECONDS < LEASE_HEARTBEAT_SECONDS);
 const _: () = assert!(2 * RECORD_PUT_TIMEOUT_SECONDS < RECORD_TIME_SKEW_SECONDS);
+// `kleya` still waits when the worker has read back what it did not see stored.
+const _: () = assert!(INIT_UPLOAD_SECONDS + INIT_READ_BACK_SECONDS < INIT_WORKER_SECONDS);
+const _: () = assert!(INIT_UPLOAD_SECONDS <= RECORD_PUT_TIMEOUT_SECONDS);
 const _: () = assert!(RECORD_TIME_SKEW_SECONDS < STORE_COPY_WINDOW_SECONDS_MAX);
 // Two renewals can fail before the lock may be taken by someone else.
 const _: () = assert!(3 * GIT_LOCK_RENEW_SECONDS <= GIT_LOCK_TTL_SECONDS);
@@ -541,6 +578,11 @@ const _: () = assert!(DISK_RESERVE_PERCENT < 100);
 const _: () = assert!(CACHE_RECENCY_PERSIST_SECONDS < PREFETCH_PROTECT_SECONDS);
 const _: () = assert!(INLINE_FILE_B64_MAX == 1_368);
 const _: () = assert!(SNAPSHOT_DEBOUNCE_MS < FLUSH_INTERVAL_MIN_SECONDS * 1_000);
+const _: () = assert!(COPY_PASS_GAP_MIN_SECONDS < COPY_PASS_GAP_MAX_SECONDS);
+const _: () = assert!(COPY_PASS_GAP_MAX_SECONDS <= FLUSH_DELAY_MAX_SECONDS);
+const _: () = assert!(COPY_PASS_GAP_FACTOR > 0 && COPY_READ_ATTEMPTS_MAX > 0);
+// `kleyad` forwards the answer that names them.
+const _: () = assert!(COPY_PROBLEMS_BYTES_MAX < kleya_core::remote::FRAME_MAX / 4);
 const _: () = assert!(FLUSH_INTERVAL_MIN_SECONDS < FLUSH_DELAY_MAX_SECONDS);
 const _: () = assert!(FLUSH_DELAY_MAX_SECONDS < FLUSH_INTERVAL_MAX_SECONDS);
 const _: () = assert!(FLUSH_INTERVAL_MAX_SECONDS < FLUSH_COMMIT_SECONDS_MAX);

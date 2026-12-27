@@ -694,10 +694,22 @@ fn assert_messages_fit(
         mlkem768_ciphertext_b64: sealed.mlkem768_ciphertext_b64,
         sealed_subkeys_b64: sealed.sealed_subkeys_b64,
         mountpoint: Some("m".repeat(4_096)),
+        headless: false,
         workspace: Some(WorkspaceName::new("w".repeat(63)).unwrap()),
         lease_mode: None,
     };
     attach.validate().unwrap();
+    assert!(!serde_json::to_string(&attach).unwrap().contains("headless"));
+    let mut nowhere = attach.clone();
+    if let SpaceIpcRequest::AttachGrant { headless, .. } = &mut nowhere {
+        *headless = true;
+    }
+    let refused = nowhere.validate().unwrap_err().to_string();
+    assert!(refused.contains("has no mountpoint"), "{refused}");
+    if let SpaceIpcRequest::AttachGrant { mountpoint, .. } = &mut nowhere {
+        *mountpoint = None;
+    }
+    nowhere.validate().unwrap();
     // `kleyad` forwards it in base64.
     let framed = serde_json::to_vec(&attach).unwrap().len() * 4 / 3 + 256;
     assert!(framed < CONTROL_FRAME_BYTES_MAX, "{framed}");

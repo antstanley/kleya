@@ -33,6 +33,7 @@ use std::{
 };
 
 mod display_text;
+mod launch_progress;
 mod on_terminal;
 mod space_exec;
 mod space_quarantine;
@@ -279,6 +280,7 @@ async fn space_status_sign_commit_and_exit_code_75_on_fenced_lease() {
                 grant: None,
                 stuck_mount: None,
                 lost_writes: None,
+                manifest_missing: false,
             },
         )
         .await
@@ -1293,6 +1295,7 @@ case "$request" in
 esac
 printf '%s\n' "$request" >> '{dir}/requests'
 case "$request" in
+  '{{"kind":"init-check"'*) echo '{{"kind":"init-state","state":"empty","found":null}}' ;;
   '{{"kind":"init"'*) echo '{{"kind":"ok"}}' ;;
   '{{"kind":"recover-check"'*) cat '{dir}/check' ;;
   '{{"kind":"recover-copied"'*) cat '{dir}/copied' ;;
@@ -1836,6 +1839,56 @@ fn space_init_refuses_a_directory_bucket() {
     assert!(!tmp.path().join("spaces/alpha.json").exists());
 }
 
+#[test]
+fn space_init_takes_the_author_from_the_options_or_from_git() {
+    let init = |settings: &str, options: &[&str]| {
+        let (tmp, bin_dir, _, cfg_path) = setup_env_dir();
+        let worker = r#"case "$(cat)" in
+  '{"kind":"init-check"'*) echo '{"kind":"init-state","state":"empty","found":null}' ;;
+  *) echo '{"kind":"ok"}' ;;
+esac"#;
+        write_exec(&bin_dir.join("kleya-spaced"), worker);
+        fs::write(tmp.path().join(".gitconfig"), settings).unwrap();
+        let included = "[user]\nname = A B\nemail = a@example.com\n";
+        fs::write(tmp.path().join("included"), included).unwrap();
+        let args = [&["init", "alpha", "--bucket", "b"], options].concat();
+        let mut command = kleya_in(&tmp, &cfg_path, &args);
+        // Git would read the settings of whoever runs the tests there.
+        let output = command.env_remove("XDG_CONFIG_HOME").output().unwrap();
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let config = fs::read(tmp.path().join("spaces/alpha.json")).unwrap();
+        let config: serde_json::Value = serde_json::from_slice(&config).unwrap();
+        let author = config["author_template"]["author_email"].as_str();
+        let last = stdout.lines().last().unwrap().to_owned();
+        (author.map(str::to_owned), last)
+    };
+    let both = "[user]\nname = A B\nemail = a@example.com\n";
+    for settings in [both, "[include]\npath = included\n"] {
+        let (author, told) = init(settings, &[]);
+        assert_eq!(author.as_deref(), Some("a@example.com"), "{settings}");
+        assert_eq!(told, "commits are made as 'A B <a@example.com>'");
+    }
+
+    let options = ["--author-name", "C", "--author-email", "{workspace}@c.d"];
+    let (author, told) = init(both, &options);
+    assert_eq!(author.as_deref(), Some("{workspace}@c.d"));
+    assert_eq!(told, "commits are made as 'C <{workspace}@c.d>'");
+
+    for incomplete in [
+        "",
+        "[user]\nname = A B\n",
+        "[user]\nemail = a@example.com\n",
+    ] {
+        let (author, told) = init(incomplete, &[]);
+        assert_eq!(author, None, "{incomplete}");
+        assert!(told.starts_with("no author: commits get an invented one"));
+        assert!(told.contains("--author-name") && told.contains("--author-email"));
+        // The Space exists by now, and another `init` would be refused.
+        assert!(told.contains("author_template") && told.contains("spaces/alpha.json"));
+    }
+}
+
 /// Outcome of one `kleya node update` against a scripted local `kleyad`.
 struct UpdateRun {
     code: Option<i32>,
@@ -2027,6 +2080,7 @@ async fn node_update_replaces_kleyad_then_noded_and_outlasts_failed_attempts() {
             node_answers(CoreFrame::Parked, "old-rev"),
             node_answers(CoreFrame::Ok, "old-rev"),
             node_fails(BusErrorCode::Io),
+            node_fails(BusErrorCode::NoAnswer),
             node_fails(BusErrorCode::Stale),
             node_answers(CoreFrame::Parked, new),
             node_answers(CoreFrame::Ok, new),
@@ -2040,6 +2094,7 @@ async fn node_update_replaces_kleyad_then_noded_and_outlasts_failed_attempts() {
     let kinds = [
         "park",
         "install-core",
+        "park",
         "park",
         "park",
         "park",

@@ -242,8 +242,14 @@ async fn mount(store: &Arc<dyn ObjectStore>, auth: &SpaceAuthority, limit: Durat
     let now = SystemClock.now_unix();
     let (role, until) = (GrantRole::Writer, now + 86_400);
     let mut request = build_custom_attach_request(auth, &enroll, role, vec![], now, until);
-    if let SpaceIpcRequest::AttachGrant { mountpoint: to, .. } = &mut request {
+    if let SpaceIpcRequest::AttachGrant {
+        mountpoint: to,
+        headless,
+        ..
+    } = &mut request
+    {
         *to = Some(mountpoint.display().to_string());
+        *headless = to.is_none();
     }
     let attached = ipc_request(daemon.control_socket(), &request).await;
     assert_eq!(attached.unwrap(), SpaceIpcResponse::Ok);
@@ -326,6 +332,7 @@ async fn contend(
     limit: Duration,
 ) -> Tally {
     let auth = SpaceAuthority::new("alpha", 0x7C);
+    auth.init_in(store.as_ref()).await;
     let mut mounted = Vec::new();
     for _ in 0..mounts {
         mounted.push(Box::pin(mount(&store, &auth, limit)).await);
@@ -411,6 +418,7 @@ async fn one_of_several_programs_takes_a_file_in_shared_each_time() {
     }
     let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new(Arc::new(SystemClock)));
     let auth = SpaceAuthority::new("alpha", 0x7E);
+    auth.init(store.as_ref());
     let mut mounted = Vec::new();
     for _ in 0..3 {
         let limit = Duration::from_secs(240);
@@ -478,6 +486,7 @@ async fn programs_read_release_and_cannot_misuse_claims() {
     }
     let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new(Arc::new(SystemClock)));
     let auth = SpaceAuthority::new("alpha", 0x7D);
+    auth.init(store.as_ref());
     let limit = Duration::from_secs(240);
     let mounted = Box::pin(mount(&store, &auth, limit)).await;
     let dir = mounted.mountpoint.join("shared/claims");

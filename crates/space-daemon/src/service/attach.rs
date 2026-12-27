@@ -3,10 +3,11 @@
 
 use super::durable::{put_carry, restore};
 use super::heartbeat::Watching;
+use super::place::Place;
 use super::state::{AttachedSpace, DaemonState, GrantEnd, SpaceState, SuspendedSpace};
 use super::{build_object_store, not_attached, ActiveLease, CommitSigner, PresenceOf, SpaceDaemon};
 use crate::{
-    access::{AccessSource, Followed},
+    access::{in_time, AccessSource, Followed},
     claims::ClaimSource,
     contributions::{
         apply::{correct_config, create_repository},
@@ -16,6 +17,7 @@ use crate::{
     limits::{BYTES_PER_GIB, HAND_BACK_TIMEOUT},
     local_store::LocalStore,
     peers::PeerSource,
+    prefix::first_in_use,
     records::read_manifest,
     snapshot_sync::{load_snapshot, LoadedSnapshot, SnapshotSource},
     sources::S3Access,
@@ -43,7 +45,7 @@ use space_nfs::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
-    path::{Path, PathBuf},
+    path::Path,
     sync::Arc,
     time::Duration,
 };
@@ -57,7 +59,7 @@ pub(super) struct AttachRequest {
     pub(super) grant: SpaceGrant,
     pub(super) mlkem768_ciphertext_b64: String,
     pub(super) sealed_subkeys_b64: String,
-    pub(super) mountpoint: Option<PathBuf>,
+    pub(super) place: Place,
     pub(super) workspace: Option<WorkspaceName>,
     pub(super) lease_mode: Option<LeaseMode>,
 }
@@ -78,6 +80,8 @@ struct Access {
 
 /// What `manifest.sealed` and this host's marks contribute to an attach.
 struct SpaceSettings {
+    /// Whether there is no manifest, so that everything else but the marks is the default.
+    manifest_missing: bool,
     default_vcs: VcsMode,
     ignore: SpaceIgnore,
     store_copies: Vec<StoreCopyWindow>,
@@ -103,15 +107,19 @@ impl SpaceDaemon {
         &self,
         request: AttachRequest,
     ) -> Result<SpaceIpcResponse> {
-        let (mountpoint, workspace) = (request.mountpoint.clone(), request.workspace.clone());
+        let (place, workspace) = (request.place.clone(), request.workspace.clone());
         let lease_mode = request.lease_mode;
+        self.check_place(&place).await?;
         let access = self.open_access(request).await?;
         // Another grant could let programs edit what this one is about to leave out.
         let _alone = self.attaching.lock().await;
-        let used = match self.store_left_out(&access.grant).await {
-            Ok(()) => Box::pin(self.use_access(access, mountpoint, workspace, lease_mode)).await,
-            Err(err) => Err(err),
-        };
+        let used = async {
+            // One that was before this one may have mounted the Space.
+            self.check_place(&place).await?;
+            self.store_left_out(&access.grant).await?;
+            Box::pin(self.use_access(access, place, workspace, lease_mode)).await
+        }
+        .await;
         if used.is_err() {
             self.go_on_with_grant().await;
         }
@@ -122,7 +130,7 @@ impl SpaceDaemon {
     async fn use_access(
         &self,
         access: Access,
-        mountpoint: Option<PathBuf>,
+        place: Place,
         workspace: Option<WorkspaceName>,
         lease_mode: Option<LeaseMode>,
     ) -> Result<SpaceIpcResponse> {
@@ -135,7 +143,7 @@ impl SpaceDaemon {
             }
             return Err(daemon_is_stopping());
         }
-        self.enter(state, access, mountpoint.as_deref()).await?;
+        self.enter(state, access, &place).await?;
         let attached = state.attached_mut(&self.options.space, now)?;
         if lease_mode.is_some() && attached.lease_mode != lease_mode {
             attached.lease_mode = lease_mode;
@@ -161,7 +169,7 @@ impl SpaceDaemon {
         for (workspace, left) in unsettled {
             self.settle_workspace(&workspace, left).await;
         }
-        self.finish_attach(mountpoint).await?;
+        self.finish_attach(&place).await?;
         let mut attached = match workspace {
             Some(workspace) => self.attach_workspace(workspace, lease_mode, false).await?,
             None => self.lock_attached().await?,
@@ -176,7 +184,7 @@ impl SpaceDaemon {
     }
 
     /// Let programs use an attached Space.
-    async fn finish_attach(&self, mountpoint: Option<PathBuf>) -> Result<()> {
+    async fn finish_attach(&self, place: &Place) -> Result<()> {
         let mut attached = self.lock_open().await?;
         let attached = &mut *attached;
         self.adopt_winners(attached).await;
@@ -185,11 +193,14 @@ impl SpaceDaemon {
         if let Err(err) = self.upload_attestations(attached).await {
             warn!(error = %err, "journaled commit attestations not stored yet");
         }
-        let target = mountpoint.or_else(|| attached.mountpoint.clone());
-        if let Some(target) = target.filter(|_| attached.nfs.is_none()) {
-            self.mount_attached(attached, &target).await?;
+        if attached.nfs.is_some() {
+            return Ok(());
         }
-        Ok(())
+        let earlier = attached.mountpoint.as_deref();
+        match self.mountpoint_for(place, earlier)? {
+            Some(target) => self.mount_attached(attached, &target).await,
+            None => attached.forget_mountpoint(),
+        }
     }
 
     /// The attached Space, unless it is being torn down.
@@ -270,6 +281,8 @@ impl SpaceDaemon {
         let source = self.open_source(&config, &subkeys).await?;
         self.access.load(&source).await?;
         self.verify_new_grant(&grant, &source).await?;
+        self.check_is_somewhere(&config, source.store.as_ref())
+            .await?;
         let presence_updated_at = self.announce_grant(&grant, &source).await?;
         let followed = self.access.refresh(&source).await?;
         let subkeys = self.current_keys(&grant, subkeys, &followed)?;
@@ -305,6 +318,41 @@ impl SpaceDaemon {
         } else {
             Err(other_space())
         }
+    }
+
+    /// Fail for a Space of which neither the bucket nor this host has anything, before this
+    /// attach stores the first thing there.
+    ///
+    /// In doubt the Space is attached, so that no owner is kept from work that is there.
+    async fn check_is_somewhere(
+        &self,
+        config: &SpaceConfig,
+        store: &dyn ObjectStore,
+    ) -> Result<()> {
+        let is_held = !matches!(self.state.lock().await.space, SpaceState::Detached);
+        if is_held || self.store_dir.has_store() {
+            return Ok(());
+        }
+        if store.get(s3_keys::manifest()).await?.is_some() {
+            return Ok(());
+        }
+        match in_time(first_in_use(store)).await {
+            Ok(None) => {}
+            Ok(Some(_)) => return Ok(()),
+            Err(err) => {
+                warn!(error = %err, "cannot tell whether the prefix of the Space is empty");
+                return Ok(());
+            }
+        }
+        let (space, bucket) = (&config.space_name, &config.bucket);
+        Err(SpaceError::Validation {
+            reason: format!(
+                "there is nothing of the Space '{space}' in '{}'. If it already holds work, \
+                 check \"bucket\" and \"prefix\" in '{space}.json'. If its init did not finish, \
+                 run: kleya space init {space} --bucket {bucket}",
+                config.location()
+            ),
+        })
     }
 
     async fn open_source(
@@ -433,12 +481,14 @@ impl SpaceDaemon {
             keys,
         )?;
         let mut settings = SpaceSettings {
+            manifest_missing: true,
             default_vcs: VcsMode::Git,
             ignore: SpaceIgnore::with_defaults(),
             store_copies: Vec::new(),
             marks,
         };
         if let Some(stored) = read_manifest(store, keys, &config.space_id).await? {
+            settings.manifest_missing = false;
             settings.default_vcs = stored.manifest.vcs;
             settings.store_copies = stored.manifest.store_copies;
             if !stored.manifest.default_ignore.is_empty() {
@@ -451,12 +501,7 @@ impl SpaceDaemon {
     /// Make `access` the current one, whatever this daemon or an earlier one holds of the Space.
     ///
     /// A first attach is mounted here, because it leaves nothing behind if that fails.
-    async fn enter(
-        &self,
-        state: &mut DaemonState,
-        access: Access,
-        mountpoint: Option<&Path>,
-    ) -> Result<()> {
+    async fn enter(&self, state: &mut DaemonState, access: Access, place: &Place) -> Result<()> {
         let attached = match &mut state.space {
             SpaceState::Attached(existing) => {
                 if existing.config.space_id != access.config.space_id {
@@ -476,18 +521,14 @@ impl SpaceDaemon {
                 }
                 self.resume(suspended, access).await?
             }
-            SpaceState::Detached => self.attach_store(access, mountpoint).await?,
+            SpaceState::Detached => self.attach_store(access, place).await?,
         };
         state.space = SpaceState::Attached(Box::new(attached));
         Ok(())
     }
 
     /// Open the local store that an earlier run has left, or attach with an empty one.
-    async fn attach_store(
-        &self,
-        access: Access,
-        mountpoint: Option<&Path>,
-    ) -> Result<AttachedSpace> {
+    async fn attach_store(&self, access: Access, place: &Place) -> Result<AttachedSpace> {
         let cache_max_bytes = self.options.cache_max_bytes_override.unwrap_or_else(|| {
             u64::from(access.config.cache_max_gib).saturating_mul(BYTES_PER_GIB)
         });
@@ -502,7 +543,7 @@ impl SpaceDaemon {
             return self.resume(&mut suspended, access).await;
         }
         let created = match owner {
-            Ok(()) => self.create_attached(access, local, mountpoint).await,
+            Ok(()) => self.create_attached(access, local, place).await,
             Err(err) => Err(err),
         };
         if created.is_err() {
@@ -518,15 +559,15 @@ impl SpaceDaemon {
         &self,
         access: Access,
         local: LocalStore,
-        mountpoint: Option<&Path>,
+        place: &Place,
     ) -> Result<AttachedSpace> {
         let vfs = self.new_vfs(&access.config.space_name, local.store())?;
         local.begin_use()?;
         let ignore = access.settings.ignore.clone();
         let mut attached = self.new_attached(access, vfs, local, ignore);
         attached.save(|_| Ok(()))?;
-        if let Some(mountpoint) = mountpoint {
-            self.mount_attached(&mut attached, mountpoint).await?;
+        if let Some(mountpoint) = self.mountpoint_for(place, None)? {
+            self.mount_attached(&mut attached, &mountpoint).await?;
         }
         Ok(attached)
     }
@@ -961,6 +1002,7 @@ fn renew(existing: &mut AttachedSpace, access: Access) -> Result<()> {
     existing.source = access.source;
     existing.presence_updated_at = Some(access.presence_updated_at);
     existing.presence_key_id = existing.grant.key_id;
+    existing.manifest_missing = settings.manifest_missing;
     existing.default_vcs = settings.default_vcs;
     existing.store_copies = settings.store_copies;
     existing.store = access.store;
@@ -991,6 +1033,7 @@ impl SpaceDaemon {
             has_joined: false,
             source: access.source,
             subkeys: access.subkeys,
+            manifest_missing: access.settings.manifest_missing,
             default_vcs: access.settings.default_vcs,
             ignore,
             store_copies: access.settings.store_copies,

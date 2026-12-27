@@ -58,6 +58,7 @@ kleya launch --name worker \
   --connect
 ```
 
+- stdout has `ready: id=... name=...` only when the Node is ready. `running: ...` (with `--no-wait-bootstrap` or `--enrollment fingerprint`) says nothing about its bootstrap. stderr says what the launch waits for.
 - Default enrollment is `--enrollment secret` (requires `KLEYA_AWS_ENROLLMENT_KEY_ARN` and `KLEYA_AWS_ENROLLMENT_PROFILE_ARN`). Use `--enrollment fingerprint` when KMS/IAM is not configured.
 - Enroll bare-metal Linux, macOS, or container Nodes directly with zero cloud provider plugins:
   ```bash
@@ -73,7 +74,7 @@ kleya node exec dev -- git status --short
 # Run a coding harness over pipes or a PTY (PTY requires a local terminal)
 kleya node harness dev -- codex exec -
 kleya node harness dev --pty -- claude
-kleya node harness dev --pty --space work --ws agent-1 -- claude
+kleya node harness dev --pty --space work --ws agent-1 -- claude   # runs in ws/agent-1 on the Node
 
 # Start a persistent detached session via a configured RemoteMachine TerminalAdapter (e.g. Rex)
 kleya node terminal dev -- claude
@@ -107,6 +108,8 @@ kleya list --json          # versioned {"version":"1","items":[...]} JSON envelo
 kleya terminate <handle>   # interactive confirm on stderr; unmounts its Spaces first
 ```
 
+`kleya list` shows one region of one account. If stderr says `paired, but not in this answer`, those Nodes can still run and cost money: tell the user, and list their region with `--region`.
+
 **Never pass `--yes` to `kleya terminate` unless the user explicitly authorized non-interactive termination in this turn.** Termination is irreversible.
 
 Exit `10` from `kleya terminate --yes` means that the Node still runs and that edits in the Spaces named on stderr may not be stored. Report those Spaces and the reasons. **Never add `--discard-unflushed` unless the user accepts the loss of those edits in this turn.**
@@ -117,6 +120,9 @@ Commits made in a Space reach the other hosts by themselves, usually within a mi
 
 ```bash
 # Initialize and mount an encrypted S3/R2/Tigris/MinIO Space locally (default ~/space/<name>)
+# The last line names the author of commits, from --author-name/--author-email or the user's Git settings. If it says
+# `no author`, ask the user for a name and email and set `author_template` in ~/.config/kleya/spaces/work.json
+# Needs kleya-spaced on this machine: kleya cap enable spaces
 kleya space init work --bucket my-kleya-spaces --region eu-west-1
 kleya space mount work --ws main
 kleya space status work --json
@@ -127,8 +133,9 @@ kleya space ws list work --json
 kleya space ws flush work agent-1     # wait until every edit so far is in the bucket
 kleya space ws release work agent-1
 
-# Attach and mount a Space on a paired remote Node (mints a bounded SpaceGrant + ML-KEM-768 subkeys)
-kleya space attach work --node dev --mountpoint /home/ec2-user/space/work --ws agent-1 --grant-ttl-hours 24
+# Attach a Space on a paired remote Node and mount it at ~/space/work there. --mountpoint names another place,
+# --no-mount mounts nothing. A Space that is mounted stays where it is
+kleya space attach work --node dev --ws agent-1 --grant-ttl-hours 24
 # A Node can change only the workspaces named with --ws (repeat it for more). --shared-write lets it change the
 # whole Space, with the branches, artifacts and shared/ of all hosts: use it only if the user asks for it.
 # Every attach replaces the last grant, so repeat all options
@@ -148,6 +155,7 @@ kleya space artifact get work ci/report.tar.zst ./report.tar.zst
 
 # Sync memory-only session credentials (interactive consent on stderr; requires TTY)
 kleya space creds sync work --preset github --preset agent --node dev
+# Runs in ws/main of the mount, with the synced credentials. Without `-- <cmd>` it opens a login shell
 kleya space exec work --ws main -- gh pr status
 kleya space creds revoke work --node dev
 
@@ -198,6 +206,10 @@ kleya space rotate-keys work
 - If a command says that access records are in conflict, show the message to the user before you run `rotate-keys`: a host may have had access that it should not have.
 - If a command names hosts that cannot get the new keys, show them to the user. Never add `--allow-undelivered` unless the user has seen which hosts get no keys.
 - If a command reports `unknown-key` again after two minutes, an access record may be lost. You may run `kleya space recover work --lost-record --dry-run`, which at most puts back a record that a host or this machine still has. Show its output to the user, above all the `undecided` lines. Never choose `--keep` or `--revoked` for a host yourself, and never run the command without `--dry-run` yourself: it removes every host from the Space, and only the user knows whom they had revoked.
+- `kleya space init` exits `2` if this host already has a Space of that name. Use `kleya space mount <name>`, or another name for a new Space. Never move or delete `<name>.json` or `<name>.key` in `~/.config/kleya/spaces/` to get past this without asking the user: without the key nobody can open the Space as its owner.
+- `kleya space init` also exits `2` if the prefix in the bucket `is in use`, and `74` if it cannot be listed. Nothing was changed then. Never delete objects in the bucket to get past this: the prefix may hold the only copy of somebody's work. The message ends with a command for another prefix; ask the user before you run it. Exit `0` means that the Space is stored in the bucket.
+- If `kleya space init` exits `74` with `the manifest is not known to be in`, or was interrupted, run the same command again with the same options. It finishes the Space with the root key that is on this host. If it says that the Space `is complete`, mount it. If it says that `another host has made a Space`, ask the user before you change `prefix` in `<name>.json`.
+- If `kleya space mount` or `attach` exits `2` with `there is nothing of the Space`, ask the user whether the Space was ever used. If it was, `bucket`, `prefix`, `region` or `endpoint_url` in `<name>.json` is wrong; do not run `init`. If it was only just made, run the `kleya space init` that the message names. If a mount says that the Space `has no manifest`, it works with default settings; tell the user. If work is missing too, do not run `init`: the place in `<name>.json` may be wrong.
 - Never delete `~/.config/kleya/spaces/<name>.access`. If a message says that it cannot be used, show it to the user.
 - Exit `1` from `kleya space revoke` or `kleya space rotate-keys` means that the change is in force and a step named on stderr is left. Repeat the command, which is safe. Exit `1` from `recover --lost-record --dry-run` means that something is lost or cannot be opened, and nothing was changed.
 - `kleya node revoke --spaces --json` lists each Space under `spaces` with an `outcome`. Report every one that is not `revoked`, with its reason; a `not-listed` Node can still hold a grant. With exit `74` stdout is empty and stderr says the same. Do not run the `kleya space revoke` commands that it prints without asking.
@@ -271,7 +283,7 @@ Read `data.entries[].action` from `kleya update --check --json`: `replace` and `
 
 Update the workstation first, then each paired Node with `kleya node update`, before any other command to that Node. The files come from `bin_dir` and must be built for the Node, so a macOS workstation needs both flags for a Linux Node. The command waits up to four minutes for the Node to return and ends open sessions on it. If it exits `74`, read the reason: a refused binary changed nothing, and a `kleyad` that did not work has been replaced by the previous one. Running it again is safe.
 
-If a write in a Space workspace fails with `Read-only file system`, the files and the machine are fine: the workspace is `paused` or `fenced`. Do not change permissions, remount or copy the repository. Run `kleya space status <space>` on that host and react as for exit code `75`. `kleya space exec` stops its program in this case, `kleya node harness` does not. `kleya space mount` defaults to `--lease-mode optimistic` (writable offline), Nodes to `strict`.
+If a write in a Space workspace fails with `Read-only file system`, the files and the machine are fine: the workspace is `paused` or `fenced`. Do not change permissions, remount or copy the repository. Run `kleya space status <space>` on that host and react as for exit code `75`. `kleya space exec` stops its program in this case, unless it was given `--no-watch`. `kleya node harness` does not. `kleya space mount` defaults to `--lease-mode optimistic` (writable offline), Nodes to `strict`.
 
 If a program in a Space fails with `No space left on device`, the disk that holds the Space's local store is full; the chunk cache and files that are already in the bucket have made room. Free disk space and repeat the program. Do not unmount with `--force` or `--offline` to gain space: edits that are not flushed stay on the disk, and only `--discard` deletes them.
 
@@ -291,16 +303,16 @@ On macOS, `cp -R` into a Space can copy everything and still exit with status 1 
 | `3` | Node, binding, default VPC, or subnet not found | Check `--region` / `kleya list` / `aws ec2 create-default-vpc` or set `subnet_id` |
 | `4` | Ambiguous handle | Disambiguate with the immutable provider ID (e.g. `i-...`) |
 | `6` | Launch wait timed out (600s) | The instance was started and may still run. Check `kleya list` before launching another |
-| `8` | Bootstrap readiness failed / timed out (15m) | Check that the Node can reach `https://dl.kleya.dev`, and the URLs and SHA-256 in `[providers.aws.artifacts]` if the config has any |
+| `8` | The Node is not ready: its bootstrap runs, has failed, or took longer than 15 minutes. stderr has the reason | `cloud-init is running`: wait and repeat. `cloud-init failed`: waiting does not help; read the log with `kleya node exec <handle> --ignore-readiness -- sudo tail -n 50 /var/log/cloud-init-output.log`, check that the Node can reach `https://dl.kleya.dev`, and the URLs and SHA-256 in `[providers.aws.artifacts]` if the config has any, and report the cause. The Node keeps running and costs money: ask the user before `kleya terminate`. Use `--ignore-readiness` only to examine a Node |
 | `9` | Unmanaged Node | Kleya refuses to operate on resources lacking `kleya:managed=true` |
-| `10` | Confirmation or consent declined or not given in time, `terminate --yes` with edits that may not be stored, `space unmount --discard` without `--yes`, `kleya update` interrupted before it replaced anything, or the wait of `kleya node update` interrupted | User aborted; do not retry without asking |
+| `10` | Confirmation or consent declined or not given in time, `terminate --yes` with edits that may not be stored, `space unmount --discard` without `--yes`, `kleya update` interrupted before it replaced anything, or the wait of `kleya node update`, `kleya node enroll` or `kleya cap enable --node` interrupted | User aborted; do not retry without asking |
 | `70` | Compute provider plugin or auth adapter error | Inspect stderr for upstream AWS/provider error. If it says that a Node may have been started, was not terminated or still runs, tell the user and check `kleya list`: it costs money. `kleya list` does not show an instance for which stderr gives an `aws ec2 terminate-instances` command; ask before you run that |
 | `71` | No capacity at the provider now; nothing was started. If stderr says that the spot request can stay open, look for it with the command given there | Retry later, or ask the user about another `--instance-type`, `--market on-demand` (costs more) or a `subnet_id` in another zone |
 | `72` | A quota of the account is reached; nothing was started | Do not retry. Show the user the quota that stderr names, and offer a smaller type or `kleya list` to find Nodes to terminate |
 | `74` | I/O, IPC, an invalid reply of a plugin, daemon or Node, output that cannot be written, unreachable `kleyad.sock`, revision mismatch, failed/partial `kleya update`, a pushed binary the Node refused or rolled back, `garbage collection stopped`, or `flush of workspace ... is incomplete` | Check `kleya daemon status`; run `kleya node update <handle>` on revision mismatch; after a failed update report what stderr names before retrying, above all a service that is not running on the Node, and do not add sudo rules or change services on the Node without asking. For the two Space messages, report the object or path they name; edits are kept, so retry. `space unmount --force` and `--offline` keep them on the host too; mounting the Space again goes on with them. **Never use `space unmount --discard` unless the user accepts the loss of those edits in this turn** |
 | `75` | Space workspace `LeaseFenced` | Run `kleya space status <space> --json` and read `state`. `paused`: a `strict` workspace had no S3 for 120 seconds; it is writable again by itself once S3 answers, so restore the connection, do not take over, and then repeat the command. `fenced`: another host took over; look at `kleya space quarantine list <space>` before reattaching, and bring edits back with `quarantine restore`. Ask the user before `quarantine delete`, which deletes the edits here and in the bucket, and before `space unmount --discard`, which deletes the whole local store, with commits that this host has not stored yet (`durability.shared.state` is not `clean`) and what `durability.shared.unpublished` names |
 | `76` | `node revoke`: the Node is no longer trusted here, but it did not acknowledge | Repeat the command to notify it; do not treat it as still paired. With `--spaces`, also check what stderr or `spaces` says about each Space |
-| `130` | Cancelled (SIGINT / Ctrl-C) | Stop and ask the user before retrying |
+| `130` | Cancelled (SIGINT / Ctrl-C). A foreground program on the Node was told to end | Stop and ask the user before retrying |
 
 ## Quick reference
 
@@ -320,7 +332,7 @@ kleya launch [--name <n>] [--instance-type <t>] [--disk <GiB>] [--market spot|on
              [--enrollment secret|fingerprint] [--space <s> [--ws <w>] [--shared-write] [--lease-mode strict|optimistic] [--site <l>]]
              [--machine <f>] [--remote-job <f>] [--wait-bootstrap|--no-wait-bootstrap] [--connect] [--dry-run]
 kleya list [--json]
-kleya connect <handle>
+kleya connect <handle> [--ignore-readiness]
 kleya terminate <handle> [--yes] [--discard-unflushed]
 kleya node configure|apply|exec|harness|terminal|copy|enroll|update <handle> ...
 kleya node revoke <handle> [--spaces] [--json]   # works when the Node is offline
