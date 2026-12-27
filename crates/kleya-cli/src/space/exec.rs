@@ -119,6 +119,8 @@ pub(super) async fn run_space_exec(
         workspace: parse_ws_name(ws)?,
         has_host_files,
     };
+    #[cfg(target_os = "linux")]
+    keep_out_of_core_dumps()?;
     let ready = async {
         let command = target.command(command).await?;
         match target.lost().await {
@@ -137,6 +139,15 @@ pub(super) async fn run_space_exec(
     }
     // Whoever started this process so signals the program itself, and sees how it ended.
     Err(Error::Io(command.into_std().exec()))
+}
+
+/// Keep the credentials of the program, which pass through this process, out of its core dumps.
+///
+/// The limit that other commands set would also hold for the program. This ends when the program
+/// is started, and there is nothing like it on macOS.
+#[cfg(target_os = "linux")]
+fn keep_out_of_core_dumps() -> io::Result<()> {
+    nix::sys::prctl::set_dumpable(false).map_err(Into::into)
 }
 
 /// What has become of a command. One that runs as another user cannot always be stopped, and that
