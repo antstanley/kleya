@@ -35,9 +35,10 @@ pub(super) async fn run(
     // All of this comes before the root key, for which a key store can ask its user.
     place::check_earlier(cfg, &space, &format!("mount {space}"))?;
     let setting = Setting::of(cfg, &space)?;
-    let chosen = match place::compare(cfg, &space, &setting, cancel).await? {
-        Compared::Ready(chosen) => Some(chosen),
-        Compared::KeepsStore => None,
+    let (chosen, only_renews) = match place::compare(cfg, &space, &setting, cancel).await? {
+        Compared::Ready(chosen) => (Some(chosen), false),
+        Compared::KeepsStore => (None, false),
+        Compared::OnlyRenews => (None, true),
         Compared::Refused(code) => return Ok(code),
     };
     let mut owner = Owner::open(cfg, name)?;
@@ -52,7 +53,8 @@ pub(super) async fn run(
         grant_ttl_hours: GRANT_TTL_HOURS,
         site: local_site(options.site, &owner.config),
     };
-    attach_space(cfg, &mut owner, AttachHost::Local, &attach, cancel).await?;
+    let host = AttachHost::Local { only_renews };
+    attach_space(cfg, &mut owner, host, &attach, cancel).await?;
     output::line(format_args!(
         "mounted space '{space}' at {}",
         mountpoint.display()

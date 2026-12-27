@@ -62,7 +62,7 @@ Each binary has its own archive, `<package>-<target>.tar.xz`:
 
 Releases up to `v0.1.0-rc.7` contain `kleya` alone. With those, build the other binaries from source.
 
-Every release publishes `blake3.sum`, `SHA256SUMS` (for EC2 AL2023 raw-binary pins), and keyless Sigstore `.sigstore.bundle` signatures for every artifact. `kleya update`, `kleya cap enable`, and `kleya node provider enable` verify every downloaded archive against `blake3.sum` over TLS 1.3 (`X25519MLKEM768` preferred). See the full [Getting Started](docs/getting-started.md#2-install-kleya-and-kleyad) guide (or [`https://kleya.dev`](https://kleya.dev)) for manual `b3sum` + `cosign` verification instructions.
+Every release publishes `blake3.sum`, `SHA256SUMS` (with which EC2 Nodes check their binaries on first boot), and keyless Sigstore `.sigstore.bundle` signatures for every artifact. `kleya update`, `kleya cap enable`, and `kleya node provider enable` verify every downloaded archive against `blake3.sum` over TLS 1.3 (`X25519MLKEM768` preferred). See the full [Getting Started](docs/getting-started.md#2-install-kleya-and-kleyad) guide (or [`https://kleya.dev`](https://kleya.dev)) for manual `b3sum` + `cosign` verification instructions.
 
 [`kleya update`](docs/getting-started.md#6-update-kleya) replaces `kleya` and every other one of these binaries in `bin_dir`. It does not cover `kleya-auth-*` or other third-party plugins, and it refuses a release that lacks a binary you have installed.
 

@@ -168,7 +168,7 @@ impl SpaceDir {
     pub(super) fn open(home: &Path, space: &str, create: bool) -> io::Result<Option<Self>> {
         assert!(!space.contains('/'));
         // Nothing is left there, whatever else is wrong with the place.
-        if !create && is_missing(&home.join("kleya/workspaces").join(space)) {
+        if !create && is_missing(&home.join(super::BELOW_CACHES).join(space)) {
             return Ok(None);
         }
         let Some((mut above, mut path)) = open_cache_home(home, create)? else {

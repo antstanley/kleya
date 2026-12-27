@@ -972,6 +972,8 @@ impl SpaceDaemon {
             // The grant has ended, or was never here.
             SpaceState::Suspended(_) | SpaceState::Detached => (None, None),
         };
+        let manifest_missing =
+            matches!(&state.space, SpaceState::Attached(space) if space.manifest_missing);
         Ok(SpaceIpcResponse::Status {
             space_name: config.space_name.clone(),
             space_id: config.space_id,
@@ -988,6 +990,7 @@ impl SpaceDaemon {
             store_dir: Some(self.shown_place()),
             quarantines,
             host_files: Vec::new(),
+            manifest_missing,
         })
     }
 
@@ -1012,6 +1015,7 @@ impl SpaceDaemon {
             lost_writes: self.noted_lost_writes().clone(),
             store_dir: Some(self.shown_place()),
             quarantines: None,
+            manifest_missing: false,
         })
     }
 

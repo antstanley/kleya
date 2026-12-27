@@ -2,7 +2,7 @@
 //! not real.
 
 use crate::{
-    bench::{finish, Bench, Out},
+    bench::{finish, Bench, Fate, Out},
     nfs_client::RpcClient,
     on_terminal::OnTerminal,
     store_move::{read, write},
@@ -35,6 +35,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 /// Mounts that always work. No kernel sees them, and nobody uses them.
@@ -395,19 +396,21 @@ async fn a_difference_stops_a_mount() {
     assert_eq!(site.listing(), before);
 }
 
-/// The open question of the change: a renewal stops, and the present mount goes on.
+/// The store that counts is open, so the grant is renewed, and the next real mount stops.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_difference_stops_a_mount_that_only_renews_a_grant() {
+async fn a_difference_does_not_stop_a_mount_that_only_renews_a_grant() {
     let mut site = Site::new().await;
     site.mount().await.exits(0);
-    let ends = site.status().await["grant"]["expires_at"].clone();
+    let issued = |status: &serde_json::Value| status["grant"]["issued_at"].as_u64().unwrap();
+    let before = issued(&site.status().await);
     site.set_dir(&site.disk(0));
-    let out = site.mount().await.exits(2);
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    let out = site.mount().await.exits(0);
     let config = quoted(&site.config());
     has(
         &out,
         &[
-            "the Space stays mounted, and its grant ends 2",
+            "The Space stays mounted with it, and only its grant is renewed.",
             "run these and repeat the command:\n",
             &format!("  kleya --config {config} space unmount alpha --offline\n"),
             &format!("  kleya --config {config} space store move alpha\n"),
@@ -415,10 +418,104 @@ async fn a_difference_stops_a_mount_that_only_renews_a_grant() {
     );
     let status = site.status().await;
     assert_eq!(status["mounted"], true);
-    assert_eq!(status["grant"]["expires_at"], ends);
+    assert!(issued(&status) > before);
     // An unmount compares nothing.
     site.unmount_offline().await;
     assert!(has_store(&site.state()) && !site.disk(0).join("alpha").exists());
+    let out = site.mount().await.exits(2);
+    has(
+        &out,
+        &["Nothing was mounted or changed.", "to move it there:"],
+    );
+}
+
+/// `kleya` reads the root key and the bucket between its question to the daemon and the attach.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renewal_opens_no_store_if_the_space_was_unmounted_meanwhile() {
+    for unmount in [
+        &["unmount", "alpha", "--offline"][..],
+        &["unmount", "alpha"],
+    ] {
+        let mut site = Site::new().await;
+        site.mount().await.exits(0);
+        site.set_dir(&site.disk(0));
+        let (reached, go_on) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let held = (Arc::clone(&reached), Arc::clone(&go_on));
+        site.bench.before_each(move |_| {
+            let (reached, go_on) = held.clone();
+            async move {
+                reached.notify_one();
+                go_on.notified().await;
+                Fate::Answer
+            }
+        });
+        let args = ["mount", "alpha", "--ws", "main"];
+        let renewal = site.bench.machine.command(&args).spawn().unwrap();
+        let renewal = tokio::spawn(finish(renewal));
+        let limit = Duration::from_secs(20);
+        let is_held = tokio::time::timeout(limit, reached.notified()).await;
+        is_held.expect("the mount has not read the bucket");
+        site.run(unmount).await.exits(0);
+        site.restart().await;
+        let before = site.listing();
+        site.bench.clear();
+        go_on.notify_one();
+        let out = renewal.await.unwrap().exits(2);
+        has(&out, &["is not mounted any more", "repeat the command"]);
+        assert_eq!(out.stdout, "");
+        assert_eq!(site.listing(), before, "{unmount:?}");
+    }
+}
+
+/// A Space of which nothing is anywhere is refused after its place was chosen. That leaves no
+/// store, and the mount that follows makes one there and says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mount_that_finds_nothing_of_the_space_leaves_a_place_without_a_store() {
+    let mut site = Site::new().await;
+    let objects = site.bench.objects().await;
+    let empty = || async {
+        for (key, _, _) in site.bench.objects().await {
+            site.bench.delete(&key).await;
+        }
+    };
+    empty().await;
+    site.set_dir(&site.disk(0));
+    let nothing = "there is nothing of the Space 'alpha'";
+    for _ in 0..2 {
+        let out = site.mount().await.exits(2);
+        has(&out, &[nothing]);
+        assert!(!out.stderr.contains("made a new"), "{out:?}");
+        assert!(!has_store(&site.disk(0)) && !has_store(&site.state()));
+        assert_eq!(site.bench.objects().await.len(), 0);
+    }
+    // The place that holds no store binds nobody.
+    site.set_dir(&site.disk(1));
+    has(&site.mount().await.exits(2), &[nothing]);
+    assert!(!site.disk(0).join("alpha").exists());
+
+    for (key, _, bytes) in objects {
+        site.bench.put(&key, bytes).await;
+    }
+    let out = site.mount().await.exits(0);
+    let place = quoted(&site.disk(1).join("alpha"));
+    let made = format!("made a new local store for space 'alpha' at {place}");
+    has(&out, &[&made]);
+    site.unmount_offline().await;
+
+    // A store at a chosen place is something of the Space, and one that is away may be.
+    for (key, _, _) in site.bench.objects().await {
+        site.bench.delete(&key).await;
+    }
+    let away = site.disks.path().join("away");
+    fs::rename(site.disk(1), &away).unwrap();
+    let out = site.mount().await.exits(2);
+    has(&out, &["which is not there"]);
+    assert!(!out.stderr.contains(nothing), "{out:?}");
+    fs::rename(&away, site.disk(1)).unwrap();
+    // It is attached, and then it turns out that the bucket has lost the lease.
+    let out = site.mount().await.exits(2);
+    has(&out, &["the stored lease of workspace 'main' is missing"]);
+    assert!(!out.stderr.contains(nothing), "{out:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -746,6 +843,7 @@ pub fn older_status() -> SpaceIpcResponse {
         lost_writes: None,
         store_dir: None,
         quarantines: None,
+        manifest_missing: false,
     }
 }
 
