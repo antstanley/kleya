@@ -716,5 +716,6 @@ pub fn end_worktree(
     Ok(kept)
 }
 
-#[cfg(test)]
+// A copy never begins elsewhere, and what moves its files does not exist there.
+#[cfg(all(test, target_os = "linux"))]
 mod tests;
