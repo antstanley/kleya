@@ -333,7 +333,7 @@ async fn machine_is_enrolled_under_another_handle_while_the_old_one_is_asked() -
     }
     let enrolling = ctrl.ask(Some(&node), &pending, CoreFrame::Park, options);
     let (failed, enrolled) = in_turn(old, enrolling).await;
-    assert_eq!(failed.unwrap_err().0, BusErrorCode::Io);
+    assert_eq!(failed.unwrap_err().0, BusErrorCode::NoAnswer);
     let enrolled = enrolled.unwrap().binding;
     assert_eq!(enrolled.host_id, "box-1-again");
     assert_eq!(enrolled.state, HostBindingState::Paired);
@@ -364,7 +364,7 @@ async fn requests_under_two_handles_of_one_machine_take_turns() -> Result<()> {
     }
     let _dials = DialsIn::start(&node, &lab, &ctrl);
     let (failed, answer) = in_turn(old, current).await;
-    assert_eq!(failed.unwrap_err().0, BusErrorCode::Io);
+    assert_eq!(failed.unwrap_err().0, BusErrorCode::NoAnswer);
     assert_eq!(answer.unwrap().binding, lab.binding);
     node.stop().await;
     ctrl.stop().await;
@@ -537,7 +537,7 @@ async fn enrollment_ends_although_a_stranger_never_stops_dialing() -> Result<()>
         ended = tokio::time::timeout(ENDS_WITHIN, enrolling) => ended.expect("must end"),
         () = dialing => unreachable!("dials for ever"),
     };
-    assert_eq!(ended.unwrap_err().0, BusErrorCode::Io);
+    assert_eq!(ended.unwrap_err().0, BusErrorCode::NoAnswer);
     ctrl.is_asked(0, 0).await;
     close_endpoint(&endpoint).await;
     ctrl.stop().await;
@@ -568,7 +568,7 @@ async fn check_answers(requests: &mut Answers, gone: usize) {
         let (kind, answer) = requests.join_next().await.unwrap().unwrap();
         match kind {
             Asked::Gone => {
-                assert_eq!(answer.unwrap_err().0, BusErrorCode::Io);
+                assert_eq!(answer.unwrap_err().0, BusErrorCode::NoAnswer);
                 gone_before += 1;
                 continue;
             }
@@ -685,16 +685,17 @@ async fn kleyad_ends_while_requests_wait() -> Result<()> {
         }),
     };
     let socket = run.join(KLEYAD_SOCKET_NAME);
-    let ask = || async {
-        let mut client = loop {
+    let connect = || async {
+        loop {
             if let Ok(client) = BusClient::connect(&socket, &hello).await {
-                break client;
+                return client;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
-        };
-        client.request(&request).await
+        }
     };
-    let mut both = Box::pin(async { tokio::join!(ask(), ask()) });
+    // Before anything is asked: a client that finds no `kleyad` any more would try for ever.
+    let (mut one, mut other) = (connect().await, connect().await);
+    let mut both = Box::pin(async { tokio::join!(one.request(&request), other.request(&request)) });
     let _reached = tokio::select! {
         incoming = endpoint.accept() => incoming.unwrap().await.unwrap(),
         ended = &mut both => unreachable!("ended {ended:?}"),
