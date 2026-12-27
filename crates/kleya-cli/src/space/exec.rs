@@ -94,8 +94,8 @@ impl Terminal {
 /// Dispatch `kleya space exec NAME --ws WS [--no-watch] [-- COMMAND...]`.
 ///
 /// Exits with the status of the command, or fails with `LeaseFenced` after stopping it. Without
-/// `is_watched`, this process becomes the command. `own_variables` of this process win over those of
-/// the Space.
+/// `is_watched`, this process becomes the command. `own_variables` of this process win over those
+/// of the Space.
 pub(super) async fn run_space_exec(
     name: &str,
     ws: &str,

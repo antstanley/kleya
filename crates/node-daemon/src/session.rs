@@ -646,7 +646,7 @@ async fn execute(
             document,
             script,
             memory,
-            credentials: _,
+            ..
         } => {
             let input = receive_job(ctx, streams, &document, script, op_id).await?;
             let secrets = secrets?;
@@ -658,7 +658,7 @@ async fn execute(
             term,
             zstd,
             memory,
-            credentials: _,
+            ..
         } => {
             let start = ProgramStart {
                 argv: argv.into_vec(),
@@ -671,10 +671,7 @@ async fn execute(
             execute_program(ctx, control, streams, start, op_id).await
         }
         NodeRequest::Shell {
-            size,
-            term,
-            memory,
-            credentials: _,
+            size, term, memory, ..
         } => {
             let start = ProgramStart {
                 argv: vec![resolve_login_shell(), "-l".into()],
@@ -761,7 +758,8 @@ async fn execute_program(
         None => Some(streams.open_uni(StreamRole::Stderr).await?),
     };
     let input = streams.accept_uni(StreamRole::Input).await?;
-    // These can refuse the secrets and the limit. The controller waits for the streams before it reads an answer.
+    // These can refuse the secrets and the limit. The controller waits for the streams before it
+    // reads an answer.
     let secrets = start.secrets?;
     let session = ctx
         .programs

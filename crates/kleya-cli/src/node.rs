@@ -17,7 +17,7 @@ use crate::{
     launch_wait::{self, pair_and_wait, Progress, WaitEnd},
     memory::{SessionEnd, Unsaid},
     missing_nodes, node_revoke,
-    node_secrets::{deliver, programs_of_launch, secrets_for, secrets_named, LaunchSecrets},
+    node_secrets::{ask_for_launch, deliver, secrets_for, secrets_named, LaunchSecrets},
     node_session::{mismatch_allowed, open_session_to_run, open_verified_node_session},
     node_update::{self, UpdateFiles},
     output,
@@ -25,7 +25,7 @@ use crate::{
         build_provider_config, discover_node_providers, resolve_active_provider,
         resolve_node_provider_binary, NodeProviderClient,
     },
-    session::{AtTerminal, ForRun, Named, Purpose, Receiver, Terms},
+    session::{ForRun, Named},
     space::{self, AttachOptions, Scope},
     update,
 };
@@ -322,13 +322,7 @@ pub async fn run_launch(
     let named = secrets_named(&args.secrets.presets, args.space.as_deref(), cfg)?;
     let plan = named.as_ref().map(Named::plan).transpose()?;
     let consented = match &plan {
-        Some(plan) if !args.dry_run => {
-            let terms = Terms {
-                receiver: Receiver::NewNode { name: &name },
-                purpose: Purpose::Command(programs_of_launch(args)),
-            };
-            Some(plan.ask(&terms, &mut AtTerminal { cancel }).await?)
-        }
+        Some(plan) if !args.dry_run => Some(ask_for_launch(plan, args, &name, cancel).await?),
         _ => None,
     };
     let nonce = random_digest()?;

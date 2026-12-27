@@ -5,7 +5,9 @@ use crate::{
     clap_args::LaunchArgs,
     interrupt::wait_or_cancel,
     node_session,
-    session::{say_how_to_go_on, AtTerminal, Consented, ForRun, Named, Purpose, Receiver, Terms},
+    session::{
+        say_how_to_go_on, AtTerminal, Consented, ForRun, Named, Plan, Purpose, Receiver, Terms,
+    },
     space::quoted,
 };
 use kleya_core::{ParsedConfig, Result};
@@ -65,8 +67,23 @@ pub(crate) async fn deliver(
     }
 }
 
+/// Ask for the secrets of a launch, before there is a Node.
+pub(crate) async fn ask_for_launch<'p, 'a>(
+    plan: &'p Plan<'a>,
+    args: &LaunchArgs,
+    name: &str,
+    cancel: &CancellationToken,
+) -> Result<Consented<'p, 'a>> {
+    assert!(!args.dry_run, "a dry run asks nothing");
+    let terms = Terms {
+        receiver: Receiver::NewNode { name },
+        purpose: Purpose::Command(programs_of_launch(args)),
+    };
+    plan.ask(&terms, &mut AtTerminal { cancel }).await
+}
+
 /// The programs of a launch that get its secrets, as the question names them.
-pub(crate) const fn programs_of_launch(args: &LaunchArgs) -> &'static str {
+const fn programs_of_launch(args: &LaunchArgs) -> &'static str {
     match (args.remote_job.is_some(), args.connect) {
         (true, true) => "its job and its shell",
         (true, false) => "its job",
