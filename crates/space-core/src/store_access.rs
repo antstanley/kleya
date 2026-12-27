@@ -12,6 +12,8 @@ pub enum StoreBarrier {
     LoginExpired,
     /// There is nothing to log in with.
     NoCredentials,
+    /// The time of this host and that of the store are too far apart for a signature.
+    WrongClock,
     /// The store knows who asks and refuses.
     Refused,
     /// The store, or the service that gives the credentials, does not answer.
@@ -19,9 +21,10 @@ pub enum StoreBarrier {
 }
 
 impl StoreBarrier {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::LoginExpired,
         Self::NoCredentials,
+        Self::WrongClock,
         Self::Refused,
         Self::Unreachable,
     ];
@@ -32,6 +35,7 @@ impl StoreBarrier {
         match self {
             Self::LoginExpired => "the AWS login has expired",
             Self::NoCredentials => "there are no AWS credentials",
+            Self::WrongClock => "the clock of this host is wrong",
             Self::Refused => "the store refuses access",
             Self::Unreachable => "the store cannot be reached",
         }
@@ -92,6 +96,6 @@ mod tests {
     #[test]
     fn only_a_login_that_is_missing_or_over_needs_one() {
         let needing = StoreBarrier::ALL.map(StoreBarrier::needs_login);
-        assert_eq!(needing, [true, true, false, false]);
+        assert_eq!(needing, [true, true, false, false, false]);
     }
 }

@@ -12,7 +12,7 @@ use crate::{
         KleyadBus,
     },
     caller::Kleya,
-    cap::map_core_error,
+    cap::{map_core_error, REMOTE_FAILURE, REMOTE_KLEYAD},
     clap_args::{
         KeyStoreArg, LeaseModeArg, SpaceCommand, SpaceDaemonCommand, SpaceScratchCommand,
         SpaceStoreCommand, SpaceWsCommand,
@@ -22,7 +22,9 @@ use crate::{
     output,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use kleya_core::{remote::FRAME_MAX, CapabilityName, Error, ParsedConfig, Result};
+use kleya_core::{
+    remote::FRAME_MAX, util::shell_word, CapabilityName, Error, ParsedConfig, Result,
+};
 use kleya_ipc::{
     capability_socket_path, ensure_private_dir, verify_trusted_bin_dir, verify_trusted_executable,
     BusErrorCode, CoreErrorCode, CoreFrame, HostBinding, HostBindingState, RemoteCoreOptions,
@@ -665,7 +667,13 @@ async fn attach_space(
     let mut unmounting = Unmounting::new(name.as_str());
     let mut attempts = 0;
     while attempts < ACCESS_ATTEMPTS_MAX {
-        let enrolled = enroll(cfg, host, &name, options.copy, cancel).await?;
+        let enrolled = enroll(cfg, host, &name, options.copy, cancel).await;
+        if let (AttachHost::Node(binding), true) = (host, has_ended(&enrolled)) {
+            unmounting.pause_unless(cancel).await?;
+            start_remote_space(cfg, binding, &name, cancel).await?;
+            continue;
+        }
+        let enrolled = enrolled?;
         let (grant, request) = build_attach_grant_request(owner, &current, enrolled, options)?;
         if current.state.revocations().names(&grant.member) && !has_warned {
             let member = &grant.member;
@@ -675,13 +683,12 @@ async fn attach_space(
             has_warned = true;
         }
         let reply = deliver(cfg, host, &name, &request, cancel).await;
-        if matches!(host, AttachHost::Local { .. }) && has_ended(&reply) {
+        if has_ended(&reply) {
             // The next daemon has other keys, so the grant is made again for it. The record may
             // be the same, and this was no attempt.
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => return Err(Error::UserAborted),
-                paused = unmounting.pause() => paused?,
+            unmounting.pause_unless(cancel).await?;
+            if let AttachHost::Node(binding) = host {
+                start_remote_space(cfg, binding, &name, cancel).await?;
             }
             continue;
         }
@@ -708,13 +715,29 @@ async fn attach_space(
     Err(overtaken())
 }
 
-/// Whether the daemon that was just enrolled has begun to end since, or has ended.
+/// Whether a daemon that ran a moment ago has begun to end since, or has ended. It has not carried
+/// out the request then.
 fn has_ended(reply: &Result<SpaceIpcResponse>) -> bool {
     match reply {
         Ok(reply) => reply.is_stopping(),
-        Err(Error::Io(err)) => is_absent(err),
+        Err(Error::Io(err)) => is_absent(err) || has_ended_on_node(&err.to_string()),
+        Err(Error::InstanceNotFound { region, .. }) => region == REMOTE_KLEYAD,
         Err(_) => false,
     }
+}
+
+/// Whether the `kleyad` of a Node says in `error` that it did not reach the daemon. For some
+/// milliseconds after an unmount, it still lists a daemon whose socket is gone.
+fn has_ended_on_node(error: &str) -> bool {
+    use io::ErrorKind::{ConnectionRefused, NotFound};
+    let Some(reason) = error.strip_prefix(REMOTE_FAILURE) else {
+        return false;
+    };
+    let is_unlisted = reason.starts_with("the daemon of space ") && reason.contains("not running");
+    is_unlisted
+        || [NotFound, ConnectionRefused]
+            .map(|it| it.to_string())
+            .contains(&reason.into())
 }
 
 /// Ask the daemon of a Space on `host` for its keys, and check that it can be given a grant.
@@ -876,8 +899,12 @@ fn check_can_copy(
         return Ok(());
     }
     let update = match host {
-        AttachHost::Local { .. } => format!("`kleya update` and `kleya space unmount {space}`"),
-        AttachHost::Node(binding) => format!("`kleya node update {}`", binding.host_id),
+        AttachHost::Local { .. } => {
+            format!("`{Kleya} update` and `{Kleya} space unmount {space}`")
+        }
+        AttachHost::Node(binding) => {
+            format!("`{Kleya} node update {}`", shell_word(&binding.host_id))
+        }
     };
     Err(Error::ConfigInvalid {
         reason: format!(

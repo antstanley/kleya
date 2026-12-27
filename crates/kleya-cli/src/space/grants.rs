@@ -30,6 +30,8 @@ use tokio_util::sync::CancellationToken;
 pub(super) const DEFAULT_WORKSPACE: &str = "main";
 /// Workspaces that one message lists. A Node could name any number of them.
 const NAMED_WORKSPACES_MAX: usize = 16;
+/// Why a Node that has never had the Space does not say what it has of it.
+const NOT_ATTACHED: &str = "the Space is not attached there";
 
 /// What a grant allows, and the workspace that is attached with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,12 +204,10 @@ pub(super) async fn run_attach(
     let Some(scope) = scope else {
         return Err(attaching.refuse_without_scope().await);
     };
-    let found = attaching.ask_status().await?;
+    let found = attaching.known().await?;
     let mut owner = Owner::open(cfg, space, cancel).await?;
     let options = options(scope);
-    attaching
-        .replace_grant(&mut owner, &options, found.ok())
-        .await?;
+    attaching.replace_grant(&mut owner, &options, found).await?;
     if let Some(workspace) = options.scope.attached().filter(|_| options.copy) {
         if attaching.asked().follow(workspace).await? == Followed::Interrupted {
             return Ok(INTERRUPTED);
@@ -244,7 +244,7 @@ pub(crate) async fn enter_on_node(
     cancel: &CancellationToken,
 ) -> Result<()> {
     let attaching = Attaching::new(cfg, space, node, binding, cancel)?;
-    let found = attaching.ask_status().await?.ok();
+    let found = attaching.known().await?;
     let mut owner = Owner::open(cfg, space, cancel).await?;
     if let Some(found) = &found {
         if attaching.keep_grant(&mut owner, options, found).await? {
@@ -281,6 +281,22 @@ impl<'a> Attaching<'a> {
         }
     }
 
+    /// What the Node has of the Space. If it does not tell, a grant that it has cannot be kept, and
+    /// nobody can say what the new one takes away. So the user hears why.
+    async fn known(&self) -> Result<Option<Found>> {
+        let answer = self.ask_status().await?;
+        if let Err(reason) = answer.as_ref().map(drop) {
+            if reason != NOT_ATTACHED {
+                output::hint(format_args!(
+                    "node '{}' does not say what it has of space '{}', so it gets a new grant: \
+                     {reason}",
+                    self.node, self.space
+                ));
+            }
+        }
+        Ok(answer.ok())
+    }
+
     /// Ask the Node what it has of the Space. The inner error says why it does not tell.
     async fn ask_status(&self) -> Result<std::result::Result<Found, String>> {
         let request = SpaceIpcRequest::Status {
@@ -295,7 +311,7 @@ impl<'a> Attaching<'a> {
             NodeAnswer::Space(answer) => *answer,
             NodeAnswer::Failed { reason, .. } => return Ok(Err(reason)),
             NodeAnswer::NotAttached => {
-                return Ok(Err("the Space is not attached there".to_owned()));
+                return Ok(Err(NOT_ATTACHED.to_owned()));
             }
         };
         let unrestored = Unrestored::of(&answer);

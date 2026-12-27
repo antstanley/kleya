@@ -1,9 +1,8 @@
 //! The `kleya space init` that a message proposes, with every option that the user gave.
 
-use crate::caller::Kleya;
+use crate::caller::{self, Kleya};
 use crate::clap_args::SpaceInitArgs;
 use clap::ValueEnum;
-use kleya_core::util::shell_word;
 use space_core::model::{SpaceId, SpaceName};
 
 /// Digits of the `space_id` in a proposed prefix.
@@ -28,9 +27,7 @@ pub(super) fn with_prefix(args: &SpaceInitArgs, prefix: Option<&str>) -> String 
     let mut command = format!("{Kleya} space init {}", args.name);
     for (option, value) in options {
         let Some(value) = value else { continue };
-        // Otherwise the value would be taken for another option.
-        let joint = if value.starts_with('-') { '=' } else { ' ' };
-        command = format!("{command} {option}{joint}{}", shell_word(value));
+        command = format!("{command} {}", caller::option(option, value));
     }
     if args.no_commit_signing {
         command.push_str(" --no-commit-signing");

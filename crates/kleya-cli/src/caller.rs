@@ -47,13 +47,16 @@ fn spelled(config: Option<&Path>, profile: Option<&str>, region: Option<&str>) -
     ];
     let given = options
         .iter()
-        .filter_map(|(option, value)| Some((option, (*value)?)));
-    let words = given.map(|(option, value)| {
-        // Otherwise the value would be taken for another option.
-        let joint = if value.starts_with('-') { '=' } else { ' ' };
-        format!("{option}{joint}{}", shell_word(value))
-    });
+        .filter_map(|(name, value)| Some((name, (*value)?)));
+    let words = given.map(|(name, value)| option(name, value));
     words.collect::<Vec<_>>().join(" ")
+}
+
+/// The option `name` with `value`, as a part of a command for a shell.
+pub(crate) fn option(name: &str, value: &str) -> String {
+    // Otherwise the value would be taken for another option.
+    let joint = if value.starts_with('-') { '=' } else { ' ' };
+    format!("{name}{joint}{}", shell_word(value))
 }
 
 #[cfg(test)]

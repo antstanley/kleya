@@ -124,10 +124,9 @@ pub(super) async fn run_move(
     while let Some(answer) = next {
         // The move waits for an unmount, and then only the next daemon can make it.
         if answer.is_stopping() {
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => return Ok(INTERRUPTED),
-                paused = unmounting.pause() => paused?,
+            match unmounting.pause_unless(cancel).await {
+                Err(Error::UserAborted) => return Ok(INTERRUPTED),
+                paused => paused?,
             }
             next = match begin(cfg, space, &setting, cancel).await {
                 Err(Error::UserAborted) => give_up(space, &setting).await?,

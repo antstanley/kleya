@@ -119,6 +119,15 @@ impl<'a> Unmounting<'a> {
         tokio::time::sleep(SPACED_STOP_POLL).await;
         Ok(())
     }
+
+    /// [`Self::pause`] until the user interrupts, which is [`Error::UserAborted`].
+    pub(super) async fn pause_unless(&mut self, cancel: &CancellationToken) -> Result<()> {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(Error::UserAborted),
+            paused = self.pause() => paused,
+        }
+    }
 }
 
 /// The answer of the daemon of a Space to `request`. A daemon is started if none runs, and one

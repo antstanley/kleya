@@ -47,7 +47,7 @@ impl Place<'_> {
                 )
             }
             (None, true) if self.form == Form::Copied => format!(
-                "run kleya space mount {space} with --copy and the --ws and --mountpoint that it \
+                "run {Kleya} space mount {space} with --copy and the --ws and --mountpoint that it \
                  had"
             ),
             (None, true) => {

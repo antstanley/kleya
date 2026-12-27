@@ -368,6 +368,9 @@ impl Judge<'_> {
             Some(StoreBarrier::Refused) => {
                 ". Check what its AWS role may do in the bucket".to_owned()
             }
+            Some(StoreBarrier::WrongClock) => {
+                ". Set it, or have the system set it by the network".to_owned()
+            }
             Some(_) if is_node => ". Check the network of the Node".to_owned(),
             Some(_) => ". Check the network".to_owned(),
             None if is_node => format!(

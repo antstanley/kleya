@@ -34,11 +34,21 @@ const EXPIRED: [&str; 6] = [
 const REFUSED: [&str; 2] = ["ForbiddenException", "AccessDenied"];
 
 /// Codes with which a store or another service answers to credentials that have ended.
-const EXPIRED_CODES: [&str; 4] = [
+const EXPIRED_CODES: [&str; 3] = [
     "ExpiredToken",
     "ExpiredTokenException",
-    "RequestExpired",
     "TokenRefreshRequired",
+];
+
+/// Codes with which they answer to a request whose time is too far from their own.
+const CLOCK_CODES: [&str; 2] = ["RequestTimeTooSkewed", "RequestExpired"];
+
+/// The same in the text of an error, also from STS, which has no code of its own for it.
+const CLOCK: [&str; 4] = [
+    "RequestTimeTooSkewed",
+    "RequestExpired",
+    "Signature expired",
+    "Signature not yet current",
 ];
 
 /// Where the credentials come from, in the order in which the SDK looks for them.
@@ -66,7 +76,10 @@ impl Login {
             return Self::Given;
         }
         let env = Env::real();
-        if env.get("AWS_ACCESS_KEY_ID").is_ok_and(|id| !id.is_empty()) {
+        let is_set = |name| env.get(name).is_ok_and(|value| !value.trim().is_empty());
+        // The SDK goes on to the profile if one of the two is missing.
+        let has_secret = is_set("AWS_SECRET_ACCESS_KEY") || is_set("SECRET_ACCESS_KEY");
+        if is_set("AWS_ACCESS_KEY_ID") && has_secret {
             return Self::Environment;
         }
         let files = EnvConfigFiles::default();
@@ -86,6 +99,11 @@ impl Login {
             match profile.get("source_profile") {
                 Some(source) if profile.get("role_arn").is_some() && source != name => {
                     name = source;
+                    // The SDK prefers the keys of such a profile to a login that it names too.
+                    let source = profiles.get_profile(source);
+                    if source.is_some_and(|it| it.get("aws_access_key_id").is_some()) {
+                        return Self::Profile(name.to_owned());
+                    }
                 }
                 _ => return Self::of_base(name, profile),
             }
@@ -107,8 +125,8 @@ impl Login {
         Self::Profile(name)
     }
 
-    /// What gives the host credentials again.
-    fn renewal(&self) -> String {
+    /// What gives the host credentials again after `barrier`.
+    fn renewal(&self, barrier: StoreBarrier) -> String {
         match self {
             Self::Given => "attach the Space to this host again, which gives it new ones".into(),
             Self::Environment => "kleya-spaced has them from the environment that it was started \
@@ -122,8 +140,14 @@ impl Login {
             Self::Profile(name) => {
                 format!("renew those of the AWS profile {}", shell_word(name))
             }
-            Self::Machine => "no AWS profile was found where kleya-spaced was started. Unmount \
-                the Space with --offline, and mount it with AWS_PROFILE set"
+            Self::Machine if barrier == StoreBarrier::LoginExpired => {
+                "they are those of the machine itself, which has to get new ones. On an EC2 \
+                 instance, check its instance profile and its clock"
+                    .into()
+            }
+            Self::Machine => "kleya-spaced was started without an AWS profile, and the machine \
+                itself has none. On an EC2 instance, check its instance profile. Elsewhere, \
+                unmount the Space with --offline, and mount it with AWS_PROFILE set"
                 .into(),
         }
     }
@@ -131,7 +155,7 @@ impl Login {
     /// Name `barrier`, with what helps.
     fn asks_for(&self, barrier: StoreBarrier) -> String {
         assert!(barrier.needs_login());
-        format!("{barrier}; {}", self.renewal())
+        format!("{barrier}; {}", self.renewal(barrier))
     }
 
     /// What an answer of the store with this status and code says to the operator.
@@ -143,6 +167,9 @@ impl Login {
             || format!("HTTP status {status}"),
             |code| format!("{code} (HTTP status {status})"),
         );
+        if code.is_some_and(|code| CLOCK_CODES.contains(&code)) {
+            return format!("{}: {said}", StoreBarrier::WrongClock);
+        }
         if matches!(status, 401 | 403) {
             return format!("{}: {said}", StoreBarrier::Refused);
         }
@@ -168,6 +195,9 @@ impl Login {
         let Some(credentials) = credentials else {
             return said;
         };
+        if CLOCK.iter().any(|it| said.contains(it)) {
+            return format!("{}: {said}", StoreBarrier::WrongClock);
+        }
         if EXPIRED.iter().any(|it| said.contains(it)) {
             return self.asks_for(StoreBarrier::LoginExpired);
         }

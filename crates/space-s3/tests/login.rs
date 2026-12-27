@@ -24,6 +24,15 @@ sso_role_name = Dev
 [profile role]
 role_arn = arn:aws:iam::111122223333:role/Other
 source_profile = session
+[profile keys]
+role_arn = arn:aws:iam::111122223333:role/Other
+source_profile = both
+[profile both]
+sso_session = corp
+sso_account_id = 111122223333
+sso_role_name = Dev
+aws_access_key_id = example-id
+aws_secret_access_key = example-key
 [profile legacy]
 sso_region = eu-west-1
 sso_start_url = https://login.example/start
@@ -46,6 +55,8 @@ struct Aws {
     good: Arc<Mutex<Vec<&'static str>>>,
     /// Error with which it answers to a known one, if it does.
     refusal: Arc<Mutex<Option<(u16, &'static str)>>>,
+    /// Error with which STS answers to a request for a role.
+    sts: Arc<Mutex<Option<(u16, &'static str)>>>,
     /// Error with which the store answers.
     store: Arc<Mutex<Option<(u16, &'static str)>>>,
 }
@@ -96,6 +107,14 @@ impl Aws {
             let keys = r#"{"roleCredentials":{"accessKeyId":"example-id","secretAccessKey":
                 "example-key","sessionToken":"example","expiration":4070908800000}}"#;
             return (200, "", keys.to_owned());
+        }
+        if head.starts_with("POST / ") {
+            let (status, code) = self.sts.lock().unwrap().unwrap();
+            let body = format!(
+                "<ErrorResponse><Error><Type>Sender</Type><Code>{code}</Code><Message>m</Message>\
+                 </Error><RequestId>request-1</RequestId></ErrorResponse>"
+            );
+            return (status, "", body);
         }
         let (status, code) = self.store.lock().unwrap().unwrap_or((404, "NoSuchKey"));
         let body = format!(
@@ -165,6 +184,8 @@ async fn a_store_without_good_credentials_says_what_is_wrong_and_what_helps() {
     let text = said(&store(&url, false).await).await;
     assert_eq!(StoreBarrier::named_in(&text), Some(missing), "{text}");
     assert!(text.contains("AWS_PROFILE"), "{text}");
+    // No login helps on an instance that gets its credentials from its role.
+    assert!(text.contains("instance profile"), "{text}");
     std::env::set_var("AWS_PROFILE", "session");
     assert_eq!(
         said(&store(&url, false).await).await,
@@ -217,12 +238,47 @@ async fn a_store_without_good_credentials_says_what_is_wrong_and_what_helps() {
         assert_eq!(StoreBarrier::named_in(&text), unreachable, "{text}");
     }
 
+    // The keys of a source profile win over the login that it names too. A bucket that is not
+    // there, or a wrong clock, has nothing to do with either.
+    std::env::set_var("AWS_PROFILE", "keys");
+    std::env::set_var("AWS_ENDPOINT_URL_STS", &url);
+    for (answer, barrier) in [
+        ((403, "ExpiredToken"), Some(expired)),
+        ((403, "AccessDenied"), Some(StoreBarrier::Refused)),
+        ((403, "RequestExpired"), Some(StoreBarrier::WrongClock)),
+    ] {
+        *aws.sts.lock().unwrap() = Some(answer);
+        let text = said(&store(&url, false).await).await;
+        assert_eq!(StoreBarrier::named_in(&text), barrier, "{text}");
+        assert!(!text.contains("aws sso login"), "{text}");
+        let names_profile = text.contains("AWS profile both");
+        assert_eq!(names_profile, barrier == Some(expired), "{text}");
+    }
+    let given = store(&url, true).await;
+    *aws.store.lock().unwrap() = Some((404, "NoSuchBucket"));
+    let text = given.list("").await.unwrap_err().to_string();
+    assert_eq!(StoreBarrier::named_in(&text), None, "{text}");
+    assert!(text.contains("NoSuchBucket"), "{text}");
+
+    // One variable without the other is not used, and the profile counts.
+    std::env::set_var("AWS_PROFILE", "session");
+    std::env::set_var("AWS_ENDPOINT_URL_SSO", &url);
+    std::env::set_var("AWS_ACCESS_KEY_ID", "example-id");
+    aws.good.lock().unwrap().clear();
+    assert_eq!(
+        said(&store(&url, false).await).await,
+        named(expired, session)
+    );
+    std::env::remove_var("AWS_ACCESS_KEY_ID");
+
     // The store itself answers to credentials that came with a grant.
     let given = store(&url, true).await;
     for (answer, barrier) in [
         ((400, "ExpiredToken"), expired),
         ((403, "AccessDenied"), StoreBarrier::Refused),
         ((403, "InvalidAccessKeyId"), StoreBarrier::Refused),
+        ((403, "RequestTimeTooSkewed"), StoreBarrier::WrongClock),
+        ((400, "RequestExpired"), StoreBarrier::WrongClock),
     ] {
         *aws.store.lock().unwrap() = Some(answer);
         let text = said(&given).await;

@@ -159,7 +159,7 @@ fn hint_left_copy(space: &SpaceName, copy: &LocalCopyRecord) {
         copy.path.display()
     ));
     output::hint(format_args!(
-        "save what you need of them, and delete them and the local store with `kleya space \
+        "save what you need of them, and delete them and the local store with `{Kleya} space \
          unmount {space} --discard`"
     ));
 }

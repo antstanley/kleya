@@ -172,7 +172,8 @@ impl Unrestored {
         if self.is_copy {
             let elsewhere = format!(
                 "a local copy cannot take them back; run `kleya space quarantine list {space}` \
-                 and `{restore} <QUARANTINE> --host <ID>` on a host that mounts the Space"
+                 and `kleya space quarantine restore {space} <QUARANTINE> --host <ID>` on a host \
+                 that mounts the Space"
             );
             return vec![first, elsewhere];
         }

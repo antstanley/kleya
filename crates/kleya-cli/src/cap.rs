@@ -557,6 +557,11 @@ async fn disable_remote_capability(
     }
 }
 
+/// Where something is missing that the `kleyad` of a Node does not know.
+pub(crate) const REMOTE_KLEYAD: &str = "remote-kleyad";
+/// How the error begins with which the `kleyad` of a Node says that it could not do something.
+pub(crate) const REMOTE_FAILURE: &str = "remote kleyad: ";
+
 pub(crate) fn map_core_error(code: CoreErrorCode, reason: &str) -> Error {
     match code {
         CoreErrorCode::Invalid => Error::ConfigInvalid {
@@ -567,9 +572,9 @@ pub(crate) fn map_core_error(code: CoreErrorCode, reason: &str) -> Error {
         },
         CoreErrorCode::NotFound => Error::InstanceNotFound {
             name: reason.to_owned(),
-            region: "remote-kleyad".into(),
+            region: REMOTE_KLEYAD.into(),
         },
-        CoreErrorCode::Io => Error::Io(std::io::Error::other(format!("remote kleyad: {reason}"))),
+        CoreErrorCode::Io => Error::Io(std::io::Error::other(format!("{REMOTE_FAILURE}{reason}"))),
     }
 }
 

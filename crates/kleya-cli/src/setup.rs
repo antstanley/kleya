@@ -2,7 +2,7 @@
 //! ask, and make it. `cli/specs/01-command-tree.md` specifies the steps.
 
 use crate::{
-    caller::Kleya,
+    caller::{self, Kleya},
     clap_args::{Cli, SetupArgs},
     config_loader::{file_to_edit, unusual_file},
     dispatch::{ask_person, Answer},
@@ -12,7 +12,7 @@ use crate::{
 };
 use kleya_core::{
     limits::{SETUP_STEP_POLL_SECONDS, SETUP_STEP_WAIT_SECONDS_MAX},
-    util::{shell_word, wait_or_cancel},
+    util::wait_or_cancel,
     Error, ParsedConfig, PluginName, Result,
 };
 use kleya_ipc::store_place::quoted;
@@ -374,9 +374,7 @@ fn repeated(args: &SetupArgs) -> String {
     let mut words = vec![Kleya.to_string()];
     let mut add = |flag: &str, value: Option<&String>| {
         if let Some(value) = value {
-            // Otherwise the value would be taken for another option.
-            let joint = if value.starts_with('-') { '=' } else { ' ' };
-            words.push(format!("{flag}{joint}{}", shell_word(value)));
+            words.push(caller::option(flag, value));
         }
     };
     add("node provider setup", Some(&args.provider));

@@ -110,11 +110,10 @@ pub(super) async fn look(
     let is_overridden = std::env::var_os("KLEYA_RUNTIME_DIR").is_some_and(|dir| !dir.is_empty());
     let may_miss = matches!(kleyad, Kleyad::Absent) && !is_node && !is_overridden;
     if may_miss && Path::new(NODE_SOCKET).exists() {
-        host.unknown(
+        host.unknown(format!(
             "this is a Node, and its daemons were not asked. Run KLEYA_RUNTIME_DIR=/run/kleya \
-             kleya status"
-                .to_owned(),
-        );
+             {Kleya} status"
+        ));
     }
     let (spaces, measured) = tokio::join!(ask_spaces(paths, kleyad), health::measure());
     match spaces {

@@ -455,6 +455,13 @@ impl BusRouter {
         found.is_some_and(|(epoch, _)| self.end_registration(&Registration { key, epoch }))
     }
 
+    /// Whether nobody has ended `registration`.
+    fn is_registered(&self, registration: &Registration) -> bool {
+        let (capability, instance) = &registration.key;
+        let present = self.find_capability_with_epoch(capability, instance);
+        present.is_some_and(|(epoch, _)| epoch == registration.epoch)
+    }
+
     /// End `registration` and close its sessions. A later registration of the same capability
     /// stays, with its sessions. Returns whether this one was still there.
     fn end_registration(&self, registration: &Registration) -> bool {
@@ -1217,7 +1224,10 @@ impl BusClientPeer {
         }
         match req {
             BusRequest::DialPeer { .. } => {
-                let registration = owned.first().cloned();
+                // One that has ended stays in the list until the client leaves. A session that
+                // belonged to it would outlast the end of the present one.
+                let present = owned.iter().find(|it| self.router.is_registered(it));
+                let registration = present.or(owned.last()).cloned();
                 self.dial_peer(req, registration).await
             }
             BusRequest::OpenStream {
@@ -2282,6 +2292,53 @@ mod tests {
         assert_eq!(router.find_capability(&spaces, "work"), None);
         cancel.cancel();
         server.await.unwrap()
+    }
+
+    /// A daemon that registers again on its connection, and has two capabilities there.
+    #[tokio::test]
+    async fn a_session_dialled_after_a_second_registration_ends_with_that_one() -> Result<()> {
+        let host = Host::start().await?;
+        let peer = Host::start().await?;
+        let _heard = peer.register("spaces", "work", None)?;
+        let control = host.run.path().join("run").join(KLEYAD_SOCKET_NAME);
+        let spaces = CapabilityName::new("spaces")?;
+        let key = |byte: u8| Blake3Digest::from_bytes(&[byte; 32]);
+        let mut daemon = register_space_instance(&control, "work", key(1)).await?;
+        assert!(host.router.unregister_capability(&spaces, "work"));
+        for (instance, byte) in [("work", 2), ("play", 3)] {
+            let mut descriptor = host.router.find_capability(&spaces, "work");
+            let registered = descriptor.get_or_insert_with(|| CapabilityDescriptor {
+                capability: spaces.clone(),
+                instance: String::new(),
+                alpn: AlpnName::space_v1(),
+                route_key: None,
+                auth_policy: CapabilityAuthPolicy::CapabilityE2e,
+                control_socket: "/tmp/work.sock".into(),
+                revision: "testrev".into(),
+                ipc_version: IpcVersion::V1,
+            });
+            registered.instance = instance.into();
+            registered.route_key = Some(key(byte));
+            let descriptor = registered.clone();
+            let request = BusRequest::RegisterCapability { descriptor };
+            assert_eq!(daemon.request(&request).await?, BusResponse::Ok);
+        }
+
+        let opened = daemon.request(&loopback_dial(&peer)).await?;
+        let BusResponse::SessionOpened { session_id, .. } = opened else {
+            unreachable!("the dial failed: {opened:?}");
+        };
+        let has_session = || {
+            let peers = host.router.peers.lock();
+            peers.sessions.contains_key(&session_id)
+        };
+        assert!(host.router.unregister_capability(&spaces, "play"));
+        assert!(has_session(), "it belongs to the other capability");
+        assert!(host.router.unregister_capability(&spaces, "work"));
+        assert!(!has_session(), "it outlasts its registration");
+        host.stop().await;
+        peer.stop().await;
+        Ok(())
     }
 
     #[tokio::test]

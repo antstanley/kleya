@@ -518,6 +518,8 @@ pub struct FakeNode {
     pub started: CoreFrame,
     /// Its answers when it is asked for the status, the last of them again and again.
     pub statuses: Vec<BusResponse>,
+    /// Its answers to the first requests that need a daemon which does not end.
+    pub ending: Vec<BusResponse>,
 }
 
 /// What a [`FakeNode`] was asked, in order, and what it was given.
@@ -534,6 +536,7 @@ impl FakeNode {
         Self {
             started: CoreFrame::Ok,
             statuses: vec![status],
+            ending: Vec::new(),
         }
     }
 
@@ -543,6 +546,11 @@ impl FakeNode {
         request: SpaceIpcRequest,
         asked: &mut Asked,
     ) -> BusResponse {
+        let is_status = matches!(request, SpaceIpcRequest::Status { .. });
+        if !is_status && !self.ending.is_empty() {
+            asked.requests.push("ending");
+            return self.ending.remove(0);
+        }
         match request {
             SpaceIpcRequest::Status { .. } => {
                 asked.requests.push("status");
