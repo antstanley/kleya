@@ -16,6 +16,7 @@ use aws_smithy_runtime_api::{
     http::StatusCode,
 };
 use aws_smithy_types::body::SdkBody;
+use aws_types::service_config::{LoadServiceConfig, ServiceConfigKey};
 use kleya_node_aws::{
     config::AwsProviderConfig,
     ec2::AwsEc2Provider,
@@ -93,16 +94,32 @@ impl FakeEc2 {
             region: REGION.into(),
             scope: place.scope(),
             setup: Some(Setup::new(&sdk, place)),
+            is_aws: true,
         }
     }
 
     /// The provider as a command of `kleya` gets it, which asks AWS for the account first.
     pub async fn connected(&self) -> AwsEc2Provider {
+        Self::connect(self.sdk()).await
+    }
+
+    /// The same if the endpoint of `service` alone, or of all with `None`, is not that of AWS.
+    pub async fn redirected(&self, service: Option<&'static str>) -> AwsEc2Provider {
+        const EMULATOR: &str = "http://localhost:4566";
+        let sdk = self.sdk().into_builder();
+        let sdk = match service {
+            Some(service) => sdk.service_config(Redirected(service, EMULATOR)),
+            None => sdk.endpoint_url(EMULATOR),
+        };
+        Self::connect(sdk.build()).await
+    }
+
+    async fn connect(sdk: SdkConfig) -> AwsEc2Provider {
         let cfg = AwsProviderConfig {
             region: REGION.into(),
             ..AwsProviderConfig::default()
         };
-        AwsEc2Provider::connect(&self.sdk(), &cfg).await.unwrap()
+        AwsEc2Provider::connect(&sdk, &cfg).await.unwrap()
     }
 
     /// The calls that were made. Fails if one was not expected, or an expected one is missing.
@@ -138,6 +155,17 @@ impl FakeEc2 {
             }
         };
         (action, answer)
+    }
+}
+
+/// A profile or an environment with an endpoint for one service.
+#[derive(Debug)]
+struct Redirected(&'static str, &'static str);
+
+impl LoadServiceConfig for Redirected {
+    fn load_config(&self, key: ServiceConfigKey<'_>) -> Option<String> {
+        let is_asked = key.service_id() == self.0 && key.env() == "AWS_ENDPOINT_URL";
+        is_asked.then(|| self.1.to_owned())
     }
 }
 

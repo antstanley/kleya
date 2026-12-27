@@ -212,6 +212,7 @@ async fn floci_setup_twice_and_launch_with_a_secret() {
         region: region.into(),
         scope,
         setup: Some(Setup::new(&sdk, Place::of(&identity, region, None))),
+        is_aws: false,
     };
     let spec = NodeLaunchSpec {
         name: "floci-setup-test".into(),

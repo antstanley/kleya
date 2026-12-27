@@ -20,9 +20,9 @@ pub enum AwsPluginError {
     NoInstance {
         /// The ID that was asked for.
         instance: String,
-        /// The region that was asked.
+        /// The region that was asked, and whether that was not at AWS itself.
         region: String,
-        /// The account and region that were asked, if AWS has named the account.
+        /// The account and region that were asked, if AWS itself has named the account.
         scope: Option<String>,
     },
     /// Wait deadline elapsed before target state was reached.

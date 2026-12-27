@@ -103,7 +103,12 @@ fn a_record_stays_if_the_provider_can_be_wrong() {
         (Some("123456789012/us-west-1"), other),
         (Some("210987654321/eu-west-1"), other),
         (Some("eu-west-1"), other),
-        (None, "the provider did not say in which account it looked"),
+        // A plugin from before this answer never says it.
+        (
+            None,
+            "the provider did not say in which account it looked, so the record of 'dev' stays. \
+             If its plugin is older than this kleya, run: kleya node provider update mock\n",
+        ),
     ] {
         let lab = Lab::new(&[("describe", absent(answered)), ended()]);
         lab.know("mock", HERE, 86_400);
