@@ -148,7 +148,7 @@ Any clap parse error exits 2 before `code_for` is reached. `kleya` prints clap's
 
 ## SIGINT handling
 
-`main.rs` installs a `tokio::signal::ctrl_c()` listener and routes a single `CancellationToken` into `dispatch::run`.
+`main.rs` installs a SIGINT listener and routes a single `CancellationToken` into `dispatch::run`. It blocks SIGINT as its first step and unblocks it once the listener is there, so a SIGINT that comes while `kleya` still reads its command line is not lost and does not end the process by the signal: the command exits as for a later one. Help, a version and a usage error are printed without a listener, and SIGINT ends them by the signal.
 
 SIGINT cancels active `node-provider/v1` child RPCs (sending a `cancel` request before closing stdin), `kleyad.sock` bus requests, `kleya-spaced` IPC calls, Node operations, and Space `exec` invocations cleanly without leaving orphaned temporary files or leaked root key material. In raw PTY mode Ctrl-C is forwarded as a keystroke to the remote child; external SIGINT still cancels the invocation.
 

@@ -9,6 +9,8 @@ use crate::{
 };
 use kleya_core::CapabilityName;
 use kleya_ipc::{capability_socket_path, PrivateUnixListener};
+#[cfg(target_os = "linux")]
+use rustix::process::kill_process;
 use rustix::process::{test_kill_process, Pid};
 use std::{
     fs,
@@ -57,6 +59,51 @@ async fn an_interrupt_ends_the_first_question_to_a_daemon_that_does_not_answer()
         assert_eq!(out.stdout, "", "{args:?}");
         assert!(out.stderr.contains(says), "{args:?}: {out:#?}");
     }
+}
+
+/// Whether the process `pid` keeps SIGINT waiting, and whether it has a handler for it.
+#[cfg(target_os = "linux")]
+fn interrupt_is_held_or_caught(pid: u32) -> (bool, bool) {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let has = |name: &str| {
+        let line = status.lines().find_map(|line| line.strip_prefix(name));
+        let signals = u64::from_str_radix(line.unwrap().trim(), 16).unwrap();
+        signals & (1 << (Signal::INT.as_raw() - 1)) != 0
+    };
+    (has("SigBlk:"), has("SigCgt:"))
+}
+
+/// The time before there is a handler is short, so a long command line makes it longer. Only
+/// Linux shows from outside when it begins.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupt_while_kleya_still_starts_ends_it_with_130_too() {
+    const OPTIONS: usize = 100_000;
+    let bench = Bench::new().await;
+    let machine = &bench.machine;
+    let spaces = CapabilityName::new("spaces").unwrap();
+    let path = capability_socket_path(&machine.path("run"), &spaces, "alpha").unwrap();
+    let _silent = PrivateUnixListener::bind(path).unwrap();
+    let mut command = machine.command(&["status", "alpha"]);
+    command.args(std::iter::repeat_n("-v", OPTIONS));
+    let child = command.spawn().unwrap();
+    let pid = child.id().unwrap();
+    let started = Instant::now();
+    loop {
+        let (is_held, is_caught) = interrupt_is_held_or_caught(pid);
+        assert!(!is_caught, "an interrupt before this ends it by the signal");
+        if is_held {
+            break;
+        }
+        assert!(started.elapsed() < END_LIMIT, "it does not start");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let process = Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+    kill_process(process, Signal::INT).unwrap();
+    let ended = tokio::time::timeout(END_LIMIT * 4, child.wait_with_output()).await;
+    let out = ended.expect("it goes on").unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(130), "{:?}: {said}", out.status);
 }
 
 /// Let the root key be in 1Password, whose program notes its process in `op.pid` and then waits
