@@ -1227,8 +1227,8 @@ impl SpaceDaemon {
         env.insert("KLEYA_SPACE_WS".into(), workspace.as_str().to_owned());
         env.extend(git_signing_env(attached, workspace, sign_program)?);
         let copy = attached.live_copy();
-        if copy.is_some_and(|copy| !copy.has(workspace)) {
-            return Err(copy::still_copying(workspace));
+        if let Some(copy) = copy.filter(|copy| !copy.has(workspace)) {
+            return Err(copy::not_there(copy, workspace));
         }
         let mountpoint = attached.files_at();
         let mountpoint = mountpoint.map(|path| path.display().to_string());

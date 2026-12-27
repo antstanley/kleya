@@ -15,7 +15,7 @@ use crate::{
         close::{discard, open_left},
         keeper::{LocalCopy, Placed},
         pass::Report,
-        record::{check_place, create_root, LocalCopyRecord},
+        record::{check_place, create_root, delete_record, new_record, write_record},
     },
 };
 use space_core::{
@@ -24,7 +24,7 @@ use space_core::{
     },
     local_copy::{CopyProblems, PassPurpose},
     model::{
-        Blake3Digest, LocalCopyState, LocalCopyStatus, SpaceGrant, SpaceIpcResponse, WorkspaceName,
+        Blake3Digest, LocalCopyRecord, LocalCopyStatus, SpaceGrant, SpaceIpcResponse, WorkspaceName,
     },
     Result, SpaceError,
 };
@@ -191,20 +191,7 @@ impl SpaceDaemon {
     /// What the status says of files that no daemon keeps in step with the store.
     pub(super) fn left_copy_status(&self) -> Option<Box<LocalCopyStatus>> {
         let record = self.copy_record().ok().flatten()?;
-        Some(Box::new(LocalCopyStatus {
-            path: record.path.display().to_string(),
-            state: LocalCopyState::Left,
-            copying: BTreeSet::new(),
-            files: 0,
-            bytes: 0,
-            files_total: 0,
-            bytes_total: 0,
-            last_pass_at: None,
-            last_pass_ms: None,
-            problem_count: 0,
-            problems: Vec::new(),
-            last_error: None,
-        }))
+        Some(Box::new(LocalCopyStatus::of_left(&record)))
     }
 
     /// Fail unless the Space can be a copy under `grant`. This comes before the last grant is
@@ -281,12 +268,12 @@ impl SpaceDaemon {
         if let Err(error) = correct_config(&attached.vfs) {
             warn!(%error, "the managed settings in repo/.git/config were not checked");
         }
-        let record = LocalCopyRecord::new(attached.config.space_id, path.to_path_buf())?;
+        let record = new_record(attached.config.space_id, path.to_path_buf())?;
         let dir = self.space_dir();
-        record.write(&dir)?;
+        write_record(&dir, &record)?;
         if let Err(err) = create_root(&record) {
             if let Ok(None) = open_left(&record) {
-                LocalCopyRecord::delete(&dir)?;
+                delete_record(&dir)?;
             }
             return Err(err);
         }
@@ -382,8 +369,9 @@ impl SpaceDaemon {
         let Some(copy) = self.copy_in_use().await else {
             return Ok(Ok(()));
         };
-        if copy.is_copying(workspace) {
-            return Err(still_copying(workspace));
+        // Any other one is not held, which the flush says.
+        if copy.is_copying(workspace) || copy.why_failed(workspace).is_some() {
+            return Err(not_there(&copy, workspace));
         }
         let report = copy
             .pass(PassPurpose::Awaited, Some(FLUSH_PASS_TIMEOUT))
@@ -532,7 +520,7 @@ impl SpaceDaemon {
             if let Some(disk) = open_left(&record)? {
                 discard(&disk, &record.path)?;
             }
-            LocalCopyRecord::delete(&dir)
+            delete_record(&dir)
         });
         deleting.await.map_err(io::Error::other)?
     }
@@ -558,8 +546,12 @@ impl SpaceDaemon {
     }
 }
 
-pub(super) fn still_copying(workspace: &WorkspaceName) -> SpaceError {
-    failed(format!(
-        "workspace '{workspace}' is still being copied in; repeat the command once it is there"
-    ))
+/// Why a workspace is not in a copy.
+pub(super) fn not_there(copy: &LocalCopy, workspace: &WorkspaceName) -> SpaceError {
+    failed(match copy.why_failed(workspace) {
+        Some(why) => format!("workspace '{workspace}' was not copied in: {why}"),
+        None => format!(
+            "workspace '{workspace}' is still being copied in; repeat the command once it is there"
+        ),
+    })
 }

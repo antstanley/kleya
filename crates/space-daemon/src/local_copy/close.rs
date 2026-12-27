@@ -6,10 +6,10 @@ use super::{
     disk::{at, entries, is_replaced, Disk, COPY_ID_FILE, OWN_DIR},
     end::{delete_all, delete_but},
     place::with_open_dir,
-    record::LocalCopyRecord,
 };
 use space_core::{
     local_copy::{CopyProblem, CopyProblemReason},
+    model::LocalCopyRecord,
     Result, SpaceError,
 };
 use space_nfs::crash_point;

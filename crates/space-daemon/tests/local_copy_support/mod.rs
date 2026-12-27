@@ -3,7 +3,7 @@
 use space_core::{
     limits::COPY_FILES_MAX,
     local_copy::{CopyProblemReason, FlushGate, PassOrder, PassPurpose, TreeState},
-    model::{Blake3Digest, SpaceName, WorkspaceName},
+    model::{Blake3Digest, LocalCopyRecord, SpaceName, WorkspaceName},
     Result,
 };
 use space_daemon::local_copy::{
@@ -12,7 +12,7 @@ use space_daemon::local_copy::{
     pass::{self, PassContext, Report, Stop},
     place::{Placing, Progress, TreePlan},
     reading::{process_clock, Clock, Paces},
-    record::{create_root, LocalCopyRecord},
+    record::{create_root, new_record, write_record},
 };
 use space_nfs::{
     proto::FType3, ColdReadPolicy, DiskTree, EncryptedLocalStore, OfflineChunkHydrator, SpaceVfs,
@@ -64,8 +64,8 @@ fn space_id() -> space_core::model::SpaceId {
 impl Copy {
     /// Open the store in `dir`, and make an empty copy in `dir/copy`.
     pub fn new(dir: &Path) -> Self {
-        let record = LocalCopyRecord::new(space_id(), dir.join("copy")).unwrap();
-        record.write(dir).unwrap();
+        let record = new_record(space_id(), dir.join("copy")).unwrap();
+        write_record(dir, &record).unwrap();
         create_root(&record).unwrap();
         Self::open(dir, &[])
     }

@@ -88,6 +88,7 @@ async fn a_copy_that_fails_leaves_no_file_and_no_lease() {
     copied.tend().await;
     let status = copied.copy().await;
     assert!(status.last_error.is_some());
+    assert_eq!(status.failed, BTreeSet::from([name("agent-1")]));
     assert!(status.copying.is_empty());
     assert_eq!(copied.host.leased().await, []);
     assert_eq!(

@@ -11,14 +11,14 @@ use super::{
     pass::{self, PassContext, Report, Stop},
     place::{check_room, Placing, Progress, TreePlan},
     reading::{process_clock, Clock, Paces},
-    record::LocalCopyRecord,
+    record::delete_record,
 };
 use space_core::{
     limits::{COPY_ERROR_CHARS_MAX, COPY_PASS_GAP_MIN_SECONDS},
     local_copy::{
         is_settling_due, pass_gap, CopyProblem, CopyProblems, FlushGate, PassPurpose, TreeState,
     },
-    model::{LocalCopyState, LocalCopyStatus, WorkspaceName},
+    model::{LocalCopyRecord, LocalCopyState, LocalCopyStatus, WorkspaceName},
     ports::Clock as WallClock,
     Result, SpaceError,
 };
@@ -76,6 +76,9 @@ struct Shown {
     phase: Phase,
     /// Workspaces to be copied in.
     waiting: BTreeSet<WorkspaceName>,
+    /// Those that could not be, and why the last of them could not.
+    failed: BTreeSet<WorkspaceName>,
+    why_failed: Option<String>,
     /// Whether the repository is there, and with it the first workspace.
     has_repository: bool,
     /// Workspaces that are there.
@@ -208,16 +211,27 @@ impl LocalCopy {
         self.shown().waiting.contains(workspace)
     }
 
+    /// Why `workspace` could not be copied in, if that has failed.
+    #[must_use]
+    pub fn why_failed(&self, workspace: &WorkspaceName) -> Option<String> {
+        let shown = self.shown();
+        let why = shown.why_failed.clone();
+        why.filter(|_| shown.failed.contains(workspace))
+    }
+
     /// Have `workspaces` copied in, unless they are there. The store has their trees.
     pub fn add(&self, workspaces: impl IntoIterator<Item = WorkspaceName>) {
         let mut shown = self.shown();
         debug_assert_eq!(shown.phase, Phase::Open);
         for workspace in workspaces {
+            shown.failed.remove(&workspace);
             if !shown.placed.contains(&workspace) {
                 shown.waiting.insert(workspace);
             }
         }
-        shown.last_error = shown.last_error.take().filter(|_| shown.has_failed_pass);
+        if shown.failed.is_empty() {
+            shown.why_failed = None;
+        }
     }
 
     /// What the status says of it, if anything is left of it or there never was anything.
@@ -239,6 +253,8 @@ impl LocalCopy {
             problems.add(problem.clone());
         }
         let unnamed = shown.problems.count() - shown.problems.named().len() as u64;
+        let why = shown.why_failed.as_ref().or(shown.last_error.as_ref());
+        let why = why.cloned();
         let is_copying = !shown.waiting.is_empty();
         let waits_for = is_copying.then(|| self.progress.waits_for()).flatten();
         let read = |count: &std::sync::atomic::AtomicU64| count.load(Ordering::Relaxed);
@@ -246,6 +262,7 @@ impl LocalCopy {
             path: self.record.path.display().to_string(),
             state,
             copying: shown.waiting.clone(),
+            failed: shown.failed.clone(),
             files: read(&self.progress.files),
             bytes: read(&self.progress.bytes),
             files_total: read(&self.progress.files_total),
@@ -254,7 +271,7 @@ impl LocalCopy {
             last_pass_ms: shown.last_pass_ms,
             problem_count: problems.count() + unnamed,
             problems: problems.named().to_vec(),
-            last_error: shown.last_error.clone().or(waits_for),
+            last_error: why.or(waits_for),
         })
     }
 
@@ -463,8 +480,8 @@ impl LocalCopy {
             Err(err) if is_interrupted(&err) => Some(Placed::Later),
             Err(err) => {
                 warn!(%workspace, error = %err, "a workspace was not copied in");
-                self.shown().last_error = Some(first_chars(&err.to_string()));
-                Some(Placed::No(self.give_up(&workspace).await))
+                let why = first_chars(&err.to_string());
+                Some(Placed::No(self.give_up(&workspace, why).await))
             }
         }
     }
@@ -530,7 +547,6 @@ impl LocalCopy {
             shown.waiting.remove(workspace);
             shown.placed.insert(workspace.clone());
             shown.has_repository = true;
-            shown.last_error = None;
         }
         // The status says it if this fails.
         let _ = self.run_pass(&mut engine, PassPurpose::Background, None);
@@ -538,7 +554,11 @@ impl LocalCopy {
 
     /// Clean up after the copying in of `workspace` has failed. Returns the workspaces that are
     /// not copied in any more.
-    async fn give_up(self: &Arc<Self>, workspace: &WorkspaceName) -> BTreeSet<WorkspaceName> {
+    async fn give_up(
+        self: &Arc<Self>,
+        workspace: &WorkspaceName,
+        why: String,
+    ) -> BTreeSet<WorkspaceName> {
         let mut given_up = BTreeSet::from([workspace.clone()]);
         let is_empty = {
             let mut shown = self.shown();
@@ -546,6 +566,8 @@ impl LocalCopy {
             if !shown.has_repository {
                 given_up.append(&mut shown.waiting);
             }
+            shown.failed.extend(given_up.iter().cloned());
+            shown.why_failed = Some(why);
             !shown.has_repository
         };
         if !is_empty {
@@ -564,13 +586,9 @@ impl LocalCopy {
             }
             return given_up;
         }
-        let why = self.shown().last_error.clone();
         match self.end().await {
-            Ok(None) => {
-                let mut shown = self.shown();
-                (shown.phase, shown.last_error) = (Phase::Failed, why);
-            }
-            Ok(Some(_)) => self.shown().last_error = why,
+            Ok(None) => self.shown().phase = Phase::Failed,
+            Ok(Some(files)) => warn!(files, "files of the local copy that has failed are left"),
             Err(err) => warn!(error = %err, "the local copy that has failed is not deleted"),
         }
         given_up
@@ -680,7 +698,7 @@ impl LocalCopy {
             self.note_kept(DiskTree::Repository, left);
             return Ok(Some(text));
         }
-        LocalCopyRecord::delete(&self.space_dir)?;
+        delete_record(&self.space_dir)?;
         Ok(None)
     }
 
@@ -693,7 +711,7 @@ impl LocalCopy {
             turn.0.trees.clear();
             copy.shown().placed.clear();
             discard(&copy.disk()?, &copy.record.path)?;
-            LocalCopyRecord::delete(&copy.space_dir)
+            delete_record(&copy.space_dir)
         });
         let discarded = discarded.await;
         let mut shown = self.shown();

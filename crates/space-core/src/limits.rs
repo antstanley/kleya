@@ -133,6 +133,9 @@ pub const COPY_FLUSH_PASS_TIMEOUT_SECONDS: u64 = 600;
 /// Local copy: limit on both last passes together after a stop signal and with `--force`, in
 /// seconds.
 pub const COPY_LAST_PASS_TIMEOUT_SECONDS: u64 = 45;
+/// Local copy: largest record that is read, in bytes. A path of 4,096 can have six for each when
+/// it is escaped.
+pub const COPY_RECORD_BYTES_MAX: u64 = 32 * 1_024;
 /// Local copy: characters of the last error in its status.
 pub const COPY_ERROR_CHARS_MAX: usize = 1_024;
 /// Longest wait before a failed background flush is repeated, in seconds. It starts at one second
@@ -586,6 +589,7 @@ const _: () = assert!(COPY_PASS_GAP_MIN_SECONDS < COPY_PASS_GAP_MAX_SECONDS);
 const _: () = assert!(COPY_PASS_GAP_MAX_SECONDS <= FLUSH_DELAY_MAX_SECONDS);
 const _: () = assert!(COPY_PASS_GAP_FACTOR > 0 && COPY_READ_ATTEMPTS_MAX > 0);
 const _: () = assert!(COPY_FILES_MAX > 0 && COPY_FETCHES_MAX <= HYDRATION_PREFETCH_QUEUED_MAX);
+const _: () = assert!(COPY_RECORD_BYTES_MAX > 6 * MOUNTPOINT_BYTES_MAX as u64);
 const _: () = assert!(COPY_FETCH_RETRY_MS > 0 && COPY_FETCH_RETRY_MS <= 1_000);
 const _: () = assert!(COPY_CLOCK_WAIT_MS < COPY_PASS_GAP_MIN_SECONDS * 1_000);
 const _: () = assert!(COPY_LAST_PASS_TIMEOUT_SECONDS < COPY_FLUSH_PASS_TIMEOUT_SECONDS);

@@ -4,7 +4,7 @@ use crate::{
     error::{Result, SpaceError},
     limits::{COPY_ERROR_CHARS_MAX, COPY_PROBLEMS_MAX, MOUNTPOINT_BYTES_MAX},
     local_copy::CopyProblem,
-    model::WorkspaceName,
+    model::{LocalCopyRecord, WorkspaceName},
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, fmt};
@@ -64,6 +64,9 @@ pub struct LocalCopyStatus {
     pub state: LocalCopyState,
     /// Workspaces that are still being copied in.
     pub copying: BTreeSet<WorkspaceName>,
+    /// Workspaces that could not be copied in. `last_error` says why.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub failed: BTreeSet<WorkspaceName>,
     /// Files that were copied in so far, objects of Git included.
     pub files: u64,
     /// Bytes of their content.
@@ -88,6 +91,26 @@ pub struct LocalCopyStatus {
 }
 
 impl LocalCopyStatus {
+    /// What is known of files that no daemon keeps in step with the store.
+    #[must_use]
+    pub fn of_left(record: &LocalCopyRecord) -> Self {
+        Self {
+            path: record.path.display().to_string(),
+            state: LocalCopyState::Left,
+            copying: BTreeSet::new(),
+            failed: BTreeSet::new(),
+            files: 0,
+            bytes: 0,
+            files_total: 0,
+            bytes_total: 0,
+            last_pass_at: None,
+            last_pass_ms: None,
+            problem_count: 0,
+            problems: Vec::new(),
+            last_error: None,
+        }
+    }
+
     /// Fail if a daemon cannot have said this.
     pub fn validate(&self) -> Result<()> {
         let refused = |reason: &str| {
@@ -97,6 +120,9 @@ impl LocalCopyStatus {
         };
         if !self.path.starts_with('/') || self.path.len() > MOUNTPOINT_BYTES_MAX {
             return refused("has no absolute path");
+        }
+        if self.copying.intersection(&self.failed).next().is_some() {
+            return refused("has a workspace twice");
         }
         if self.problems.len() > COPY_PROBLEMS_MAX {
             return refused("names too many files");
@@ -122,6 +148,7 @@ mod tests {
             path: "/home/dev/space/work".into(),
             state: LocalCopyState::Ready,
             copying: BTreeSet::new(),
+            failed: BTreeSet::new(),
             files: 2,
             bytes: 10,
             files_total: 2,
