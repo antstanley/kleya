@@ -155,8 +155,8 @@ fn check_count(files: u64) -> Result<()> {
     Ok(())
 }
 
-/// Refuse to copy more than fits. The volume keeps the reserve of the local store, which is on it
-/// as well.
+/// Refuse to copy more than fits. The volume of the copy keeps the reserve of a local store, which
+/// can be on it as well.
 pub fn check_room(plans: &[&TreePlan], space: &VolumeSpace) -> Result<()> {
     let files: u64 = plans.iter().map(|plan| plan.count()).sum();
     check_count(files)?;

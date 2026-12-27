@@ -24,7 +24,7 @@ Global flags apply to every `kleya` subcommand and override environment variable
 - **Stderr:** Diagnostics (`tracing`), confirmation prompts (`[y/N]`), session consent prompts, and progress hints.
 - **`--json` envelopes:** Every `--json` subcommand prints a single versioned JSON document on stdout (`"version": "1"`):
   - List commands (`list --json`, `cap list --json`, `node provider list --json`, `space ws list --json`, `space artifact list --json`, `space quarantine list --json`, `space members --json`) emit `{"version": "1", "items": [...]}` (including when empty).
-  - Single-object commands (`node revoke --json`, `space status --json`, `space verify-commit --json`, `library check --json`, `update --check --json`) emit `{"version": "1", "data": {...}}`.
+  - Single-object commands (`node revoke --json`, `space status --json`, `space verify-commit --json`, `creds status --json`, `library check --json`, `update --check --json`) emit `{"version": "1", "data": {...}}`.
 - **Control characters are shown, not sent to your terminal.** Names, reasons and paths can come from a Node, a plugin or a bucket. In everything `kleya` prints, a line feed, carriage return or tab in such a value appears as `\n`, `\r` or `\t`, and other control characters and bidirectional controls as `\u001b` and the like. A list row therefore always has the same number of columns. Text in any language is printed as it is.
 - **Use `--json` for exact values.** Text output is for reading. JSON output escapes the same characters, and a parser restores them.
 - **Raw output:** `kleya connect`, `node exec`, `node harness`, the steps of `node apply`, and `space exec` pass the program's bytes through unchanged, including control sequences. If you do not trust the program, redirect its output to a file. `completions` and `config show` are not escaped either.
@@ -82,7 +82,7 @@ With `--node`, pushes the binary from `bin_dir` if it is trusted and built for t
 kleya cap disable <CAPABILITY> [--node <HANDLE>] [--force]
 ```
 
-Stops and disables a capability without deleting user data. `spaces` unmounts each local Space first. One that cannot be unmounted, for example because it is busy, stops the command and stays enabled. With `--node`, a launched Node refuses the change with exit `74`, and the message names the command to run on the Node, or for `spaces` the units of its Spaces.
+Stops and disables a capability without deleting user data. `spaces` unmounts each local Space first. One that cannot be unmounted, for example because it is busy, stops the command and stays enabled. Ctrl-C while a Space is unmounted exits `130`: that Space is still unmounted, and `spaces` stays enabled. With `--node`, a launched Node refuses the change with exit `74`, and the message names the command to run on the Node, or for `spaces` the units of its Spaces.
 
 | Flag | Default | Description |
 |---|---|---|
@@ -115,7 +115,7 @@ kleya launch [--name <NAME>] [--instance-type <TYPE>] [--disk <GIB>]
 
 | Flag | Default | Description |
 |---|---|---|
-| `--name <NAME>` | Auto-generated (`kleya-<8-hex>`) | Node name (`^[a-z0-9][a-z0-9-]{0,62}$`) |
+| `--name <NAME>` | Auto-generated (`kleya-<8-hex>`) | Node name (`^[a-z0-9][a-z0-9-]{0,62}$`). On AWS not one that looks like an instance ID (`i-0abc`) |
 | `--instance-type <TYPE>` | Provider default (`m8g.xlarge` on AWS) | Override compute instance type |
 | `--disk <GIB>` | Provider default (100 on AWS) | Size of the root disk in GiB. On AWS 8 to 16,384, and not smaller than the AMI |
 | `--market <MARKET>` | Provider default (`spot` on AWS) | `spot` or `on-demand` |
@@ -132,6 +132,16 @@ kleya launch [--name <NAME>] [--instance-type <TYPE>] [--disk <GIB>]
 | `--lease-mode <MODE>` | `strict` (requires `--space`) | Offline lease mode for the attached Space workspace: `strict` or `optimistic` |
 | `--site <LABEL>` | Unset (requires `--space`) | Site of the Node for [rules about sources](spaces.md#choosing-sources-yourself) |
 
+stderr has one line for each stage and says at least once a minute what the launch waits for. stdout has the result:
+
+| Launch | stdout |
+|---|---|
+| Waited until the Node was ready | `ready: id=<id> name=<name>`, then `connect with: kleya connect <name>` unless `--connect` is given |
+| `--no-wait-bootstrap` | `running: id=<id> name=<name>`, then `connect with: kleya connect <name>` |
+| `--enrollment fingerprint` | `running: id=<id> name=<name>` |
+
+`ready:` is printed before the Space, the machine settings and the job, so it stays if one of them fails. If the bootstrap has failed, the launch ends with `8` without waiting any longer. If `kleyad` or `kleya-noded` on the Node has another revision, it ends with `74`. The Node keeps running.
+
 ### `kleya list`
 
 ```text
@@ -140,13 +150,17 @@ kleya list [--json]
 
 Lists Kleya-managed Nodes from the active compute provider plugin. With `--json`, emits `JsonList<ProviderNode>` (`provider`, `scope`, `node_id`, `name`, `state`, `managed`, `summary`).
 
+If paired Nodes of that provider are missing from the answer, stderr names up to 10 of them. They are in another region or account, or were ended without `kleya`.
+
 ### `kleya connect`
 
 ```text
-kleya connect <HANDLE>
+kleya connect <HANDLE> [--memory <SIZE>] [--ignore-readiness]
 ```
 
-Opens an interactive `kleya/node/1` PTY login shell on a paired Node over `kleyad` (requires a local TTY). Returns the remote shell's exit code. Resolves local paired bindings first (no compute plugin required for bare-metal/macOS Nodes).
+Opens an interactive `kleya/node/1` PTY login shell on a paired Node over `kleyad` (requires a local TTY). Returns the remote shell's exit code. Resolves local paired bindings first (no compute plugin required for bare-metal/macOS Nodes). `--ignore-readiness` opens the shell also on a Node whose [bootstrap has failed or still runs](nodes.md#a-node-that-is-not-ready).
+
+`--memory <SIZE>` limits the memory of this session, for example `8GiB` or `512MiB` (from `64MiB` to `16384GiB`), in place of [the usual part](nodes.md#memory). `node apply`, `node exec` and `node harness` have it too. A Node that cannot limit memory refuses it with exit code `2` and starts nothing.
 
 ### `kleya terminate`
 
@@ -154,7 +168,13 @@ Opens an interactive `kleya/node/1` PTY login shell on a paired Node over `kleya
 kleya terminate <HANDLE> [--provider <NAME>] [--yes] [--discard-unflushed]
 ```
 
-Asks on stderr, unmounts the Spaces on the Node, terminates it through the compute provider plugin and removes the local `HostBinding`.
+Asks on stderr, unmounts the Spaces on the Node, terminates it through the compute provider plugin and removes the local `HostBinding`. `<HANDLE>` is a name on this host, the ID at the provider, or the exact name there. `*` and `?` stand for themselves. If several Nodes have the name, the command exits `4` and names their IDs.
+
+The question shows the ID and the name of the Node as the provider knows it:
+
+```text
+terminate 'dev' (i-0123456789abcdef0)? [y/N]
+```
 
 | Flag | Default | Description |
 |---|---|---|
@@ -169,7 +189,12 @@ If a Space does not confirm within 35 seconds that its edits are stored, `kleya`
 | Exit | When |
 |---|---|
 | `0` | The Node was terminated |
+| `2` | This host knows the Node from another provider. The message names the `--provider` to add |
+| `3` | No Node has this ID or exactly this name |
+| `4` | Several Nodes have this name. Use an ID from the message |
+| `9` | Kleya does not manage the machine |
 | `10` | You declined, did not answer in time, interrupted the first question, or there is no terminal to ask on. The Node keeps running |
+| `70` | The provider [did not answer](troubleshooting.md#a-handle-finds-no-node-exit-3-or-70) whether the handle is an ID, or refused something |
 | `130` | Interrupted later. The Node keeps running |
 
 After a no, let a long flush finish, or end the programs that use the mount on the Node, and repeat the command. `kleya space attach` attaches a Space again that was already unmounted. Add `--discard-unflushed` only if the edits may be lost.
@@ -207,24 +232,24 @@ Atomically replaces the Node's persistent `RemoteMachine` JSON configuration (`<
 ### `kleya node apply`
 
 ```text
-kleya node apply <HANDLE> <FILE>
+kleya node apply <HANDLE> <FILE> [--memory <SIZE>]
 ```
 
-Snapshots and executes a local `RemoteJob` JSON file (`<= 64 KiB`) and its optional sibling Bash script (`<= 1 MiB`), streaming each step's stdout and stderr separately. Returns the job's exit status.
+Snapshots and executes a local `RemoteJob` JSON file (`<= 64 KiB`) and its optional sibling Bash script (`<= 1 MiB`), streaming each step's stdout and stderr separately. Returns the job's exit status. All steps share the limit of `--memory`.
 
 ### `kleya node exec`
 
 ```text
-kleya node exec <HANDLE> -- <ARGV>...
+kleya node exec <HANDLE> [--memory <SIZE>] [--ignore-readiness] -- <ARGV>...
 ```
 
-Runs a single program (`1..=256` literal arguments) on the Node with separate stdin, stdout, and stderr (zstd-compressed unless `KLEYA_NO_COMPRESSION=1`). Returns the child's exit code.
+Runs a single program (`1..=256` literal arguments) on the Node with separate stdin, stdout, and stderr (zstd-compressed unless `KLEYA_NO_COMPRESSION=1`). Returns the child's exit code. `--ignore-readiness` runs it also on a Node whose [bootstrap has failed or still runs](nodes.md#a-node-that-is-not-ready).
 
 ### `kleya node harness`
 
 ```text
 kleya node harness <HANDLE> [--pty] [--space <SPACE> [--ws <WS>] [--shared-write] [--site <LABEL>]]
-                   -- <ARGV>...
+                   [--memory <SIZE>] -- <ARGV>...
 ```
 
 Supervises a coding harness on a Node until it exits or disconnects. Returns the child's exit code.
@@ -232,6 +257,7 @@ Supervises a coding harness on a Node until it exits or disconnects. Returns the
 | Flag | Default | Description |
 |---|---|---|
 | `--pty` | Off (pipe mode, zstd) | Allocate a remote PTY with merged output, raw local terminal, and SIGWINCH resize (requires local TTY) |
+| `--memory <SIZE>` | [Usual part](nodes.md#memory) | Memory that the harness may use with everything it starts, for example `8GiB` |
 | `--space <SPACE>` | Unset | Attach and mount `<SPACE>`, and start the harness [in the workspace](spaces.md#programs-in-a-workspace). If the Node has a live grant that allows what you ask for, it keeps it, and stderr says what it allows and when it ends. Otherwise it gets a new one for 24 hours. A workspace that the Node holds keeps its lease mode; any other is `strict`. The program is not stopped if the [workspace is lost](spaces.md#programs-in-a-workspace-that-was-lost) |
 | `--ws <WS>` | `main` (requires `--space`) | Workspace to attach inside `--space`. A new grant lets the Node change no other |
 | `--shared-write` | Off (requires `--space`) | Do not limit the Node to one workspace, but let it change [the whole Space](spaces.md#what-a-node-may-change), including the branches, artifacts and `shared/` of all hosts |
@@ -355,12 +381,18 @@ kleya space init <NAME> --bucket <BUCKET> [--prefix <PREFIX>] [--endpoint-url <U
                  [--author-name <NAME> --author-email <EMAIL>]
 ```
 
-Exits `2` and changes nothing if this host already has a configuration, a root key or an access record of `<NAME>`, whatever the options are. No option replaces a Space: see [`this host already has a Space`](troubleshooting.md#this-host-already-has-a-space-exit-2).
+Needs `kleya-spaced` on this host (`kleya cap enable spaces`), and exits `2` without it.
+
+Exits `2` and changes nothing if this host already has a configuration, a root key or an access record of `<NAME>`. No option replaces a Space: see [`this host already has a Space`](troubleshooting.md#this-host-already-has-a-space-exit-2).
+
+Exits `2` and changes nothing if the prefix holds a Space or parts of one, and `74` if it cannot be listed: see [the prefix is in use](troubleshooting.md#the-prefix-of-a-new-space-is-in-use-or-unknown-exit-2-or-74). Exit `0` means that the Space is stored in the bucket.
+
+If the upload fails (`74`) or you press Ctrl-C (`130`), the configuration and the root key stay, and the same command finishes the Space with the same key. Options that you give again must agree with `<NAME>.json`, except `--vcs`, which applies as given. See [`init` did not finish](troubleshooting.md#init-did-not-finish-exit-74-or-2).
 
 | Flag | Default | Description |
 |---|---|---|
 | `--bucket <BUCKET>` | Required | S3-compatible bucket name |
-| `--prefix <PREFIX>` | `""` | Optional key prefix within the bucket |
+| `--prefix <PREFIX>` | `""` | Optional key prefix within the bucket. Nothing of another Space may be there |
 | `--endpoint-url <URL>` | Unset | Custom S3-compatible endpoint URL (R2, Tigris, MinIO) |
 | `--region <REGION>` | Unset | S3 region name |
 | `--key-store <STORE>` | `file` | Root `KeyEnvelope` backend: `file` or `macos-keychain` (`space init` writes directly); `op` (requires manual `KeyEnvelope` import after `--key-store file`); `windows-credential-manager` (reserved) |
@@ -382,7 +414,11 @@ kleya space mount <NAME> [--mountpoint <DIR>] [--ws <WS>] [--lease-mode strict|o
 
 Auto-starts `kleya-spaced`, reads the current access record from the bucket, mints a 24-hour `SpaceGrant` + `ML-KEM-768` subkey wrap, and mounts the Space over loopback NFSv3. Only the user who runs the command can use the mount; other users and root are refused. Run it again to resume a Space whose grant has [expired](spaces.md#when-the-grant-expires).
 
+The local store is where [`store_dir`](spaces.md#put-the-local-store-on-another-disk) in the configuration says. If a store exists elsewhere, or its disk is not there, the command exits `2` before it asks for a key, and changes nothing. If the Space is mounted already and the command only renews its grant, a store that is elsewhere is a warning. When it makes a new store, it says on stderr where. If edits of this host are in [quarantine](#kleya-space-quarantine) and not restored, it names them on stderr with the commands that bring them back.
+
 Exits with status 2 and signs no grant on a machine that [can never mount a Space](troubleshooting.md#this-machine-cannot-mount-a-space).
+
+Ctrl-C while `kleya-spaced` attaches the Space exits `130`. It still completes the mount; `kleya space status` shows the result.
 
 | Flag | Default | Description |
 |---|---|---|
@@ -401,10 +437,10 @@ kleya space unmount <NAME> [--force] [--offline] [--discard [--yes]]
 |---|---|---|
 | `--force` | Off | Unmount even if the mountpoint is busy or a flush fails |
 | `--offline` | Off | Skip the flush and the lease release |
-| `--discard` | Off | Delete the local store too, with edits that are stored nowhere else. Says what would be lost and asks; `10` if you decline or there is no terminal. Works without a running daemon; `3` if there is nothing to delete |
+| `--discard` | Off | Delete the local store too, with edits that are stored nowhere else. Says what would be lost and asks; `10` if you decline or there is no terminal. Works without a running daemon; `3` if there is nothing to delete. If the disk with the store is not there, gives the store up instead |
 | `--yes` | Off | Do not ask. Only with `--discard` |
 
-Edits that are not stored in the bucket are [kept on the host](spaces.md#what-stays-on-a-host) unless you give `--discard`. The command then says on stderr what is kept, and exits `0`. Without `--force` or `--offline` it refuses with `2` if the grant has expired and there may be such edits. A busy mountpoint exits `74` and changes nothing. See [Unmounting](spaces.md#garbage-collection-unmounting-and-daemon-lifecycle).
+Edits that are not stored in the bucket are [kept on the host](spaces.md#what-stays-on-a-host) unless you give `--discard`. The command then says on stderr what is kept, and exits `0`. Without `--force` or `--offline` it refuses with `2` if the grant has expired and there may be such edits. A busy mountpoint exits `74` and changes nothing. Ctrl-C ends only the wait, with `130`: `kleya-spaced` goes on to unmount the Space. See [Unmounting](spaces.md#garbage-collection-unmounting-and-daemon-lifecycle).
 
 ### `kleya space status`
 
@@ -412,7 +448,27 @@ Edits that are not stored in the bucket are [kept on the host](spaces.md#what-st
 kleya space status <NAME> [--json]
 ```
 
-Shows Space name, `space_id`, mount state, mountpoint, online peer count, leased workspaces, what the grant of this host allows (`grant=shared-write` or the names of workspaces) and when it ends, and [what is stored on this host only](spaces.md#what-stays-on-a-host). It needs no running daemon if a local store is kept. In `--json`, `copy` is `null` on a host that mounts the Space.
+Shows Space name, `space_id`, mount state, mountpoint, online peer count, leased workspaces, what the grant of this host allows (`grant=shared-write` or the names of workspaces) and when it ends, and [what is stored on this host only](spaces.md#what-stays-on-a-host). It needs no running daemon if a local store is kept. In `--json`, `copy` is `null` on a host that mounts the Space. A line of its own says if the Space [has no manifest](troubleshooting.md#there-is-nothing-of-the-space-or-the-space-has-no-manifest).
+
+`store_dir=` is the directory that has the local store. If the [configuration](spaces.md#put-the-local-store-on-another-disk) names another one, `configured_store_dir=` shows it. `--json` always has both as `store_dir` and `configured_store_dir`. If the directory is not there, the command exits `2`.
+
+### `kleya space store move`
+
+```text
+kleya space store move <NAME> [--json]
+```
+
+Moves the [local store](spaces.md#put-the-local-store-on-another-disk) of the Space on this host to where `store_dir` in the configuration says, with every edit in it. The Space must not be mounted. The old store is deleted only after the new one was compared with it and is in use. Without a store, the command records the place for the next mount.
+
+The place goes to stdout, and progress to stderr. `--json` prints `space_name`, `store_dir`, `copied_bytes` and `leftover`, which is the path of an old store that could not be deleted, or `null`.
+
+| Exit | Meaning |
+|---|---|
+| `0` | The store is where the configuration says |
+| `2` | The Space is mounted, the place of the store is not there, there are two stores, an earlier version of Kleya still uses one of the places, or the new place is not suitable. The old store counts |
+| `3` | This host does not know the Space |
+| `74` | Copying or comparing failed, there is too little room, or another move is under way. The old store counts, unless the message says that both were kept. Repeat the command |
+| `130` | Interrupted. The old store counts, and the copy is deleted |
 
 One line for each workspace has its `state`, `unflushed_files`, `unflushed_bytes`, `last_flush` and `last_error`:
 
@@ -440,7 +496,7 @@ If there is something to say about `repo/`, `artifacts/` and `shared/`, a line s
 
 If the daemon runs, a line for each connected host and for S3 shows how file contents are read from it: `source`, `site`, `strategy`, `inflight`, `hits`, `misses`, `failures`, `hedge_wins`, and `p50_ms` and `p95_ms` once 8 recent requests have been measured. The last line has the `site` of this host, `policy_blocked_reads`, and the use, limit, evictions and uncached chunks of the chunk cache.
 
-`--json` emits `JsonData`: `space_name`, `space_id`, `daemon_running`, `mounted`, `mountpoint`, `leased_workspaces`, `online_peers`, `store_retained`, `store_flushed` (`null` if no store is kept), `durability` (`workspaces`, `unpublished_areas` and `shared`, or `null` if they cannot be read without the key), `hydration` (`site`, `sources`, `policy_blocked_reads` and `cache`, or `null` if the daemon does not run or has had no grant), `grant` (`role`, `workspaces`, `shared_write`, `site`, `issued_at` and `expires_at`, or `null` if the Space has no live grant), `stuck_mount` (what [a mount that was removed by force](troubleshooting.md#programs-or-sync-hang-after-a-space-was-unmounted-by-force) can still make wait, or `null`), and `lost_writes` (that [something was not saved](spaces.md#when-the-grant-expires) when the grant ended, or `null`).
+`--json` emits `JsonData`: `space_name`, `space_id`, `daemon_running`, `mounted`, `mountpoint`, `leased_workspaces`, `online_peers`, `store_retained`, `store_flushed` (`null` if no store is kept), `durability` (`workspaces`, `unpublished_areas` and `shared`, or `null` if they cannot be read without the key), `hydration` (`site`, `sources`, `policy_blocked_reads` and `cache`, or `null` if the daemon does not run or has had no grant), `grant` (`role`, `workspaces`, `shared_write`, `site`, `issued_at` and `expires_at`, or `null` if the Space has no live grant), `stuck_mount` (what [a mount that was removed by force](troubleshooting.md#programs-or-sync-hang-after-a-space-was-unmounted-by-force) can still make wait, or `null`), and `lost_writes` (that [something was not saved](spaces.md#when-the-grant-expires) when the grant ended, or `null`). `manifest_missing` is `true` if the Space was attached without `manifest.sealed` and so has the default settings, `false` if it was not or is not attached now, and `null` if no daemon runs; see [there is nothing of the Space, or it has no manifest](troubleshooting.md#there-is-nothing-of-the-space-or-the-space-has-no-manifest). `quarantines` has the quarantines of this host that are not restored: up to 16 `names` and the `count` of all, or `null` if that is not known.
 
 ### `kleya space ws`
 
@@ -453,6 +509,7 @@ kleya space ws list <NAME> [--json]
 
 - `attach`: creates or leases `<WS>` (`--lease-mode` defaults to the mode with which the Space was last mounted or attached on this host, or else `strict`; pass `--takeover` to bump epoch and fence a dead/stale holder).
 - `flush`: waits until every edit made so far is in the bucket. Edits are also [stored in the background](spaces.md#when-edits-are-stored), so this is only needed to be certain. If you interrupt it, it exits `130` and the flush goes on. Exits `74` if the edits cannot be stored, and `75` if another host has taken the workspace.
+- Ctrl-C while `attach` or `release` waits for `kleya-spaced` exits `130`. The daemon goes on, and `kleya space status` shows the result.
 - `release`: makes the workspace read-only, flushes its edits and releases the S3 lease. If it fails, the workspace is writable again and still held. Commits made here go with it, and the release fails if they cannot be stored. Names what a host that attaches the workspace does not get, such as a stash.
 - `list --json`: emits `JsonList` of `{"workspace": "<ws>"}`.
 
@@ -523,6 +580,7 @@ Works on edits that a host made to a workspace which another one had taken over.
 | `missing` | The content of the file is gone |
 
 - `--dry-run` prints the same and changes no file.
+- The host that made the edits reads them from its disk, another one from the bucket. If that takes longer than a second, progress is on stderr: how much is to be copied, `copied 100 of 300 MiB` every five seconds, and when the workspace is being stored.
 - Exits `74`, after printing the result, if a file is `missing`, if the restored files are not stored in the bucket yet, or if not all commits and artifacts are shown. Keep the quarantine until `kleya space ws flush` succeeds, or until another `restore` shows the commits.
 - Exits `3` if this host does not hold the workspace. Attach it first with `kleya space ws attach`.
 
@@ -549,11 +607,11 @@ Ctrl-C and `SIGTERM` end `publish` and `get` with status `130` and leave everyth
 ### `kleya space creds`
 
 ```text
-kleya space creds sync <NAME> --preset <PRESET>... [--persist-s3] [--node <NODE>]
+kleya space creds sync <NAME> --preset <NAME[=VARIABLE]>... [--ttl-hours <HOURS>] [--persist-s3] [--node <NODE>]
 kleya space creds revoke <NAME> [--node <NODE>]
 ```
 
-- `sync`: interactively authorizes one or more repeatable `--preset` values (`aws`, `github`, `agent`, `gcp`, `azure`, `cloudflare`, `git`), seals a root-signed `SealedCredentials` packet, and installs it in `kleya-spaced` memory locally or on `--node <NODE>`. Pass `--persist-s3` to also persist `grants/current.sealed` to S3.
+- `sync`: interactively authorizes one or more repeatable `--preset` values (`aws`, `github`, `agent`, `gcp`, `azure`, `cloudflare`, `git`, or the name of a [stored secret](credentials.md#stored-secrets)), seals a root-signed `SealedCredentials` packet, and installs it in `kleya-spaced` memory locally or on `--node <NODE>`. `NAME=VARIABLE` gives the value another variable, such as `npm=NODE_AUTH_TOKEN`; not for `aws`, `azure` and `git`. `--ttl-hours` (1 to 168) wipes the copy earlier than the source ends, and sets the life of a stored secret there, which is 24 hours without it. Pass `--persist-s3` to also persist `grants/current.sealed` to S3; a stored secret is refused with it. All secrets are sent or none. Needs a terminal, otherwise it exits `10`. Ctrl-C ends it with `10` too, wherever it waits. If it was already sending, stderr says that the receiver can have got the credentials, and how to wipe them there.
 - `revoke`: immediately zeroizes cached credentials locally or on `--node <NODE>`. The host stays a member of the Space; [`kleya space revoke`](#kleya-space-revoke) ends that.
 
 ### `kleya space verify-commit`
@@ -721,6 +779,28 @@ Inspects the per-Space local `kleya-spaced` process like `kleya space status`, o
 
 ---
 
+## `kleya creds`
+
+Keeps [secrets](credentials.md#stored-secrets) on this machine for programs on Nodes, and says which Nodes got one. It needs no daemon and no provider plugin. No command prints a value.
+
+```text
+kleya creds store <NAME> [--variable <VARIABLE>]
+kleya creds remove <NAME>
+kleya creds status [<NAME>] [--json]
+```
+
+- `store`: asks for the value on the terminal without showing it, or reads one line from stdin if that is not a terminal. Replaces a secret of the same name. `--variable` is the environment variable that programs get. Only `agent` has a default, `CLAUDE_CODE_OAUTH_TOKEN`. Prints the name, the variable and the fingerprint. Refused on a Node.
+- `remove`: deletes the secret from this machine, and succeeds if there is none. Nodes that got it keep it.
+- `status`: one line for each stored secret (`secret`, name, variable, fingerprint, `not approved`), then one for each delivery to a Node, the newest first (`sent`, time, Node, host ID, name, variable, fingerprint, `asked`, `copy until ...`). `--json` emits `JsonData` with `secrets`, `deliveries` and `complete`, which is `false` if a part of the list of deliveries cannot be read.
+
+| Exit | Meaning |
+|---|---|
+| `2` | A name, variable or value that is not allowed, more than 64 secrets, `store` on a Node, or a file below `~/.config/kleya/creds/` that is not used. `status` prints the rest first |
+| `10` | You interrupted the question for the value or the wait for another `kleya creds` command, or the Keychain did not give access |
+| `74` | A file or the Keychain cannot be read or written |
+
+A usage error of these commands does not repeat what was typed, because it can be the secret.
+
 ## `kleya library`
 
 A [Library](library.md) is one definition of skills, MCP servers and plugins for coding harnesses.
@@ -788,22 +868,23 @@ Single mapping in `crates/kleya-cli/src/exit_code.rs`:
 |---|---|---|
 | `0` | — | Success |
 | `1` | `UserDataTooLarge` | Bootstrap user-data exceeds AWS 16 KiB gzipped cap (also returned by `space verify-commit` when unverified, by `space recover` when records fail, no complete snapshot is left, an access record is lost or a step is left after it was replaced, by `space revoke` and `space rotate-keys` when the change is in force and a step is left, by `node revoke` when the Node was to lose its access to a Space and that is not complete, and by `space members` when it could not read a record that may belong to a member) |
-| `2` | `ConfigInvalid`, `UserDataNotUtf8`, `BootstrapRender` (or clap parse error) | Invalid config, flags, document, destination exists without `--force`, missing/disabled capability or provider, a binary Kleya does not publish named for install or update, `cap update --node` or `node update` without a suitable local binary, a Space grant that has expired or was revoked, a Space whose access records are in conflict, or non-TTY `update` without `--yes` |
+| `2` | `ConfigInvalid`, `UserDataNotUtf8`, `BootstrapRender` (or clap parse error) | Invalid config, flags, document, destination exists without `--force`, a memory limit that the Node cannot keep, missing/disabled capability or provider, a binary Kleya does not publish named for install or update, `cap update --node` or `node update` without a suitable local binary, a Space grant that has expired or was revoked, a Space whose access records are in conflict, or non-TTY `update` without `--yes` |
 | `3` | `InstanceNotFound`, `NoDefaultVpc`, `NoSubnetInDefaultVpc` | Target Node, binding, default VPC, or subnet not found |
 | `4` | `AmbiguousHandle`, `AmbiguousNodeHandle` | Multiple Nodes matched the handle |
 | `6` | `LaunchWaitTimeout`, `NodeWaitTimeout` | Node did not reach `running` within wait timeout (600s default) |
-| `8` | `CloudInitFailed` | Node enrollment or readiness probe failed or exceeded 15-minute budget |
+| `8` | `CloudInitFailed` | The Node is not ready, its bootstrap has failed, or it did not become ready within 15 minutes. The text has the Node's reason |
 | `9` | `UnmanagedInstance`, `UnmanagedNode` | Target Node lacks Kleya management ownership |
-| `10` | `UserAborted` | Confirmation or interactive session consent declined or not given in time, in-flight RPC aborted, `kleya update` interrupted before it replaced anything, or the wait of `kleya node update` interrupted |
+| `10` | `UserAborted` | Confirmation or interactive session consent declined, not given in time or needed without a terminal, `kleya update` interrupted before it replaced anything, or the wait of `kleya node update`, `kleya node enroll`, `kleya cap enable --node`, `kleya space attach`, `kleya space creds` or a request to a provider plugin interrupted. The Node may go on with a change that it has received |
 | `70` | `Adapter`, `PluginFailed` | Compute provider plugin or auth adapter error |
 | `71` | `CapacityUnavailable` | The provider has no capacity for this size, market and place now. Nothing was started; try later, or another size, market or zone |
 | `72` | `QuotaExceeded` | A quota of the provider account is reached. Nothing was started, and repeating does not help |
-| `74` | `Io` | Local I/O, output that cannot be written, IPC failure, an invalid reply of a plugin, daemon or Node, unreachable `kleyad.sock`, revision mismatch, copy/update verification failure, a release that lacks an installed binary, an update that stopped part way, a pushed binary that the Node refused, rolled back or never confirmed, or a `space gc` or workspace flush that cannot confirm that data is safe |
+| `74` | `Io`, `RevisionMismatch` | Local I/O, a Node that does not answer, output that cannot be written, IPC failure, an invalid reply of a plugin, daemon or Node, unreachable `kleyad.sock`, revision mismatch, copy/update verification failure, a release that lacks an installed binary, an update that stopped part way, a pushed binary that the Node refused, rolled back or never confirmed, or a `space gc` or workspace flush that cannot confirm that data is safe |
 | `75` | `LeaseFenced` | Another host has taken the Space workspace, or it is `strict` and paused after 120 seconds without S3. `kleya space exec` has stopped its program |
 | `76` | `RevokeNotAcknowledged` | The Node is revoked on this host and its sessions are closed, but it did not acknowledge. Repeat `kleya node revoke` to tell it again |
-| `130` | `Cancelled`, `NodeWaitCancelled` | Cancelled via `SIGINT` / Ctrl-C |
+| `77` | `MemoryExhausted` | A program on a Node failed after its session [ran out of memory](nodes.md#memory). stderr has the limit that was reached and the status of the program. Repeat it with fewer parallel jobs or on a larger Node |
+| `130` | `Cancelled`, `NodeWaitCancelled` | Cancelled via `SIGINT` / Ctrl-C, also while a program ran on the Node. `kleya-spaced` completes a mount, an unmount, a flush, or the attach or release of a workspace that it has begun |
 
-Foreground `kleya connect`, `kleya node exec`, `kleya node harness`, `kleya node apply`, and `kleya space exec` pass through the child process's exit code directly, unless `space exec` had to stop the program (`75`).
+Foreground `kleya connect`, `kleya node exec`, `kleya node harness`, `kleya node apply`, and `kleya space exec` pass through the child process's exit code directly, unless `space exec` had to stop the program (`75`), or the program of `node exec`, `node harness` or `node apply` failed after its session ran out of memory (`77`).
 
 ---
 
@@ -820,7 +901,7 @@ kleyad [-v|--verbose] [--json-logs] fingerprint [--state-dir <DIR>] [--system-no
 kleyad revision
 ```
 
-- `serve`: Runs the headless Core daemon owning the host `iroh` endpoint and `kleyad.sock` / `kleyad-streams.sock`. Refuses the runtime directory `/run/kleya` without `--system-node`. Defaults: workstation (`~/.config/kleya/daemon`, 15m idle exit), `--system-node` (`/var/lib/kleya`, `/run/kleya`, `/opt/kleya/bin`, no idle exit). `--loopback-only` binds loopback-only `iroh` for offline testing.
+- `serve`: Runs the headless Core daemon owning the host `iroh` endpoint and `kleyad.sock` / `kleyad-streams.sock`. Refuses the runtime directory `/run/kleya` without `--system-node`. Defaults: workstation (`~/.config/kleya/daemon`, 15m idle exit), `--system-node` (`/var/lib/kleya`, `/run/kleya`, `/opt/kleya/bin`, no idle exit). `--loopback-only` binds `iroh` to `127.0.0.1` only, without a relay, for offline testing: no other host can connect, and `kleyad` can connect to none.
 - `fingerprint`: Prints the durable 64-hex composite BLAKE3 host fingerprint without creating missing keys.
 - `revision`: Prints the build revision string.
 
@@ -844,8 +925,8 @@ kleya-spaced worker
 kleya-spaced revision
 ```
 
-- `serve`: Serves one Space over loopback `NFSv3`, `kleyad` capability routing (`kleya/space/1`), and local `<run_dir>/caps/spaces/<space>.sock`. Default `state_dir`: `/var/lib/kleya/spaces` (`--system-node`), `$XDG_STATE_HOME/kleya/spaces`, or `$HOME/.config/kleya/spaces`. The encrypted local store is in `<state_dir>/<space>/store/`. Exits `1` if it ends and [keeps the store](spaces.md#what-stays-on-a-host), so that systemd starts it again on a Node.
-- `worker`: Executes one unmounted S3 operation (`init`, `gc`, `recover`, `verify-commit`, or what `members`, `revoke`, `rotate-keys` and `recover --lost-record` need: `access-read`, `access-search` and `access-replace`) over stdin/stdout JSON.
+- `serve`: Serves one Space over loopback `NFSv3`, `kleyad` capability routing (`kleya/space/1`), and local `<run_dir>/caps/spaces/<space>.sock`. Default `state_dir`: `/var/lib/kleya/spaces` (`--system-node`), or `$HOME/.config/kleya/spaces`. The encrypted local store is in `<state_dir>/<space>/store/`, or where `<state_dir>/<space>/store-location.json` says. Exits `1` if it ends and [keeps the store](spaces.md#what-stays-on-a-host), so that systemd starts it again on a Node.
+- `worker`: Executes one unmounted S3 operation (`init-check`, `init`, `gc`, `recover`, `verify-commit`, or what `members`, `revoke`, `rotate-keys` and `recover --lost-record` need: `access-read`, `access-search` and `access-replace`) over stdin/stdout JSON.
 - `revision`: Prints the daemon build revision.
 
 ### `kleya-node-aws` (AWS EC2 compute provider plugin)

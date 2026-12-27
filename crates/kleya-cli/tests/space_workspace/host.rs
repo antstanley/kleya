@@ -4,22 +4,23 @@ use crate::nfs_client::kernel::MountGuard;
 use kleya_net::{bind_endpoint, close_endpoint, BusRouter, BusServer, HostIdentity};
 use space_core::{
     crypto::{
-        seal_attach_subkeys, seal_credentials, sign_space_grant, AttachSubkeys,
-        HybridSigningKeyPair, SpaceDomainKeys,
+        s3_keys, seal_attach_subkeys, seal_credentials, sign_space_grant, sign_space_manifest,
+        AttachSubkeys, HybridSigningKeyPair, SpaceDomainKeys,
     },
     fakes::{first_access, InMemoryObjectStore},
     limits::IPC_VERSION_V1,
     model::{
         AuthorIdentity, GrantRole, KeyId, KeyStoreKind, SpaceConfig, SpaceIpcRequest,
-        SpaceIpcResponse, SpaceName, WorkspaceName,
+        SpaceIpcResponse, SpaceName, VcsMode, WorkspaceName,
     },
-    ports::{Clock as _, SystemClock},
+    ports::{Clock as _, PutCondition, SystemClock},
 };
 use space_daemon::{
     bus::KleyadSockets,
     ipc::ipc_request,
     limits::LAST_WRITE_BACK_TIMEOUT,
     os_mount::SystemMounts,
+    records::put_sealed,
     run::{start, RunningDaemon},
     service::DaemonOptions,
 };
@@ -130,6 +131,20 @@ fn config(root: &HybridSigningKeyPair, author: Option<AuthorIdentity>) -> SpaceC
     }
 }
 
+/// Store the manifest of `demo`, as `kleya space init` does.
+async fn store_manifest(
+    store: &InMemoryObjectStore,
+    root: &HybridSigningKeyPair,
+    keys: &SpaceDomainKeys,
+) {
+    let (name, now) = (SpaceName::new("demo").unwrap(), SystemClock.now_unix());
+    let manifest = sign_space_manifest(root, keys, name, VcsMode::Git, now, vec![]).unwrap();
+    let (key, aad) = (s3_keys::manifest(), b"kleya-space-manifest-v1");
+    let any = PutCondition::Unconditional;
+    let stored = put_sealed(store, keys, key, aad, &manifest, any).await;
+    stored.unwrap();
+}
+
 impl Host {
     /// A host that holds the workspace `agent-1`.
     pub async fn start(author: Option<AuthorIdentity>) -> Self {
@@ -147,13 +162,17 @@ impl Host {
         let server = BusServer::bind(&run_dir, Arc::clone(&router), None).unwrap();
         let cancel = CancellationToken::new();
         let kleyad = tokio::spawn(server.run(cancel.clone()));
+        let root = HybridSigningKeyPair::generate().unwrap();
+        let keys = SpaceDomainKeys::derive_from_master(&[7; 32], KeyId::FIRST);
+        let store = InMemoryObjectStore::new(Arc::new(SystemClock));
+        store_manifest(&store, &root, &keys).await;
         let options = DaemonOptions {
             space: SpaceName::new("demo").unwrap(),
             sockets: KleyadSockets::in_run_dir(&run_dir),
             run_dir,
             state_dir: home.path().join("state"),
             home_dir: None,
-            object_store_override: Some(Arc::new(InMemoryObjectStore::new(Arc::new(SystemClock)))),
+            object_store_override: Some(Arc::new(store)),
             cache_max_bytes_override: None,
             os_mounts: Arc::new(SystemMounts),
             clock: Arc::new(SystemClock),
@@ -171,8 +190,8 @@ impl Host {
             kleyad,
             cancel,
             daemon,
-            root: HybridSigningKeyPair::generate().unwrap(),
-            keys: SpaceDomainKeys::derive_from_master(&[7; 32], KeyId::FIRST),
+            root,
+            keys,
         };
         host.attach(author).await;
         host
@@ -233,6 +252,12 @@ impl Host {
 
     /// Send credentials to the Space, as `kleya space creds sync` does.
     pub async fn sync(&self, generation: u64, values: &[(&str, &str)]) {
+        let reply = self.try_sync(generation, values).await;
+        assert_eq!(reply, SpaceIpcResponse::Ok);
+    }
+
+    /// The same, with the answer of the daemon.
+    pub async fn try_sync(&self, generation: u64, values: &[(&str, &str)]) -> SpaceIpcResponse {
         let expires = SystemClock.now_unix() + 1_800;
         let values: BTreeMap<_, _> = values.iter().copied().collect();
         let packet = serde_json::json!({
@@ -253,7 +278,7 @@ impl Host {
             sealed: sealed.unwrap(),
             persist_s3: false,
         };
-        assert_eq!(self.ask(&install).await, SpaceIpcResponse::Ok);
+        self.ask(&install).await
     }
 
     /// `kleya <args>`, without any Git setting or credential of whoever runs the tests.

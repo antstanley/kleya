@@ -19,9 +19,10 @@ pub fn code_for(err: &Error) -> i32 {
         Error::Adapter { .. } | Error::PluginFailed { .. } => 70,
         Error::CapacityUnavailable { .. } => 71,
         Error::QuotaExceeded { .. } => 72,
-        Error::Io(_) => 74,
+        Error::Io(_) | Error::RevisionMismatch { .. } => 74,
         Error::LeaseFenced { .. } => 75,
         Error::RevokeNotAcknowledged { .. } => 76,
+        Error::MemoryExhausted { .. } => 77,
         Error::Cancelled { .. } | Error::NodeWaitCancelled { .. } => 130,
     }
 }
@@ -46,12 +47,12 @@ mod tests {
 
     #[test]
     fn cloud_init_maps_to_8() {
-        assert_eq!(
-            code_for(&Error::CloudInitFailed {
-                status: "exit status 1".into(),
-            }),
-            8
-        );
+        let status = "the Node is not ready: cloud-init is between two stages".to_owned();
+        let e = Error::CloudInitFailed {
+            status: status.clone(),
+        };
+        assert_eq!(code_for(&e), 8);
+        assert_eq!(e.to_string(), status);
     }
 
     #[test]
@@ -60,6 +61,14 @@ mod tests {
             instance: kleya_core::model::instance::InstanceId::new("i-cafef00d").unwrap(),
         };
         assert_eq!(code_for(&e), 9);
+    }
+
+    #[test]
+    fn revision_mismatch_maps_to_74_and_prints_its_reason() {
+        let reason = "kleya-noded on box-1 runs another revision".to_owned();
+        let e = Error::RevisionMismatch { reason };
+        assert_eq!(code_for(&e), 74);
+        assert_eq!(e.to_string(), "kleya-noded on box-1 runs another revision");
     }
 
     #[test]
@@ -80,6 +89,14 @@ mod tests {
             reason: "offline".into(),
         };
         assert_eq!(code_for(&e), 76);
+    }
+
+    #[test]
+    fn memory_exhausted_maps_to_77() {
+        let reason = "the kernel ended 1 process".into();
+        let e = Error::MemoryExhausted { reason };
+        assert_eq!(code_for(&e), 77);
+        assert_eq!(e.to_string(), "memory ran out: the kernel ended 1 process");
     }
 
     #[test]

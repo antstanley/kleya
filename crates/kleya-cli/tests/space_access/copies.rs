@@ -96,6 +96,17 @@ impl Owner {
         path
     }
 
+    /// Have the configuration name another place for the local store.
+    fn choose_store_dir(&self) -> PathBuf {
+        let dir = self.dir.0.path().join("stores");
+        fs::create_dir(&dir).unwrap();
+        let config = self.bench.machine.path("config.toml");
+        let text = fs::read_to_string(&config).unwrap();
+        let line = format!("[spaces]\nstore_dir = \"{}\"\n", dir.display());
+        fs::write(config, format!("{text}\n{line}")).unwrap();
+        dir
+    }
+
     async fn status(&self) -> serde_json::Value {
         let out = self.run(&["status", "alpha", "--json"]).await.exits(0);
         serde_json::from_str::<serde_json::Value>(&out.stdout).unwrap()["data"].take()
@@ -176,6 +187,39 @@ async fn a_copy_is_made_used_and_ended_by_the_commands_for_a_mount() {
     owner.mount().await.exits(0);
     let made = fs::read(path.join("ws/main/made")).unwrap();
     assert_eq!(made, b"more\n");
+    owner.end().await;
+}
+
+/// A grant that ends would leave the files to themselves, so a line in the configuration does not
+/// keep it from being renewed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_goes_on_with_its_store_until_that_is_moved_as_printed() {
+    let mut owner = Owner::new().await;
+    owner.mount().await.exits(0);
+    owner.write("notes", b"mine");
+    let stores = owner.choose_store_dir();
+    let out = owner.mount().await.exits(0);
+    let renewed = "The local copy goes on with it, and only its grant is renewed.";
+    assert!(out.stderr.contains(renewed), "{out:?}");
+    assert_eq!(owner.status().await["copy"]["state"], "ready");
+
+    let out = owner.run(&["store", "move", "alpha"]).await.exits(2);
+    let path = owner.dir.copy().display().to_string();
+    let again = format!(
+        "\n  kleya space mount alpha --copy --ws main --mountpoint '{path}' --lease-mode strict"
+    );
+    assert!(out.stderr.contains(&again), "{out:?}");
+    owner.run(&["unmount", "alpha", "--offline"]).await.exits(0);
+    owner.wait_for_its_end().await;
+    owner.serve();
+    let out = owner.mount().await.exits(2);
+    assert!(out.stderr.contains("to move it there:"), "{out:?}");
+    assert!(!owner.dir.copy().exists());
+    owner.run(&["store", "move", "alpha"]).await.exits(0);
+    assert!(stores.join("alpha/store/store.json").exists());
+    owner.mount().await.exits(0);
+    let notes = fs::read(owner.dir.copy().join("ws/main/notes")).unwrap();
+    assert_eq!(notes, b"mine");
     owner.end().await;
 }
 
@@ -289,7 +333,10 @@ async fn an_interrupt_ends_only_the_wait_for_the_files() {
     // It may have been there already.
     assert!(matches!(out.code, Some(130 | 0)), "{out:?}");
     if out.code == Some(130) {
-        assert!(out.stderr.contains("still being copied in"), "{out:?}");
+        // The daemon makes the directory before it answers the attach.
+        let says = ["is still being attached", "is still being copied in"];
+        let is_told = says.iter().any(|text| out.stderr.contains(text));
+        assert!(is_told, "{out:?}");
         assert_eq!(out.stdout, "");
     }
     let is_there = async {

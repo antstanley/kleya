@@ -3,6 +3,9 @@
 #![allow(clippy::assertions_on_constants)]
 #![allow(missing_docs)]
 
+/// The largest list of digests (`blake3.sum` or `SHA256SUMS`) read from a release, in bytes.
+pub const RELEASE_SUMS_BYTES_MAX: u64 = 65_536;
+
 pub const CONFIG_BYTES_MAX: usize = 256 * 1024;
 pub const USER_DATA_RAW_BYTES_MAX: usize = 16 * 1024;
 pub const USER_DATA_GZIP_BYTES_MAX: usize = 16 * 1024;
@@ -35,6 +38,21 @@ pub const LIBRARY_NAME_BYTES_MAX: usize = 32;
 /// Name of a stored secret or session preset, in bytes. A plugin `kleya-auth-<name>` can serve it,
 /// so it is never longer than the name of a plugin.
 pub const SECRET_NAME_BYTES_MAX: usize = 32;
+/// Longest environment variable of a secret.
+pub const SECRET_VARIABLE_BYTES_MAX: usize = 128;
+/// Longest value of a stored secret. Each of its characters is one byte.
+pub const SECRET_BYTES_MAX: usize = 8_192;
+/// Stored secrets of one user.
+pub const SECRETS_MAX: usize = 64;
+/// Secrets that one command names.
+pub const PRESETS_MAX: usize = 16;
+/// Life of the copy of a stored secret in a daemon, unless the operator says another, in hours.
+pub const SECRET_COPY_HOURS: u64 = 24;
+/// Longest life that the operator can give the copy of a secret in a daemon, in hours.
+pub const SECRET_COPY_HOURS_MAX: u64 = 168;
+/// Size at which the list of deliveries takes no more entries (64 MiB). With one entry each
+/// minute, it is reached after some four months.
+pub const DELIVERIES_BYTES_MAX: u64 = 64 * 1024 * 1024;
 pub const ALPN_BYTES_MAX: usize = 64;
 pub const IPC_FRAME_BYTES_MAX: usize = 65_536;
 pub const STREAM_CLAIM_TTL_SECONDS: u64 = 10;
@@ -44,6 +62,15 @@ pub const STREAM_COPY_BUF_BYTES: usize = 256 * 1024;
 pub const ARTIFACT_UNSTORED_BYTES_MAX: u64 = 4 * 1024 * 1024;
 /// Time that an interrupted copy of an artifact has to remove its file, in seconds.
 pub const ARTIFACT_INTERRUPT_SECONDS_MAX: u64 = 20;
+/// Longest path of a chosen place for a local store, with the name of the Space, in bytes.
+///
+/// macOS allows 1,024 bytes for a whole path, and Kleya's own files lie below this one.
+pub const STORE_PATH_BYTES_MAX: usize = 768;
+/// Largest `store-location.json` or `place.json` a host will read, in bytes (32 KiB).
+pub const STORE_LOCATION_BYTES_MAX: usize = 32_768;
+/// Limit on looking at a chosen place, whose volume may not answer, in seconds.
+pub const STORE_PLACE_CHECK_TIMEOUT_SECONDS: u64 = 5;
+
 const _: () = assert!(ARTIFACT_UNSTORED_BYTES_MAX >= STREAM_COPY_BUF_BYTES as u64);
 pub const ENROLL_HELPER_TIMEOUT_SECONDS: u64 = 30;
 pub const ENROLL_HELPER_OUTPUT_BYTES_MAX: usize = 65_536;
@@ -113,6 +140,18 @@ pub const TERMINATE_UNMOUNT_TIMEOUT_SECONDS: u64 = 35;
 pub const TERMINATE_RECHECK_SECONDS: u64 = 3;
 /// Node: time that systemd gives a Space's daemon to unmount and flush before it kills it.
 pub const SPACE_STOP_TIMEOUT_SECONDS: u64 = 90;
+/// Node: part of the memory that `kleya-noded` and all programs that it starts may use together.
+/// The rest is for `kleyad`, `kleya-spaced` and the system.
+pub const NODE_PROGRAMS_MEMORY_PERCENT: u64 = 85;
+/// Node: part of the memory for all programs that one session may use unless it has a limit.
+pub const SESSION_MEMORY_PERCENT: u64 = 80;
+/// Node: smallest limit that a session can get, 64 MiB. A login shell needs a few of them.
+pub const SESSION_MEMORY_BYTES_MIN: u64 = 64 << 20;
+/// Node: largest limit that a session can get, 16 TiB.
+pub const SESSION_MEMORY_BYTES_MAX: u64 = 16 << 40;
+/// Node: smallest `oom_score_adj` with which a program of a session starts. The kernel then ends
+/// it before a daemon of Kleya, which has 0.
+pub const SESSION_OOM_SCORE_ADJ: i32 = 500;
 /// Linux: variable that tells glibc how many arenas a process may have.
 pub const MALLOC_ARENAS_VARIABLE: &str = "MALLOC_ARENA_MAX";
 /// Linux: arenas of a Space's daemon. By default it may have 8 for each processor, and glibc keeps
@@ -128,6 +167,18 @@ pub const REVOKE_SPACES_PROMPT_TIMEOUT_SECONDS: u64 = 60;
 pub const REVOKE_SPACE_CHANGE_TIMEOUT_SECONDS: u64 = 300;
 /// Longest reason in a `NodeFrame` or `CoreFrame`, in characters.
 pub const REMOTE_REASON_CHARS_MAX: usize = 200;
+/// Node: `kleya-noded` that refuses the revision of a controller waits so long for its end of the
+/// session, so that the controller learns the other revision.
+pub const NODE_REVISION_REFUSAL_SECONDS: u64 = 3;
+/// CLI: wait for a Node to say whether it is ready. Its slowest probe asks systemd for six units,
+/// with 5 s for each.
+pub const NODE_READY_REPLY_SECONDS_MAX: u64 = 45;
+/// CLI: `kleya launch` says at least this often why it still waits.
+pub const LAUNCH_PROGRESS_SECONDS: u64 = 60;
+/// CLI: a command says after this time that it waits for a Node to answer.
+pub const NODE_WAIT_HINT_SECONDS: u64 = 3;
+/// CLI: paired Nodes that `kleya list` names because the answer of the provider lacks them.
+pub const LIST_MISSING_NODES_MAX: usize = 10;
 
 const _: () = assert!(LAUNCH_POLL_INTERVAL_SECONDS <= LAUNCH_WAIT_SECONDS_MAX);
 const _: () = assert!(SSH_PROBE_INTERVAL_SECONDS <= SSH_PROBE_TIMEOUT_SECONDS);
@@ -136,12 +187,21 @@ const _: () = assert!(USER_DATA_GZIP_BYTES_MAX <= USER_DATA_RAW_BYTES_MAX);
 const _: () = assert!(USER_DATA_BASE64_BYTES_MAX >= USER_DATA_RAW_BYTES_MAX);
 const _: () = assert!(TAG_KEY_BYTES_MAX > 0 && TAG_VALUE_BYTES_MAX > 0);
 const _: () = assert!(HEX_DIGEST_BYTES == 64);
+const _: () = assert!(RELEASE_SUMS_BYTES_MAX == 65_536);
 const _: () = assert!(CAPABILITY_NAME_BYTES_MAX == 32 && PLUGIN_NAME_BYTES_MAX == 32);
 const _: () = assert!(LIBRARY_NAME_BYTES_MAX == 32);
 const _: () = assert!(SECRET_NAME_BYTES_MAX == 32);
 const _: () = assert!(SECRET_NAME_BYTES_MAX <= PLUGIN_NAME_BYTES_MAX);
+const _: () = assert!(SECRET_VARIABLE_BYTES_MAX > "DATABASE_URL".len());
+const _: () = assert!(SECRET_BYTES_MAX < IPC_FRAME_BYTES_MAX && PRESETS_MAX <= SECRETS_MAX);
+const _: () = assert!(0 < SECRET_COPY_HOURS && SECRET_COPY_HOURS <= SECRET_COPY_HOURS_MAX);
+const _: () = assert!(DELIVERIES_BYTES_MAX == 67_108_864);
 const _: () = assert!(IPC_FRAME_BYTES_MAX == 65_536);
 const _: () = assert!(STREAM_COPY_BUF_BYTES == 262_144);
+const _: () = assert!(NODE_PROGRAMS_MEMORY_PERCENT >= 50 && NODE_PROGRAMS_MEMORY_PERCENT <= 95);
+const _: () = assert!(SESSION_MEMORY_PERCENT >= 50 && SESSION_MEMORY_PERCENT <= 95);
+const _: () = assert!(SESSION_MEMORY_BYTES_MIN < SESSION_MEMORY_BYTES_MAX);
+const _: () = assert!(SESSION_OOM_SCORE_ADJ >= 1 && SESSION_OOM_SCORE_ADJ <= 1_000);
 const _: () = assert!(TERMINATE_PROMPT_TIMEOUT_SECONDS > 0 && TERMINATE_RECHECK_SECONDS > 2);
 const _: () = assert!(REVOKE_SPACE_CHECK_TIMEOUT_SECONDS > 0);
 const _: () = assert!(REVOKE_SPACES_PROMPT_TIMEOUT_SECONDS > 0);
@@ -177,6 +237,11 @@ const _: () = assert!(BUS_WRITE_TIMEOUT_SECONDS > SESSION_AUTH_TIMEOUT_SECONDS);
 const _: () = assert!(ACCEPT_RETRY_DELAY_MIN_MS > 0);
 const _: () = assert!(ACCEPT_RETRY_DELAY_MIN_MS <= ACCEPT_RETRY_DELAY_MAX_MS);
 const _: () = assert!(REMOTE_REASON_CHARS_MAX * 4 < IPC_FRAME_BYTES_MAX);
+const _: () = assert!(NODE_REVISION_REFUSAL_SECONDS > 0);
+const _: () = assert!(NODE_READY_REPLY_SECONDS_MAX < CLOUD_INIT_TIMEOUT_SECONDS);
+const _: () = assert!(LAUNCH_PROGRESS_SECONDS < CLOUD_INIT_TIMEOUT_SECONDS);
+const _: () = assert!(NODE_WAIT_HINT_SECONDS < NODE_READY_REPLY_SECONDS_MAX);
+const _: () = assert!(LIST_MISSING_NODES_MAX > 0);
 
 #[cfg(test)]
 mod tests {

@@ -124,7 +124,7 @@ impl Asked<'_> {
     async fn copy(&self) -> Result<Option<Box<LocalCopyStatus>>> {
         let (space, cancel) = (self.space.as_str(), self.cancel);
         let answer = match self.host {
-            AttachHost::Local => send_local_space_ipc(space, &STATUS).await?,
+            AttachHost::Local { .. } => send_local_space_ipc(space, &STATUS).await?,
             AttachHost::Node(binding) => {
                 send_remote_space_ipc(self.cfg, binding, space, &STATUS, cancel).await?
             }
@@ -271,7 +271,7 @@ pub(super) async fn warn_of_left_out(space: &SpaceName, workspace: &WorkspaceNam
 
 /// The record of files that this host has left from a copy, also while no daemon runs.
 pub(super) fn left_copy(space: &SpaceName) -> Result<Option<LocalCopyRecord>> {
-    let state_dir = spaces_state_dir_beside(&resolve_runtime_paths()?.runtime_dir);
+    let state_dir = spaces_state_dir_beside(&resolve_runtime_paths()?.runtime_dir)?;
     let record = LocalCopyRecord::read(&LocalCopyRecord::space_dir(&state_dir, space));
     record.map_err(super::map_space_err)
 }

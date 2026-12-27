@@ -59,6 +59,9 @@ fn status(store_retained: bool, durability: Option<DurabilityStatus>) -> SpaceIp
         stuck_mount: None,
         lost_writes: None,
         copy: None,
+        store_dir: None,
+        quarantines: None,
+        manifest_missing: false,
     }
 }
 
@@ -138,12 +141,12 @@ impl Host {
     }
 
     fn state(&self) -> PathBuf {
-        self.tmp.path().join("state")
+        self.tmp.path().join(".config/kleya/spaces")
     }
 
     /// Leave the record of a local store, as an earlier run does.
     fn leave_store(&self, flushed: bool) {
-        let base = self.state().join("kleya/spaces");
+        let base = self.state();
         let store = LocalStoreRecord::store_dir(&base, &SpaceName::new("demo").unwrap());
         fs::create_dir_all(&store).unwrap();
         let mut record = LocalStoreRecord::new(space_id()).unwrap();
@@ -156,7 +159,7 @@ impl Host {
         let mut command = Command::new(kleya_bin());
         command
             .env("HOME", self.tmp.path())
-            .env("XDG_STATE_HOME", self.state())
+            .env_remove("XDG_STATE_HOME")
             .env("KLEYA_RUNTIME_DIR", &self.run)
             .arg("--config")
             .arg(&self.config)
@@ -345,7 +348,8 @@ fn serve_kleyad(run: &Path) {
 async fn discard_starts_the_daemon_for_a_store_of_an_earlier_run() {
     let host = Host::new();
     let started = host.tmp.path().join("started");
-    let script = format!("echo \"$@\" > '{}'", started.display());
+    // It has to go on for a while: `kleya` takes one that ends for one that cannot start.
+    let script = format!("echo \"$@\" > '{}'\nexec sleep 5", started.display());
     write_exec(&host.bin.join("kleya-spaced"), &script);
     serve_kleyad(&host.run);
 
@@ -426,7 +430,9 @@ async fn status_reports_a_kept_store_without_a_daemon() {
         let (code, stdout, stderr) = host.run(&["status", "demo"]).await;
         assert_eq!(code, 0, "{stderr}");
         let end = format!(
-            "mounted=false mountpoint=- peers=0 leased=0 store=retained unflushed_edits={says}\n"
+            "mounted=false mountpoint=- peers=0 leased=0 store=retained unflushed_edits={says} \
+             store_dir={}\n",
+            host.state().join("demo").display()
         );
         assert!(stdout.ends_with(&end), "{stdout}");
         let (_, stdout, _) = host.run(&["status", "demo", "--json"]).await;
@@ -436,7 +442,7 @@ async fn status_reports_a_kept_store_without_a_daemon() {
         assert_eq!(json["data"]["daemon_running"], false);
     }
 
-    let record = host.state().join("kleya/spaces/demo/store/store.json");
+    let record = host.state().join("demo/store/store.json");
     fs::write(&record, "{").unwrap();
     let (code, _, stderr) = host.run(&["status", "demo"]).await;
     assert_ne!(code, 0);
@@ -470,6 +476,49 @@ async fn a_release_warns_of_commits_that_stay_here() {
         host.serve(status(false, Some(named)), unmounted(false, None));
         let (_, _, stderr) = host.run(&["ws", "release", "demo", "main"]).await;
         assert_eq!(stderr.contains("will not have them: refs/stash"), warns);
+    }
+}
+
+/// The passes of a local copy and the last flush can take minutes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_interrupt_ends_only_the_wait_for_an_unmount_an_attach_and_a_release() {
+    let unmounted = "space 'demo' is still being unmounted";
+    for (args, says) in [
+        (&["unmount", "demo"][..], unmounted),
+        (&["unmount", "demo", "--discard", "--yes"], unmounted),
+        (&["daemon", "stop", "demo"], unmounted),
+        (
+            &["ws", "attach", "demo", "main"],
+            "workspace 'main' of space 'demo' is still being attached",
+        ),
+        (
+            &["ws", "release", "demo", "main"],
+            "workspace 'main' of space 'demo' is still being released",
+        ),
+    ] {
+        let host = Host::new();
+        let spaces = CapabilityName::new("spaces").unwrap();
+        let socket = capability_socket_path(&host.run, &spaces, "demo").unwrap();
+        let listener = PrivateUnixListener::bind(socket).unwrap();
+        let command = OnTerminal::start(host.space(args), "");
+        let asked = async {
+            loop {
+                let mut stream = listener.accept().await;
+                let request = read_frame::<_, SpaceIpcRequest>(&mut stream).await;
+                if !matches!(request, Ok(SpaceIpcRequest::Status { .. })) {
+                    break stream;
+                }
+                write_frame(&mut stream, &status(false, None))
+                    .await
+                    .unwrap();
+            }
+        };
+        let unanswered = tokio::time::timeout(PATIENCE, asked).await.unwrap();
+        command.interrupt();
+        let (code, stdout, screen) = command.end().await;
+        assert_eq!((code, stdout.as_str()), (130, ""), "{args:?}: {screen}");
+        assert!(screen.contains(says), "{screen}");
+        drop(unanswered);
     }
 }
 

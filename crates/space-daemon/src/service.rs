@@ -15,18 +15,21 @@ use crate::{
         COMMIT_CERT_TTL_SECONDS, COMMIT_OBJECT_BYTES_MAX, HOST_INFO_TIMEOUT,
         LAST_WRITE_BACK_PATIENCE, PEER_ADDRS_MAX, SIGNING_STORE_TIMEOUT,
     },
-    local_store::StoreDir,
+    local_store::{Setting, StoreDir, Wish},
     mesh::{Mesh, PeerClient},
     os_mount::OsMounts,
     peers::PeerConnector,
+    quarantine::progress::Restores,
     records::{
         put_sealed, read_commit_object, verify_commit_object, CommitRecords, S3CommitRecords,
     },
     snapshot_sync::empty_workspace_digest,
     sources::MeshHydrator,
+    store_move::Moves,
     store_time::{SigningTime, StoreClock},
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use kleya_core::secrets::is_credential_variable;
 use serde::Deserialize;
 use space_core::{
     access::Revocations,
@@ -58,25 +61,6 @@ use std::{
 use tokio::sync::Mutex;
 use tracing::warn;
 use zeroize::Zeroize;
-
-const ENV_NAME_BYTES_MAX: usize = 128;
-
-const ENV_DENY_EXACT: &[&str] = &[
-    "PATH",
-    "HOME",
-    "SHELL",
-    "USER",
-    "LOGNAME",
-    "TMPDIR",
-    "TERM",
-    "IFS",
-    "ENV",
-    "BASH_ENV",
-    "ZDOTDIR",
-    "PROMPT_COMMAND",
-];
-
-const ENV_DENY_PREFIXES: &[&str] = &["LD_", "DYLD_", "GIT_", "SSH_", "KLEYA_", "JJ_"];
 
 /// Map a [`SpaceError`] onto a structured IPC/worker error category.
 #[must_use]
@@ -164,6 +148,7 @@ mod publish;
 mod quarantine;
 mod release;
 mod state;
+mod store_place;
 mod takeover;
 mod teardown;
 mod turns;
@@ -181,6 +166,7 @@ use teardown::Teardown;
 use turns::Flushes;
 
 /// Configuration for launching a [`SpaceDaemon`].
+#[derive(Clone)]
 pub struct DaemonOptions {
     /// Space handle served by this process.
     pub space: SpaceName,
@@ -369,6 +355,15 @@ pub struct SpaceDaemon {
     names: Arc<NameCalls>,
     /// Where the local store is or will be.
     store_dir: StoreDir,
+    /// Held while the record of its place is read or changed on another thread. Comes after
+    /// `state`, and nothing else is locked after it.
+    placing: Mutex<()>,
+    /// The move of the local store that is under way.
+    moves: Moves,
+    /// Restores of quarantines under way. Whoever asks how far one is locks nothing else.
+    restores: Restores,
+    /// Set while the daemon deletes what an interrupted change of the place has left.
+    is_tidying: AtomicBool,
     /// Flushes under way. Their turns come before `state`.
     flushes: Flushes,
     /// Notified when the local copy has something to do at once.
@@ -427,6 +422,10 @@ impl SpaceDaemon {
             claims,
             leases,
             store_dir,
+            placing: Mutex::new(()),
+            moves: Moves::new(Weak::clone(this)),
+            restores: Restores::default(),
+            is_tidying: AtomicBool::new(false),
             options,
             member_signer,
             kem,
@@ -503,7 +502,12 @@ impl SpaceDaemon {
     #[must_use]
     pub fn retained_store(&self) -> Option<PathBuf> {
         let dir = &self.store_dir;
-        dir.has_store().then(|| dir.path().to_path_buf())
+        dir.has_store().then(|| dir.path())
+    }
+
+    /// Give up the lock of a place that an earlier version has used, when the daemon ends.
+    pub(crate) fn release_place(&self) {
+        self.store_dir.release_place();
     }
 
     /// Whether decrypted Space domain subkeys are currently resident in memory.
@@ -598,14 +602,34 @@ impl SpaceDaemon {
     async fn end_grant_before(&self, request: &SpaceIpcRequest) {
         if !matches!(
             request,
-            SpaceIpcRequest::RefreshAccess { .. } | SpaceIpcRequest::WsLease { .. }
+            SpaceIpcRequest::RefreshAccess { .. }
+                | SpaceIpcRequest::WsLease { .. }
+                | SpaceIpcRequest::MoveStore { .. }
+                | SpaceIpcRequest::RestoreProgress { .. }
         ) {
             self.end_grant(Some(LAST_WRITE_BACK_PATIENCE)).await;
         }
     }
 
+    /// Fail if the local store is being moved and `request` would open it or end the daemon.
+    fn check_not_moving(&self, request: &SpaceIpcRequest) -> Result<()> {
+        match request {
+            SpaceIpcRequest::UseStoreDir { .. }
+            | SpaceIpcRequest::AttachGrant { .. }
+            | SpaceIpcRequest::Unmount { .. } => self.moves.check_idle(),
+            _ => Ok(()),
+        }
+    }
+
+    /// End a move of the local store, because the daemon ends. Returns whether none is under way
+    /// any more.
+    pub(crate) async fn end_move(&self) -> bool {
+        self.moves.end().await
+    }
+
     async fn dispatch_ipc(&self, req: SpaceIpcRequest) -> Result<SpaceIpcResponse> {
         self.end_grant_before(&req).await;
+        self.check_not_moving(&req)?;
         match req {
             SpaceIpcRequest::EnrollInfo { .. } => self.handle_enroll_info().await,
             SpaceIpcRequest::AttachGrant {
@@ -632,6 +656,8 @@ impl SpaceDaemon {
                 .await
             }
             SpaceIpcRequest::Status { .. } => self.handle_status().await,
+            SpaceIpcRequest::UseStoreDir { dir, .. } => self.handle_use_store_dir(dir).await,
+            SpaceIpcRequest::MoveStore { dir, cancel, .. } => self.moves.handle(dir, cancel).await,
             SpaceIpcRequest::WsLease { workspace, .. } => Ok(SpaceIpcResponse::WsLease {
                 state: self.leases.lease_state(&workspace),
             }),
@@ -641,12 +667,12 @@ impl SpaceDaemon {
                 discard,
                 ..
             } => {
-                self.handle_unmount(Teardown {
+                let how = Teardown {
                     force,
                     offline,
                     discard,
-                })
-                .await
+                };
+                self.handle_unmount(how).await
             }
             SpaceIpcRequest::WsAttach {
                 workspace,
@@ -668,13 +694,11 @@ impl SpaceDaemon {
                 ..
             } => {
                 self.check_not_copied("restoring a quarantine").await?;
-                let wanted = RestoreRequest {
-                    id,
-                    snapshot,
-                    workspace,
-                    dry_run,
-                };
+                let wanted = RestoreRequest::new(id, snapshot, workspace, dry_run);
                 Box::pin(self.handle_restore_quarantine(&wanted)).await
+            }
+            SpaceIpcRequest::RestoreProgress { id, workspace, .. } => {
+                self.restores.progress(id, workspace)
             }
             SpaceIpcRequest::DeleteQuarantine {
                 id,
@@ -888,7 +912,10 @@ impl SpaceDaemon {
                 let is_mounted = space.is_ending() && space.nfs.is_some();
                 (&space.config, is_mounted, &space.mountpoint, &space.leases)
             }
-            SpaceState::Detached => return self.retained_status(),
+            SpaceState::Detached => {
+                drop(state);
+                return self.retained_status().await;
+            }
         };
         let mut durability = match &state.space {
             SpaceState::Attached(space) => {
@@ -917,11 +944,16 @@ impl SpaceDaemon {
                 cache: local.cache_status(),
             })
         });
-        let grant = match &state.space {
-            SpaceState::Attached(space) => Some(Box::new(space.grant.clone())),
-            // It has ended, or was never here.
-            SpaceState::Suspended(_) | SpaceState::Detached => None,
+        let (grant, quarantines) = match &state.space {
+            SpaceState::Attached(space) => {
+                let grant = Box::new(space.grant.clone());
+                (Some(grant), Some(space.unrestored_quarantines()?))
+            }
+            // The grant has ended, or was never here.
+            SpaceState::Suspended(_) | SpaceState::Detached => (None, None),
         };
+        let manifest_missing =
+            matches!(&state.space, SpaceState::Attached(space) if space.manifest_missing);
         Ok(SpaceIpcResponse::Status {
             space_name: config.space_name.clone(),
             space_id: config.space_id,
@@ -936,13 +968,16 @@ impl SpaceDaemon {
             stuck_mount: self.stuck_mount(),
             lost_writes: self.noted_lost_writes().clone(),
             copy: copy.map(Box::new).or_else(|| self.left_copy_status()),
+            store_dir: Some(self.shown_place()),
+            quarantines,
+            manifest_missing,
         })
     }
 
     /// Report the store that an earlier run has left, for which this daemon has no key.
-    fn retained_status(&self) -> Result<SpaceIpcResponse> {
+    async fn retained_status(&self) -> Result<SpaceIpcResponse> {
         let space = &self.options.space;
-        let record = self.store_dir.record()?;
+        let record = self.beside(StoreDir::record).await?;
         let copy = self.copy_record()?;
         let space_id = match (&record, &copy) {
             (Some(store), _) => store.space_id,
@@ -963,6 +998,9 @@ impl SpaceDaemon {
             stuck_mount: self.stuck_mount(),
             lost_writes: self.noted_lost_writes().clone(),
             copy: self.left_copy_status(),
+            store_dir: Some(self.shown_place()),
+            quarantines: None,
+            manifest_missing: false,
         })
     }
 
@@ -1216,8 +1254,8 @@ impl SpaceDaemon {
         let credentials = self.content.active_creds_values(now);
         let author = space_author(&attached.config, workspace)?;
         let mut env = author_env(&credentials, &author);
-        let allowed = |(name, _): &(String, String)| is_allowed_exec_env_key(name);
-        env.extend(credentials.into_iter().filter(allowed));
+        // Every variable has passed the rule when the packet came.
+        env.extend(credentials);
         let space = attached.config.space_name.as_str().to_owned();
         env.insert("KLEYA_SPACE".into(), space);
         env.insert("KLEYA_SPACE_WS".into(), workspace.as_str().to_owned());
@@ -1358,9 +1396,11 @@ impl SpaceDaemon {
         let plaintext =
             open_credentials(&subkeys.domain_keys, &subkeys.root_public_key, &sealed, now)?;
         let mut packet: SessionPacket =
-            serde_json::from_slice(&plaintext).map_err(|e| SpaceError::Serialization {
-                reason: format!("failed to parse decrypted SessionPacket: {e}"),
+            // The message of the parser can quote a value.
+            serde_json::from_slice(&plaintext).map_err(|_| SpaceError::Serialization {
+                reason: "failed to parse decrypted SessionPacket".into(),
             })?;
+        check_variables(packet.values.keys())?;
         if now >= packet.expires {
             return Err(SpaceError::GrantExpired {
                 expires_at: packet.expires,
@@ -1412,7 +1452,7 @@ impl SpaceDaemon {
     }
 }
 
-fn error_response(err: &SpaceError) -> SpaceIpcResponse {
+pub(crate) fn error_response(err: &SpaceError) -> SpaceIpcResponse {
     SpaceIpcResponse::Error {
         code: error_code(err),
         reason: err.to_string(),
@@ -1454,28 +1494,17 @@ fn git_signing_env(
     Ok(numbered.chain([count]).collect())
 }
 
-/// Check whether `name` is safe to inject from a `SessionPacket` into `kleya space exec`.
-#[must_use]
-pub fn is_allowed_exec_env_key(name: &str) -> bool {
-    if name.is_empty() || name.len() > ENV_NAME_BYTES_MAX {
-        return false;
+/// Refuse a packet with a variable that is not that of a secret. Leaving it out would hide that a
+/// program does not get what was sent for it.
+fn check_variables<'a>(mut variables: impl Iterator<Item = &'a String>) -> Result<()> {
+    if variables.all(|variable| is_credential_variable(variable)) {
+        return Ok(());
     }
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !first.is_ascii_uppercase() {
-        return false;
-    }
-    if !chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_') {
-        return false;
-    }
-    if ENV_DENY_EXACT.contains(&name) {
-        return false;
-    }
-    !ENV_DENY_PREFIXES
-        .iter()
-        .any(|prefix| name.starts_with(prefix))
+    // Not repeated, because it can be the secret itself.
+    Err(SpaceError::Validation {
+        reason: "the packet has a variable that a secret may not have; nothing was installed"
+            .into(),
+    })
 }
 
 /// Decode the commit in a `SignCommit` request.
@@ -1500,17 +1529,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exec_env_filter_blocks_sensitive_and_malformed_names() {
-        assert!(is_allowed_exec_env_key("GH_TOKEN"));
-        assert!(is_allowed_exec_env_key("AWS_SESSION_TOKEN"));
-        assert!(is_allowed_exec_env_key("A"));
+    fn a_packet_with_one_bad_variable_is_refused_as_a_whole() {
+        let check = |variables: &[&str]| {
+            let variables: Vec<String> = variables.iter().map(|&it| it.to_owned()).collect();
+            check_variables(variables.iter())
+        };
+        let presets = [
+            "GIT_AUTHOR_NAME",
+            "GIT_AUTHOR_EMAIL",
+            "GIT_COMMITTER_NAME",
+            "GIT_COMMITTER_EMAIL",
+            "AWS_ACCESS_KEY_ID",
+            "AZURE_CLIENT_ID",
+            "AZURE_TENANT_ID",
+        ];
+        check(&presets).unwrap();
+        check(&["GH_TOKEN", "AWS_SESSION_TOKEN", "DATABASE_URL"]).unwrap();
         for bad in [
             "",
+            "A",
             "lower_case",
             "1LEADING_DIGIT",
             "BAD-DASH",
             "PATH",
             "HOME",
+            "NODE_OPTIONS",
+            "ANTHROPIC_BASE_URL",
+            "SENTRY_DSN",
+            "MY_DATABASE_URL",
+            "DATABASE_URL_2",
             "LD_PRELOAD",
             "DYLD_INSERT_LIBRARIES",
             "GIT_SSH_COMMAND",
@@ -1518,8 +1565,10 @@ mod tests {
             "KLEYA_SPACE",
             "JJ_USER",
             "SSH_AUTH_SOCK",
+            "marker-value-0815",
         ] {
-            assert!(!is_allowed_exec_env_key(bad), "allowed {bad:?}");
+            let refusal = check(&["GH_TOKEN", bad]).unwrap_err().to_string();
+            assert!(bad.len() < 4 || !refusal.contains(bad), "{refusal}");
         }
     }
 }

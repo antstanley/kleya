@@ -1,7 +1,9 @@
 //! `kleya/node/1` wire protocol types, stream roles, and `NodeDaemonConfig`.
 
-use crate::{blake3_hex, config_invalid, is_lower_hex_64, RemoteArgv, FILE_MAX, FRAME_MAX};
-use kleya_core::{limits::REMOTE_REASON_CHARS_MAX, Result};
+use crate::{
+    blake3_hex, config_invalid, is_lower_hex_64, MemoryShortage, RemoteArgv, FILE_MAX, FRAME_MAX,
+};
+use kleya_core::{limits::REMOTE_REASON_CHARS_MAX, remote::MemorySize, Result};
 use serde::{Deserialize, Serialize};
 
 /// ALPN registered by `kleya-noded` with local `kleyad`.
@@ -248,6 +250,9 @@ pub enum NodeRequest {
         /// Optional metadata for the `SCRIPT` stream (`<= 1 MiB`).
         #[serde(default)]
         script: Option<Payload>,
+        /// Memory that the session may use, in place of that of the machine settings.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        memory: Option<MemorySize>,
     },
     /// Run a foreground program in pipe or PTY mode.
     Run {
@@ -261,6 +266,9 @@ pub enum NodeRequest {
         term: Option<String>,
         /// Compress `INPUT`, `OUTPUT`, and `STDERR` with zstd level 1 (pipe mode).
         zstd: bool,
+        /// Memory that the session may use, in place of that of the machine settings.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        memory: Option<MemorySize>,
     },
     /// Open an interactive login shell in PTY mode.
     Shell {
@@ -269,6 +277,9 @@ pub enum NodeRequest {
         /// Optional `TERM` override.
         #[serde(default)]
         term: Option<String>,
+        /// Memory that the session may use, in place of that of the machine settings.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        memory: Option<MemorySize>,
     },
     /// Launch a configured remote `TerminalAdapter` with literal child argv.
     Terminal {
@@ -310,7 +321,9 @@ impl NodeRequest {
     pub fn validate(&self) -> Result<()> {
         match self {
             Self::Configure { document } => document.validate(),
-            Self::Apply { document, script } => {
+            Self::Apply {
+                document, script, ..
+            } => {
                 document.validate()?;
                 if document.size > FRAME_MAX {
                     return Err(config_invalid("job document payload exceeds 64 KiB"));
@@ -325,6 +338,7 @@ impl NodeRequest {
                 pty,
                 term,
                 zstd,
+                ..
             } => {
                 crate::validate_argv(argv.as_slice())?;
                 if let Some(size) = pty {
@@ -340,7 +354,7 @@ impl NodeRequest {
                 }
                 Ok(())
             }
-            Self::Shell { size, term } => {
+            Self::Shell { size, term, .. } => {
                 size.validate()?;
                 if term.as_deref().is_some_and(|t| t.contains('\0')) {
                     return Err(config_invalid("TERM value must not contain NUL"));
@@ -385,6 +399,12 @@ pub enum NodeFrame {
     Ready {
         /// `true` when the Node is ready to serve operations.
         ready: bool,
+        /// Why the Node is not ready. Absent when it is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        /// Whether the result cannot change without an operator. Absent when the Node is ready.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        is_final: Option<bool>,
     },
     /// Controller starts one operation identified by a unique 64-hex op-ID.
     Start {
@@ -392,6 +412,9 @@ pub enum NodeFrame {
         id: String,
         /// Operation payload.
         request: NodeRequest,
+        /// Run a program or shell although the Node is not ready.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ignore_readiness: bool,
     },
     /// Node announces the 1-based step index of a running `RemoteJob`.
     Step {
@@ -404,6 +427,9 @@ pub enum NodeFrame {
     Finished {
         /// Exit status code (`0` for success).
         status: i32,
+        /// Processes of the session that the kernel ended for lack of memory, if there are any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        memory: Option<MemoryShortage>,
     },
     /// Remote terminal adapter returned a validated session reference.
     Created {
@@ -445,7 +471,47 @@ pub enum NodeFrame {
     },
 }
 
+/// Check a reason that one end of a session gives the other.
+fn validate_reason(reason: &str) -> Result<()> {
+    let chars = reason.chars().count();
+    if chars == 0 || chars > REMOTE_REASON_CHARS_MAX || reason.chars().any(char::is_control) {
+        return Err(config_invalid(
+            "error reason must be nonempty, at most 200 chars and control-free",
+        ));
+    }
+    Ok(())
+}
+
 impl NodeFrame {
+    /// The end of an operation that lost no process for lack of memory.
+    #[must_use]
+    pub const fn finished(status: i32) -> Self {
+        Self::Finished {
+            status,
+            memory: None,
+        }
+    }
+
+    /// Answer of a Node that is ready.
+    #[must_use]
+    pub const fn ready() -> Self {
+        Self::Ready {
+            ready: true,
+            reason: None,
+            is_final: None,
+        }
+    }
+
+    /// Answer of a Node that is not ready. `is_final` says that waiting is useless.
+    #[must_use]
+    pub const fn not_ready(reason: String, is_final: bool) -> Self {
+        Self::Ready {
+            ready: false,
+            reason: Some(reason),
+            is_final: Some(is_final),
+        }
+    }
+
     /// Name of the variant, which is also the `kind` of its JSON form.
     ///
     /// For messages about a frame that must not repeat what the other side put in it.
@@ -476,14 +542,24 @@ impl NodeFrame {
     /// Returns [`kleya_core::Error::ConfigInvalid`] if any field violates schema bounds.
     pub fn validate(&self) -> Result<()> {
         match self {
-            Self::Check
-            | Self::Ready { .. }
-            | Self::Step { .. }
-            | Self::StepDone
-            | Self::Finished { .. }
-            | Self::Cancel
-            | Self::Drained => Ok(()),
-            Self::Start { id, request } => {
+            Self::Check | Self::Step { .. } | Self::StepDone | Self::Cancel | Self::Drained => {
+                Ok(())
+            }
+            Self::Finished { memory, .. } => {
+                memory.as_ref().map_or(Ok(()), MemoryShortage::validate)
+            }
+            Self::Ready {
+                ready,
+                reason,
+                is_final,
+            } => match (ready, reason, is_final) {
+                (true, None, None) => Ok(()),
+                (false, Some(reason), Some(_)) => validate_reason(reason),
+                _ => Err(config_invalid(
+                    "ready must have a reason and is_final exactly when it is false",
+                )),
+            },
+            Self::Start { id, request, .. } => {
                 if !is_lower_hex_64(id) {
                     return Err(config_invalid("start id must be 64 lowercase hex chars"));
                 }
@@ -497,18 +573,7 @@ impl NodeFrame {
                 }
                 Ok(())
             }
-            Self::Invalid { reason } | Self::Failed { reason } => {
-                let chars = reason.chars().count();
-                if chars == 0
-                    || chars > REMOTE_REASON_CHARS_MAX
-                    || reason.chars().any(char::is_control)
-                {
-                    return Err(config_invalid(
-                        "error reason must be nonempty, at most 200 chars and control-free",
-                    ));
-                }
-                Ok(())
-            }
+            Self::Invalid { reason } | Self::Failed { reason } => validate_reason(reason),
             Self::Resize { size } => size.validate(),
             Self::File { mode, .. } => {
                 if *mode > 0o777 {
@@ -607,7 +672,8 @@ mod tests {
         let digest = "a".repeat(64);
         let frames = vec![
             NodeFrame::Check,
-            NodeFrame::Ready { ready: true },
+            NodeFrame::ready(),
+            NodeFrame::not_ready("cloud-init is between two stages".into(), false),
             NodeFrame::Start {
                 id: digest.clone(),
                 request: NodeRequest::Run {
@@ -615,13 +681,16 @@ mod tests {
                     pty: Some(TerminalSize { rows: 24, cols: 80 }),
                     term: Some("xterm-256color".into()),
                     zstd: false,
+                    memory: Some("8GiB".parse().unwrap()),
                 },
+                ignore_readiness: false,
             },
             NodeFrame::Start {
                 id: digest.clone(),
                 request: NodeRequest::Configure {
                     document: Payload::from_bytes(br#"{"version":1}"#).unwrap(),
                 },
+                ignore_readiness: false,
             },
             NodeFrame::Start {
                 id: digest.clone(),
@@ -632,10 +701,11 @@ mod tests {
                     force: true,
                     zstd: true,
                 },
+                ignore_readiness: false,
             },
             NodeFrame::Step { step: 1 },
             NodeFrame::StepDone,
-            NodeFrame::Finished { status: 0 },
+            NodeFrame::finished(0),
             NodeFrame::Created {
                 reference: "sess:1".into(),
             },
@@ -679,12 +749,43 @@ mod tests {
         assert_eq!(step_done, r#"{"kind":"step-done"}"#);
     }
 
+    #[test]
+    fn a_memory_limit_is_optional_and_has_a_unit() {
+        let digest = "a".repeat(64);
+        let payload = format!(r#"{{"size":1,"blake3":"{digest}"}}"#);
+        for request in [
+            r#""kind":"run","argv":["a"],"zstd":false"#.to_owned(),
+            r#""kind":"shell","size":{"rows":1,"cols":1}"#.to_owned(),
+            format!(r#""kind":"apply","document":{payload}"#),
+        ] {
+            let read = |memory: &str| {
+                let json = format!("{{{request}{memory}}}");
+                serde_json::from_str::<NodeRequest>(&json)
+            };
+            let without = read("").unwrap();
+            assert_eq!(read(r#","memory":null"#).unwrap(), without);
+            assert!(!serde_json::to_string(&without).unwrap().contains("memory"));
+            let limited = read(r#","memory":"64MiB""#).unwrap();
+            assert!(limited != without && limited.validate().is_ok());
+            assert_eq!(serde_json::to_value(&limited).unwrap()["memory"], "64MiB");
+            for refused in ["63MiB", "8", "8GB"] {
+                assert!(read(&format!(r#","memory":"{refused}""#)).is_err());
+            }
+            assert!(read(r#","memory":67108864"#).is_err());
+        }
+        // A terminal server can be running already.
+        let terminal = r#"{"kind":"terminal","argv":["a"],"memory":"8GiB"}"#;
+        assert!(serde_json::from_str::<NodeRequest>(terminal).is_err());
+    }
+
     fn is_valid_reason(reason: &str) -> bool {
         let reason = reason.to_owned();
         let failed = NodeFrame::Failed {
             reason: reason.clone(),
         };
         let valid = failed.validate().is_ok();
+        let not_ready = NodeFrame::not_ready(reason.clone(), true);
+        assert_eq!(not_ready.validate().is_ok(), valid);
         assert_eq!(NodeFrame::Invalid { reason }.validate().is_ok(), valid);
         valid
     }
@@ -711,6 +812,44 @@ mod tests {
         }
         // Not a control character. It is escaped where it is printed.
         assert!(is_valid_reason("a\u{202e}b\u{2028}c"));
+    }
+
+    #[test]
+    fn only_a_node_that_is_not_ready_gives_a_reason() {
+        for (fields, valid) in [
+            (r#""ready":true"#, true),
+            (r#""ready":false,"reason":"x","is_final":false"#, true),
+            (r#""ready":false,"reason":"x","is_final":true"#, true),
+            (r#""ready":false"#, false),
+            (r#""ready":false,"reason":"x""#, false),
+            (r#""ready":false,"is_final":true"#, false),
+            (r#""ready":true,"reason":"x""#, false),
+            (r#""ready":true,"is_final":false"#, false),
+        ] {
+            let json = format!(r#"{{"kind":"ready",{fields}}}"#);
+            let frame = NodeFrame::from_json_bytes(json.as_bytes());
+            assert_eq!(frame.is_ok(), valid, "{json}");
+            if let Ok(frame) = frame {
+                assert_eq!(frame.to_json_bytes().unwrap(), json.as_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn readiness_is_ignored_only_on_request() {
+        let start = |ignore_readiness| NodeFrame::Start {
+            id: "a".repeat(64),
+            request: NodeRequest::Terminal {
+                argv: RemoteArgv::new(vec!["x".into()]).unwrap(),
+            },
+            ignore_readiness,
+        };
+        for ignored in [false, true] {
+            let json = start(ignored).to_json_bytes().unwrap();
+            assert_eq!(NodeFrame::from_json_bytes(&json).unwrap(), start(ignored));
+            let text = String::from_utf8(json).unwrap();
+            assert_eq!(text.contains("ignore_readiness"), ignored, "{text}");
+        }
     }
 
     #[test]
@@ -749,6 +888,7 @@ mod tests {
             pty: Some(TerminalSize { rows: 24, cols: 80 }),
             term: None,
             zstd: true,
+            memory: None,
         };
         assert!(pty_with_zstd.validate().is_err());
 

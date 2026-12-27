@@ -2,7 +2,7 @@
 
 use super::disk_support::Mapped;
 use super::local_copy_support::{
-    dev, disk_dir, problems, set_clock, workspace, Copy, DiskDir, Stored,
+    dev, disk_dir, problems, set_clock, workspace, writes_at_every_look, Copy, DiskDir, Stored,
 };
 use nix::sys::stat::Mode;
 use space_core::{
@@ -15,7 +15,7 @@ use space_nfs::DiskTree;
 use std::{
     ffi::OsStr,
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::Read,
     os::unix::{
         ffi::OsStrExt,
         fs::{symlink, FileExt, MetadataExt, PermissionsExt},
@@ -85,6 +85,7 @@ fn every_kind_of_change_is_in_the_store_after_a_pass() {
 #[test]
 fn a_background_pass_finds_the_same_and_needs_a_second_listing_only_for_removals() {
     let (_dir, mut copy) = copy_with(&[("a", "1"), ("b", "1")]);
+    copy.read_without_pause();
     copy.write("ws/dev/a", "22");
     assert_eq!(copy.background().edits, 1);
     fs::rename(copy.at("ws/dev/b"), copy.at("ws/dev/c")).unwrap();
@@ -96,6 +97,7 @@ fn a_background_pass_finds_the_same_and_needs_a_second_listing_only_for_removals
 #[test]
 fn a_file_with_its_old_size_and_time_is_noticed() {
     let (_dir, mut copy) = copy_with(&[("a", "old"), ("b", "old")]);
+    copy.read_without_pause();
     let root = copy.at("ws/dev");
     let at = |path: &str| root.join(path);
     let times = |path: &str| {
@@ -131,6 +133,7 @@ fn stored(copy: &Copy, path: &str) -> String {
 /// a test beside this one, can make them show, and then this proves nothing.
 fn hidden_writes_are_found() -> bool {
     let (_dir, mut copy) = copy_with(&[("a", "0bc")]);
+    copy.read_without_pause();
     let mut program = Mapped::new(&copy.at("ws/dev/a"));
     program.write('1');
     copy.background();
@@ -161,10 +164,7 @@ fn hidden_writes_are_found() -> bool {
     assert_eq!(stored(&copy, "a"), "3bc");
     for byte in ['4', '5'] {
         program.write(byte);
-        // A file is not read again at once, and is named until then.
-        while !problems(&copy.background()).is_empty() {
-            thread::sleep(Duration::from_millis(5));
-        }
+        assert_eq!(problems(&copy.background()), []);
         assert_eq!(stored(&copy, "a"), format!("{byte}bc"));
         copy.settle();
     }
@@ -423,21 +423,10 @@ fn a_directory_that_comes_and_goes_in_the_place_of_a_file_fails_no_pass() {
 fn a_file_that_never_keeps_still_is_stored_after_a_while() {
     let (_dir, mut copy) = copy_with(&[("log", "begin\n"), ("gone", "x")]);
     let (clock, now) = set_clock();
-    copy.paces = Paces::new(Arc::clone(&clock));
-    let path = copy.at("ws/dev/log");
-    let is_done = Arc::new(AtomicBool::new(false));
-    // So large that no reading ends between two writes.
-    copy.write("ws/dev/log", vec![b'x'; 20_000_000]);
-    let writer = thread::spawn({
-        let is_done = Arc::clone(&is_done);
-        move || {
-            let mut log = OpenOptions::new().append(true).open(path).unwrap();
-            while !is_done.load(Ordering::SeqCst) {
-                log.write_all(b"line\n").unwrap();
-                thread::sleep(Duration::from_micros(100));
-            }
-        }
-    });
+    // It has several chunks.
+    copy.write("ws/dev/log", vec![b'x'; 3_000_000]);
+    let (clock, is_done) = writes_at_every_look(&copy.at("ws/dev/log"), clock);
+    copy.paces = Paces::new(clock);
     let log = [(CopyProblemReason::Changing, "ws/dev/log")];
     let limit = Duration::from_secs(COPY_UNSTEADY_SECONDS);
     for (time, is_stored) in [
@@ -458,7 +447,6 @@ fn a_file_that_never_keeps_still_is_stored_after_a_while() {
         assert_eq!(stored["gone"], Stored::text(&time.as_nanos().to_string()));
     }
     is_done.store(true, Ordering::SeqCst);
-    writer.join().unwrap();
     copy.settled_pass();
     copy.assert_same();
 }
@@ -467,20 +455,10 @@ fn a_file_that_never_keeps_still_is_stored_after_a_while() {
 fn a_new_file_that_keeps_changing_holds_up_removals_until_it_is_stored() {
     let (_dir, mut copy) = copy_with(&[("a", "1")]);
     let path = copy.at("ws/dev/new");
-    fs::write(&path, vec![b'x'; 20_000_000]).unwrap();
+    fs::write(&path, vec![b'x'; 3_000_000]).unwrap();
     fs::remove_file(copy.at("ws/dev/a")).unwrap();
-    let is_done = Arc::new(AtomicBool::new(false));
-    let writer = thread::spawn({
-        let is_done = Arc::clone(&is_done);
-        move || {
-            let file = OpenOptions::new().write(true).open(path).unwrap();
-            while !is_done.load(Ordering::SeqCst) {
-                file.write_at(b"y", 0).unwrap();
-                thread::sleep(Duration::from_micros(100));
-            }
-        }
-    });
-    thread::sleep(Duration::from_millis(5));
+    let (clock, is_done) = writes_at_every_look(&path, set_clock().0);
+    copy.paces = Paces::new(clock);
     let report = copy.pass();
     assert_eq!(
         problems(&report),
@@ -491,7 +469,6 @@ fn a_new_file_that_keeps_changing_holds_up_removals_until_it_is_stored() {
         "it may be the new file"
     );
     is_done.store(true, Ordering::SeqCst);
-    writer.join().unwrap();
     copy.settled_pass();
     copy.assert_same();
 }

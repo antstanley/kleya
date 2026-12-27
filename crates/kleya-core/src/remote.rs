@@ -6,6 +6,10 @@ use std::{
     path::{Component, Path},
 };
 
+mod memory;
+
+pub use memory::MemorySize;
+
 /// Maximum machine config, adapter config or script size.
 pub const FILE_MAX: usize = 1024 * 1024;
 /// Maximum job document or control frame size.
@@ -35,7 +39,7 @@ fn parse<'a, T: Deserialize<'a>>(input: &'a [u8], max: usize) -> Result<T> {
     })
 }
 
-// Missing fields are optional, but explicit null is only legal for terminal.
+// Missing fields are optional, but explicit null is only legal for terminal and memory.
 fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
     d: D,
 ) -> std::result::Result<Option<T>, D::Error> {
@@ -138,6 +142,9 @@ pub struct RemoteMachine {
     pub files: BTreeMap<String, String>,
     /// Optional launcher on the box.
     pub terminal: Option<TerminalAdapter>,
+    /// Memory for each session that has no limit of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<MemorySize>,
 }
 impl RemoteMachine {
     /// Validate a full replacement before any effects.

@@ -29,6 +29,8 @@ See [`canonical-types.schema.json`](canonical-types.schema.json) for the JSON Sc
 | `IrohEndpointId` | `^[0-9a-f]{64}$` | 64 | [model/primitives.rs](../crates/kleya-core/src/model/primitives.rs) |
 | `CapabilityName` | `^[a-z][a-z0-9-]{0,31}$` | 32 | [model/primitives.rs](../crates/kleya-core/src/model/primitives.rs) |
 | `PluginName` | `^[a-z][a-z0-9-]{0,31}$` | 32 | [model/primitives.rs](../crates/kleya-core/src/model/primitives.rs) |
+| `SecretName` | `^[a-z][a-z0-9-]{0,31}$` | 32 | [model/primitives.rs](../crates/kleya-core/src/model/primitives.rs) |
+| `SecretVariable` | See [Stored secrets](11-credentials-and-sso.md#stored-secrets) | `SECRET_VARIABLE_BYTES_MAX = 128` | [secrets.rs](../crates/kleya-core/src/secrets.rs) |
 | `AlpnName` | `^kleya/(core\|node\|space\|cap/[a-z][a-z0-9-]{0,31})/[1-9][0-9]*$` | `ALPN_BYTES_MAX = 64` | [model/primitives.rs](../crates/kleya-core/src/model/primitives.rs) |
 | `IpcVersion` | integer `>= 1` | `u32` | [model/primitives.rs](../crates/kleya-core/src/model/primitives.rs) |
 | Tag key | non-empty | `TAG_KEY_BYTES_MAX = 128` | [model/tag.rs](../crates/kleya-core/src/model/tag.rs) |

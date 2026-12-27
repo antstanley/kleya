@@ -146,6 +146,16 @@ pub const FLUSH_RETRY_MAX_SECONDS: u64 = 60;
 /// Time since the last change of a flushed file after which its local extents are given up, in
 /// seconds.
 pub const RECLAIM_QUIET_SECONDS: u64 = 600;
+/// Longest time that `kleya space init` waits for each of its two worker requests, in seconds.
+pub const INIT_WORKER_SECONDS: u64 = 60;
+/// Longest time that the worker spends on storing the manifest of a new Space, in seconds.
+pub const INIT_UPLOAD_SECONDS: u64 = 30;
+/// Longest time that it then spends on reading what is there, if the upload was not confirmed,
+/// in seconds.
+pub const INIT_READ_BACK_SECONDS: u64 = 15;
+/// Records under each of `roots/`, `leases/` and `peers/` that the worker opens to find out
+/// whether a prefix without a manifest is of the Space that `init` is to finish.
+pub const INIT_RECORDS_READ_MAX: usize = 8;
 /// Interval at which a holder checks each of its stored leases, and limit on one check, in
 /// seconds.
 pub const LEASE_HEARTBEAT_SECONDS: u64 = 20;
@@ -447,6 +457,8 @@ pub const ARTIFACT_PAGE_BYTES_MAX: usize = 32_768;
 pub const QUARANTINE_PAGE_BYTES_MAX: usize = 32_768;
 /// Refused records that one answer with quarantines names.
 pub const REFUSED_QUARANTINES_MAX: usize = 16;
+/// Quarantines that a status names of those that are not restored.
+pub const UNRESTORED_QUARANTINES_MAX: usize = 16;
 /// Longest reason in an answer about a quarantine, in characters.
 pub const QUARANTINE_REASON_CHARS_MAX: usize = 256;
 /// Longest reason why a host cannot mount a Space, in characters.
@@ -515,6 +527,9 @@ const _: () = assert!(3 * LEASE_HEARTBEAT_SECONDS <= LEASE_STRICT_GRACE_SECONDS)
 // The check of a host that wakes past the limit is not cut short by the next one.
 const _: () = assert!(COLD_READ_JUKEBOX_SECONDS < LEASE_HEARTBEAT_SECONDS);
 const _: () = assert!(2 * RECORD_PUT_TIMEOUT_SECONDS < RECORD_TIME_SKEW_SECONDS);
+// `kleya` still waits when the worker has read back what it did not see stored.
+const _: () = assert!(INIT_UPLOAD_SECONDS + INIT_READ_BACK_SECONDS < INIT_WORKER_SECONDS);
+const _: () = assert!(INIT_UPLOAD_SECONDS <= RECORD_PUT_TIMEOUT_SECONDS);
 const _: () = assert!(RECORD_TIME_SKEW_SECONDS < STORE_COPY_WINDOW_SECONDS_MAX);
 // Two renewals can fail before the lock may be taken by someone else.
 const _: () = assert!(3 * GIT_LOCK_RENEW_SECONDS <= GIT_LOCK_TTL_SECONDS);
@@ -608,6 +623,16 @@ const _: () = assert!(CONTRIBUTED_OBJECT_MEMORY_BYTES >= LOCAL_EXTENT_BYTES as u
 const _: () = assert!(FLUSH_RETRY_MAX_SECONDS < FLUSH_INTERVAL_MAX_SECONDS);
 const _: () = assert!(PACKLET_HEADER_DECOMPRESSED_BYTES_MAX < PACKLET_MAX_BYTES);
 const _: () = assert!(PACKLET_HEADER_DECOMPRESSED_BYTES_MAX < SNAPSHOT_DECOMPRESSED_BYTES_MAX);
+
+/// Longest wait for an answer to a request to move the local store, in seconds.
+pub const STORE_MOVE_ANSWER_SECONDS: u64 = 1;
+/// Time between two lines of progress of such a move, in seconds.
+pub const STORE_MOVE_PROGRESS_SECONDS: u64 = 5;
+/// Time without an open request after which such a move is cancelled, in seconds.
+pub const STORE_MOVE_ABANDONED_SECONDS: u64 = 10;
+// A client that repeats its request at once never lets a move be given up.
+const _: () = assert!(STORE_MOVE_ABANDONED_SECONDS > 2 * STORE_MOVE_ANSWER_SECONDS);
+const _: () = assert!(STORE_MOVE_PROGRESS_SECONDS > STORE_MOVE_ANSWER_SECONDS);
 
 #[cfg(test)]
 mod tests {

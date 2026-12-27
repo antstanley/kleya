@@ -86,10 +86,14 @@ impl Lab {
   printf '%s\n' "$line" >> '{log}'
   id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
   case "$line" in
-    *'"kind":"describe"'*)
+    *'"kind":"describe"'*'"node_id":"web"'*)
       echo "{{\"kind\":\"error\",\"id\":$id,\"code\":\"not-found\",\"message\":\"none\"}}" ;;
+    *'"kind":"describe"'*)
+      node='"provider":"mock","scope":"lab","node_id":"{UPDATED_NODE}","name":"web"'
+      node="{{$node,\"state\":\"running\",\"managed\":true}}"
+      echo "{{\"kind\":\"node\",\"id\":$id,\"node\":$node}}" ;;
     *'"kind":"list"'*)
-      node='"provider":"mock","scope":"lab","node_id":"{UPDATED_NODE}"'
+      node='"provider":"mock","scope":"lab","node_id":"{UPDATED_NODE}","name":"web"'
       node="{{$node,\"state\":\"running\",\"managed\":true}}"
       echo "{{\"kind\":\"nodes\",\"id\":$id,\"nodes\":[$node]}}" ;;
     *) echo "{{\"kind\":\"ok\",\"id\":$id}}" ;;
@@ -325,12 +329,44 @@ async fn an_interrupted_command_keeps_the_node() {
 async fn an_interrupt_at_the_first_question_ends_the_command() {
     let lab = Lab::new(&[("docs", &[])]);
     let run = OnTerminal::start(lab.terminate(&[]), "");
-    run.wait_for("terminate 'box-1'? [y/N]").await;
+    run.wait_for("terminate 'web' (box-1)? [y/N]").await;
     run.interrupt();
     let (code, stdout, screen) = run.end().await;
     assert_eq!((code, stdout.as_str()), (10, ""), "{screen}");
     assert_eq!(lab.asked(), Vec::<Asked>::new());
     lab.assert_terminated(false);
+}
+
+/// The question comes only after the provider has answered, and shows what nobody has seen yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn text_typed_during_the_lookup_does_not_answer_the_first_question() {
+    let lab = Lab::new(&[("docs", &[])]);
+    let mut run = OnTerminal::start(lab.terminate(&[]), "y\nyes\n");
+    run.wait_for("terminate 'web' (box-1)? [y/N]").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(run.child.try_wait().unwrap().is_none(), "{}", run.screen());
+    run.enter("y\n");
+    let (code, stdout, screen) = run.end().await;
+    let told = (code, stdout.as_str());
+    assert_eq!(told, (0, "terminated box-1\n"), "{screen}");
+    lab.assert_terminated(true);
+}
+
+/// `kleya launch --space` can go on in another terminal while nobody answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_that_is_paired_during_the_first_question_keeps_its_edits() {
+    let lab = Lab::new(&[("docs", &[busy()])]);
+    lab.set_state(HostBindingState::Pending);
+    let mut run = OnTerminal::start(lab.terminate(&[]), "");
+    run.wait_for("terminate 'web' (box-1)? [y/N]").await;
+    save_paired_binding(&lab.tmp.path().join("bindings"));
+    run.enter("y\n");
+    run.wait_for(QUESTION).await;
+    run.enter("n\n");
+    let (code, _, screen) = run.end().await;
+    assert_eq!(code, 10, "{screen}");
+    assert_eq!(lab.asked(), [("docs".into(), false)]);
+    assert_kept(&lab, &screen);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -457,7 +493,7 @@ async fn discard_unflushed_replaces_only_the_second_question() {
     let run = output(lab.terminate(&["--discard-unflushed"])).await;
     let said = String::from_utf8(run.stderr).unwrap();
     assert_eq!(run.status.code(), Some(10), "{said}");
-    assert!(said.contains("terminate 'box-1'? [y/N]"), "{said}");
+    assert!(said.contains("terminate 'web' (box-1)? [y/N]"), "{said}");
     assert_eq!(lab.asked(), Vec::<Asked>::new());
     lab.assert_terminated(false);
 }
@@ -583,6 +619,7 @@ async fn cap_disable_keeps_a_space_registered_that_refuses_to_unmount() {
         revision: "rev42".into(),
         ipc_version: IpcVersion::V1,
     };
+    let (asked, was_asked) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let refused = SpaceIpcResponse::Error {
             code: SpaceIpcErrorCode::Io,
@@ -595,6 +632,10 @@ async fn cap_disable_keeps_a_space_registered_that_refuses_to_unmount() {
             assert!(plain, "{request:?}");
             write_frame(&mut stream, &answer).await.unwrap();
         }
+        // The last one is not answered.
+        let mut stream = space.accept().await;
+        read_frame::<_, SpaceIpcRequest>(&mut stream).await.unwrap();
+        asked.send(stream).unwrap();
     });
     let unregistered = Arc::new(Mutex::new(0));
     let count = Arc::clone(&unregistered);
@@ -618,7 +659,7 @@ async fn cap_disable_keeps_a_space_registered_that_refuses_to_unmount() {
             }
         }
     });
-    for (code, calls) in [(74, 0), (0, 1)] {
+    let disable = || {
         let mut command = Command::new(kleya_bin());
         command
             .env("HOME", tmp.path())
@@ -626,7 +667,10 @@ async fn cap_disable_keeps_a_space_registered_that_refuses_to_unmount() {
             .arg("--config")
             .arg(&cfg_path)
             .args(["cap", "disable", "spaces"]);
-        let run = output(command).await;
+        command
+    };
+    for (code, calls) in [(74, 0), (0, 1)] {
+        let run = output(disable()).await;
         assert_eq!(run.status.code(), Some(code), "{run:?}");
         assert_eq!(*unregistered.lock().unwrap(), calls);
         let said = String::from_utf8(run.stderr).unwrap();
@@ -636,6 +680,14 @@ async fn cap_disable_keeps_a_space_registered_that_refuses_to_unmount() {
             "{said}"
         );
     }
+    let command = OnTerminal::start(disable(), "");
+    let _unanswered = was_asked.await.unwrap();
+    command.interrupt();
+    let (code, _, screen) = command.end().await;
+    assert_eq!(code, 130, "{screen}");
+    let says = "space 'docs' is still being unmounted";
+    assert!(screen.contains(says), "{screen}");
+    assert_eq!(*unregistered.lock().unwrap(), 1, "it stays registered");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
