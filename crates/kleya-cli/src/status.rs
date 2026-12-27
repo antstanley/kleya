@@ -198,3 +198,60 @@ fn limited(
     assert!(chosen.len() <= most);
     (chosen, left_out)
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use report::ProblemKind;
+
+    #[test]
+    fn a_problem_decides_the_exit_code_before_what_is_unknown() {
+        let host = |has_problem: bool, is_unknown: bool| {
+            let mut host = HostStatus::of_this_host();
+            if has_problem {
+                host.problem(ProblemKind::Disk, "full".into());
+            }
+            if is_unknown {
+                host.unknown("silent".into());
+            }
+            host
+        };
+        for (hosts, code) in [
+            (vec![], 0),
+            (vec![host(false, false)], 0),
+            (vec![host(false, false), host(false, true)], 74),
+            (vec![host(true, false)], 1),
+            (vec![host(false, true), host(true, false)], 1),
+            (vec![host(true, true)], 1),
+        ] {
+            assert_eq!(exit_status(&hosts), code, "{hosts:?}");
+        }
+    }
+
+    #[test]
+    fn a_long_list_is_cut_and_counted() {
+        let names = |count: usize| (0..count).map(|i| format!("n{i}")).collect::<Vec<_>>();
+        for (count, text) in [
+            (1, "n0"),
+            (2, "n0, n1"),
+            (3, "n0, n1 and 1 more"),
+            (9, "n0, n1 and 7 more"),
+        ] {
+            assert_eq!(list_names(&names(count), 2), text);
+        }
+    }
+
+    #[test]
+    fn sixteen_spaces_are_asked_and_those_that_run_come_first() {
+        assert_eq!(kleya_core::limits::STATUS_SPACES_MAX, 16);
+        let space = |i: usize| SpaceName::new(format!("s-{i:02}")).unwrap();
+        for (count, asked, expected) in [(15, 15, 0), (16, 16, 0), (17, 16, 1)] {
+            let names: BTreeSet<_> = (0..count).map(space).collect();
+            let running = BTreeSet::from([space(count - 1)]);
+            let (chosen, left_out) = limited(names, &running, 16);
+            assert_eq!((chosen.len(), left_out), (asked, expected));
+            assert_eq!(chosen[0], space(count - 1));
+        }
+    }
+}

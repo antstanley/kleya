@@ -167,3 +167,114 @@ fn printable_name(aliases: &BTreeMap<String, String>, host_id: &str) -> String {
     let usable = names.find(|name| !name.is_empty() && *name != THIS_HOST);
     usable.map_or_else(|| host_id.to_owned(), Clone::clone)
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::exit_code::code_for;
+    use kleya_core::{remote::Enrollment, Blake3Digest, IrohEndpointId};
+    use kleya_ipc::NodeKind;
+
+    fn binding(host_id: &str, machine: char, state: HostBindingState) -> HostBinding {
+        let digest = |c: char| Blake3Digest::new(c.to_string().repeat(64)).unwrap();
+        let endpoint = |c: char| IrohEndpointId::new(c.to_string().repeat(64)).unwrap();
+        let is_paired = state != HostBindingState::Pending;
+        HostBinding {
+            node_kind: NodeKind::BareMetal,
+            provider: PluginName::new("manual").unwrap(),
+            scope: "lab".into(),
+            host_id: host_id.into(),
+            nonce: digest('1'),
+            delivery_key: None,
+            controller: endpoint('a'),
+            node_endpoint: is_paired.then(|| endpoint(machine)),
+            node_pqc: is_paired.then(|| digest('2')),
+            pairing_key: is_paired.then(|| digest('3')),
+            enrollment: Enrollment::Fingerprint,
+            state,
+            revoke_acknowledged: false,
+        }
+    }
+
+    fn store() -> (tempfile::TempDir, BindingStore) {
+        use HostBindingState::{Paired, Pending, Revoked};
+        let dir = tempfile::tempdir().unwrap();
+        let store = BindingStore::open_at(dir.path().join("bindings")).unwrap();
+        for (host_id, machine, state, name) in [
+            ("i-3", 'c', Paired, Some("beta")),
+            ("i-1", 'b', Paired, Some("zeta")),
+            ("i-2", 'b', Paired, Some("alpha")),
+            ("i-4", 'd', Paired, Some(THIS_HOST)),
+            ("i-5", 'e', Revoked, Some("gone")),
+            ("i-6", 'f', Pending, Some("new")),
+        ] {
+            store.save(&binding(host_id, machine, state), name).unwrap();
+        }
+        (dir, store)
+    }
+
+    fn names(targets: &Targets) -> Vec<Vec<&str>> {
+        let machines = targets.machines.iter();
+        machines
+            .map(|it| {
+                it.names()
+                    .iter()
+                    .map(|paired| paired.name.as_str())
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn choose_in(store: &BindingStore, handles: &[&str]) -> Result<Targets> {
+        let handles: Vec<String> = handles.iter().map(|it| (*it).to_owned()).collect();
+        choose_from(store, &handles)
+    }
+
+    #[test]
+    fn a_machine_with_two_names_is_asked_once_and_only_paired_ones_are() {
+        let (_dir, store) = store();
+        let all = choose_in(&store, &[]).unwrap();
+        assert!(all.this_host);
+        // No Node is called as this host is.
+        assert_eq!(names(&all), [&["alpha", "zeta"][..], &["beta"], &["i-4"]]);
+        assert_eq!(all.machines[0].names_beside("zeta"), ["alpha"]);
+    }
+
+    #[test]
+    fn a_named_node_is_tried_under_that_name_first_and_only_once() {
+        let (_dir, store) = store();
+        for (handles, expected) in [
+            (&["zeta"][..], &[&["zeta", "alpha"][..]][..]),
+            (&["zeta", "i-1", "zeta"], &[&["zeta", "alpha"]]),
+            (&["beta", "i-2"], &[&["alpha", "zeta"], &["beta"]]),
+        ] {
+            let targets = choose_in(&store, handles).unwrap();
+            assert!(!targets.this_host);
+            assert_eq!(names(&targets), expected, "{handles:?}");
+        }
+    }
+
+    #[test]
+    fn a_handle_that_is_not_paired_is_refused_before_anything_is_asked() {
+        let (_dir, store) = store();
+        for (handle, code) in [("nobody", 3), ("new", 3), ("gone", 2)] {
+            let refused = choose_in(&store, &["beta", handle]).unwrap_err();
+            assert_eq!(code_for(&refused), code, "{handle}: {refused}");
+        }
+    }
+
+    #[test]
+    fn a_binding_that_cannot_be_read_is_not_forgotten() {
+        let (dir, store) = store();
+        std::fs::write(dir.path().join("bindings/i-9.json"), b"{").unwrap();
+        let all = choose_in(&store, &[]).unwrap();
+        assert_eq!(all.unreadable, ["i-9"]);
+        assert_eq!(all.machines.len(), 3);
+        // It has nothing to do with the Node that was named.
+        assert_eq!(choose_in(&store, &["beta"]).unwrap().unreadable, [""; 0]);
+        std::fs::write(dir.path().join("bindings/aliases.json"), b"{").unwrap();
+        let unnamed = choose_in(&store, &[]).unwrap();
+        assert_eq!(names(&unnamed), [&["i-1", "i-2"][..], &["i-3"], &["i-4"]]);
+    }
+}

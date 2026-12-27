@@ -277,15 +277,17 @@ impl Judge<'_> {
 
     /// The command that shows more, as the end of a sentence.
     fn look(&self, what: &str) -> String {
-        let command = self.place.space_command(what, self.space);
-        command.map_or_else(String::new, |command| format!(". '{command}' shows more"))
+        match self.place.space_command(what, self.space) {
+            Some(command) => format!(". '{command}' shows more"),
+            None => format!(". 'kleya space {what}' on the Node shows more"),
+        }
     }
 
     fn take_back(&self) -> String {
-        let command = self.place.space_command("ws attach", self.space);
-        command.map_or_else(String::new, |command| {
-            format!(". '{command} WORKSPACE --takeover' takes one back")
-        })
+        match self.place.space_command("ws attach", self.space) {
+            Some(command) => format!(". '{command} WORKSPACE --takeover' takes one back"),
+            None => ". 'kleya space ws attach' with --takeover on the Node takes one back".into(),
+        }
     }
 
     fn problem(&mut self, kind: ProblemKind, text: &str) {
@@ -299,4 +301,347 @@ impl Judge<'_> {
 
 fn because(error: Option<&str>) -> String {
     error.map_or_else(String::new, |error| format!(": {}", cut(error)))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::status::report::HostState;
+    use space_core::model::{WorkspaceDurability, WorkspaceName};
+
+    const NOW: u64 = 1_760_000_000;
+    const DAY: u64 = 24 * 3_600;
+
+    fn space() -> SpaceName {
+        SpaceName::new("work").unwrap()
+    }
+
+    /// A Space that is mounted, reaches its bucket and has access for a day.
+    fn well() -> SpaceFacts {
+        let durability = DurabilityStatus {
+            shared: SharedPublicationStatus {
+                last_applied_at: Some(NOW - 30),
+                ..SharedPublicationStatus::default()
+            },
+            ..DurabilityStatus::default()
+        };
+        SpaceFacts {
+            is_running: true,
+            is_mounted: true,
+            mountpoint: Some("/home/me/space/work".into()),
+            durability: Some(durability),
+            grant: Some((NOW - DAY, NOW + DAY)),
+            ..SpaceFacts::default()
+        }
+    }
+
+    fn report_at(node: Option<&str>, is_configured: bool, facts: SpaceFacts) -> HostStatus {
+        let mut host = HostStatus::of_this_host();
+        let judge = Judge {
+            host: &mut host,
+            space: &space(),
+            place: Place {
+                node,
+                is_configured,
+                mountpoint: None,
+            },
+            now: NOW,
+        };
+        judge.judge(None, facts);
+        assert_eq!(host.spaces.len(), 1);
+        host
+    }
+
+    fn report(facts: SpaceFacts) -> HostStatus {
+        report_at(None, true, facts)
+    }
+
+    fn kinds(host: &HostStatus) -> Vec<ProblemKind> {
+        host.problems.iter().map(|it| it.kind).collect()
+    }
+
+    fn shared(facts: &mut SpaceFacts) -> &mut SharedPublicationStatus {
+        &mut facts.durability.as_mut().unwrap().shared
+    }
+
+    fn workspace(name: &str, state: WorkspaceFlushState) -> WorkspaceDurability {
+        WorkspaceDurability {
+            workspace: WorkspaceName::new(name).unwrap(),
+            state,
+            unflushed_files: 1,
+            unflushed_bytes: 1,
+            last_flush_at: None,
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn a_space_that_is_well_is_only_listed() {
+        let host = report(well());
+        assert_eq!(host.state(), HostState::Ok, "{host:?}");
+        assert_eq!(host.spaces[0].expires_at, Some(NOW + DAY));
+    }
+
+    #[test]
+    fn access_that_ends_within_two_hours_is_a_problem() {
+        assert_eq!(STATUS_END_SECONDS, 7_200);
+        let ends_in = |left: i64| {
+            let mut facts = well();
+            facts.grant = Some((NOW - DAY, NOW.checked_add_signed(left).unwrap()));
+            report(facts)
+        };
+        for (left, text) in [
+            (
+                -1,
+                Some("access has ended. To go on, run kleya space mount work"),
+            ),
+            (
+                0,
+                Some("access has ended. To go on, run kleya space mount work"),
+            ),
+            (
+                1,
+                Some("access ends in 1s. Before that, run kleya space mount work"),
+            ),
+            (
+                7_199,
+                Some("access ends in 1h 59m. Before that, run kleya space mount work"),
+            ),
+            (7_200, None),
+            (7_201, None),
+        ] {
+            let host = ends_in(left);
+            let texts: Vec<&str> = host.problems.iter().map(|it| it.text.as_str()).collect();
+            let expected: Vec<String> = text.iter().map(|t| format!("space 'work': {t}")).collect();
+            assert_eq!(texts, expected, "{left}");
+        }
+    }
+
+    #[test]
+    fn access_from_the_future_is_not_taken_for_good() {
+        assert_eq!(RECORD_TIME_SKEW_SECONDS, 300);
+        for (ahead, state) in [
+            (299, HostState::Ok),
+            (300, HostState::Ok),
+            (301, HostState::Unknown),
+        ] {
+            let mut facts = well();
+            facts.grant = Some((NOW + ahead, NOW + 30 * DAY));
+            assert_eq!(report(facts).state(), state, "{ahead}");
+            let mut facts = well();
+            shared(&mut facts).last_applied_at = Some(NOW + ahead);
+            assert_eq!(report(facts).state(), state, "{ahead}");
+        }
+    }
+
+    #[test]
+    fn a_bucket_that_was_silent_for_five_minutes_is_a_problem() {
+        assert_eq!(STATUS_BUCKET_SILENT_SECONDS, 300);
+        for (silent, expected) in [
+            (299, &[][..]),
+            (300, &[ProblemKind::Bucket]),
+            (301, &[ProblemKind::Bucket]),
+            (3_720, &[ProblemKind::Bucket]),
+        ] {
+            let mut facts = well();
+            // `clean`, as the daemon says while this host has nothing to store itself.
+            let shared = shared(&mut facts);
+            shared.last_applied_at = Some(NOW - silent);
+            shared.last_error = Some("storage adapter s3: dispatch failure".into());
+            assert_eq!(shared.state, SharedPublicationState::Clean);
+            let host = report(facts);
+            assert_eq!(kinds(&host), expected, "{silent}");
+            if silent == 3_720 {
+                let text = &host.problems[0].text;
+                for part in [
+                    "since 2025-10-09T07:51:20Z (1h 2m)",
+                    "storage adapter s3: dispatch failure",
+                    "'aws sso login'",
+                ] {
+                    assert!(text.contains(part), "no {part} in {text}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_silent_bucket_without_a_reason_is_unknown() {
+        for (state, expected) in [
+            (SharedPublicationState::Clean, HostState::Unknown),
+            (SharedPublicationState::Pending, HostState::Unknown),
+            (SharedPublicationState::Publishing, HostState::Ok),
+        ] {
+            let mut facts = well();
+            shared(&mut facts).state = state;
+            shared(&mut facts).last_applied_at = Some(NOW - 300);
+            assert_eq!(report(facts).state(), expected, "{state}");
+        }
+    }
+
+    #[test]
+    fn a_bucket_that_never_answered_counts_from_the_begin_of_the_access() {
+        for (age, expected) in [(299, &[][..]), (300, &[ProblemKind::Bucket])] {
+            let mut facts = well();
+            facts.grant = Some((NOW - age, NOW + DAY));
+            shared(&mut facts).last_applied_at = None;
+            shared(&mut facts).last_error = Some("no route".into());
+            assert_eq!(kinds(&report(facts)), expected, "{age}");
+        }
+    }
+
+    #[test]
+    fn edits_that_need_attention_are_problems_and_those_under_way_are_not() {
+        for (state, expected) in [
+            (WorkspaceFlushState::Clean, &[][..]),
+            (WorkspaceFlushState::Pending, &[]),
+            (WorkspaceFlushState::Flushing, &[]),
+            (WorkspaceFlushState::Failing, &[ProblemKind::Edits]),
+            (WorkspaceFlushState::Paused, &[ProblemKind::Edits]),
+            (WorkspaceFlushState::Fenced, &[ProblemKind::Edits]),
+            (WorkspaceFlushState::Suspended, &[ProblemKind::Edits]),
+        ] {
+            let mut facts = well();
+            let durability = facts.durability.as_mut().unwrap();
+            durability.workspaces = vec![workspace("a", state), workspace("b", state)];
+            let host = report(facts);
+            assert_eq!(kinds(&host), expected, "{state}");
+            if let Some(problem) = host.problems.first() {
+                assert!(problem.text.contains("a, b"), "one line for both: {host:?}");
+                assert!(problem.text.contains("kleya space "), "no step: {host:?}");
+            }
+        }
+        let mut facts = well();
+        shared(&mut facts).state = SharedPublicationState::Failing;
+        assert_eq!(kinds(&report(facts)), [ProblemKind::Edits]);
+        let mut facts = well();
+        let areas = [UnpublishedArea::Repo, UnpublishedArea::Quarantine];
+        facts.durability.as_mut().unwrap().unpublished_areas = areas.to_vec();
+        let host = report(facts);
+        assert_eq!(kinds(&host), [ProblemKind::Edits]);
+        assert!(host.problems[0]
+            .text
+            .contains("kleya space quarantine list work"));
+        let mut facts = well();
+        facts.lost_writes = Some("not all was stored".into());
+        assert_eq!(kinds(&report(facts)), [ProblemKind::Edits]);
+    }
+
+    #[test]
+    fn a_store_without_access_counts_by_what_is_in_it() {
+        let retained = |is_running, is_flushed| {
+            report(SpaceFacts {
+                is_running,
+                is_retained: true,
+                is_flushed,
+                ..SpaceFacts::default()
+            })
+        };
+        use ProblemKind::{AccessEnds, Edits};
+        for (is_running, is_flushed, expected) in [
+            (true, Some(true), &[AccessEnds][..]),
+            (true, Some(false), &[AccessEnds, Edits]),
+            (true, None, &[AccessEnds, Edits]),
+            (false, Some(true), &[]),
+            (false, Some(false), &[Edits]),
+            (false, None, &[Edits]),
+        ] {
+            let host = retained(is_running, is_flushed);
+            assert_eq!(kinds(&host), expected, "{is_running} {is_flushed:?}");
+        }
+    }
+
+    #[test]
+    fn a_space_that_should_be_mounted_and_is_not_is_a_problem() {
+        let mut facts = well();
+        facts.is_mounted = false;
+        assert_eq!(kinds(&report(facts.clone())), [ProblemKind::Mount]);
+        facts.mountpoint = None;
+        assert_eq!(kinds(&report(facts)), [], "it is attached without a mount");
+        let mut facts = well();
+        facts.stuck_mount = Some("programs still wait. To end that, restart".into());
+        assert_eq!(kinds(&report(facts)), [ProblemKind::Mount]);
+        // It cannot be mounted before there is access, and one line says so.
+        let mut facts = well();
+        facts.is_mounted = false;
+        facts.grant = Some((NOW - DAY, NOW));
+        assert_eq!(kinds(&report(facts)), [ProblemKind::AccessEnds]);
+    }
+
+    #[test]
+    fn commands_for_a_node_have_only_names_of_this_host() {
+        let mut facts = well();
+        facts.grant = Some((NOW - DAY, NOW + 60));
+        facts.is_mounted = false;
+        let durability = facts.durability.as_mut().unwrap();
+        durability.workspaces = vec![workspace("agent-1", WorkspaceFlushState::Fenced)];
+        durability.unpublished_areas = vec![UnpublishedArea::Quarantine];
+        shared(&mut facts).state = SharedPublicationState::Failing;
+        shared(&mut facts).last_applied_at = Some(NOW - DAY);
+        shared(&mut facts).last_error = Some("x".into());
+
+        let known = report_at(Some("dev"), true, facts.clone());
+        assert_eq!(known.problems.len(), 6, "{known:?}");
+        for problem in &known.problems {
+            let commands = problem.text.matches("kleya ").count();
+            assert!(commands > 0, "no step: {problem:?}");
+            assert!(!problem.text.contains("--ws agent-1"), "{problem:?}");
+            let steps = ["--node dev", "kleya node exec dev -- "];
+            assert!(
+                steps.iter().any(|step| problem.text.contains(step)),
+                "{problem:?}"
+            );
+        }
+        // The Node alone has named this Space.
+        for problem in report_at(Some("dev"), false, facts).problems {
+            let after_the_label = problem.text.split_once("': ").unwrap().1;
+            let mut words = after_the_label.split(|c: char| !c.is_ascii_alphanumeric());
+            assert!(words.all(|word| word != "work"), "{problem:?}");
+            assert!(
+                problem.text.contains("kleya space "),
+                "no step: {problem:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn eight_workspaces_are_named_and_the_others_counted() {
+        for (count, end) in [(8, "ws-7 can only"), (9, "ws-7 and 1 more can only")] {
+            let mut facts = well();
+            let held =
+                (0..count).map(|i| workspace(&format!("ws-{i}"), WorkspaceFlushState::Paused));
+            facts.durability.as_mut().unwrap().workspaces = held.collect();
+            let host = report(facts);
+            assert!(host.problems[0].text.contains(end), "{host:?}");
+            assert_eq!(
+                host.spaces[0].durability.as_ref().unwrap().workspaces.len(),
+                count
+            );
+        }
+    }
+
+    #[test]
+    fn an_answer_about_another_space_is_refused() {
+        let answer = |name: &str| SpaceIpcResponse::Status {
+            space_name: SpaceName::new(name).unwrap(),
+            space_id: space_core::model::SpaceId::from_raw_pubkeys(&[1; 1952], &[2; 32]),
+            mounted: true,
+            mountpoint: None,
+            leased_workspaces: Vec::new(),
+            online_peers: 0,
+            store_retained: false,
+            durability: None,
+            hydration: None,
+            grant: None,
+            stuck_mount: None,
+            lost_writes: None,
+        };
+        assert!(
+            SpaceFacts::read(&space(), answer("work"))
+                .unwrap()
+                .is_running
+        );
+        assert!(SpaceFacts::read(&space(), answer("other")).is_err());
+        assert!(SpaceFacts::read(&space(), SpaceIpcResponse::Ok).is_err());
+    }
 }

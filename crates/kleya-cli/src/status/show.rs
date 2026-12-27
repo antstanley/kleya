@@ -137,3 +137,102 @@ pub(super) fn gibibytes(bytes: u64) -> String {
     let tenths = u128::from(bytes) * 10 / GIB;
     format!("{}.{} GiB", tenths / 10, tenths % 10)
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use space_core::model::{DurabilityStatus, SpaceName, WorkspaceFlushState, WorkspaceName};
+
+    #[test]
+    fn times_have_their_two_largest_units() {
+        for (seconds, text) in [
+            (0, "0s"),
+            (59, "59s"),
+            (60, "1m"),
+            (3_599, "59m"),
+            (3_600, "1h 0m"),
+            (6_000, "1h 40m"),
+            (86_399, "23h 59m"),
+            (86_400, "1d 0h"),
+            (100_000, "1d 3h"),
+        ] {
+            assert_eq!(duration(seconds), text);
+        }
+        assert!(duration(u64::MAX).ends_with('h'));
+    }
+
+    #[test]
+    fn sizes_are_rounded_down() {
+        let gib = 1024 * 1024 * 1024;
+        for (bytes, text) in [
+            (0, "0.0 GiB"),
+            (4 * gib - 1, "3.9 GiB"),
+            (4 * gib, "4.0 GiB"),
+            (u64::MAX, "17179869183.9 GiB"),
+        ] {
+            assert_eq!(gibibytes(bytes), text);
+        }
+    }
+
+    #[test]
+    fn the_fullest_volume_is_shown_and_a_missing_value_is_a_dash() {
+        let volume = |free_bytes| VolumeSpace {
+            path: "/tmp".into(),
+            device: 1,
+            total_bytes: 1_000,
+            free_bytes,
+        };
+        let health = NodeHealth {
+            volumes: vec![volume(900), volume(41)],
+            load: Some(2.1),
+            ..NodeHealth::default()
+        };
+        assert_eq!(columns(Some(&health)), ["disk 96%", "-", "load 2.1"]);
+        let health = NodeHealth {
+            processors: Some(10),
+            ..health
+        };
+        assert_eq!(columns(Some(&health))[2], "load 2.1/10");
+        assert_eq!(columns(None), ["-", "-", "-"]);
+        assert_eq!(columns(Some(&NodeHealth::default())), ["-", "-", "-"]);
+    }
+
+    #[test]
+    fn a_space_line_has_the_time_left_and_its_workspaces() {
+        let mut space = SpaceReport::new(SpaceName::new("work").unwrap(), None);
+        assert_eq!(
+            (access(&space, 100), workspaces(&space)),
+            ("-".into(), "-".into())
+        );
+        space.running = Some(true);
+        space.store_retained = Some(true);
+        assert_eq!(access(&space, 100), "ended");
+        space.running = Some(false);
+        assert_eq!(access(&space, 100), "stopped");
+        for (end, text) in [(99, "ended"), (100, "ended"), (101, "1s left")] {
+            space.expires_at = Some(end);
+            assert_eq!(access(&space, 100), text);
+        }
+        let held = |name: &str, state, unflushed_files| WorkspaceDurability {
+            workspace: WorkspaceName::new(name).unwrap(),
+            state,
+            unflushed_files,
+            unflushed_bytes: 0,
+            last_flush_at: None,
+            last_error: None,
+        };
+        space.durability = Some(DurabilityStatus {
+            workspaces: vec![
+                held("api", WorkspaceFlushState::Pending, 3),
+                held("one", WorkspaceFlushState::Flushing, 1),
+                held("web", WorkspaceFlushState::Clean, 0),
+            ],
+            ..DurabilityStatus::default()
+        });
+        assert_eq!(
+            workspaces(&space),
+            "api pending 3 files, one flushing 1 file, web clean"
+        );
+    }
+}
