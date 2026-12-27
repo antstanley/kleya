@@ -3,6 +3,7 @@
 use crate::{
     bindings::{refuse_revoked, BindingStore},
     bus::{direct_addrs_from_env, resolve_runtime_paths, KleyadBus, LOCAL_REVISION},
+    caller::Kleya,
     cap::map_core_error,
     node::read_node_frame,
     output,
@@ -38,7 +39,7 @@ pub(crate) fn revision_mismatch(daemon: &str, host_id: &str, remote: &str, local
     Error::RevisionMismatch {
         reason: format!(
             "{daemon} on {host_id} runs revision {remote} and this kleya is {local}; \
-             run: kleya node update {host_id}"
+             run: {Kleya} node update {host_id}"
         ),
     }
 }
@@ -118,7 +119,7 @@ async fn ensure_paired_for_node_session(
         return Err(Error::ConfigInvalid {
             reason: format!(
                 "node '{}' is pending fingerprint enrollment; run: \
-                 kleya node enroll {} --fingerprint <64-HEX>",
+                 {Kleya} node enroll {} --fingerprint <64-HEX>",
                 binding.host_id, binding.host_id
             ),
         });

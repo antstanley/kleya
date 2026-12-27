@@ -406,7 +406,16 @@
           "delete_enrollment_key": { "const": false }
         }
       },
-      "else": { "properties": { "spaces": { "maxItems": 0 }, "space_region": { "type": "null" } } }
+      "else": {
+        "properties": { "spaces": { "maxItems": 0 }, "space_region": { "type": "null" } },
+        "if": { "properties": { "space_access": { "minItems": 1 } } },
+        "then": {
+          "properties": {
+            "delete_space_bucket": { "type": "null" },
+            "delete_enrollment_key": { "const": false }
+          }
+        }
+      }
     },
     "SetupStep": {
       "type": "object",
@@ -532,7 +541,7 @@
         { "$ref": "#/$defs/SetupStepResponse" }
       ]
     },
-    "HarnessId": {"enum": ["claude-code", "codex", "opencode", "grok", "antigravity", "omp"]},
+    "HarnessId": {"enum": ["claude-code", "codex", "opencode", "grok", "antigravity", "omp", "kiro"]},
     "SkillName": {"type": "string", "maxLength": 64, "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$", "not": {"const": "kleya-library"}},
     "LibraryServerName": {"type": "string", "maxLength": 32, "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$", "not": {"const": "kleya-library"}},
     "LibraryLabel": {"description": "Key of a skill or plugin entry.", "type": "string", "pattern": "^[a-z][a-z0-9-]{0,63}$"},

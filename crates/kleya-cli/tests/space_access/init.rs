@@ -1,6 +1,7 @@
 //! `kleya space init` never replaces what a host has of a Space.
 
 use super::{Bench, Fate, Machine, Out, Signal, ROTATE};
+use kleya_core::util::shell_word;
 use space_core::{
     crypto::{s3_keys, HybridSigningKeyPair, SpaceDomainKeys},
     model::{KeyEnvelope, KeyId, LayoutName, SpaceConfig, VcsMode},
@@ -197,10 +198,8 @@ async fn after_a_failed_upload_the_same_command_finishes_with_the_same_key() {
         .stderr
         .contains("The configuration and the root key stay"));
     assert_eq!(out.stdout, "");
-    let config = machine.path("config.toml").display().to_string();
-    let expected = [&options[..], &["--config", &config]].concat();
     let printed = printed_command(&out);
-    assert_eq!(printed, expected);
+    assert_eq!(printed, options);
     assert_eq!(bench.objects().await.len(), 0);
 
     // Until the store can be reached, nothing changes.
@@ -235,7 +234,7 @@ async fn a_space_that_turns_out_to_be_complete_is_not_made_again() {
     for options in [&[][..], &["--vcs", "jj"]] {
         let again = [&AGAIN[..], options].concat();
         let out = ends_without_a_change(&bench, &machine, &again, 2).await;
-        let said = "space 'alpha' is complete. To use it, run: kleya space mount alpha --config ";
+        let said = "space 'alpha' is complete. To use it, run: kleya space mount alpha";
         assert!(out.stderr.contains(said), "{out:#?}");
     }
     assert_eq!(stored_vcs(&bench, &machine).await, VcsMode::Both);
@@ -407,13 +406,10 @@ async fn the_command_that_a_refusal_proposes_has_every_option_of_the_user() {
         prefix.starts_with("te am/x-") && prefix.len() == 16,
         "{prefix}"
     );
-    let config = machine.path("config.toml").display().to_string();
-    let expected = [
-        &AGAIN[..],
-        &["--prefix", prefix, "--vcs", "jj"],
-        &author,
-        &["--config", &config],
-    ];
+    let config = shell_word(&machine.path("config.toml").to_string_lossy());
+    let all = format!("kleya --config {config} space init alpha ");
+    assert!(out.printed.contains(&all), "{out:#?}");
+    let expected = [&AGAIN[..], &["--prefix", prefix, "--vcs", "jj"], &author];
     assert_eq!(command, expected.concat());
 
     bench.delete(s3_keys::manifest()).await;

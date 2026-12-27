@@ -966,8 +966,8 @@ fn a_crash_when_the_grant_expires_loses_nothing() {
     });
 }
 
-/// Whatever the step, the next daemon gives a program an empty directory, and nothing is left
-/// after it.
+/// Whatever the step, the next daemon gives a program a directory with nothing but the settings of
+/// tools, and nothing is left after it.
 #[test]
 fn a_crash_while_host_files_are_made_or_deleted_leaves_none_of_them() {
     at_every_step(&["edit"], "delete host files", |root| async move {
@@ -975,7 +975,11 @@ fn a_crash_while_host_files_are_made_or_deleted_leaves_none_of_them() {
         assert_ok(&host.mount().await);
         assert_ok(&host.attach(false).await);
         let path = host_files_of(&host).await;
-        assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
+        for (dir, only) in [("", "config"), ("config", "uv"), ("config/uv", "uv.toml")] {
+            let names = fs::read_dir(path.join(dir)).unwrap();
+            let names: Vec<_> = names.map(|entry| entry.unwrap().file_name()).collect();
+            assert_eq!(names, [only]);
+        }
         assert!(is_retained(&host.unmount(true, false).await));
         host.stop().await;
         let spaces = fs::read_dir(root.join("a/cache/kleya/workspaces"));

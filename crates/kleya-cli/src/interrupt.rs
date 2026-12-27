@@ -56,23 +56,33 @@ pub(crate) async fn until_interrupt<T>(work: impl Future<Output = Result<T>>) ->
 pub(crate) fn block_until_interrupt<T: Send + 'static>(
     call: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    let failed = || Error::Io(io::Error::other("a blocking call has failed"));
+    // This thread can belong to a runtime already, and then cannot run another.
+    std::thread::scope(|scope| {
+        let waiter = scope.spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            runtime.block_on(until_interrupt(in_thread(call)))
+        });
+        waiter.join().unwrap_or_else(|_| Err(call_failed()))
+    })
+}
+
+fn call_failed() -> Error {
+    Error::Io(io::Error::other("a blocking call has failed"))
+}
+
+/// Make a call that nothing can cancel in a thread of its own. If nobody waits for it any more, it
+/// ends with the process, so `call` may not change anything that must not stop half way.
+pub(crate) async fn in_thread<T: Send + 'static>(
+    call: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
     let (sender, done) = oneshot::channel();
     // Not a task of a runtime, which would wait for it before it ends.
     std::thread::spawn(move || {
         let _ = sender.send(call());
     });
-    let waiting = async { done.await.unwrap_or_else(|_| Err(failed())) };
-    // This thread can belong to a runtime already, and then cannot run another.
-    std::thread::scope(|scope| {
-        let waiter = scope.spawn(|| {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?;
-            runtime.block_on(until_interrupt(waiting))
-        });
-        waiter.join().unwrap_or_else(|_| Err(failed()))
-    })
+    done.await.unwrap_or_else(|_| Err(call_failed()))
 }
 
 /// The error of a command about `node` that ended with `error`: a wait that the user interrupted

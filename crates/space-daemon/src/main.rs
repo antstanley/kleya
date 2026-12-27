@@ -147,7 +147,6 @@ fn main() -> ExitCode {
             return ExitCode::from(u8::try_from(SpaceError::Io(e).exit_code().code()).unwrap_or(1));
         }
     };
-
     let result = runtime.block_on(async move {
         match cli.command {
             Command::Serve {

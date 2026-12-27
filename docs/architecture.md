@@ -97,7 +97,7 @@ An attacker can record encrypted traffic today and try to decrypt it with a quan
 ### Credential isolation
 
 - **Your rights to start machines** are used by `kleya-node-<provider>` alone.
-- **Credentials for programs on a Node** are read by `kleya`, after you have agreed. They go to the memory of `kleya-spaced`, or of `kleya-noded` for the programs of one command. They never come from the login with which you start machines.
+- **Credentials for programs on a Node** are read by `kleya`, after you have agreed. For secrets that you stored, you can [agree in advance](credentials.md#approving-secrets-in-advance). They go to the memory of `kleya-spaced`, or of `kleya-noded` for the programs of one command. They never come from the login with which you start machines.
 - **The daemons** (`kleyad`, `kleya-noded`, `kleya-spaced`) never open your keychain or password store.
 - **No SSH.** A launched Node has SSH switched off and checks that nothing listens on port 22. Its security group lets no connection in.
 

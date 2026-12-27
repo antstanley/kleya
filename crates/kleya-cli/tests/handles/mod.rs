@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use std::{collections::BTreeMap, fmt::Write as _, fs, path::PathBuf, process::Command};
 
 mod gone;
+mod taken;
 
 struct Lab {
     tmp: tempfile::TempDir,
@@ -94,7 +95,7 @@ impl Lab {
         Shown {
             code: out.status.code().unwrap(),
             out: String::from_utf8(out.stdout).unwrap(),
-            err: String::from_utf8(out.stderr).unwrap(),
+            err: crate::own_config::without_config(&String::from_utf8(out.stderr).unwrap()),
         }
     }
 

@@ -4,6 +4,7 @@ use super::{
     super::{map_space_ipc_error, owner::unexpected},
     ask, command, config_path, key_place,
 };
+use crate::caller::Kleya;
 use crate::clap_args::SpaceInitArgs;
 use kleya_core::{Error, Result};
 use space_core::{
@@ -53,9 +54,10 @@ pub(super) async fn look(
             if UNKNOWN_REQUEST.iter().any(|said| reason.contains(said)) =>
         {
             Err(Error::ConfigInvalid {
-                reason: "this kleya-spaced is older than kleya and cannot look at the bucket. \
-                         Nothing was changed. Run: kleya cap update spaces"
-                    .into(),
+                reason: format!(
+                    "this kleya-spaced is older than kleya and cannot look at the bucket. \
+                         Nothing was changed. Run: {Kleya} cap update spaces"
+                ),
             })
         }
         Ok(WorkerResponse::Error {

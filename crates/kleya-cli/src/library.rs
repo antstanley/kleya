@@ -2,7 +2,7 @@
 
 mod files;
 mod launch;
-mod mounts;
+pub(crate) mod mounts;
 mod nodes;
 mod show;
 mod status;

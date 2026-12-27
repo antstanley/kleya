@@ -265,7 +265,7 @@ kleya creds store agent            # paste it here
 kleya node harness dev --pty --preset agent -- claude
 ```
 
-Kleya asks before it sends the token. Programs on the Node can read and keep it: see [Secrets for one program](credentials.md#secrets-for-one-program).
+Kleya asks before it sends the token. Programs on the Node can read and keep it: see [Secrets for one program](credentials.md#secrets-for-one-program). To send it to new Nodes for some hours without a question, run [`kleya creds approve agent`](credentials.md#approving-secrets-in-advance).
 
 ### Give your agents a Library
 
@@ -288,7 +288,7 @@ kleya library attach team --node dev
 kleya library status
 ```
 
-Kleya writes the server into the settings of Claude Code, Codex, OpenCode, Grok Build, Antigravity CLI and OMP on the Node, and leaves your own settings there alone. Restart an agent that is already running. Kleya sets a Library up only on Nodes, not on the machine that you run `kleya` on.
+Kleya writes the server into the settings of Claude Code, Codex, OpenCode, Grok Build, Antigravity CLI, Kiro CLI and OMP on the Node, and leaves your own settings there alone. Restart an agent that is already running. Kleya sets a Library up only on Nodes, not on the machine that you run `kleya` on.
 
 The [Library Guide](library.md) shows how to add skills, plugins and credentials.
 

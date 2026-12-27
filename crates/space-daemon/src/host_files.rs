@@ -33,6 +33,7 @@ use std::{
 use tokio::sync::Semaphore;
 use tracing::warn;
 
+mod config;
 mod place;
 mod tree;
 

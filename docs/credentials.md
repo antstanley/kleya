@@ -141,8 +141,8 @@ Send them to node 'dev' (i-0123456789abcdef0) for one program? [y/N]
 | `kleya node terminal` | The [terminal adapter](nodes.md#external-terminals-terminaladapter) on the Node. If it starts a terminal server such as `tmux`, that keeps the secret for all its later sessions. If the server runs already, the program may not get it at all. With `--local-adapter`, the command in the new terminal asks and sends |
 | `kleya launch` | The job of `--remote-job` and the shell of `--connect` |
 
-- **You have to agree at a terminal**, once for each command, whatever the number of stored secrets. Without a terminal nothing is sent, and the exit code is `10`. A session preset such as `github` has a question of its own.
-- **`kleya launch` asks first.** If you decline or a secret is missing, nothing is launched. If a session ends before the Node is ready, the job and the shell are left out, the Node keeps running, and stderr has the commands to go on.
+- **You have to agree at a terminal**, once for each command, whatever the number of stored secrets, or [in advance](#approving-secrets-in-advance). Otherwise nothing is sent, and the exit code is `10`. A session preset such as `github` has a question of its own.
+- **`kleya launch` asks first.** If you decline or a secret is missing, nothing is launched. If a session or an approval ends before the Node is ready, the job and the shell are left out, the Node keeps running, and stderr has the commands to go on.
 - **Your secret wins** over a variable of the same name in the machine settings, the job or the credentials of a Space. If it is a login of an agent, the other logins are removed. Start files of a shell on the Node, such as `~/.zshrc`, can still replace it.
 - **A Node with another version of Kleya gets nothing** (exit `74`). Run `kleya node update dev`. With `--space`, the Node also needs a `kleya` of this version, and an older one has to be launched again.
 
@@ -161,9 +161,63 @@ secret  npm   NPM_TOKEN            8c11d0e2a97b3f46  not approved
 sent    2026-12-26 18:31 UTC  dev  i-0123456789abcdef0  npm  NODE_AUTH_TOKEN  8c11d0e2a97b3f46  asked  copy until 2026-12-27 18:31 UTC
 ```
 
-`one program` in place of `copy until ...` means that a command with `--preset` sent it. The 16 digits are a fingerprint. It says which value was sent, and changes each time you store the secret. `not approved` means that Kleya asks you before each delivery, which this release always does. `kleya creds status npm` shows one secret, also after you have removed it. If a file cannot be used, the rest is printed, and the exit code is `2`.
+`one program` in place of `copy until ...` means that a command with `--preset` sent it. The 16 digits are a fingerprint. It says which value was sent, and changes each time you store the secret. `not approved` means that Kleya asks you before each delivery, and `approved until ...` that you have [allowed it in advance](#approving-secrets-in-advance). In a line that begins with `sent`, `asked` and `approved` say which of the two it was. `kleya creds status npm` shows one secret, also after you have removed it. If a file cannot be used, the rest is printed, and the exit code is `2`.
 
 The list is `~/.config/kleya/creds/deliveries.jsonl`. It contains no values, and Kleya never deletes it.
+
+## Approving secrets in advance
+
+So that a script or an agent on your machine can replace a Node while you are away, allow it for some hours:
+
+```text
+$ kleya creds approve agent npm --hours 12
+Programs on these Nodes can read and keep these secrets, and each works until its issuer ends it, also after this approval has ended:
+  agent  CLAUDE_CODE_OAUTH_TOKEN  3f2a91c04b1d7e55
+  npm    NPM_TOKEN                8c11d0e2a97b3f46
+Send them without asking to every Node that this machine has launched or launches, for 12 hours, until 2026-12-27 06:30 UTC? [y/N] (60 s, then no) y
+approved agent until 2026-12-27 06:30 UTC
+approved npm until 2026-12-27 06:30 UTC
+```
+
+Until then, every command with `--preset`, and `kleya space creds sync --node`, sends these secrets without a question. Each time, stderr has a line, and the [list](#which-nodes-got-a-secret) an entry with `approved`:
+
+```text
+sending npm as NODE_AUTH_TOKEN (8c11d0e2a97b3f46) to node 'dev-2' (i-0123456789abcdef0) without asking: approved until 2026-12-27 06:30 UTC
+```
+
+- **Hours:** 12 without `--hours`, and 1 to 168. Approving again replaces the approval, also to make it shorter. The clock goes on while your machine sleeps.
+- **Only at a terminal, and only by you.** No option answers the question. After 60 seconds without an answer nothing is approved.
+- **Only this value.** If you store the secret again or remove it, its approval ends.
+- **Only Nodes that this machine launched**, before or after the approval, and that enrolled by themselves. A Node that you enrolled with `kleya node enroll` or `--enrollment fingerprint` still asks. So does this machine, for its own Spaces.
+- **Only secrets of `kleya creds store`.** `github`, `aws` and whatever a plugin or a binding supplies still ask, also in the same command.
+- **Only copies of up to 24 hours.** A longer `--ttl-hours` asks.
+
+To end approvals early:
+
+```bash
+kleya creds approve --end npm    # one of them
+kleya creds approve --end        # all of them
+```
+
+**Three things end at different times.** An approval that has ended only means that Kleya asks again. The copy that `kleya-spaced` on a Node holds goes after at most 24 hours, or with `kleya space creds revoke work --node dev-2`. The secret itself works until its issuer ends it, and a program that had it can still use it.
+
+**What an approval does not protect against.** It limits a program that makes mistakes: it cannot go on for days, or send a secret that you did not name. It does not limit the number of Nodes. And it is no protection from a program that runs as you on your own machine, which includes a coding agent there. Such a program can use the approval, launch a Node and send the secret to it. If it means harm, it can also write an approval itself, and on Linux read the secret from its file. If you do not trust what runs on your machine, do not store the secret there. If somebody sets the clock of your machine back, an approval can last longer.
+
+### Replacing a lost Node
+
+With an approval for `agent` and `npm`, these commands need nobody at the terminal. The Space has to be mounted on your machine, because the lost Node still holds the workspace:
+
+```bash
+kleya creds status --json                         # do the approvals last long enough?
+kleya space ws attach work agent-1 --takeover
+kleya space ws release work agent-1
+kleya launch --name dev-2 --space work --ws agent-1
+kleya node harness dev-2 --preset agent --preset npm --space work --ws agent-1 -- claude -p "…"
+```
+
+If the old Node still runs after all, it loses the workspace, and edits that it has not stored go to a [quarantine](spaces.md#getting-edits-back-from-a-quarantine).
+
+You are still needed if the sign-in for AWS has ended, if the Keychain or the key store of the Space asks at the screen, or for a credential that expires, such as `github`. If the approval has ended, `kleya node harness` exits `10`, and the new Node keeps running without the agent.
 
 ## Interactive consent and syncing into Spaces
 
@@ -190,7 +244,7 @@ kleya space creds revoke work --node dev
 
 This removes the credentials from memory. The host stays a member of the Space, and credentials that it has already used or copied stay valid until they expire at their issuer. To end its membership, run [`kleya space revoke`](spaces.md#removing-a-member).
 
-Declining any prompt (or running without a TTY) exits with code `10` (`UserAborted`).
+Declining any prompt exits with code `10` (`UserAborted`). So does running without a TTY, unless every secret is a stored one that goes to a Node and that you have [approved in advance](#approving-secrets-in-advance).
 
 ## Building custom `kleya-auth-<name>` plugins
 

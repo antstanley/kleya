@@ -3,13 +3,14 @@
 
 use super::{
     access::INTERRUPTED,
-    load_space_config,
+    ask_local_space, load_space_config,
     place::{self, both_places, Setting, OLDER_REASON},
     send_local_space_ipc,
-    start::{start_local_space, SPACED_AUTOSTART_POLL},
+    start::{is_absent, start_local_space, Unmounting, SPACED_AUTOSTART_POLL},
 };
 use crate::{
     bus::{is_invalid_reply, resolve_runtime_paths},
+    caller::Kleya,
     envelope::print_json_data,
     output,
 };
@@ -19,7 +20,7 @@ use kleya_ipc::{
     store_place::{has_store_in, quoted, StoreLocation, StorePlace},
 };
 use space_core::{
-    limits::STORE_MOVE_PROGRESS_SECONDS,
+    limits::{STORE_MOVE_ANSWER_SECONDS, STORE_MOVE_PROGRESS_SECONDS},
     model::{SpaceIpcErrorCode, SpaceIpcResponse, SpaceName, StoreMoveState, StoreVolume},
 };
 use std::{
@@ -32,6 +33,10 @@ use tokio_util::sync::CancellationToken;
 /// How long a Node may take to start its daemon again after an unmount: twice the pause that
 /// systemd makes.
 const NODE_DAEMON_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long an interrupted command waits for an answer. A daemon that works gives it in less.
+const INTERRUPT_ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
+const _: () = assert!(INTERRUPT_ANSWER_TIMEOUT.as_secs() > STORE_MOVE_ANSWER_SECONDS);
 
 const PROGRESS: Duration = Duration::from_secs(STORE_MOVE_PROGRESS_SECONDS);
 
@@ -111,12 +116,24 @@ pub(super) async fn run_move(
     let (_, to) = both_places(space, &setting)?;
     let mut reporter = Reporter::new(to, Instant::now());
     let mut has_warned = false;
-    let mut answer = match begin(cfg, space, &setting, cancel).await {
-        // No daemon has had the request yet.
-        Err(Error::UserAborted) => return Ok(INTERRUPTED),
-        begun => begun?,
+    let mut next = match begin(cfg, space, &setting, cancel).await {
+        Err(Error::UserAborted) => give_up(space, &setting).await?,
+        begun => Some(begun?),
     };
-    loop {
+    let mut unmounting = Unmounting::new(space.as_str());
+    while let Some(answer) = next {
+        // The move waits for an unmount, and then only the next daemon can make it.
+        if answer.is_stopping() {
+            match unmounting.pause_unless(cancel).await {
+                Err(Error::UserAborted) => return Ok(INTERRUPTED),
+                paused => paused?,
+            }
+            next = match begin(cfg, space, &setting, cancel).await {
+                Err(Error::UserAborted) => give_up(space, &setting).await?,
+                begun => Some(begun?),
+            };
+            continue;
+        }
         let now = match answer {
             SpaceIpcResponse::StoreMove {
                 state,
@@ -134,7 +151,7 @@ pub(super) async fn run_move(
                 leftover,
             },
             SpaceIpcResponse::Error { code, reason } => {
-                return explain(code, space, &setting, reason);
+                return explain(code, space, reason);
             }
             _ => {
                 return Err(Error::Io(io::Error::other(
@@ -161,21 +178,56 @@ pub(super) async fn run_move(
             }
             _ => {}
         }
-        answer = follow(space, &setting, cancel).await?;
+        next = follow(space, &setting, cancel).await?;
     }
+    Ok(INTERRUPTED)
 }
 
 /// Ask for the state of the move, or for its end once the user has interrupted the command.
+/// Returns nothing if the daemon does not answer after an interrupt.
 async fn follow(
     space: &SpaceName,
     setting: &Setting,
     cancel: &CancellationToken,
-) -> Result<SpaceIpcResponse> {
-    // An interrupt does not end the wait for an answer, which comes within a second. It could be
+) -> Result<Option<SpaceIpcResponse>> {
+    if cancel.is_cancelled() {
+        return give_up(space, setting).await;
+    }
+    let request = setting.move_request(false)?;
+    // An answer comes within a second, and an interrupt does not end the wait for it. It could be
     // the end of the move, which the daemon tells only once.
-    let request = setting.move_request(cancel.is_cancelled())?;
-    let answer = send_local_space_ipc(space.as_str(), &request).await;
-    answer.map_err(|err| lost(space, &err))
+    let is_late = async {
+        cancel.cancelled().await;
+        tokio::time::sleep(INTERRUPT_ANSWER_TIMEOUT).await;
+    };
+    tokio::select! {
+        biased;
+        answer = send_local_space_ipc(space.as_str(), &request) => {
+            answer.map(Some).map_err(|err| lost(space, &err))
+        }
+        () = is_late => Ok(hint_no_answer(space)),
+    }
+}
+
+/// End the move after an interrupt. The daemon can have had a request without an answer to it.
+///
+/// Returns nothing if no daemon runs, or if it does not answer.
+async fn give_up(space: &SpaceName, setting: &Setting) -> Result<Option<SpaceIpcResponse>> {
+    let request = setting.move_request(true)?;
+    let asked = send_local_space_ipc(space.as_str(), &request);
+    match tokio::time::timeout(INTERRUPT_ANSWER_TIMEOUT, asked).await {
+        Ok(Err(Error::Io(err))) if is_absent(&err) => Ok(None),
+        Ok(answer) => answer.map(Some).map_err(|err| lost(space, &err)),
+        Err(_) => Ok(hint_no_answer(space)),
+    }
+}
+
+fn hint_no_answer(space: &SpaceName) -> Option<SpaceIpcResponse> {
+    output::hint(format_args!(
+        "interrupted; kleya-spaced of space '{space}' does not answer. It can still move the \
+         store or leave it where it is, and one whole store counts in any case"
+    ));
+    None
 }
 
 fn lost(space: &SpaceName, err: &Error) -> Error {
@@ -212,12 +264,10 @@ async fn begin(
     request.validate().map_err(super::map_space_err)?;
     let deadline = Instant::now() + restart_patience(space)?;
     loop {
-        match send_local_space_ipc(space.as_str(), &request).await {
+        match ask_local_space(space, &request, cancel).await {
+            Err(Error::UserAborted) => return Err(Error::UserAborted),
             Err(err) if !is_invalid_reply(&err) => {}
             answered => return answered,
-        }
-        if cancel.is_cancelled() {
-            return Err(Error::UserAborted);
         }
         if Instant::now() >= deadline {
             return start_local_space(cfg, space.as_str(), &request, cancel).await;
@@ -245,28 +295,16 @@ fn restart_patience(space: &SpaceName) -> Result<Duration> {
 }
 
 /// The exit code for a move that was refused or has failed.
-fn explain(
-    code: SpaceIpcErrorCode,
-    space: &SpaceName,
-    setting: &Setting,
-    reason: String,
-) -> Result<i32> {
+fn explain(code: SpaceIpcErrorCode, space: &SpaceName, reason: String) -> Result<i32> {
     if code == SpaceIpcErrorCode::Invalid && reason.starts_with(OLDER_REASON) {
         return Err(Error::ConfigInvalid {
             reason: format!(
                 "the running kleya-spaced of space '{space}' is of an earlier version and cannot \
-                 move its local store; run `kleya space daemon stop {space}` and repeat the command"
+                 move its local store; run `{Kleya} space daemon stop {space}` and repeat the command"
             ),
         });
     }
-    let has_commands = reason.contains("\n  kleya space ");
-    let refused = place::explain(code, space, reason)?;
-    if let Some(option) = setting.option().filter(|_| has_commands) {
-        output::hint(format_args!(
-            "each of these commands needs `{option}` after `kleya`, as this one did"
-        ));
-    }
-    Ok(refused)
+    place::explain(code, space, reason)
 }
 
 /// Print the end of the move.

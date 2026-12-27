@@ -379,7 +379,8 @@ impl LibraryServer {
         if secret && harnesses.contains(&HarnessId::Antigravity) {
             return Err(config_invalid(
                 "antigravity reads only literal headers and cannot use a credential here. Leave it \
-                 out with harnesses",
+                 out with harnesses, or give it a server with a command, which gets the \
+                 credential in env",
             ));
         }
         let is_empty = |value: &Setting| matches!(value, Setting::Literal(text) if text.is_empty());

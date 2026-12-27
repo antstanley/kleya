@@ -111,6 +111,15 @@ pub trait CoreSessionHandler: Send + Sync {
     ) -> std::result::Result<RemoteCoreAnswer, (BusErrorCode, String)>;
 }
 
+/// One registration of a capability. The same capability registered again is another one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Registration {
+    /// Capability name and instance ID.
+    key: (CapabilityName, String),
+    /// Unique among the registrations of a [`BusRouter`].
+    epoch: u64,
+}
+
 struct RegisteredCapability {
     epoch: u64,
     descriptor: CapabilityDescriptor,
@@ -372,7 +381,7 @@ impl BusRouter {
         &self,
         descriptor: CapabilityDescriptor,
         notify_tx: mpsc::UnboundedSender<BusResponse>,
-    ) -> std::result::Result<(), (BusErrorCode, String)> {
+    ) -> std::result::Result<Registration, (BusErrorCode, String)> {
         if let Err(e) = descriptor.validate() {
             return Err((BusErrorCode::Invalid, e.to_string()));
         }
@@ -422,8 +431,9 @@ impl BusRouter {
         }
 
         let epoch = self.next_reg_epoch.fetch_add(1, Ordering::Relaxed);
+        let registration = Registration { key, epoch };
         map.insert(
-            key,
+            registration.key.clone(),
             RegisteredCapability {
                 epoch,
                 descriptor,
@@ -434,30 +444,48 @@ impl BusRouter {
         self.sync_endpoint_alpns(&map);
         drop(map);
         self.touch_activity();
-        Ok(())
+        Ok(registration)
     }
 
-    /// Unregister a capability instance, close its active sessions, and refresh `Endpoint::set_alpns`.
+    /// Unregister a capability instance, whoever has registered it, close its active sessions, and
+    /// refresh `Endpoint::set_alpns`.
     pub fn unregister_capability(&self, capability: &CapabilityName, instance: &str) -> bool {
         let key = (capability.clone(), instance.to_owned());
+        let found = self.find_capability_with_epoch(capability, instance);
+        found.is_some_and(|(epoch, _)| self.end_registration(&Registration { key, epoch }))
+    }
+
+    /// Whether nobody has ended `registration`.
+    fn is_registered(&self, registration: &Registration) -> bool {
+        let (capability, instance) = &registration.key;
+        let present = self.find_capability_with_epoch(capability, instance);
+        present.is_some_and(|(epoch, _)| epoch == registration.epoch)
+    }
+
+    /// End `registration` and close its sessions. A later registration of the same capability
+    /// stays, with its sessions. Returns whether this one was still there.
+    fn end_registration(&self, registration: &Registration) -> bool {
         let mut map = self
             .capabilities
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let removed = map.remove(&key).is_some();
-        if removed {
+        let present = map.get(&registration.key);
+        let is_present = present.is_some_and(|present| present.epoch == registration.epoch);
+        if is_present {
+            map.remove(&registration.key);
             self.sync_endpoint_alpns(&map);
         }
         drop(map);
-        if removed {
-            self.close_sessions_for_capability(&key);
+        // Also without the registration: its client could still dial after somebody ended it.
+        self.close_sessions_for_registration(registration);
+        if is_present {
             self.touch_activity();
         }
-        removed
+        is_present
     }
 
-    fn close_sessions_for_capability(&self, cap_key: &(CapabilityName, String)) {
-        let owned = |s: &ActiveSession| s.owner_capability.as_ref() == Some(cap_key);
+    fn close_sessions_for_registration(&self, registration: &Registration) {
+        let owned = |s: &ActiveSession| s.owner_registration.as_ref() == Some(registration);
         let conns = self.peers.lock().take_sessions(owned);
         for conn in conns {
             conn.close(0u32.into(), b"capability unregistered");
@@ -515,7 +543,7 @@ impl BusRouter {
         direct_addrs: Vec<String>,
         owner_notify: mpsc::UnboundedSender<BusResponse>,
         owner_cli_client_id: Option<u64>,
-        owner_capability: Option<(CapabilityName, String)>,
+        owner_registration: Option<Registration>,
     ) -> std::result::Result<BusResponse, (BusErrorCode, String)> {
         if alpn.as_str() == kleya_core::model::primitives::ALPN_CORE_V1 {
             return Err((
@@ -547,7 +575,7 @@ impl BusRouter {
             conn: conn.clone(),
             pending_outbound_route_key: rk_bytes,
             next_stream_id: 1,
-            owner_capability,
+            owner_registration,
             owner_cli_client_id,
             unauthenticated: None,
             relays: CancellationToken::new(),
@@ -863,7 +891,7 @@ impl BusRouter {
             conn: conn.clone(),
             pending_outbound_route_key: None,
             next_stream_id: 1,
-            owner_capability: Some(target.cap_key),
+            owner_registration: Some(target.registration),
             owner_cli_client_id: None,
             unauthenticated,
             relays: relays.clone(),
@@ -988,7 +1016,7 @@ impl BusRouter {
 
 /// The capability that an incoming connection is for.
 struct Target {
-    cap_key: (CapabilityName, String),
+    registration: Registration,
     policy: CapabilityAuthPolicy,
     notify_tx: mpsc::UnboundedSender<BusResponse>,
     /// First stream of the connection, if its `route_key` has been read from it.
@@ -1004,7 +1032,10 @@ impl Target {
         opening: Option<(SendStream, RecvStream)>,
     ) -> Self {
         Self {
-            cap_key: key.clone(),
+            registration: Registration {
+                key: key.clone(),
+                epoch: registered.epoch,
+            },
             policy: registered.descriptor.auth_policy,
             notify_tx: registered.notify_tx.clone(),
             opening,
@@ -1148,7 +1179,7 @@ fn handle_register_request(
     client_kind: BusClientKind,
     router: &BusRouter,
     notify_tx: &mpsc::UnboundedSender<BusResponse>,
-    owned_caps: &mut Vec<(CapabilityName, String)>,
+    owned: &mut Vec<Registration>,
 ) -> BusResponse {
     if client_kind != BusClientKind::Capability {
         return BusResponse::Error {
@@ -1156,10 +1187,9 @@ fn handle_register_request(
             reason: "only capability clients may register capabilities".into(),
         };
     }
-    let key = (descriptor.capability.clone(), descriptor.instance.clone());
     match router.register_capability(descriptor, notify_tx.clone()) {
-        Ok(()) => {
-            owned_caps.push(key);
+        Ok(registration) => {
+            owned.push(registration);
             BusResponse::Ok
         }
         Err((code, reason)) => BusResponse::Error { code, reason },
@@ -1182,7 +1212,7 @@ impl BusClientPeer {
     async fn dispatch(
         &self,
         req: BusRequest,
-        owned_caps: &mut Vec<(CapabilityName, String)>,
+        owned: &mut Vec<Registration>,
         commitments: &Commitments,
     ) -> BusResponse {
         self.router.touch_activity();
@@ -1194,8 +1224,11 @@ impl BusClientPeer {
         }
         match req {
             BusRequest::DialPeer { .. } => {
-                let capability = owned_caps.first().cloned();
-                self.dial_peer(req, capability).await
+                // One that has ended stays in the list until the client leaves. A session that
+                // belonged to it would outlast the end of the present one.
+                let present = owned.iter().find(|it| self.router.is_registered(it));
+                let registration = present.or(owned.last()).cloned();
+                self.dial_peer(req, registration).await
             }
             BusRequest::OpenStream {
                 session_id,
@@ -1220,16 +1253,12 @@ impl BusClientPeer {
                 let handler = self.core_handler.as_ref();
                 handle_revoke_host_bus_request(*binding, &self.router, handler).await
             }
-            local => self.dispatch_local(local, owned_caps),
+            local => self.dispatch_local(local, owned),
         }
     }
 
     /// Carry out a request that waits for nothing.
-    fn dispatch_local(
-        &self,
-        req: BusRequest,
-        owned_caps: &mut Vec<(CapabilityName, String)>,
-    ) -> BusResponse {
+    fn dispatch_local(&self, req: BusRequest, owned: &mut Vec<Registration>) -> BusResponse {
         let router = &self.router;
         let found = |is_found: bool, reason: String| {
             let code = BusErrorCode::NotFound;
@@ -1241,13 +1270,12 @@ impl BusClientPeer {
         };
         match req {
             BusRequest::RegisterCapability { descriptor } => {
-                handle_register_request(descriptor, self.kind, router, &self.notify_tx, owned_caps)
+                handle_register_request(descriptor, self.kind, router, &self.notify_tx, owned)
             }
             BusRequest::UnregisterCapability {
                 capability,
                 instance,
             } => {
-                owned_caps.retain(|(c, i)| !(c == &capability && i == &instance));
                 let removed = router.unregister_capability(&capability, &instance);
                 let reason = format!("capability {capability}/{instance} not registered");
                 found(removed, reason)
@@ -1276,7 +1304,7 @@ impl BusClientPeer {
     async fn dial_peer(
         &self,
         req: BusRequest,
-        owner_capability: Option<(CapabilityName, String)>,
+        owner_registration: Option<Registration>,
     ) -> BusResponse {
         let BusRequest::DialPeer {
             peer,
@@ -1300,7 +1328,7 @@ impl BusClientPeer {
                 direct_addrs,
                 self.notify_tx.clone(),
                 owner_client,
-                owner_capability,
+                owner_registration,
             )
             .await
             .unwrap_or_else(|(code, reason)| BusResponse::Error { code, reason })
@@ -1308,11 +1336,7 @@ impl BusClientPeer {
 
     /// Carry out the requests of the client, one after another, until it has left and no request
     /// of it is unread, or until `kleyad` gives it up because it does not read its answers.
-    async fn serve(
-        &self,
-        reader: &mut OwnedReadHalf,
-        owned_caps: &mut Vec<(CapabilityName, String)>,
-    ) {
+    async fn serve(&self, reader: &mut OwnedReadHalf, owned: &mut Vec<Registration>) {
         loop {
             let req = tokio::select! {
                 req = read_frame::<_, BusRequest>(reader) => req,
@@ -1322,7 +1346,7 @@ impl BusClientPeer {
                 break;
             };
             let commitments = Commitments::default();
-            let request = self.dispatch(req, owned_caps, &commitments);
+            let request = self.dispatch(req, owned, &commitments);
             // What the client sent before it left can still be a revocation, so its requests are
             // read to the end.
             let reply = match attend(request, &commitments, departed(reader.as_ref())).await {
@@ -1464,12 +1488,13 @@ async fn handle_bus_client(
         core_handler,
         notify_tx,
     };
-    let mut owned_caps: Vec<(CapabilityName, String)> = Vec::new();
-    client.serve(&mut reader, &mut owned_caps).await;
+    let mut owned: Vec<Registration> = Vec::new();
+    client.serve(&mut reader, &mut owned).await;
 
-    // Kernel EOF cleanup: immediately unregister all capabilities and close CLI sessions owned by this connection.
-    for (cap, instance) in owned_caps {
-        router.unregister_capability(&cap, &instance);
+    // Kernel EOF cleanup: immediately end the registrations and close the CLI sessions of this connection.
+    // Somebody can have ended them before, and the next daemon can have registered since.
+    for registration in &owned {
+        router.end_registration(registration);
     }
     if hello.client_kind == BusClientKind::Cli {
         router.close_sessions_for_cli_client(client_id);
@@ -2031,7 +2056,7 @@ mod tests {
             conn: conn.clone(),
             pending_outbound_route_key: None,
             next_stream_id: 1,
-            owner_capability: None,
+            owner_registration: None,
             owner_cli_client_id: None,
             unauthenticated: None,
             relays: CancellationToken::new(),
@@ -2225,6 +2250,92 @@ mod tests {
             assert!(dialed.is_ok(), "round {round}: {:?}", dialed.err());
         }
         drop(heard);
+        host.stop().await;
+        peer.stop().await;
+        Ok(())
+    }
+
+    /// `kleya-spaced` ends its registration on a second connection. The next daemon can register
+    /// before `kleyad` handles the end of the first one.
+    #[tokio::test]
+    async fn the_late_end_of_a_connection_leaves_the_registration_of_the_next_daemon() -> Result<()>
+    {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let bus = spawn_test_bus(&tmp.path().join("run")).await?;
+        let (router, control, _, _, cancel, server) = bus;
+        let spaces = CapabilityName::new("spaces")?;
+        let key = |byte: u8| Blake3Digest::from_bytes(&[byte; 32]);
+        let has_clients = |count: usize| {
+            let router = Arc::clone(&router);
+            let reached = async move {
+                while router.active_bus_clients.load(Ordering::Relaxed) != count {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(ANSWER_LIMIT, reached)
+        };
+
+        let old = register_space_instance(&control, "work", key(1)).await?;
+        assert!(router.unregister_capability(&spaces, "work"));
+        let new = register_space_instance(&control, "work", key(2)).await?;
+        let registered = router.find_capability_with_epoch(&spaces, "work");
+        assert!(registered.is_some());
+
+        drop(old);
+        has_clients(1).await.unwrap();
+        let after = router.find_capability_with_epoch(&spaces, "work");
+        assert_eq!(after, registered, "the new registration has gone");
+
+        // Its own connection still ends it.
+        drop(new);
+        has_clients(0).await.unwrap();
+        assert_eq!(router.find_capability(&spaces, "work"), None);
+        cancel.cancel();
+        server.await.unwrap()
+    }
+
+    /// A daemon that registers again on its connection, and has two capabilities there.
+    #[tokio::test]
+    async fn a_session_dialled_after_a_second_registration_ends_with_that_one() -> Result<()> {
+        let host = Host::start().await?;
+        let peer = Host::start().await?;
+        let _heard = peer.register("spaces", "work", None)?;
+        let control = host.run.path().join("run").join(KLEYAD_SOCKET_NAME);
+        let spaces = CapabilityName::new("spaces")?;
+        let key = |byte: u8| Blake3Digest::from_bytes(&[byte; 32]);
+        let mut daemon = register_space_instance(&control, "work", key(1)).await?;
+        assert!(host.router.unregister_capability(&spaces, "work"));
+        for (instance, byte) in [("work", 2), ("play", 3)] {
+            let mut descriptor = host.router.find_capability(&spaces, "work");
+            let registered = descriptor.get_or_insert_with(|| CapabilityDescriptor {
+                capability: spaces.clone(),
+                instance: String::new(),
+                alpn: AlpnName::space_v1(),
+                route_key: None,
+                auth_policy: CapabilityAuthPolicy::CapabilityE2e,
+                control_socket: "/tmp/work.sock".into(),
+                revision: "testrev".into(),
+                ipc_version: IpcVersion::V1,
+            });
+            registered.instance = instance.into();
+            registered.route_key = Some(key(byte));
+            let descriptor = registered.clone();
+            let request = BusRequest::RegisterCapability { descriptor };
+            assert_eq!(daemon.request(&request).await?, BusResponse::Ok);
+        }
+
+        let opened = daemon.request(&loopback_dial(&peer)).await?;
+        let BusResponse::SessionOpened { session_id, .. } = opened else {
+            unreachable!("the dial failed: {opened:?}");
+        };
+        let has_session = || {
+            let peers = host.router.peers.lock();
+            peers.sessions.contains_key(&session_id)
+        };
+        assert!(host.router.unregister_capability(&spaces, "play"));
+        assert!(has_session(), "it belongs to the other capability");
+        assert!(host.router.unregister_capability(&spaces, "work"));
+        assert!(!has_session(), "it outlasts its registration");
         host.stop().await;
         peer.stop().await;
         Ok(())

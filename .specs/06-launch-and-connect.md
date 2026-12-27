@@ -31,7 +31,7 @@ Validate local inputs (the Library, `RemoteMachine`, `RemoteJob`, `SpaceConfig`,
 
 Machine settings, `--library`, jobs, `--space`, `--wait-bootstrap`, and `--connect` on a Node launch require authenticated Core enrollment over `kleya/core/1` and positive readiness reported by `kleya-noded` over `kleya/node/1`. Reject `--no-wait-bootstrap` with these options. Wait up to 900 seconds after `Running` for Core enrollment and Node readiness, then attach any requested Space via `kleyad`, apply `RemoteMachine`, attach the [Library](#library-of-a-launch), run `RemoteJob`, and open the interactive shell in that order, skipping omitted stages. Stopping on failure or cancellation leaves the Node running and preserves confirmed settings.
 
-`--preset NAME[=VARIABLE]` gives [secrets](11-credentials-and-sso.md#secrets-for-programs) to the job and to the shell. Before the provider is contacted, `kleya` checks that each has a source, and asks once for both. A missing secret (`2`) or consent (`10`) therefore launches nothing. If a grant ends before the Node is ready, nothing is sent, the job or shell and everything after it is left out, and stderr names the commands that go on. The Node keeps running. With `--dry-run`, sources are checked, and nothing is asked or sent. Without a job and a shell, and with `--enrollment fingerprint`, no program would get the secrets, and `--preset` is refused (`2`).
+`--preset NAME[=VARIABLE]` gives [secrets](11-credentials-and-sso.md#secrets-for-programs) to the job and to the shell. Before the provider is contacted, `kleya` checks that each has a source and an [approval](11-credentials-and-sso.md#approval-in-advance), or asks once for both. A missing secret (`2`) or consent (`10`) therefore launches nothing. If a grant or an approval ends before the Node is ready, nothing is sent, the job or shell and everything after it is left out, and stderr names the commands that go on. The Node keeps running. With `--dry-run`, sources are checked, and nothing is asked or sent. Without a job and a shell, and with `--enrollment fingerprint`, no program would get the secrets, and `--preset` is refused (`2`).
 
 ---
 
@@ -91,6 +91,8 @@ stdout gets the result. `ready:` is printed as soon as the Node is ready, before
 | `--no-wait-bootstrap` | `running: id=<id> name=<name>`, then `connect with: kleya connect <name>` |
 | `--enrollment fingerprint` | `running: id=<id> name=<name>`. The hints for the enrollment stay on stderr |
 
+The command after `connect with:` and those on stderr repeat the global options of the caller, as in [Terminal design guidelines](design-guidelines.md#interaction-and-adaptation): for example `kleya --region eu-west-1 connect dev`.
+
 `kleya` stops waiting when the budget is used up, or at once when `Ready` has `is_final`. Both are `CloudInitFailed` (8). The Node keeps running. stderr then shows the reason and what can be done:
 
 ```text
@@ -114,6 +116,34 @@ A local `kleyad` of another revision than `kleya` refuses every Node of this rel
 ## Commands on a Node that is not ready
 
 Every command that opens a `kleya/node/1` session fails with `CloudInitFailed` (8) and `the Node is not ready: <reason>`. `kleya node exec` and `kleya connect` accept `--ignore-readiness`, which runs the program or shell all the same. stderr then begins with `the Node is not ready: <reason>`. Pairing and the check of the build revision are still required. The flag also passes over the check that SSH is off, so the line on stderr is the only sign of an open port.
+
+---
+
+## Names of Nodes
+
+**A name belongs to one Node, and nothing moves it.** `kleya launch` refuses a name that is taken with `ConfigInvalid` (2), before it starts a Node and also with `--dry-run`. A name that no Node can have, such as `Dev` or `dev` with a space at its end, is refused before anything else happens. For the others it looks in two places:
+
+1. **This host.** The name is that of any record here, or the ID in one: `pending`, `paired` or `revoked`, of any provider, account and region, or enrolled by hand.
+2. **The provider.** `list` for the name shows a Node with exactly that name which has not [ended](#handle-resolution-connect-node-terminate). This covers the account and region of the launch, and so the Nodes of other hosts there. If the provider cannot be asked, the launch fails with that error. This is left out for a name that `kleya` makes up because `--name` is missing: it is random, and nobody else types it.
+
+```text
+the name 'dev' is taken on this host by i-0123456789abcdef0 (aws, 123456789012/eu-west-1). Choose another --name. If that Node is gone, 'kleya terminate dev' removes its record
+the name 'mac' is taken on this host by a Node that was enrolled by hand. Choose another --name
+the name 'dev' is taken at aws by i-0123456789abcdef0 (Running) in 123456789012/eu-west-1. Choose another --name
+```
+
+The last message names up to 8 Nodes. It does not suggest to end one, because it can belong to somebody else.
+
+**A launch that fails after the Node was started** keeps the record and the name, because the Node can still run and cost money. This is also so if the Node has ended meanwhile, for example because AWS took a spot instance back. Another launch with the name is refused until `kleya terminate dev` has settled what became of the first one. If the answer of the provider was lost, there is no record, and the second look finds the Node once the provider shows it.
+
+**Two launches at the same moment** can both find the name free, since a provider such as EC2 lets any number of machines have one name.
+
+- *On two hosts*, both Nodes start with the name. On each of these hosts it means the Node that was launched there, because a name on this host comes first. Any other host gets `4` with both IDs.
+- *On one host*, the record that is stored first gets the name. The other launch goes on. stderr says `the name 'dev' was taken on this host while the Node started: it is known here only as i-0fedcba9876543210`, and `ready:`, `running:`, `connect with:` and all hints have the ID in place of the name.
+
+The name on this host is the one that was asked for, whatever name the plugin returns.
+
+**Enrolling by hand.** `kleya node enroll HANDLE --endpoint ID` fails with `ConfigInvalid` (2) if `HANDLE` is already paired with another endpoint: `'mac' is paired with another endpoint on this host. Choose another handle`. A machine that was installed again has a new endpoint and therefore needs a new handle. The command asks no provider, so another host can have launched a Node with the same name. Here the name means the enrolled one. The handle is checked again under the lock with which the record is stored. If another command on this host has taken it meanwhile, for a Node with another endpoint or as the name of a launched one, nothing is stored, and the command fails with `ConfigInvalid` (2). The record of a launched Node is always stored, and without the name if that is taken: stderr then says that it is known only by its ID.
 
 ---
 
@@ -242,6 +272,8 @@ A machine that is stopped exists, keeps its record and its name, and can come ba
 **Decisions**
 
 - *Provider lookup authoritative for cloud Nodes, `HostBinding` authoritative for trust.* **Never adopt an unknown Node by name alone.**
+- *A taken name is refused.* **No renaming and no option to take a name over.** A script would otherwise go on with a name that it did not choose, or with another Node behind the one that it knows. Another name costs nothing.
+- *Look, then launch.* **No lock at the provider.** The gap is a few seconds, and nobody ends the wrong Node through it: a host that has launched a Node keeps to it, and the others are told that there are two. A lock would need a table in the account, with rights and cleaning up of its own.
 - *Exact handles.* **`kleya` and the plugin each compare the whole name.** Termination cannot be undone, and either of the two can be of an older version. `kleya` does not trust a plugin to compare names.
 - *A failed lookup is no answer.* **Only an answer that the handle is no ID leads to a search by name.** Throttling or a lost connection says nothing about the ID.
 - *Names in the lookup of ended Nodes.* **Left out, not sorted last.** A rule such as "the newest wins" would guess. A Node that has ended is no candidate for any command.

@@ -15,6 +15,7 @@ use super::{
 };
 use crate::{
     bindings::{create_private, place_private, sync_entry},
+    caller::Kleya,
     clap_args::{SpaceInitArgs, VcsModeArg},
 };
 use kleya_core::{Error, ParsedConfig, Result};
@@ -69,8 +70,7 @@ pub(super) async fn run_init(
     if let Some(config) = finish::candidate(&dir, &name)? {
         return finish::run(&args, cfg, &dir, &config, cancel).await;
     }
-    let config_file = args.config_file.as_deref();
-    refuse_existing(&dir, &name, config_file)?;
+    refuse_existing(&dir, &name)?;
 
     let signer = HybridSigningKeyPair::generate().map_err(map_space_err)?;
     let master_key = Zeroizing::new(random_bytes::<32>().map_err(map_space_err)?);
@@ -86,11 +86,11 @@ pub(super) async fn run_init(
     }
     if matches!(looked, Err(Error::ConfigInvalid { .. })) {
         // What is there may be of another `init` on this host, which has been faster.
-        refuse_existing(&dir, &config.space_name, config_file)?;
+        refuse_existing(&dir, &config.space_name)?;
     }
     looked?;
     let envelope = signer.to_key_envelope(&master_key);
-    create_in(&dir, &config, &envelope, config_file)?;
+    create_in(&dir, &config, &envelope)?;
 
     to_bucket(&spaced, &args, &dir, &config, root, cancel).await
 }
@@ -117,7 +117,7 @@ async fn to_bucket(
             reason: format!(
                 "another init has just finished space '{name}', with other settings, and those \
                  stay. To use it, run: {}",
-                command::mount(name, args.config_file.as_deref())
+                command::mount(name)
             ),
         }),
         // A worker that got the signal first ends without an answer.
@@ -166,8 +166,8 @@ fn usable_spaced(cfg: &ParsedConfig) -> Result<PathBuf> {
             Error::ConfigInvalid { reason } => reason,
             other => other.to_string(),
         };
-        let enable = "kleya cap enable spaces";
-        let way_on = if why.contains(enable) {
+        let enable = format!("{Kleya} cap enable spaces");
+        let way_on = if why.contains(&enable) {
             String::new()
         } else {
             format!(". Correct this, or run: {enable}")
@@ -277,13 +277,13 @@ fn entry(path: PathBuf) -> Result<Option<PathBuf>> {
 }
 
 /// Fail if this host has anything under the name of the Space, and say what the user may want.
-fn refuse_existing(dir: &Path, name: &SpaceName, config_file: Option<&str>) -> Result<()> {
+fn refuse_existing(dir: &Path, name: &SpaceName) -> Result<()> {
     let existing = Existing::find(dir, name)?;
     let listed = existing.listed();
     if listed.is_empty() {
         return Ok(());
     }
-    let advice = advice(dir, name, &existing, config_file);
+    let advice = advice(dir, name, &existing);
     Err(Error::ConfigInvalid {
         reason: format!(
             "this host already has a Space '{name}': {}. Nothing was changed, because nobody can \
@@ -293,7 +293,7 @@ fn refuse_existing(dir: &Path, name: &SpaceName, config_file: Option<&str>) -> R
     })
 }
 
-fn advice(dir: &Path, name: &SpaceName, existing: &Existing, config_file: Option<&str>) -> String {
+fn advice(dir: &Path, name: &SpaceName, existing: &Existing) -> String {
     let path = config_path(dir, name);
     let path = path.display();
     // A keychain item cannot be moved to a directory, so its name stays in use.
@@ -323,7 +323,7 @@ fn advice(dir: &Path, name: &SpaceName, existing: &Existing, config_file: Option
     format!(
         "To use it, run: {}. To change its settings, edit '{path}'. For a new Space, choose \
          another name",
-        command::mount(name, config_file)
+        command::mount(name)
     )
 }
 
@@ -376,19 +376,13 @@ fn check_key_store(store: KeyStoreKind) -> Result<()> {
 /// If the key cannot be created, the configuration of a Space without a key is removed again.
 /// Once the key has its name it stays, because another `init` may use it from then on.
 ///
-/// `config_file` is the `--config` of the user, for the commands of a refusal.
-pub(super) fn create_in(
-    dir: &Path,
-    config: &SpaceConfig,
-    envelope: &KeyEnvelope,
-    config_file: Option<&str>,
-) -> Result<()> {
+pub(super) fn create_in(dir: &Path, config: &SpaceConfig, envelope: &KeyEnvelope) -> Result<()> {
     config.validate().map_err(map_space_err)?;
     assert_eq!(config.space_id, envelope.space_id);
     let name = &config.space_name;
     let path = config_path(dir, name);
     let bytes = serde_json::to_vec_pretty(config).map_err(|e| Error::Io(io::Error::other(e)))?;
-    create_private(dir, &path, &bytes).map_err(|e| overtaken_or(dir, name, config_file, e))?;
+    create_private(dir, &path, &bytes).map_err(|e| overtaken_or(dir, name, e))?;
 
     let Err(failure) = create_key(dir, config, envelope) else {
         return Ok(());
@@ -399,13 +393,13 @@ pub(super) fn create_in(
             "'{path}' names a Space without a key and cannot be removed: {e}"
         ));
     }
-    Err(overtaken_or(dir, name, config_file, failure))
+    Err(overtaken_or(dir, name, failure))
 }
 
 /// The refusal of an `init` that found a name in use only when it wanted to create it.
-fn overtaken_or(dir: &Path, name: &SpaceName, config_file: Option<&str>, failure: Error) -> Error {
+fn overtaken_or(dir: &Path, name: &SpaceName, failure: Error) -> Error {
     let is_taken = matches!(&failure, Error::Io(e) if e.kind() == io::ErrorKind::AlreadyExists);
-    match refuse_existing(dir, name, config_file) {
+    match refuse_existing(dir, name) {
         Err(refusal) if is_taken => refusal,
         _ => failure,
     }

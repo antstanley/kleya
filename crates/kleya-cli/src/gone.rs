@@ -7,6 +7,7 @@
 
 use crate::{
     bindings::{is_manual, is_settled, BindingStore},
+    caller::Kleya,
     creds::{warn_of_deliveries, Parting},
     dispatch::{confirm_or_cancel, drop_typed_ahead},
     node_revoke::same_machine,
@@ -114,7 +115,7 @@ fn reason(doubt: &Doubt, label: &str, record: &HostBinding) -> String {
         Doubt::EnrolledByHand => enrolled_by_hand(label),
         Doubt::NoPlace => format!(
             "the provider did not say in which account it looked, so the record of '{label}' \
-             stays. If its plugin is older than this kleya, run: kleya node provider update {}",
+             stays. If its plugin is older than this kleya, run: {Kleya} node provider update {}",
             record.provider
         ),
         Doubt::OtherPlace(asked) => format!(
@@ -133,7 +134,7 @@ fn reason(doubt: &Doubt, label: &str, record: &HostBinding) -> String {
 pub(crate) fn enrolled_by_hand(label: &str) -> String {
     format!(
         "'{label}' was enrolled by hand, so no provider can end it or say that it is gone. \
-         'kleya node revoke {}' ends the trust of this host in it, which cannot be undone",
+         '{Kleya} node revoke {}' ends the trust of this host in it, which cannot be undone",
         shell_word(label)
     )
 }
