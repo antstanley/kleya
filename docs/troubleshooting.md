@@ -167,6 +167,8 @@ If the text came from a Node, treat it as a warning sign. `kleyad` and `kleya-no
 
 An `invalid NodeFrame`, `CoreFrame` or `SpaceIpcResponse` (exit `74`) means that the other side broke the protocol. The message names it: update the local binary with `kleya update`, or a Node with [`kleya node update`](nodes.md#updating-revoking-and-terminating-nodes). If a current Node still sends one, do not trust it.
 
+An `invalid NodeProviderResponse` comes from the provider plugin on your own host, such as `kleya-node-aws`. It is probably newer than your `kleya`, which then cannot read all of its answers. Run `kleya update`, which brings both to one version. Until then `kleya list` and `kleya terminate` can fail although the Nodes run.
+
 ## AWS EC2 & KMS enrollment errors
 
 ### `secret enrollment needs …` (exit `2`)
@@ -242,6 +244,8 @@ Nothing was started in either case. The message names the instance type, market,
 ### A handle finds no Node (exit `3` or `70`)
 
 A handle is an ID or an exact name: `dev*`, `Dev` and `dev` are three different names. Take the ID or the name from `kleya list`. On AWS, a Node whose name looks like an instance ID (`i-` and at least 8 hexadecimal digits) is found only by its own ID.
+
+If stderr says `i-... had this name and has ended`, the Node was terminated. AWS still lists it for about an hour, as `Terminating` or `Terminated`, but its name no longer finds it. Its ID does.
 
 Exit `70` can mean that the provider did not say whether the handle is an ID, for example because AWS throttled the request. Nothing was done. Repeat the command. `kleya` does not go on to look for a Node of that name, because that could be the wrong one.
 

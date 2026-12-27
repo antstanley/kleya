@@ -2033,17 +2033,25 @@ pub(crate) fn refuse_unmanaged(node: &ProviderNode) -> Result<()> {
     ))
 }
 
-/// The only Node called `handle`, by what the provider answered to a request for that name.
+/// The only Node called `handle` that has not ended, by what the provider answered to a request
+/// for that name.
 ///
 /// A plugin can ignore the name or take it for a pattern, so each Node is compared.
 fn only_named(mut nodes: Vec<ProviderNode>, handle: &str) -> Result<ProviderNodeId> {
     nodes.retain(|node| node.name.as_deref() == Some(handle));
+    let (ended, nodes): (Vec<_>, Vec<_>) =
+        nodes.into_iter().partition(|node| node.state.has_ended());
     match nodes.as_slice() {
         [one] => refuse_unmanaged(one).map(|()| one.node_id.clone()),
-        [] => Err(Error::InstanceNotFound {
-            name: handle.to_owned(),
-            region: "provider".into(),
-        }),
+        [] => {
+            if !ended.is_empty() {
+                output::hint(former_owners(&ended));
+            }
+            Err(Error::InstanceNotFound {
+                name: handle.to_owned(),
+                region: "provider".into(),
+            })
+        }
         many => {
             output::hint(choices(many));
             Err(ambiguous(handle, many))
@@ -2051,21 +2059,31 @@ fn only_named(mut nodes: Vec<ProviderNode>, handle: &str) -> Result<ProviderNode
     }
 }
 
-/// The IDs to choose from if several Nodes have the name that was given. The states tell a Node
-/// that has just been ended from one that took its name.
+/// The IDs to choose from if several Nodes have the name that was given.
 fn choices(nodes: &[ProviderNode]) -> String {
     assert!(nodes.len() > 1, "there is something to choose");
-    let shown = nodes.iter().take(CHOICES_SHOWN_MAX);
-    let shown: Vec<_> = shown
-        .map(|node| format!("{} ({:?})", node.node_id, node.state))
-        .collect();
+    let shown = some_of(nodes, |node| format!("{} ({:?})", node.node_id, node.state));
+    format!("name one by its ID: {shown}")
+}
+
+/// Which Nodes had the name that was given until they ended.
+fn former_owners(ended: &[ProviderNode]) -> String {
+    assert!(ended.iter().all(|node| node.state.has_ended()));
+    let shown = some_of(ended, |node| node.node_id.to_string());
+    let have = if ended.len() == 1 { "has" } else { "have" };
+    format!("{shown} had this name and {have} ended")
+}
+
+/// The first [`CHOICES_SHOWN_MAX`] of `nodes`, each as `show` writes it, and how many more.
+fn some_of(nodes: &[ProviderNode], show: impl Fn(&ProviderNode) -> String) -> String {
+    let shown: Vec<_> = nodes.iter().take(CHOICES_SHOWN_MAX).map(show).collect();
     let more = nodes.len() - shown.len();
     let rest = if more == 0 {
         String::new()
     } else {
         format!(" and {more} more in `kleya list`")
     };
-    format!("name one by its ID: {}{rest}", shown.join(", "))
+    format!("{}{rest}", shown.join(", "))
 }
 
 fn ambiguous(handle: &str, nodes: &[ProviderNode]) -> Error {
@@ -2400,6 +2418,23 @@ mod tests {
             let text = choices(&nodes);
             assert!(text.ends_with(end), "{text}");
         }
+    }
+
+    #[test]
+    fn nodes_that_had_a_name_are_named_by_their_ids() {
+        let node = |n: usize| -> ProviderNode {
+            serde_json::from_value(serde_json::json!({
+                "provider": "mock", "scope": "lab", "node_id": format!("n-{n}"),
+                "state": "terminated", "managed": true,
+            }))
+            .unwrap()
+        };
+        let text = |count: usize| former_owners(&(0..count).map(node).collect::<Vec<_>>());
+        assert_eq!(text(1), "n-0 had this name and has ended");
+        assert_eq!(text(2), "n-0, n-1 had this name and have ended");
+        let most = text(CHOICES_SHOWN_MAX + 1);
+        let end = "n-7 and 1 more in `kleya list` had this name and have ended";
+        assert!(most.ends_with(end), "{most}");
     }
 
     #[test]

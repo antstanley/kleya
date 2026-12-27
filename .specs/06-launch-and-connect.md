@@ -121,10 +121,12 @@ Every command that opens a `kleya/node/1` session fails with `CloudInitFailed` (
 
 - Paired local `HostBinding`s allow `kleya connect` and `kleya node ...` against bare-metal, macOS, and container Nodes with zero cloud provider plugin invocation.
 - A handle is the ID of a Node or its exact name, and never a pattern. A name or ID on this host comes first.
-- For cloud Nodes, `kleya` queries the active `kleya-node-<provider>` plugin. It asks `describe` for the handle as an ID first. Only if the answer is `not-found`, `config-invalid` or another Node does it ask `list` for the handle as a name. Any other failure ends the command, because a Node whose name looks like that ID would be the wrong one. From the answer to `list` it takes only Nodes with exactly that name:
+- For cloud Nodes, `kleya` queries the active `kleya-node-<provider>` plugin. It asks `describe` for the handle as an ID first. Only if the answer is `not-found`, `config-invalid` or another Node does it ask `list` for the handle as a name. Any other failure ends the command, because a Node whose name looks like that ID would be the wrong one. From the answer to `list` it takes only Nodes with exactly that name that have not ended. A Node has ended if its state is `terminating` or `terminated`, from which none returns:
   - 0 matches → `Error::InstanceNotFound` (3)
   - 1 match → verify `managed == true` (else `Error::UnmanagedInstance` or `Error::UnmanagedNode`, 9), also for a Node found by its ID, and match the local `HostBinding` with that `host_id`. A binding whose name on this host is that ID, or one of another provider, is of another Node
-  - >1 matches → `Error::AmbiguousHandle` or `Error::AmbiguousNodeHandle` (4). stderr names up to 8 of them by ID and state, because the provider can still list a terminated Node beside a new one of the same name
+  - >1 matches → `Error::AmbiguousHandle` or `Error::AmbiguousNodeHandle` (4). stderr names up to 8 of them by ID and state
+
+  If every Node with the name has ended, the answer is `InstanceNotFound` (3) as well, and stderr adds `i-0123456789abcdef0 had this name and has ended`. An ID finds a Node in any state.
 - A handle whose `HostBinding` is `revoked` is refused with `ConfigInvalid` (2), before `kleyad` or a plugin is contacted, by every command that needs a paired Node, including `kleya cap --node` and `kleya space --node`. `kleya node revoke`, `kleya terminate` and `kleya space revoke --node` still accept it. `kleya node revoke` also offers to end the Node's access to Spaces (see [Spaces of the Node](cli/specs/01-command-tree.md#spaces-of-the-node)).
 
 ---
@@ -202,6 +204,7 @@ The command has no `--json` output; stdout carries only `terminated <id>`. After
 - *Provider lookup authoritative for cloud Nodes, `HostBinding` authoritative for trust.* **Never adopt an unknown Node by name alone.**
 - *Exact handles.* **`kleya` and the plugin each compare the whole name.** Termination cannot be undone, and either of the two can be of an older version. `kleya` does not trust a plugin to compare names.
 - *A failed lookup is no answer.* **Only an answer that the handle is no ID leads to a search by name.** Throttling or a lost connection says nothing about the ID.
+- *Names in the lookup of ended Nodes.* **Left out, not sorted last.** A rule such as "the newest wins" would guess. A Node that has ended is no candidate for any command.
 - *15-minute readiness budget.* **Allow 900 seconds after `Running` for `cloud-init`, `kleya/core/1` enrollment, and `kleya-noded` readiness.**
 - *Unmount Spaces before termination.* **Unmount each Space without force first, and ask if one does not confirm.** A forced unmount would cut off programs that use the mount before the operator has decided. The first attempt also avoids `--takeover` quarantines for a healthy Node.
 - *A separate flag for losing edits.* **`--discard-unflushed`, not `--yes`.** `--yes` says that the right Node was named, and scripts pass it by habit. That edits would be lost is known only after the Spaces have answered.

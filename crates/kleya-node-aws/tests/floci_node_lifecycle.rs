@@ -173,7 +173,7 @@ async fn floci_node_launch_describe_find_by_nonce_and_terminate() {
         after.is_err()
             || matches!(
                 after.unwrap().state,
-                ProviderNodeState::Stopping | ProviderNodeState::Terminated
+                ProviderNodeState::Terminating | ProviderNodeState::Terminated
             )
     );
 }
