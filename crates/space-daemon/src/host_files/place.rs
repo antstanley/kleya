@@ -119,7 +119,7 @@ pub(super) fn own_dir(
     let mut is_new = false;
     if create {
         full_disk_point()?;
-        match mkdirat(dir, name, Mode::from_bits_truncate(PRIVATE as _)) {
+        match mkdirat(dir, name, Mode::S_IRWXU) {
             Ok(()) => is_new = true,
             Err(Errno::EEXIST) => {}
             Err(errno) => return Err(at(path)(errno.into())),
@@ -139,7 +139,7 @@ pub(super) fn own_dir(
         return Err(refused(path, "belongs to another user"));
     }
     if create && meta.mode() & MODE_BITS != PRIVATE {
-        fchmod(&own, Mode::from_bits_truncate(PRIVATE as _)).map_err(io::Error::from)?;
+        fchmod(&own, Mode::S_IRWXU).map_err(io::Error::from)?;
         if own.metadata()?.mode() & MODE_BITS != PRIVATE {
             return Err(refused(path, "cannot be closed to other users"));
         }

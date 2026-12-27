@@ -37,6 +37,10 @@ If you mount without the line, and `kleya` sees the variable, it stops and shows
 
 **A restore of a quarantine is faster, and says how far it is.** `kleya space quarantine restore` read every file from the bucket, also on the host that had them all in `ws/.quarantine/`. It now reads them from the disk there. Other hosts ask for more at once. Progress is on stderr.
 
+**`kleya status` shows at a glance how your machine and all paired Nodes are.** It asks them at the same time, needs no cloud login and changes nothing. Problems come first, each with what helps: access to a Space that ends within two hours, edits that are not stored, a bucket that a Space no longer reaches, a daemon of another build, and a disk or memory of your own machine that is nearly full. It exits with `0` if all is well, `1` for a problem and `74` if something could not be asked. See [See how all Nodes are](docs/nodes.md#see-how-all-nodes-are).
+
+**`last_applied` of a host that is limited to workspaces no longer hides a failure.** `kleya space status` showed the later of two times there: when the host last had the shared data, and when it last had what others contribute. It now shows the earlier one.
+
 `kleya space mount` now says at once, with exit status 2, if a Linux machine [can never mount a Space](docs/troubleshooting.md#this-machine-cannot-mount-a-space), for example in a container, and signs no grant.
 
 Reading a small file over a slow connection no longer takes seconds while other files of its directory are fetched ahead. When a source turned out to be slow, `kleya-spaced` asked it for fewer chunks at once, and a read then had to wait until several of the requests that were already running had ended.
