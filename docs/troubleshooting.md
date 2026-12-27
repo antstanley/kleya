@@ -262,7 +262,7 @@ If `last_error` says `snapshot CBOR exceeds limit`, the repository has too many 
 
 ### `Cannot find module` or `TS2307` in a Space
 
-pnpm and uv keep packages [outside the mount](spaces.md#packages-of-pnpm-and-uv) in `kleya space exec`, and the workspace has links to them.
+pnpm and uv keep packages [outside the mount](spaces.md#packages-and-build-files-outside-the-mount) in `kleya space exec`, and the workspace has links to them.
 
 - **After an unmount, a crash or `scratch clean --host-files`** the packages are gone and the links are left. Run `uv sync`. For pnpm delete `node_modules/` and run `pnpm install`: 11.23 to 11.27 and 12.0 to 12.6 otherwise answer `Already up to date` and repair nothing.
 - **A program from `pnpm add -g`** that was installed in `kleya space exec` has lost its packages at the unmount. Install it again outside, or with `--no-host-files`.
@@ -281,9 +281,19 @@ The `uv` that runs is older than 0.11.22 and does not know a setting that Kleya 
 
 `uv` was started outside `kleya space exec`, and `.venv` is a link to an environment that is gone. Run `uv sync` in `kleya space exec`, or delete `.venv`.
 
-### `pnpm keeps its files in the mount` or `uv keeps its files in the mount`
+### Cargo hangs, or build files are missing in `target/`
 
-`kleya space exec` could not find out whether you or the project have chosen a place for packages, and so changed nothing for this tool. The rest of the line has the reason: a settings file that cannot be read, a `uv` that is too old, or a `uv` in `PATH` that another host or the project can have put there, such as one in an activated `.venv` of the Space.
+In `kleya space exec`, Cargo from 1.91 on keeps its intermediate files [outside the mount](spaces.md#packages-and-build-files-outside-the-mount). `target/` has only the finished programs.
+
+- **`Blocking waiting for file lock on build directory` that never ends.** A build script starts Cargo for its own workspace, with another `--target-dir`. Both now use one build directory, and each waits for the other. Remove `CARGO_BUILD_BUILD_DIR` from the environment of the inner one, for example with `Command::env_remove`.
+- **A script or test finds nothing in `target/debug/deps` or `target/debug/build`,** or no program beside its own. Use `CARGO_BIN_EXE_<name>` in tests, and the paths that `cargo build --message-format json` prints in scripts.
+- **`No such file or directory` during a build** follows an unmount or `scratch clean --host-files` that has deleted the files. Build again.
+
+To have everything in `target/` again, set `build-dir = "target"` under `[build]` in `.cargo/config.toml`, or use `--no-host-files`.
+
+### `pnpm`, `uv` or `cargo keeps its files in the mount`
+
+`kleya space exec` could not find out whether you or the project have chosen a place for packages or build files, and so changed nothing for this tool. The rest of the line has the reason: a settings file that cannot be read, a `uv` that is too old, or a `uv` in `PATH` that another host or the project can have put there, such as one in an activated `.venv` of the Space.
 
 ## Exit code `75` (`LeaseFenced`) recovery
 

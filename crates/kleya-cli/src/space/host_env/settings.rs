@@ -1,5 +1,6 @@
-//! What a settings file of pnpm or uv says about where packages go.
+//! What a settings file of pnpm, uv or Cargo says about where packages and build files go.
 
+use super::CARGO_CHOICES;
 use space_core::model::HostFilesTool;
 use std::{collections::BTreeMap, path::Path};
 
@@ -19,10 +20,13 @@ const UV_CACHE: &str = "cache-dir";
 /// The feature with which uv makes environments outside the project.
 pub(super) const UV_FEATURE: &str = "centralized-project-envs";
 
+/// Settings of Cargo for the place of its files, under `[build]`.
+const CARGO_DIRS: [&str; 2] = ["build-dir", "target-dir"];
+
 /// What a file says.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Said {
-    /// It decides where packages go, so Kleya must not.
+    /// It decides where packages or build files go, so Kleya must not.
     pub(super) is_choice: bool,
     /// What it says about the environment of uv. `None` if uv takes no settings from it, and goes
     /// on to the directory above.
@@ -119,7 +123,7 @@ pub(super) fn read(tool: HostFilesTool, text: &str, is_project: bool) -> Option<
     match tool {
         HostFilesTool::Pnpm => pnpm(text),
         HostFilesTool::Uv => uv(text, is_project),
-        HostFilesTool::Cargo => None,
+        HostFilesTool::Cargo => cargo(text),
     }
 }
 
@@ -132,6 +136,25 @@ fn pnpm(text: &str) -> Option<Said> {
     });
     Some(Said {
         is_choice,
+        ..Said::default()
+    })
+}
+
+/// A file that another one includes is not read, so naming one is a choice. Cargo accepts them
+/// from 1.94 on.
+fn cargo(text: &str) -> Option<Said> {
+    let file: toml::Table = toml::from_str(text).ok()?;
+    // Cargo ends with an error if one of these is something else.
+    let table = |name: &str| match file.get(name) {
+        None => Some(None),
+        Some(value) => value.as_table().map(Some),
+    };
+    let (build, env) = (table("build")?, table("env")?);
+    let has_dir = build.is_some_and(|build| CARGO_DIRS.iter().any(|dir| build.contains_key(*dir)));
+    // Cargo hands these to what it starts, which can be another Cargo.
+    let sets_dir = env.is_some_and(|env| CARGO_CHOICES.iter().any(|name| env.contains_key(*name)));
+    Some(Said {
+        is_choice: has_dir || sets_dir || file.contains_key("include"),
         ..Said::default()
     })
 }
@@ -236,6 +259,38 @@ mod tests {
     }
 
     #[test]
+    fn a_directory_for_the_files_of_cargo_is_a_choice() {
+        let read = |text: &str| chosen(HostFilesTool::Cargo, text, false);
+        for choice in [
+            "[build]\nbuild-dir = 'target'",
+            "build.build-dir = '{workspace-root}/x'",
+            "[build]\njobs = 2\ntarget-dir = '/x'",
+            "build = {target-dir = ''}",
+            "include = ['other.toml']",
+            "include = []",
+            "[env]\nCARGO_TARGET_DIR = '/x'",
+            "[env]\nCARGO_BUILD_BUILD_DIR = {value = 'x', relative = true}",
+            "env.CARGO_BUILD_TARGET_DIR = 'x'",
+        ] {
+            assert_eq!(read(choice), Some(true), "{choice}");
+        }
+        for other in [
+            "",
+            "build-dir = 'x'",
+            "[build]\nrustc-wrapper = 'sccache'\ntarget = 'x86_64-unknown-linux-gnu'",
+            "[target.x86_64-unknown-linux-gnu]\ntarget-dir = 'x'",
+            "[env]\nCARGO_TARGET = 'x'",
+            "[alias]\nb = 'build --target-dir x'",
+            "[profile.dev]\nincremental = false",
+        ] {
+            assert_eq!(read(other), Some(false), "{other}");
+        }
+        for broken in ["[build", "build = 'x'", "env = 1", "[build]\n[build]"] {
+            assert_eq!(read(broken), None, "{broken}");
+        }
+    }
+
+    #[test]
     fn preview_features_decide_as_uv_reads_them() {
         let said = |text: &str| {
             let said = read(HostFilesTool::Uv, text, false)?;
@@ -334,6 +389,7 @@ mod tests {
             for is_project in [false, true] {
                 let _ = read(HostFilesTool::Uv, text, is_project);
             }
+            let _ = read(HostFilesTool::Cargo, text, false);
         }
         for text in [
             format!("a: {}", "[".repeat(deep)),

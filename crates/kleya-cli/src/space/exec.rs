@@ -256,8 +256,8 @@ impl Target {
             if reason.starts_with(NO_HOST_FILES_REFUSAL));
         if is_old {
             output::hint(format_args!(
-                "packages are installed into the mount, because the kleya-spaced that serves space \
-                 '{space}' is older than this kleya; to change that, run `kleya space unmount \
+                "packages and build files go into the mount, because the kleya-spaced that serves \
+                 space '{space}' is older than this kleya; to change that, run `kleya space unmount \
                  {space}` and mount the space again",
                 space = self.space
             ));

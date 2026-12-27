@@ -1,4 +1,4 @@
-//! Packages that programs in `kleya space exec` keep outside the mount.
+//! Packages and build files that programs in `kleya space exec` keep outside the mount.
 
 use crate::{
     host::{ended, Host, Out},
@@ -8,7 +8,7 @@ use space_core::model::AuthorIdentity;
 use std::{fs, os::unix::fs::PermissionsExt as _, path::PathBuf};
 
 /// Prints what `exec` has set.
-const PRINT: &str = "env | grep -E '^(KLEYA_HOST|PNPM|XDG)' | sort";
+const PRINT: &str = "env | grep -E '^(CARGO|KLEYA_HOST|PNPM|XDG)' | sort";
 
 /// Without one, each `exec` has a line about that.
 fn author() -> AuthorIdentity {
@@ -53,8 +53,9 @@ async fn tools_get_a_directory_that_is_named_once_and_goes_with_the_mount() {
     assert!(dir.contains("/cache/kleya/workspaces/") && dir.ends_with("/agent-1"));
     let xdg = host.home.path().join("no-xdg").display().to_string();
     let expected = [
+        format!("CARGO_BUILD_BUILD_DIR={dir}/cargo/{{workspace-path-hash}}"),
         format!("KLEYA_HOST_DIR={dir}"),
-        "KLEYA_HOST_VARIABLES=PNPM_CONFIG_CACHE_DIR PNPM_CONFIG_STORE_DIR \
+        "KLEYA_HOST_VARIABLES=CARGO_BUILD_BUILD_DIR PNPM_CONFIG_CACHE_DIR PNPM_CONFIG_STORE_DIR \
          PNPM_CONFIG_VIRTUAL_STORE_TYPE XDG_CONFIG_DIRS"
             .into(),
         format!("PNPM_CONFIG_CACHE_DIR={dir}/pnpm/cache"),
@@ -156,6 +157,70 @@ async fn two_programs_that_start_at_once_get_the_same_directory() {
     assert_eq!(one.stdout, other.stdout);
     let told = |out: &Out| out.stderr.matches("which is not encrypted").count();
     assert_eq!(told(&one) + told(&other), 1, "{one:?} {other:?}");
+    host.end().await;
+}
+
+const NEW_CRATE: &str = r#"
+    mkdir src tests
+    printf '[package]\nname="p"\nversion="0.1.0"\nedition="2021"\n' > Cargo.toml
+    echo 'fn main() { println!("runs"); }' > src/main.rs
+    echo '#[test] fn t() { std::fs::metadata(env!("CARGO_BIN_EXE_p")).unwrap(); }' > tests/t.rs"#;
+/// Builds, and prints how many files are in `target/`, and how many Cargo has outside.
+const BUILD: &str = "cargo build --quiet --offline
+    target/debug/p
+    find target -type f | grep -c / || true
+    find \"${KLEYA_HOST_DIR:-/nowhere}/cargo\" -type f 2>/dev/null | grep -c / || true";
+
+/// Run `script` with the Cargo that runs these tests, which must succeed. Returns the numbers of
+/// `BUILD`.
+async fn with_cargo(host: &Host, options: &[&str], script: &str) -> Vec<u32> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into());
+    let bin = PathBuf::from(cargo).parent().unwrap().to_path_buf();
+    let path = std::env::join_paths([bin, "/usr/bin".into(), "/bin".into()]).unwrap();
+    let mut command = host.exec_with(options, script);
+    command.env("PATH", path).env("CARGO_BUILD_JOBS", "2");
+    let out = ended(command).await;
+    assert_eq!(out.code, Some(0), "{script:?}: {out:?}");
+    out.stdout
+        .lines()
+        .filter_map(|line| line.parse().ok())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cargo_builds_outside_and_leaves_what_was_asked_for_in_the_mount() {
+    if !can_mount() {
+        return;
+    }
+    let host = Host::start(Some(author())).await;
+    let new = format!("{NEW_CRATE}\n{BUILD}");
+    let inside = with_cargo(&host, &["--no-host-files"], &new).await;
+    assert_eq!(inside[1], 0, "{inside:?}");
+    let build = with_cargo(&host, &[], &format!("rm -r target\n{BUILD}")).await;
+    // The program, what it depends on, the locks and a mark for backups.
+    assert!(build[0] <= 5 && build[0] < inside[0], "{build:?}");
+    assert!(build[1] > 5, "{build:?}");
+    with_cargo(&host, &[], "cargo test --quiet --offline").await;
+
+    // Both come back after a deletion, also in a shell that was open before.
+    let kleya = env!("CARGO_BIN_EXE_kleya");
+    let clean = format!("{kleya} space scratch clean demo --host-files >&2\n{BUILD}");
+    assert_eq!(with_cargo(&host, &[], &clean).await, build);
+    let clean = format!(
+        "cargo clean --quiet\n! find target \"$KLEYA_HOST_DIR/cargo\" -type f 2>/dev/null | grep .
+        {BUILD}"
+    );
+    assert_eq!(with_cargo(&host, &[], &clean).await, build);
+
+    // A choice of the project wins, and that of a program inside as far as Cargo lets it.
+    let option = "rm -r target \"$KLEYA_HOST_DIR/cargo\"
+        cargo --config 'build.build-dir=\"target\"' build --quiet --offline
+        test ! -e \"$KLEYA_HOST_DIR/cargo\"";
+    with_cargo(&host, &[], option).await;
+    let choose = "mkdir .cargo
+        printf '[build]\\nbuild-dir = \"target\"\\n' > .cargo/config.toml";
+    with_cargo(&host, &[], choose).await;
+    assert_eq!(with_cargo(&host, &[], BUILD).await, inside);
     host.end().await;
 }
 

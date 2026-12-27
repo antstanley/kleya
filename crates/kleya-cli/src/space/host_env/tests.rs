@@ -8,16 +8,17 @@ fn variables(set: &[(&str, &str)]) -> Variables {
         .collect()
 }
 
-fn seen(pnpm: Finding, uv: Finding) -> Seen {
+fn seen(pnpm: Finding, uv: Finding, cargo: Finding) -> Seen {
     Seen {
         pnpm,
         uv,
+        cargo,
         installed: Vec::new(),
     }
 }
 
-fn both() -> BTreeSet<HostFilesTool> {
-    TOOLS.into()
+fn all() -> BTreeSet<HostFilesTool> {
+    HostFilesTool::ALL.into()
 }
 
 /// What a program gets that is started with `edits` from `variables`.
@@ -32,11 +33,11 @@ fn applied(mut variables: Variables, edits: &Edits) -> Variables {
 }
 
 fn free(variables: &Variables) -> Edits {
-    let wanted = both();
+    let wanted = all();
     let wanted = wanted
         .into_iter()
         .filter(|tool| !is_chosen(*tool, variables));
-    let nothing = seen(Finding::Free, Finding::Free);
+    let nothing = seen(Finding::Free, Finding::Free, Finding::Free);
     decide(DIR, &wanted.collect(), variables, &nothing).0
 }
 
@@ -53,12 +54,16 @@ fn exec(mut variables: Variables) -> Variables {
 fn a_tool_without_a_choice_gets_its_variables() {
     let program = exec(variables(&[("HOME", "/home/me")]));
     let expected = variables(&[
+        (
+            "CARGO_BUILD_BUILD_DIR",
+            &format!("{DIR}/cargo/{{workspace-path-hash}}"),
+        ),
         ("HOME", "/home/me"),
         ("KLEYA_HOST_DIR", DIR),
         (
             "KLEYA_HOST_VARIABLES",
-            "PNPM_CONFIG_CACHE_DIR PNPM_CONFIG_STORE_DIR PNPM_CONFIG_VIRTUAL_STORE_TYPE \
-             XDG_CONFIG_DIRS",
+            "CARGO_BUILD_BUILD_DIR PNPM_CONFIG_CACHE_DIR PNPM_CONFIG_STORE_DIR \
+             PNPM_CONFIG_VIRTUAL_STORE_TYPE XDG_CONFIG_DIRS",
         ),
         ("PNPM_CONFIG_CACHE_DIR", &format!("{DIR}/pnpm/cache")),
         ("PNPM_CONFIG_STORE_DIR", &format!("{DIR}/pnpm")),
@@ -107,20 +112,41 @@ fn a_variable_of_the_caller_leaves_its_tool_alone() {
         assert!(!program.contains_key(OsStr::new(CONFIG_DIRS)), "{name}");
         assert!(program.contains_key(OsStr::new(PNPM_STORE_TYPE)));
     }
-    assert!(!is_chosen(
-        HostFilesTool::Uv,
-        &variables(&[("UV_OFFLINE", "1")])
-    ));
-    assert!(is_chosen(HostFilesTool::Cargo, &variables(&[])));
+    for name in CARGO_CHOICES {
+        let program = exec(variables(&[(name, "")]));
+        assert_eq!(program[OsStr::new(name)], "", "{name}");
+        let set = CARGO_CHOICES.iter().filter(|name| {
+            let name: &OsStr = OsStr::new(name);
+            program.contains_key(name)
+        });
+        assert_eq!(set.count(), 1, "{name}");
+        assert!(program.contains_key(OsStr::new(PNPM_STORE_TYPE)));
+    }
+    // A wrapper of the compiler has nothing to do with the directory. Cargo reads no lower case.
+    let others = [
+        ("UV_OFFLINE", "1"),
+        ("RUSTC_WRAPPER", "sccache"),
+        ("CARGO_HOME", "/x"),
+        ("cargo_target_dir", "/x"),
+    ];
+    let others = variables(&others);
+    assert!(!is_chosen(HostFilesTool::Uv, &others));
+    assert!(!is_chosen(HostFilesTool::Cargo, &others));
+    let program = exec(others);
+    assert_eq!(program[OsStr::new("RUSTC_WRAPPER")], "sccache");
 }
 
 #[test]
 fn a_choice_is_silent_and_a_doubt_is_told() {
     let doubt = Finding::Doubt("why".into());
-    let found = seen(Finding::Choice, doubt);
-    let (set, notes) = decide(DIR, &both(), &variables(&[]), &found);
+    let found = seen(Finding::Choice, doubt.clone(), Finding::Choice);
+    let (set, notes) = decide(DIR, &all(), &variables(&[]), &found);
     assert_eq!(set.keys().copied().collect::<Vec<_>>(), [HOST_DIR]);
     assert_eq!(notes, ["uv keeps its files in the mount: why"]);
+    let found = seen(Finding::Choice, Finding::Choice, doubt);
+    let (set, notes) = decide(DIR, &all(), &variables(&[]), &found);
+    assert_eq!(set.len(), 1);
+    assert_eq!(notes, ["cargo keeps its files in the mount: why"]);
 }
 
 #[test]
@@ -130,6 +156,8 @@ fn an_exec_inside_another_one_is_like_a_single_one() {
         variables(&[(CONFIG_DIRS, "/a:/b")]),
         variables(&[("pnpm_config_store_dir", "/x")]),
         variables(&[("UV_CACHE_DIR", "/x"), (CONFIG_DIRS, "/a")]),
+        variables(&[("CARGO_TARGET_DIR", "/x")]),
+        variables(&[(CARGO_BUILD_DIR, "/x")]),
     ] {
         let once = exec(before);
         assert_eq!(exec(once.clone()), once);
@@ -157,7 +185,16 @@ fn a_variable_that_was_changed_inside_belongs_to_the_caller() {
     let nested = exec(inside);
     assert_eq!(nested[OsStr::new(PNPM_STORE_TYPE)], "project");
     assert!(!nested.contains_key(OsStr::new(PNPM_STORE_DIR)));
-    assert_eq!(nested[OsStr::new(HOST_VARIABLES)], CONFIG_DIRS);
+    let left = format!("{CARGO_BUILD_DIR} {CONFIG_DIRS}");
+    assert_eq!(nested[OsStr::new(HOST_VARIABLES)], *left);
+
+    let mut inside = exec(variables(&[]));
+    inside.insert(CARGO_BUILD_DIR.into(), "target".into());
+    let nested = exec(inside);
+    assert_eq!(nested[OsStr::new(CARGO_BUILD_DIR)], "target");
+    let mut inside = exec(variables(&[]));
+    inside.insert("CARGO_TARGET_DIR".into(), "/x".into());
+    assert!(!exec(inside).contains_key(OsStr::new(CARGO_BUILD_DIR)));
 
     let mut inside = exec(variables(&[]));
     inside.insert(CONFIG_DIRS.into(), "/mine".into());

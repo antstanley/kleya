@@ -4,15 +4,15 @@
 
 **Read first:** [`02-namespace-and-vcs.md`](02-namespace-and-vcs.md#local-scratch-slice-4-and-artifacts-slice-1) and [`05-loopback-nfs-and-recovery.md`](05-loopback-nfs-and-recovery.md).
 
-Host files are packages that tools keep on the disk of the host while the project itself is in the mount. They can be made again from the project, are never uploaded, and are not encrypted. Losing them costs an install.
+Host files are packages and build files that tools keep on the disk of the host while the project itself is in the mount. They can be made again from the project, are never uploaded, and are not encrypted. Losing them costs an install or a build.
 
-`kleya-spaced` creates and deletes their directories, and `kleya space exec` lets pnpm and uv use them. `cargo` has a name in the types and no settings yet: [a change spec](../../changes/2026-12-26-packages_outside_the_mount.md) describes them.
+`kleya-spaced` creates and deletes their directories, and `kleya space exec` lets pnpm, uv and Cargo use them.
 
 ---
 
 ## Responsibilities
 
-1. Give pnpm and uv a directory outside the mount, for programs under `kleya space exec`.
+1. Give pnpm, uv and Cargo a directory outside the mount, for programs under `kleya space exec`.
 2. Leave every choice of the project and the user in force, and delete nothing of theirs without a word.
 3. Keep the files of one workspace apart from those of another.
 4. Delete the files when the workspace leaves the host, and show until then what they take.
@@ -25,6 +25,7 @@ Host files are packages that tools keep on the disk of the host while the projec
 $XDG_CACHE_HOME/kleya/workspaces/<space_id>/<ws>/    # default below ~/.cache, mode 0700
 ├── pnpm/                 # store of pnpm, with the installed packages in v*/links/
 ├── uv/                   # cache of uv, with the environments in environments-v*/
+├── cargo/<xx>/<hash>/    # intermediate files of one Cargo workspace
 └── config/uv/uv.toml     # written by kleya-spaced
 ```
 
@@ -47,19 +48,21 @@ $XDG_CACHE_HOME/kleya/workspaces/<space_id>/<ws>/    # default below ~/.cache, m
 |---|---|---|---|
 | uv | `XDG_CONFIG_DIRS`, with `config/` of the directory added at the end | 0.11.25 | `exec` sets nothing |
 | pnpm | `PNPM_CONFIG_VIRTUAL_STORE_TYPE=global`, `PNPM_CONFIG_STORE_DIR`, `PNPM_CONFIG_CACHE_DIR` | 11.23 | pnpm 11.0 to 11.22 do not know the first one and install into the mount as before. pnpm 9 and 10 ignore both |
+| Cargo | `CARGO_BUILD_BUILD_DIR`, ending in `cargo/{workspace-path-hash}` | 1.91 | Ignore it and build in `target/` as before |
 
 `exec` also exports the path of the directory as `KLEYA_HOST_DIR`. A project can put other files there, such as an environment of `python -m venv`.
 
-**The look.** The variables of pnpm override the files of the project and of the user, and `cache-dir` in such a file would move the environments of uv to a place that Kleya does not delete. So `exec` reads these files first. If one of them makes a choice in the table, `exec` sets nothing for this tool, in all projects of the workspace:
+**The look.** The variables of pnpm and Cargo override the files of the project and of the user, and `cache-dir` in such a file would move the environments of uv to a place that Kleya does not delete. So `exec` reads these files first. If one of them makes a choice in the table, `exec` sets nothing for this tool, in all projects of the workspace:
 
 | Tool | Files | What counts as a choice |
 |---|---|---|
 | pnpm | `pnpm-workspace.yaml`; of the user `config.yaml` | `virtualStoreType`, `enableGlobalVirtualStore`, `globalVirtualStoreDir`, `virtualStoreDir`, `storeDir`, `cacheDir` |
 | uv | `uv.toml`, `[tool.uv]` in `pyproject.toml`; of the user `uv.toml` | `cache-dir` |
+| Cargo | `.cargo/config.toml`, `.cargo/config`; of the user the same names in `$CARGO_HOME` | `build-dir` or `target-dir` under `[build]`, any `include`, and under `[env]` one of the variables of Cargo below |
 
-- `exec` reads the files that the workspace tracks, and those in the start directory and all directories above it, up to `/`, because the tools look there too. With a Git worktree it lists the tracked ones with `git --git-dir=<mountpoint>/repo/.git/worktrees/<ws> -c core.fsmonitor=false ls-files -z`, and with `jj` alone with `jj --ignore-working-copy file list`, both without the `GIT_*` variables of the caller. Without either, no file is tracked. It never uses the file `.git` of the workspace, which another host can have written and which could name a repository whose settings start a program. `GIT_NO_LAZY_FETCH` and an empty `GIT_ALLOW_PROTOCOL` keep Git from fetching objects that a partial clone lacks, which it does with a program that the repository names.
-- The files of the user are where the tool looks for them: `PNPM_CONFIG_HOME`, `XDG_CONFIG_HOME` and `HOME` of the caller count, and on macOS the directory of pnpm is `~/Library/Preferences/pnpm`. pnpm 11 and 12.0 do not know the first and read the other directory, so both count.
-- Only regular files are read, without waiting for a pipe. A link in the last part of the path is followed only for a file of the user, because tools that manage such files make links. A directory of the workspace that is a link is not followed either. A file that is something else, is larger than `HOST_FILES_SETTINGS_BYTES_MAX` or cannot be parsed counts as a doubt, and so do more than `HOST_FILES_PROJECT_FILES_MAX` files, a list of tracked files that cannot be had, and a look that takes longer than `HOST_FILES_LOOK_TIMEOUT_MS`. In doubt, `exec` sets nothing for the tool, and stderr has one line with the tool and the reason.
+- `exec` reads the files that the workspace tracks, and those in the start directory and all directories above it, up to `/`, because the tools look there too. Settings that are not tracked count also beside a tracked lock file. With a Git worktree it lists the tracked ones with `git --git-dir=<mountpoint>/repo/.git/worktrees/<ws> -c core.fsmonitor=false ls-files -z`, and with `jj` alone with `jj --ignore-working-copy file list`, both without the `GIT_*` variables of the caller. Without either, no file is tracked. It never uses the file `.git` of the workspace, which another host can have written and which could name a repository whose settings start a program. `GIT_NO_LAZY_FETCH` and an empty `GIT_ALLOW_PROTOCOL` keep Git from fetching objects that a partial clone lacks, which it does with a program that the repository names.
+- The files of the user are where the tool looks for them: `PNPM_CONFIG_HOME`, `XDG_CONFIG_HOME` and `HOME` of the caller count, and on macOS the directory of pnpm is `~/Library/Preferences/pnpm`. pnpm 11 and 12.0 do not know the first and read the other directory, so both count. For Cargo it is `CARGO_HOME`, or else `.cargo` in `HOME`.
+- Only regular files are read, without waiting for a pipe. A link in the last part of the path is followed only for a file of the user, because tools that manage such files make links, and for one of Cargo above the mount, which `~/.cargo` often is. If `.cargo/config` and `.cargo/config.toml` are one file by a link between them, as Cargo recommends for old versions, it is read once. A directory of the workspace that is a link is not followed either. A file that is something else, is larger than `HOST_FILES_SETTINGS_BYTES_MAX` or cannot be parsed counts as a doubt, and so do more than `HOST_FILES_PROJECT_FILES_MAX` files, a list of tracked files that cannot be had, and a look that takes longer than `HOST_FILES_LOOK_TIMEOUT_MS`. In doubt, `exec` sets nothing for the tool, and stderr has one line with the tool and the reason.
 - An interrupt during the look ends `exec` with exit code `10`, and the program is not started.
 - `exec` starts `git`, `jj` and `uv` only for the look, and none from a relative directory of `PATH` from inside a mounted Space, where another host can have put it, or from the host files of any workspace, where a project decides what is installed. A link that is in one of these places counts like a program there, wherever it leads. A `git` or `jj` there is passed over, and a `uv` there is a doubt about uv. They are started in `/`, with `PWD` set to it: a version manager in their place takes its choice, and even the path of a program, from a file in the current directory.
 
@@ -69,10 +72,11 @@ $XDG_CACHE_HOME/kleya/workspaces/<space_id>/<ws>/    # default below ~/.cache, m
 |---|---|
 | pnpm | `PNPM_CONFIG_VIRTUAL_STORE_TYPE`, `_ENABLE_GLOBAL_VIRTUAL_STORE`, `_GLOBAL_VIRTUAL_STORE_DIR`, `_VIRTUAL_STORE_DIR`, `_STORE_DIR` and `_CACHE_DIR`, in upper or lower case |
 | uv | `UV_PREVIEW`, `UV_NO_PREVIEW`, `UV_PREVIEW_FEATURES`, `UV_CACHE_DIR`, `UV_CONFIG_FILE` |
+| Cargo | `CARGO_BUILD_BUILD_DIR`, `CARGO_BUILD_TARGET_DIR`, `CARGO_TARGET_DIR` |
 
 An `exec` inside another one first takes back what the outer one has set, and then decides anew, also with `--no-host-files`. The outer one names its variables in `KLEYA_HOST_VARIABLES`. One of them counts as set by the caller if it no longer has the value that `exec` gives it for the outer `KLEYA_HOST_DIR`. Of `XDG_CONFIG_DIRS` only the entry of Kleya is removed.
 
-**What the look does not see.** It is made once, when `exec` starts. A file that is written, cloned or checked out later counts from the next `exec` on, and so does one that is not tracked and lies below the start directory. Until then the variables of pnpm win over it. Options on the command line win, except in pnpm 12.0 to 12.7, which puts the variable above `--config.virtualStoreType`: `--config.virtualStoreType=project` and `--store-dir` of pnpm, `--no-preview` and `--cache-dir` of uv.
+**What the look does not see.** It is made once, when `exec` starts. A file that is written, cloned or checked out later counts from the next `exec` on, and so does one that is not tracked and lies below the start directory. Until then the variables of pnpm and Cargo win over it. Options on the command line win, except in pnpm 12.0 to 12.7, which puts the variable above `--config.virtualStoreType`: `--config.virtualStoreType=project` and `--store-dir` of pnpm, `--config 'build.build-dir="target"'` of Cargo, `--no-preview` and `--cache-dir` of uv. `--target-dir` of Cargo, and `CARGO_TARGET_DIR` that is set inside, move only the finished programs.
 
 **uv.** The file has `preview-features = ["centralized-project-envs"]` and `cache-dir`. uv reads it as the configuration of the system, which ranks below that of the user, of the project, of variables and of options. So a choice of preview features wins whenever it is made: if the user or a project has `preview-features` or `preview = false`, that counts alone and unchanged. The environment is then a directory in the mount again, unless the list names `centralized-project-envs` too.
 
@@ -83,15 +87,25 @@ An `exec` inside another one first takes back what the outer one has set, and th
 
 **pnpm.** Its cache goes with its store, because `pnpm dlx` keeps links from the first into the second for a day: without that, pnpm 11 ended with an error after an unmount, also outside `exec`. A `.npmrc` and the field `pnpm` in `package.json` are no choice, because pnpm 11 and later do not read these settings there. A hook `updateConfig` of the project wins over the variables by itself. `nodeLinker: hoisted` makes no links, so `node_modules/` is then in the mount as before. The variable `CI` changes nothing.
 
+**Cargo.** Only the build directory moves. Finished programs, libraries, examples, documentation and `.crate` files stay in `target/`, where scripts look for them. A project or user with a `target-dir` of their own has decided where build files go, so `exec` does not move part of them elsewhere. A wrapper of the compiler, such as `sccache`, is no choice and works as before.
+
+- **`exec` does not start Cargo,** not even for its version, because a toolchain that a project names could be downloaded and started for that.
+- **One directory for each project.** Cargo puts a hash of the real path of the root `Cargo.toml` in the place of `{workspace-path-hash}`. Members share the directory of their root, and two projects with crates of the same name do not touch each other's files. A copy of a project at a new path, as `cargo mutants` makes them, leaves a directory of its own until the deletion.
+- **The directory is locked** for each profile and target while Cargo builds, so a second build of the same project waits. In the mount Cargo on Linux locks nothing, because it takes no locks on NFS.
+- **`cargo clean`** deletes `target/` and the build directory of this project. Under `--no-host-files` it knows only `target/`.
+- **Another toolchain** has other hashes and finds its own files again after a change back. The files of the old one stay until `cargo clean` or the deletion.
+- **A brace** in the path of the directory means something else to Cargo and would end each build with an error. `exec` then leaves Cargo alone and says why.
+- **On a full disk** a build ends with the error of the compiler or linker, and the next one goes on where there is room again.
+
 **Switching it off:**
 
 | For | How |
 |---|---|
 | One command or shell | `kleya space exec --no-host-files` |
-| A project | pnpm: `virtualStoreType: project` in `pnpm-workspace.yaml`. uv: `preview-features = []` under `[tool.uv]`, or the list that is wanted |
+| A project | pnpm: `virtualStoreType: project` in `pnpm-workspace.yaml`. uv: `preview-features = []` under `[tool.uv]`, or the list that is wanted. Cargo: `build-dir = "target"` under `[build]` in `.cargo/config.toml` |
 | A Space | `host_files.disabled` in its [`SpaceConfig`](01-domain-model.md#entities), with the names of the tools. A host gets it with its next grant. It is a setting and no protection from a Node, which has the keys of the Space and can write anything to its disk |
 
-The next install after that writes into the mount.
+The next install or build after that writes into the mount.
 
 ---
 
@@ -120,6 +134,9 @@ Whether uv makes it outside follows from its settings as uv reads them: those of
 | `uv cache clean` or `uv cache prune` | The same for `.venv`. Both commands delete all environments | `uv sync` or `uv run` |
 | `pnpm store prune` | Nothing. pnpm keeps what registered projects use. While the Space is not mounted, pnpm 12 finds no project and deletes everything | `pnpm install` |
 | An older `node_modules/` or `.venv` in the mount | The line of `exec`. The next install, or `pnpm run` from pnpm 11.29 on, deletes the old one, which takes a while for many files. What a user has put into it is gone | `--no-host-files`, or the setting of the project |
+| An older `target/` | The first build compiles everything. The old files stay and take space, and `exec` says nothing, because nothing is lost | Delete `target/` |
+| The build files are gone, and the programs in `target/` are left | The next build compiles everything and replaces them | Nothing to do |
+| Cargo that starts outside `exec`, for example from an editor | It builds everything once more in `target/`, in the mount | Start it through `exec` |
 | uv that starts outside `exec` | It uses `.venv` while the link leads somewhere. With a dead link it ends with `File exists` | Delete `.venv` |
 | pnpm that starts outside `exec`, for example from an editor | `pnpm install` finds an unexpected store and makes `node_modules/` anew in the mount, and the next one under `exec` moves it back | Start it through `exec` |
 
@@ -140,6 +157,8 @@ If a link cannot be made, uv writes a file `.venv` with the path. The mount supp
 | uv | A `uv` before 0.11.22 that `exec` has not found, see [above](#settings-of-the-tools), fails | `--no-host-files`, or a newer version |
 | pnpm | A program that `pnpm add -g` has installed under `exec` stops working at the unmount, because it is a link into the store | `--no-host-files` for this command, or install it outside `exec` |
 | uv | `--active` and `UV_PROJECT_ENVIRONMENT` name an environment themselves, and uv puts it there. With `--no-cache`, `UV_NO_CACHE` or `no-cache` it is in the mount | Name a path below `KLEYA_HOST_DIR` |
+| Cargo | Scripts that read `target/*/deps`, `target/*/build` or `OUT_DIR` by path, and tests that look for a program beside their own | `CARGO_BIN_EXE_<name>`, or `build-dir = "target"` |
+| Cargo | A build script that starts Cargo for its own workspace and profile, with another `--target-dir` so that both do not wait for one lock. The build directory is the same for both, and the build hangs with `Blocking waiting for file lock on build directory` | Remove `CARGO_BUILD_BUILD_DIR` from the environment of the inner one, or `build-dir = "target"` |
 
 **What stays slow.** npm and pip can only write into the project. A project can change to pnpm or uv, install in a copy on the local disk, or make its environment with `python -m venv "$KLEYA_HOST_DIR/venv"`. Kleya does not put a link in the place of `node_modules/` or `.venv`: npm replaces it by a directory, and `python -m venv` refuses it.
 
@@ -147,7 +166,7 @@ If a link cannot be made, uv writes a file `.venv` with the path. The mount supp
 
 ## Trust and secrecy
 
-**Not encrypted.** Everything in the directory is readable on the disk, also packages from private registries. In the mount, ignored files are encrypted, with a key that exists only in memory.
+**Not encrypted.** Everything in the directory is readable on the disk: packages, also those from private registries, and with Cargo the compiled code of the workspace, with what a build embeds, such as the value of `env!` or a file read with `include_str!`. In the mount, ignored files are encrypted, with a key that exists only in memory.
 
 | Who | Mounted Space | Host files |
 |---|---|---|
@@ -158,9 +177,9 @@ If a link cannot be made, uv writes a file `.venv` with the path. The mount supp
 
 Who cannot accept the last row encrypts the disk of the host, or switches host files off for the Space.
 
-**Between workspaces.** The directories keep one workspace from using by accident what another has installed. They do not stop a hostile program, such as an install script or a skill that an agent follows: it runs as the same user and can write to every workspace that this host holds, in the mount and outside. A workspace that must not be influenced belongs on a Node of its own.
+**Between workspaces.** The directories keep one workspace from using by accident what another has installed or built. They do not stop a hostile program, such as an install script or a skill that an agent follows: it runs as the same user and can write to every workspace that this host holds, in the mount and outside. A workspace that must not be influenced belongs on a Node of its own.
 
-**Between hosts.** Nothing from here is uploaded, nothing from another host is put here, and no host serves these files to another one. So a stolen grant gives nothing here. What another host can write is the project. With it, it decides what is installed, as before, and whether `exec` leaves a tool alone. `exec` starts nothing that the project names. The names in the path are a `SpaceId` in hexadecimal digits and a checked `WorkspaceName`, neither of which can lead out of the directory.
+**Between hosts.** Nothing from here is uploaded, nothing from another host is put here, and no host serves these files to another one. So a stolen grant gives nothing here. What another host can write is the project. With it, it decides what is installed and built, as before, and whether `exec` leaves a tool alone. `exec` starts nothing that the project names. The names in the path are a `SpaceId` in hexadecimal digits and a checked `WorkspaceName`, neither of which can lead out of the directory.
 
 ---
 
@@ -191,14 +210,16 @@ There is no limit, because no tool can work with a part of its files. `kleya spa
 
 **Assumptions**
 
-- uv calls `centralized-project-envs` a preview, and pnpm calls its global store experimental. Both can change with a release. The versions above were found by trying them, up to uv 0.14.0 and pnpm 12.31.0, and 13.0.0-alpha.0.
+- uv calls `centralized-project-envs` a preview, and pnpm calls its global store experimental. Both can change with a release. The versions above were found by trying them, up to uv 0.14.0 and pnpm 12.31.0, and 13.0.0-alpha.0. For Cargo they are 1.90, 1.91, 1.100.1 and 1.101.
 - A project states its choice in files that it tracks, or in the start directory or above it.
+- Cargo calls the layout of its build directory internal. Kleya does not look into it.
 
 **Decisions**
 
 - *A file for uv, not `UV_PREVIEW_FEATURES`.* **The variable replaces the list of the project.** Its other features would be lost without a word. The file is below everything else. The variable is no safer with an old uv either: 0.9.30 to 0.11.18 refuse it as well.
 - *Variables for pnpm, after a look.* **pnpm before 12.23 has no place below the project for this setting.** A pnpm hook file could decide at each install, but pnpm notes its hash in the lockfile of the project.
 - *One variable for the virtual store.* **`PNPM_CONFIG_ENABLE_GLOBAL_VIRTUAL_STORE` is not set.** It would add pnpm 11.0 to 11.22. But with both, `--config.virtualStoreType=project` has no effect in pnpm 11, and pnpm 13 does not read it any more.
+- *`CARGO_BUILD_BUILD_DIR`, not `CARGO_TARGET_DIR`.* **Finished programs stay in the mount, encrypted, where scripts expect them.** It was as fast. The price is the build script above that starts Cargo for its own workspace, which `CARGO_TARGET_DIR` would not stop.
 - *When in doubt, nothing.* **A file that cannot be read keeps a tool in the mount.** The tool then works as it does without Kleya, only slower.
 - *`exec` tells what will be deleted.* **The tools do not all do it, and some only while they delete.** `exec` repeats the line until the directory is gone, because it does not know who has read it.
 - *One directory for each workspace.* **Separate stores, at the price of a second download.** pnpm shares what install scripts have built between all projects of a store.

@@ -1,4 +1,4 @@
-//! The look at what the project, the user and the host have set for pnpm and uv.
+//! The look at what the project, the user and the host have set for pnpm, uv and Cargo.
 //!
 //! The project comes from other hosts, so nothing in it is started, waited for or followed.
 
@@ -46,6 +46,10 @@ const UV_IN_CONFIG: &str = "uv/uv.toml";
 const PNPM_SETTINGS: &str = "pnpm-workspace.yaml";
 const UV_SETTINGS: &str = "uv.toml";
 const UV_PROJECT: &str = "pyproject.toml";
+/// Settings of Cargo in a directory. If both are there, it reads the one without an ending.
+const CARGO_SETTINGS: [&str; 2] = [".cargo/config", ".cargo/config.toml"];
+/// In the root of a project of Cargo, however many `Cargo.toml` there are below it.
+const CARGO_LOCK: &str = "Cargo.lock";
 /// Links that lead from one to another before a program, as Linux allows.
 const LINKS_MAX: usize = 40;
 /// Directory with the host files of all Spaces. A project decides what is installed there.
@@ -54,13 +58,17 @@ const HOST_FILES: &str = "kleya/workspaces";
 /// take the choice, and even a path, from a file in the current directory, so that must not be in
 /// the project.
 const NEUTRAL_DIR: &str = "/";
-/// Files that a project tracks and that matter here. The lock files show where it is installed.
-const TRACKED: [&str; 5] = [
+/// Files that a project tracks and that matter here. The lock files show where it is installed or
+/// built.
+const TRACKED: [&str; 8] = [
     PNPM_SETTINGS,
     UV_SETTINGS,
     UV_PROJECT,
     "pnpm-lock.yaml",
     "uv.lock",
+    CARGO_LOCK,
+    CARGO_SETTINGS[0],
+    CARGO_SETTINGS[1],
 ];
 
 /// Whether a tool can get settings. The greatest of several findings counts.
@@ -79,6 +87,7 @@ pub(super) enum Finding {
 pub(super) struct Seen {
     pub(super) pnpm: Finding,
     pub(super) uv: Finding,
+    pub(super) cargo: Finding,
     /// Lines about packages that are installed already.
     pub(super) installed: Vec<String>,
 }
@@ -88,16 +97,22 @@ impl Seen {
         match tool {
             HostFilesTool::Pnpm => self.pnpm.clone(),
             HostFilesTool::Uv => self.uv.clone(),
-            HostFilesTool::Cargo => Finding::Choice,
+            HostFilesTool::Cargo => self.cargo.clone(),
+        }
+    }
+
+    /// The same for each tool, and nothing about packages.
+    fn all(finding: &Finding) -> Self {
+        Self {
+            pnpm: finding.clone(),
+            uv: finding.clone(),
+            cargo: finding.clone(),
+            installed: Vec::new(),
         }
     }
 
     fn doubt(why: &str) -> Self {
-        Self {
-            pnpm: Finding::Doubt(why.to_owned()),
-            uv: Finding::Doubt(why.to_owned()),
-            installed: Vec::new(),
-        }
+        Self::all(&Finding::Doubt(why.to_owned()))
     }
 }
 
@@ -160,6 +175,17 @@ fn is_without_links(root: &Path, dir: &Path) -> bool {
         let is_link = std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_symlink());
         matches!(part, Component::Normal(_)) && !is_link
     })
+}
+
+/// Whether `file` is only another name for the settings of Cargo beside it. Cargo recommends such a
+/// link to who also uses a version before 1.39.
+fn is_other_name(file: &Path) -> bool {
+    let names = ["config", "config.toml"].map(OsStr::new);
+    let is_named = |name: &OsStr| names.contains(&name);
+    let target = std::fs::read_link(file).unwrap_or_default();
+    file.file_name().is_some_and(is_named)
+        && is_named(target.as_os_str())
+        && file.file_name() != Some(target.as_os_str())
 }
 
 /// Whether uv takes `value` of a variable for yes.
@@ -308,11 +334,7 @@ impl Look {
     /// Look for `wanted` tools, whose files would go to the directory `host`.
     pub(super) async fn start(self, wanted: BTreeSet<HostFilesTool>, host: &str) -> Seen {
         if wanted.is_empty() {
-            return Seen {
-                pnpm: Finding::Choice,
-                uv: Finding::Choice,
-                installed: Vec::new(),
-            };
+            return Seen::all(&Finding::Choice);
         }
         let host = PathBuf::from(host);
         let looking = async move { self.look(wanted, host).await };
@@ -469,13 +491,30 @@ impl Look {
             uv = self.judge_uv(uv, tracked, host, &mut moves);
         }
         moves.uv = uv == Finding::Free;
+        let mut cargo = Finding::Choice;
+        if wanted.contains(&HostFilesTool::Cargo) {
+            cargo = self.judge_cargo(tracked, host);
+        }
         let places = self.install_places(tracked);
         let installed = installed::notes(&self.root(), &places, host, &moves);
         Seen {
             pnpm,
             uv,
+            cargo,
             installed,
         }
+    }
+
+    fn judge_cargo(&self, tracked: &[PathBuf], host: &Path) -> Finding {
+        let found = self.judge_files(HostFilesTool::Cargo, tracked, &mut Moves::default());
+        let host = host.to_string_lossy();
+        if host.contains(['{', '}']) {
+            // Cargo ends with an error at one that is not part of a name that it knows.
+            return found.max(Finding::Doubt(format!(
+                "'{host}' has a brace, which means something else to Cargo"
+            )));
+        }
+        found
     }
 
     /// The finding for uv, after that about its `versions`.
@@ -518,7 +557,12 @@ impl Look {
         let above = self.start.ancestors().filter(|dir| dir.starts_with(&root));
         // Packages behind a link are not those of the project.
         let is_own = |dir: &PathBuf| is_without_links(&root, dir);
-        let of_files = tracked.iter().filter_map(|file| file.parent());
+        let is_of_cargo = |file: &PathBuf| {
+            let mut names = CARGO_SETTINGS.iter().chain([&CARGO_LOCK]);
+            names.any(|name| file.ends_with(name))
+        };
+        let of_files = tracked.iter().filter(|file| !is_of_cargo(file));
+        let of_files = of_files.filter_map(|file| file.parent());
         let of_files = of_files.map(|dir| root.join(dir));
         let places = above.map(Path::to_path_buf).chain(of_files);
         let places = places.take(2 * HOST_FILES_PROJECT_FILES_MAX);
@@ -529,19 +573,33 @@ impl Look {
     fn files(&self, tool: HostFilesTool, all: &[PathBuf]) -> BTreeSet<PathBuf> {
         let names: &[&str] = match tool {
             HostFilesTool::Pnpm => &[PNPM_SETTINGS],
-            _ => &[UV_SETTINGS, UV_PROJECT],
+            HostFilesTool::Uv => &[UV_SETTINGS, UV_PROJECT],
+            HostFilesTool::Cargo => &CARGO_SETTINGS,
         };
         let is_named = |file: &&PathBuf| names.iter().any(|name| file.ends_with(name));
         let root = self.root();
         let tracked = all.iter().filter(is_named).map(|file| root.join(file));
         let above = self.start.ancestors();
         // Beside a lock file there can be settings that are not tracked.
-        let places = self.install_places(all);
+        let places = match tool {
+            HostFilesTool::Cargo => self.cargo_places(all),
+            _ => self.install_places(all),
+        };
         let dirs = above.map(Path::to_path_buf).chain(places);
         let others = dirs.flat_map(|dir| names.iter().map(move |name| dir.join(name)));
         // Of these, only a file that is there counts for the limit.
         let others = others.filter(|file| std::fs::symlink_metadata(file).is_ok());
-        tracked.chain(others).collect()
+        let files = tracked.chain(others);
+        files.filter(|file| !is_other_name(file)).collect()
+    }
+
+    /// Directories in which a project of Cargo is built, as far as its files tell.
+    fn cargo_places(&self, tracked: &[PathBuf]) -> BTreeSet<PathBuf> {
+        let root = self.root();
+        let locks = tracked.iter().filter(|file| file.ends_with(CARGO_LOCK));
+        let places = locks.filter_map(|file| file.parent());
+        let places = places.map(|dir| root.join(dir));
+        places.take(2 * HOST_FILES_PROJECT_FILES_MAX).collect()
     }
 
     /// What the files of projects and of the user say for `tool`.
@@ -552,8 +610,16 @@ impl Look {
                 "the project has more than {HOST_FILES_PROJECT_FILES_MAX} settings files for it"
             ));
         }
+        // Cargo reads `~/.cargo` also as a directory above a mount in the home directory. What is
+        // there comes from no other host, and may be a link.
+        let is_local =
+            |file: &Path| tool == HostFilesTool::Cargo && !file.starts_with(&self.mountpoint);
+        let projects = projects.into_iter().map(|file| {
+            let is_local = is_local(&file);
+            (file, is_local)
+        });
         let own = self.user_files(tool).into_iter().map(|file| (file, true));
-        let files = projects.into_iter().map(|file| (file, false)).chain(own);
+        let files = projects.chain(own);
         let mut worst = Finding::Free;
         for (file, is_own) in files {
             let found = match self.read_settings(&file, is_own) {
@@ -590,6 +656,18 @@ impl Look {
             let config = config.filter(|dir| dir.is_absolute());
             let dir = config.or_else(|| Some(home?.join(".config")));
             return dir.map(|dir| dir.join(UV_IN_CONFIG)).into_iter().collect();
+        }
+        if tool == HostFilesTool::Cargo {
+            let own = self.variable("CARGO_HOME").map(PathBuf::from);
+            let Some(dir) = own.or_else(|| Some(home?.join(".cargo"))) else {
+                return Vec::new();
+            };
+            let names = ["config", "config.toml"];
+            let files = names.map(|name| self.start.join(&dir).join(name));
+            return files
+                .into_iter()
+                .filter(|file| !is_other_name(file))
+                .collect();
         }
         let of_system = if cfg!(target_os = "macos") {
             "Library/Preferences/pnpm"

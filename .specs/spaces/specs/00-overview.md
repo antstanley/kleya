@@ -38,7 +38,7 @@ Agents also need controlled access to scoped credentials (`GH_TOKEN`, model API 
 - Multi-writer concurrent POSIX edits to the same checked-out workspace directory from two machines simultaneously.
 - Cloud-managed KMS, external relational databases, Redis, etcd, or 24/7 coordinator servers.
 - Native Windows mounts (Linux under WSL remains compatible with the Windows Credential Manager bridge for operator key and grant lookup via `kleya`).
-- Making the mount as fast as a local disk for tools that create tens of thousands of files. pnpm and uv keep them [on the host](09-host-files.md), and other tools write them into the mount.
+- Making the mount as fast as a local disk for tools that create tens of thousands of files. pnpm, uv and Cargo keep them [on the host](09-host-files.md), and other tools write them into the mount.
 - Automatic background lease theft on transient heartbeat timeouts without explicit `--takeover` or provider-confirmed Node termination.
 
 ---

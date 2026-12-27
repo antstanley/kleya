@@ -304,7 +304,7 @@ async fn a_daemon_from_before_host_files_still_starts_programs() {
     let (code, stdout, stderr) = output(host.exec(script)).await;
     assert_eq!((code, &*stdout), (Some(0), "runs\n"), "{stderr}");
     assert_eq!(stderr.lines().count(), 1, "{stderr}");
-    assert!(stderr.contains("packages are installed into the mount"));
+    assert!(stderr.contains("packages and build files go into the mount"));
     assert!(stderr.contains("`kleya space unmount demo`"), "{stderr}");
     // Whoever does not want them does not have to know.
     let args = [

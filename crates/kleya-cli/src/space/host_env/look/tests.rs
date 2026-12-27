@@ -83,6 +83,12 @@ impl Host {
         self.look.clone().start(wanted.into(), &host).await
     }
 
+    async fn cargo(&self) -> Finding {
+        let host = self.home.join("cache").display().to_string();
+        let look = self.look.clone();
+        look.start([HostFilesTool::Cargo].into(), &host).await.cargo
+    }
+
     async fn both(&self) -> (Finding, Finding) {
         let seen = self.look().await;
         (seen.pnpm, seen.uv)
@@ -123,6 +129,162 @@ async fn a_choice_counts_wherever_the_tool_or_the_project_has_it() {
     let host = Host::new();
     put(&host.root.join("deep/pnpm-workspace.yaml"), pnpm);
     assert_eq!(host.both().await.0, Finding::Free);
+}
+
+const CHOICE: &str = "[build]\nbuild-dir = 'target'";
+
+#[tokio::test]
+async fn a_choice_for_cargo_counts_wherever_cargo_or_the_project_has_it() {
+    for file in [
+        ".cargo/config.toml",
+        ".cargo/config",
+        "a/b/.cargo/config.toml",
+    ] {
+        let host = Host::new();
+        host.track(".cargo/config.toml", "[build]\nrustc-wrapper = 'sccache'");
+        host.track("a/Cargo.toml", "[package]");
+        assert_eq!(host.cargo().await, Finding::Free);
+        host.track(file, CHOICE);
+        assert_eq!(host.cargo().await, Finding::Choice, "{file}");
+        assert_eq!(host.both().await.0, Finding::Free);
+    }
+    // Not tracked, but beside a lock file or above the start directory.
+    let mut host = Host::new();
+    put(&host.root.join("deep/er/.cargo/config.toml"), CHOICE);
+    assert_eq!(host.cargo().await, Finding::Free);
+    host.track("deep/er/Cargo.lock", "");
+    assert_eq!(host.cargo().await, Finding::Choice);
+    git(&host.root, &["rm", "-q", "--cached", "deep/er/Cargo.lock"]);
+    assert_eq!(host.cargo().await, Finding::Free);
+    host.look.start = host.root.join("deep/er/src");
+    fs::create_dir(&host.look.start).unwrap();
+    assert_eq!(host.cargo().await, Finding::Choice);
+    // Also outside the mount.
+    let host = Host::new();
+    let above = host.look.mountpoint.parent().unwrap();
+    put(&above.join(".cargo/config.toml"), CHOICE);
+    assert_eq!(host.cargo().await, Finding::Choice);
+}
+
+#[tokio::test]
+async fn the_settings_of_the_user_for_cargo_may_be_links() {
+    let mut host = Host::new();
+    let files = host.home.join("dotfiles/cargo.toml");
+    put(&files, "[build]\njobs = 2");
+    let own = host.home.join(".cargo/config.toml");
+    fs::create_dir(own.parent().unwrap()).unwrap();
+    symlink(&files, &own).unwrap();
+    assert_eq!(host.cargo().await, Finding::Free);
+    // The home directory is often above the mount, and Cargo then finds the file twice.
+    let base = host.look.mountpoint.parent().unwrap().to_path_buf();
+    fs::create_dir(base.join(".cargo")).unwrap();
+    symlink(&files, base.join(".cargo/config.toml")).unwrap();
+    assert_eq!(host.cargo().await, Finding::Free);
+    put(&files, CHOICE);
+    assert_eq!(host.cargo().await, Finding::Choice);
+    fs::remove_file(base.join(".cargo/config.toml")).unwrap();
+    assert_eq!(host.cargo().await, Finding::Choice);
+
+    let mut set = |value: &Path| {
+        let value = value.to_path_buf().into_os_string();
+        host.look.variables.insert("CARGO_HOME".into(), value);
+        host.look.clone()
+    };
+    let cache = host.home.join("cache").display().to_string();
+    let elsewhere = set(&host.home.join("other"));
+    let seen = elsewhere.start([HostFilesTool::Cargo].into(), &cache);
+    assert_eq!(seen.await.cargo, Finding::Free);
+    // A relative one is below the start directory.
+    put(&host.root.join("home/config"), CHOICE);
+    let relative = set(Path::new("home"));
+    let seen = relative.start([HostFilesTool::Cargo].into(), &cache);
+    assert_eq!(seen.await.cargo, Finding::Choice);
+}
+
+#[tokio::test]
+async fn settings_of_cargo_that_cannot_be_read_are_a_doubt() {
+    let host = Host::new();
+    let file = host.root.join(".cargo/config.toml");
+    put(&file, "[build");
+    assert!(is_doubt(&host.cargo().await, "cannot be parsed"));
+    fs::remove_file(&file).unwrap();
+    symlink("/dev/zero", &file).unwrap();
+    assert!(is_doubt(&host.cargo().await, "config.toml' is a link"));
+    fs::remove_file(&file).unwrap();
+    nix::unistd::mkfifo(&file, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    assert!(is_doubt(&host.cargo().await, "is not a regular file"));
+    fs::remove_file(&file).unwrap();
+    // Another name for the same file is no doubt, and a link that leads elsewhere is.
+    put(&file, "");
+    symlink("config.toml", host.root.join(".cargo/config")).unwrap();
+    assert_eq!(host.cargo().await, Finding::Free);
+    put(&file, CHOICE);
+    assert_eq!(host.cargo().await, Finding::Choice);
+    fs::remove_file(host.root.join(".cargo/config")).unwrap();
+    put(&file, "");
+    symlink("../config.toml", host.root.join(".cargo/config")).unwrap();
+    assert!(is_doubt(&host.cargo().await, ".cargo/config' is a link"));
+    // As is the whole directory.
+    fs::remove_dir_all(host.root.join(".cargo")).unwrap();
+    put(&host.home.join("cargo/config.toml"), "");
+    symlink(host.home.join("cargo"), host.root.join(".cargo")).unwrap();
+    assert!(is_doubt(&host.cargo().await, "is behind a link"));
+}
+
+/// Cargo would end each build with an error.
+#[tokio::test]
+async fn a_directory_with_a_brace_is_a_doubt_for_cargo_alone() {
+    let host = Host::new();
+    for name in ["a{b", "a}b", "{workspace-root}"] {
+        let cache = host.home.join(name);
+        put(&cache.join("config/uv/uv.toml"), "");
+        let look = host.look.clone();
+        let seen = look.start(HostFilesTool::ALL.into(), cache.to_str().unwrap());
+        let seen = seen.await;
+        assert!(is_doubt(&seen.cargo, "has a brace"), "{seen:?}");
+        assert_eq!((seen.pnpm, seen.uv), (Finding::Free, Finding::Free));
+    }
+}
+
+#[tokio::test]
+async fn many_crates_are_no_reason_to_leave_cargo_alone_and_many_settings_are() {
+    let host = Host::new();
+    let add = |file: String, text: &str| put(&host.root.join(file), text);
+    let settings = |number: usize| add(format!("p{number}/.cargo/config.toml"), "");
+    for number in 0..=2 * HOST_FILES_PROJECT_FILES_MAX {
+        add(format!("p{number}/Cargo.toml"), "[package]");
+    }
+    (1..HOST_FILES_PROJECT_FILES_MAX).for_each(settings);
+    git(&host.root, &["add", "."]);
+    assert_eq!(host.cargo().await, Finding::Free);
+    settings(HOST_FILES_PROJECT_FILES_MAX);
+    git(&host.root, &["add", "."]);
+    assert_eq!(host.cargo().await, Finding::Free);
+    settings(HOST_FILES_PROJECT_FILES_MAX + 1);
+    git(&host.root, &["add", "."]);
+    let found = host.cargo().await;
+    assert!(
+        is_doubt(&found, "more than 256 settings files"),
+        "{found:?}"
+    );
+}
+
+/// Nothing of the project is started, and Cargo itself is not either.
+#[tokio::test]
+async fn a_look_for_cargo_starts_neither_cargo_nor_a_compiler() {
+    let host = Host::new();
+    let started = host.home.join("started");
+    let text = format!("touch '{}'", started.display());
+    for name in ["cargo", "rustc", "rustup", "hook"] {
+        script(&host.home.join("bin").join(name), &text);
+    }
+    let hook = host.home.join("bin/hook").display().to_string();
+    let settings = format!("[build]\nrustc = '{hook}'\nrustc-wrapper = '{hook}'");
+    host.track(".cargo/config.toml", &settings);
+    host.track("rust-toolchain.toml", "[toolchain]\nchannel = 'x'");
+    host.track("Cargo.toml", "[package]");
+    assert_eq!(host.cargo().await, Finding::Free);
+    assert!(!started.exists());
 }
 
 #[tokio::test]
@@ -493,6 +655,7 @@ async fn nothing_is_looked_at_without_a_tool_to_set_up() {
     host.look.variables.insert("PATH".into(), "/none".into());
     let seen = host.look.clone().start(BTreeSet::new(), "/x").await;
     assert_eq!((seen.pnpm, seen.uv), (Finding::Choice, Finding::Choice));
+    assert_eq!(seen.cargo, Finding::Choice);
     assert!(is_doubt(
         &host.both().await.0,
         "git does not list the files"

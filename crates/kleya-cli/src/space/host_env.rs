@@ -34,9 +34,8 @@ const PNPM_STORE_DIR: &str = "PNPM_CONFIG_STORE_DIR";
 const PNPM_CACHE_DIR: &str = "PNPM_CONFIG_CACHE_DIR";
 /// The variables that `exec` sets for pnpm.
 const PNPM_OWN: [&str; 3] = [PNPM_STORE_TYPE, PNPM_STORE_DIR, PNPM_CACHE_DIR];
-
-/// The tools that `exec` knows how to set up.
-const TOOLS: [HostFilesTool; 2] = [HostFilesTool::Pnpm, HostFilesTool::Uv];
+/// Where Cargo from 1.91 on keeps what a build needs and nobody asked for. An older one ignores it.
+const CARGO_BUILD_DIR: &str = "CARGO_BUILD_BUILD_DIR";
 
 /// Variables with which the caller decides about pnpm, which reads them in either case.
 const PNPM_CHOICES: [&str; 6] = [
@@ -54,6 +53,12 @@ const UV_CHOICES: [&str; 5] = [
     "UV_PREVIEW_FEATURES",
     "UV_CACHE_DIR",
     "UV_CONFIG_FILE",
+];
+/// Variables with which the caller decides about Cargo.
+const CARGO_CHOICES: [&str; 3] = [
+    CARGO_BUILD_DIR,
+    "CARGO_BUILD_TARGET_DIR",
+    "CARGO_TARGET_DIR",
 ];
 
 const MIB: u64 = 1024 * 1024;
@@ -79,6 +84,9 @@ fn own_value(name: &str, dir: &str) -> Option<OsString> {
         PNPM_STORE_TYPE => Some("global".into()),
         PNPM_STORE_DIR => Some(format!("{dir}/pnpm").into()),
         PNPM_CACHE_DIR => Some(format!("{dir}/pnpm/cache").into()),
+        // Cargo puts a hash of the path of `Cargo.toml` there, so that projects with crates of the
+        // same name have their own files.
+        CARGO_BUILD_DIR => Some(format!("{dir}/cargo/{{workspace-path-hash}}").into()),
         _ => None,
     }
 }
@@ -120,7 +128,7 @@ fn take_back(variables: &mut Variables) -> Edits {
         return edits;
     };
     let names: BTreeSet<&str> = names.split(' ').collect();
-    for name in PNPM_OWN {
+    for name in PNPM_OWN.into_iter().chain([CARGO_BUILD_DIR]) {
         let own = own_value(name, &dir);
         if names.contains(name) && variables.get(OsStr::new(name)) == own.as_ref() {
             variables.remove(OsStr::new(name));
@@ -160,7 +168,7 @@ fn is_chosen(tool: HostFilesTool, variables: &Variables) -> bool {
             PNPM_CHOICES.iter().any(is)
         }),
         HostFilesTool::Uv => UV_CHOICES.iter().any(|name| has(name)),
-        HostFilesTool::Cargo => true,
+        HostFilesTool::Cargo => CARGO_CHOICES.iter().any(|name| has(name)),
     }
 }
 
@@ -183,16 +191,18 @@ fn decide(
                 continue;
             }
         }
-        if *tool == HostFilesTool::Uv {
-            let mut dirs = config_dirs(variables);
-            dirs.push(":");
-            dirs.push(config_dir(dir));
-            set.insert(CONFIG_DIRS, Some(dirs));
-        } else {
-            for name in PNPM_OWN {
-                set.insert(name, own_value(name, dir));
+        let whole: &[&'static str] = match tool {
+            HostFilesTool::Pnpm => &PNPM_OWN,
+            HostFilesTool::Cargo => &[CARGO_BUILD_DIR],
+            HostFilesTool::Uv => {
+                let mut dirs = config_dirs(variables);
+                dirs.push(":");
+                dirs.push(config_dir(dir));
+                set.insert(CONFIG_DIRS, Some(dirs));
+                &[]
             }
-        }
+        };
+        set.extend(whole.iter().map(|name| (*name, own_value(name, dir))));
     }
     let names: Vec<&str> = set.keys().copied().collect();
     let names = names.join(" ");
@@ -214,7 +224,7 @@ fn low_disk(dir: &str, space: &SpaceName, free: u64, total: u64) -> Option<Strin
     (free < reserve).then(|| {
         format!(
             "the disk of '{dir}' has {} MiB free, less than the {} MiB that should be; to delete \
-             the packages outside the mount: kleya space scratch clean {space} --host-files",
+             the packages and build files outside the mount: kleya space scratch clean {space} --host-files",
             free / MIB,
             reserve / MIB
         )
@@ -249,20 +259,20 @@ pub(super) async fn prepare(
     let Some(dir) = place.path else {
         let why = place.error.unwrap_or_default();
         output::hint(format_args!(
-            "packages are installed into the mount, because there is no directory for them \
+            "packages and build files go into the mount, because there is no directory for them \
              outside: {why}"
         ));
         return edits;
     };
     if place.created {
         output::hint(format_args!(
-            "packages of workspace '{}' that are installed outside the mount are in '{dir}', which \
-             is not encrypted and is deleted when the Space is unmounted",
+            "packages and build files of workspace '{}' that are kept outside the mount are in \
+             '{dir}', which is not encrypted and is deleted when the Space is unmounted",
             site.workspace
         ));
     }
     let open = |tool: &HostFilesTool| place.tools.contains(tool) && !is_chosen(*tool, &variables);
-    let wanted: BTreeSet<HostFilesTool> = TOOLS.into_iter().filter(open).collect();
+    let wanted: BTreeSet<HostFilesTool> = HostFilesTool::ALL.into_iter().filter(open).collect();
     let look = Look::new(site, variables.clone());
     let seen = look.start(wanted.clone(), &dir).await;
     let (set, notes) = decide(&dir, &wanted, &variables, &seen);
