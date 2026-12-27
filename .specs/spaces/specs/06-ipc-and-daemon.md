@@ -74,7 +74,7 @@ A printed command has every option that the user gave, also the global `--config
 |---|---|---|
 | Before step 3 | Nothing | Correct what the message names and repeat `init` |
 | Before the key was stored | `<name>.json` alone. If storing the key failed, `init` has removed it again. A file that may not have reached the disk counts as not stored and is removed too | No key existed and nothing is in the bucket. Move the file away and repeat `init` |
-| Before the manifest was known to be stored | Configuration and key | Both stay, because the manifest may be in the bucket. Move both to another directory and repeat `init`; stderr says so if `init` could still report. A keychain item is renamed or left, and another name is used. If the prefix is then in use, the manifest had arrived: put both files back and mount the Space |
+| Before the manifest was known to be stored | Configuration and key | Both stay, because the manifest may be in the bucket. Move both to another directory and repeat `init`; stderr says so if `init` could still report. A keychain item is renamed or left, and another name is used. If the prefix is then in use, the manifest had arrived: put both files back and mount the Space. After an exit `2` in step 4 it may instead be that of another host, whose Space this key does not open: use another prefix |
 
 Ctrl-C ends the worker and exits `130`.
 
