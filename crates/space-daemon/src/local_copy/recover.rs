@@ -11,7 +11,7 @@ use super::{
         delete_all, end_tree, end_worktree, ended_place, finish_leaving, hide, keep_leaving,
         set_dir_aside, set_tree_aside,
     },
-    place::{new_place, with_open_dir, worktree_path},
+    place::{new_place, with_open_dir, worktree_path, CLOSED_DIR_MODE},
     record::{boot_id, delete_record, write_record},
 };
 use space_core::{
@@ -273,6 +273,13 @@ pub(super) fn recover(
         delete_record(space_dir)?;
         return Ok(None);
     };
+    if !is_there(&disk, "ws")? {
+        // The copy was about to be deleted itself.
+        with_open_dir(&disk, "", || disk.ensure_dir("ws"))
+            .map_err(|err| at("create", "ws", &err))?;
+        let closed = disk.set_dir_mode("ws", CLOSED_DIR_MODE);
+        closed.map_err(|err| at("create", "ws", &err))?;
+    }
     let recovery = Recovery { vfs, disk, held };
     let boot_id = boot_id()?;
     if record.boot_id == boot_id {

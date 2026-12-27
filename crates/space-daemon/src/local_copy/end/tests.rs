@@ -198,7 +198,7 @@ fn no_more_files_are_set_aside_than_there_are_names() {
 fn a_link_and_a_file_that_its_owner_may_not_write_go_as_well() {
     let ending = Ending::new();
     symlink("a", ending.at("sub/link")).unwrap();
-    fs::set_permissions(ending.at("sub/a"), fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(ending.at("sub/a"), fs::Permissions::from_mode(0o0)).unwrap();
     assert_eq!(ending.delete(Fate::Delete, || {}, || {}), [""; 0]);
     assert!(!ending.at("sub").exists());
 }

@@ -55,7 +55,7 @@ impl LocalCopy {
     ///
     /// If this fails, the copy is left as before, and it can be repeated.
     pub async fn recover(self: &Arc<Self>, held: HeldEpochs) -> Result<()> {
-        assert!(self.is_left());
+        debug_assert!(self.is_left());
         let _alone = self.stop_placing().await;
         let (mut turn, _) = self.turn(None).await?;
         self.vfs.store().synced().await?;
