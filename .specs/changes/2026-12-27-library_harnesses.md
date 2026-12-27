@@ -124,7 +124,7 @@ At the end of the section:
 ### `.specs/nodes/specs/06-library.md` → Outside the scope (Add)
 
 > - Approvals of tools, and workspace trust, of a harness.
-> - Servers that a harness finds in a project. If OMP is started in the home directory, it takes `~/.codex/config.toml` for the file of a project and also starts the servers that are there for `codex` only.
+> - Servers that a harness finds in a project. If OMP is started in the home directory, it takes `~/.codex/config.toml` for the file of a project and also starts the servers that are there for `codex` only. It resolves their `env` and headers a second time too, so a literal or a credential that begins with `!` runs as a command. `docs/library.md` says to start OMP in the directory of a project.
 
 ### `.specs/nodes/specs/06-library.md` → Decisions (Modify)
 
