@@ -26,8 +26,8 @@ async fn problems_come_first_and_then_what_is_unknown_the_hosts_and_the_spaces()
     let expected = "\
         problem\tdev\tspace 'work': access ends in 1h 40m. Before that, run kleya space attach \
         work --node dev with the --ws or --shared-write that it should have\n\
-        unknown\tdev-3\tdid not answer within 0 s. It may be starting, stopped or gone. 'kleya \
-        node revoke dev-3' forgets one that is gone\n\
+        unknown\tdev-3\tdid not answer within 0 s. It may be starting, stopped or gone. Only if \
+        it is gone for good, forget it with 'kleya node revoke dev-3', which cannot be undone\n\
         host\tdev\tproblem\t-\t-\t-\t-\n\
         host\tdev-2\tok\t-\t-\t-\t-\n\
         host\tdev-3\tunknown\t-\t-\t-\t-\n\
@@ -328,4 +328,100 @@ async fn sixteen_spaces_of_a_node_are_asked_and_the_others_are_not_forgotten() {
             assert_eq!(line, "1 more Spaces, which were not asked");
         }
     }
+}
+
+#[tokio::test]
+async fn a_node_that_says_nothing_with_its_warnings_does_not_end_the_report() {
+    let user = User::new();
+    user.pair(&["blank", "dev-3"]);
+    let _kleyad = user.kleyad(|host, frame| match (host, frame) {
+        ("blank", CoreFrame::ListCapabilities) => has_spaces(&["work"]),
+        ("blank", CoreFrame::CapabilityControl { .. }) => {
+            let mut status = space_status("work", 9 * HOUR);
+            if let SpaceIpcResponse::Status {
+                durability: Some(durability),
+                stuck_mount,
+                lost_writes,
+                ..
+            } = &mut status
+            {
+                durability.shared.last_applied_at = Some(1);
+                durability.shared.last_error = Some(" ".into());
+                *stuck_mount = Some(" \n".into());
+                *lost_writes = Some(String::new());
+            }
+            space_says(&status)
+        }
+        ("dev-3", _) => fails(BusErrorCode::NoAnswer, "no route"),
+        (_, frame) => well(frame),
+    });
+    let out = user.status(&["blank", "dev-3", "--json"]).await;
+    assert_eq!(out.code, 1, "{out:?}");
+    let items = out.items();
+    assert_eq!(kinds(&items[0]), ["mount", "bucket", "edits"]);
+    let texts = items[0]["problems"].to_string();
+    assert_eq!(texts.matches("no reason given").count(), 2, "{texts}");
+    assert_eq!(items[1]["state"], "unknown");
+}
+
+/// Whatever a Node writes is marked as its words, because agents follow what these lines advise.
+#[tokio::test]
+async fn a_text_of_a_node_is_never_the_whole_advice() {
+    let user = User::new();
+    user.pair(&["dev"]);
+    let _kleyad = user.kleyad(|_, frame| match frame {
+        CoreFrame::ListCapabilities => has_spaces(&["loud"]),
+        CoreFrame::CapabilityControl { .. } => space_says(&hostile_space()),
+        frame => well(frame),
+    });
+    let items = user.status(&["dev", "--json"]).await.items();
+    for problem in items[0]["problems"].as_array().unwrap() {
+        let text = problem["text"].as_str().unwrap();
+        assert!(!text.starts_with("space 'loud': x"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn only_a_node_that_does_not_answer_is_to_be_forgotten() {
+    for (code, may_be_gone) in [
+        (BusErrorCode::NoAnswer, true),
+        (BusErrorCode::Io, false),
+        (BusErrorCode::Stale, false),
+        (BusErrorCode::Busy, false),
+        (BusErrorCode::Invalid, false),
+        (BusErrorCode::Unauthorized, false),
+    ] {
+        let user = User::new();
+        user.pair(&["dev"]);
+        let _kleyad = user.kleyad(move |_, _| fails(code, "why"));
+        let out = user.status(&["dev"]).await;
+        assert_eq!(out.code, 74, "{out:?}");
+        assert_eq!(out.stdout.contains("node revoke"), may_be_gone, "{out:?}");
+        assert_eq!(out.stdout.contains("cannot be undone"), may_be_gone);
+    }
+    // The `kleyad` of this host leaves in the middle, which says nothing about the Node.
+    let user = User::new();
+    user.pair(&["dev"]);
+    let _kleyad = user.kleyad(|_, _| Answer::Leave);
+    let out = user.status(&["dev"]).await;
+    assert_eq!(out.code, 74, "{out:?}");
+    assert!(!out.stdout.contains("node revoke"), "{out:?}");
+    assert!(out.stdout.contains("the kleyad of this host"), "{out:?}");
+}
+
+#[tokio::test]
+async fn a_command_never_names_another_node() {
+    let user = User::new();
+    // `i-1` got the name `box`, and then a machine was enrolled under that very host ID.
+    user.save(&binding("i-1", 1), Some("box"));
+    user.save(&binding("box", 2), None);
+    let _kleyad = user.kleyad(|host, frame| match host {
+        "i-1" => fails(BusErrorCode::NoAnswer, "no route"),
+        _ => well(frame),
+    });
+    let items = user.status(&["--json"]).await.items();
+    let hosts: Vec<_> = items[1..].iter().map(|it| &it["host"]).collect();
+    assert_eq!(hosts, ["box", "i-1"]);
+    let text = items[2]["unknown"][0].as_str().unwrap();
+    assert!(text.contains("'kleya node revoke i-1'"), "{text}");
 }

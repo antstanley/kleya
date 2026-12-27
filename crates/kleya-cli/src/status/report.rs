@@ -191,9 +191,14 @@ impl HostStatus {
     }
 }
 
-/// The first [`REMOTE_REASON_CHARS_MAX`] characters of a text that a daemon has written.
+/// The first [`REMOTE_REASON_CHARS_MAX`] characters of a text that a daemon has written. One that
+/// says nothing is called that, so that a line never ends in the middle.
 pub(super) fn cut(text: &str) -> String {
-    text.trim().chars().take(REMOTE_REASON_CHARS_MAX).collect()
+    let text = text.trim();
+    if text.is_empty() {
+        return "no reason given".to_owned();
+    }
+    text.chars().take(REMOTE_REASON_CHARS_MAX).collect()
 }
 
 #[cfg(test)]
@@ -203,8 +208,11 @@ mod tests {
     #[test]
     fn a_text_of_another_host_is_cut_after_200_characters() {
         assert_eq!(REMOTE_REASON_CHARS_MAX, 200);
-        for (length, kept) in [(0, 0), (199, 199), (200, 200), (201, 200), (9_000, 200)] {
+        for (length, kept) in [(1, 1), (199, 199), (200, 200), (201, 200), (9_000, 200)] {
             assert_eq!(cut(&"é".repeat(length)).chars().count(), kept);
+        }
+        for blank in ["", " \t\n"] {
+            assert_eq!(cut(blank), "no reason given");
         }
     }
 

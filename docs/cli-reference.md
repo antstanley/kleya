@@ -189,7 +189,7 @@ These are problems:
 | `2` | A Node that was named is revoked |
 | `3` | A Node that was named is not paired |
 | `74` | No problem was found, but at least one thing is unknown. Also if the output cannot be written |
-| `130` | Interrupted. Nothing is printed |
+| `130` | Interrupted. Nothing is printed, unless printing had begun |
 
 Each Node has 15 seconds, and 16 are asked at the same time. After three seconds, stderr names those that have not answered.
 

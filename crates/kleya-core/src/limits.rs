@@ -153,6 +153,9 @@ pub const STATUS_END_SECONDS: u64 = 7_200;
 /// `kleya status`: a Space that has taken in nothing from its bucket for this long, although it
 /// looks every 30 s, does not reach it (5 min).
 pub const STATUS_BUCKET_SILENT_SECONDS: u64 = 300;
+/// `kleya status`: a Space that stores shared changes for this long, and takes in nothing from its
+/// bucket meanwhile, may hang (1 h). Until then it may only have much to store.
+pub const STATUS_PUBLISHING_SECONDS_MAX: u64 = 3_600;
 /// `kleya status`: Spaces of one host that are asked.
 pub const STATUS_SPACES_MAX: usize = 16;
 /// `kleya status`: names of workspaces in one line. The others are counted.
@@ -217,6 +220,7 @@ const _: () = assert!(LAUNCH_PROGRESS_SECONDS < CLOUD_INIT_TIMEOUT_SECONDS);
 const _: () = assert!(NODE_WAIT_HINT_SECONDS < NODE_READY_REPLY_SECONDS_MAX);
 const _: () = assert!(LIST_MISSING_NODES_MAX > 0);
 const _: () = assert!(STATUS_DISK_FREE_PERCENT_MIN < 100 && STATUS_MEMORY_FREE_PERCENT_MIN < 100);
+const _: () = assert!(STATUS_BUCKET_SILENT_SECONDS < STATUS_PUBLISHING_SECONDS_MAX);
 const _: () = assert!(STATUS_SPACES_MAX > 0 && STATUS_WORKSPACES_SHOWN > 0);
 // Another command finds a place while `kleya status` waits for Nodes that are gone.
 const _: () = assert!(NODES_ASKED_AT_ONCE > 0 && NODES_ASKED_AT_ONCE < CORE_SETUPS_MAX);

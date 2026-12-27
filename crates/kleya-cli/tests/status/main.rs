@@ -194,6 +194,8 @@ type Script = dyn Fn(&str, &CoreFrame) -> Answer + Send + Sync;
 enum Answer {
     Give(BusResponse),
     Silence,
+    /// The connection is closed.
+    Leave,
 }
 
 /// A scripted `kleyad`, which ends when this is dropped.
@@ -228,6 +230,7 @@ async fn serve(
             BusRequest::RemoteCoreRequest { binding, frame, .. } => {
                 match script(&binding.host_id, &frame) {
                     Answer::Give(answer) => answer,
+                    Answer::Leave => return,
                     Answer::Silence => {
                         // Until the command gives up.
                         let _ = stream.read_u8().await;

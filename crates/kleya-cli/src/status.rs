@@ -55,8 +55,14 @@ pub(crate) async fn run(
         ask(targets, cfg, now).await
     };
     let hosts = Box::pin(wait_or_cancel("kleya status", cancel, work)).await?;
-    show::print(&hosts, json, now)?;
-    Ok(exit_status(&hosts))
+    let status = exit_status(&hosts);
+    // On a thread of its own, because a reader that does not read on would hold up an interrupt.
+    let printed = async {
+        let printing = tokio::task::spawn_blocking(move || show::print(&hosts, json, now));
+        printing.await.map_err(|e| Error::Io(io::Error::other(e)))?
+    };
+    wait_or_cancel("kleya status", cancel, printed).await?;
+    Ok(status)
 }
 
 /// `1` for a problem, also beside something unknown, which must not hide it.

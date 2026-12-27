@@ -178,7 +178,7 @@ Nothing was started in either case. The message names the instance type, market,
 The Node may be starting, stopped or gone. The other lines are complete all the same.
 
 - If its provider still lists it, start it or wait. `kleya list --provider aws` shows its state.
-- If it was ended without `kleya`, for example a spot instance that was taken back, forget it with `kleya node revoke dev-3`. Until then, `kleya status` exits with `74` or `1`.
+- If it was ended without `kleya`, for example a spot instance that was taken back, forget it with `kleya node revoke dev-3`. That cannot be undone. Until then, `kleya status` exits with `74` or `1`.
 - `does not accept this host` means that the Node is paired with another machine, or no longer with this one. Pair it again with [`kleya node enroll`](cli-reference.md#kleya-node-enroll).
 
 ### LAN / loopback peer dialing

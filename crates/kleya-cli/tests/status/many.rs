@@ -115,8 +115,8 @@ async fn nodes_that_never_answer_are_named_once_and_hide_nothing() {
     let expected = "\
         unknown\thalf\tspace 'b': the Node did not answer within 15 s\n\
         unknown\thalf\tspace 'c': the Node did not answer within 15 s\n\
-        unknown\tsilent\tdid not answer within 15 s. It may be starting, stopped or gone. \
-        'kleya node revoke silent' forgets one that is gone\n\
+        unknown\tsilent\tdid not answer within 15 s. It may be starting, stopped or gone. Only if it \
+        is gone for good, forget it with 'kleya node revoke silent', which cannot be undone\n\
         host\tdev\tok\t-\t-\t-\t-\n\
         host\thalf\tunknown\t-\t-\t-\t-\n\
         host\tsilent\tunknown\t-\t-\t-\t-\n";
@@ -161,5 +161,33 @@ async fn a_reader_that_has_left_is_an_error_and_no_crash() {
         assert_eq!(out.code, 74, "{out:?}");
         assert!(out.stderr.contains("cannot write the output"), "{out:?}");
         assert!(!out.stderr.contains("panicked"), "{out:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_interrupt_ends_a_command_whose_output_nobody_reads() {
+    use std::io::Write as _;
+    let user = User::new();
+    user.pair(&["dev"]);
+    let _kleyad = user.kleyad(|_, frame| well(frame));
+    for args in [&["dev"][..], &["dev", "--json"]] {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        rustix::io::ioctl_fionbio(&writer, true).unwrap();
+        // Byte by byte at the end, so that not one more fits.
+        for size in [4_096, 1] {
+            while writer.write(&vec![b' '; size]).is_ok() {}
+        }
+        rustix::io::ioctl_fionbio(&writer, false).unwrap();
+        let child = user.command(args).stdout(writer).spawn().unwrap();
+        let pid = Pid::from_raw(i32::try_from(child.id().unwrap()).unwrap()).unwrap();
+        // Until it has been asked everything and writes.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let interrupted = std::time::Instant::now();
+        kill_process(pid, Signal::INT).unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output()).await;
+        let out = ended.expect("it waits for a reader").unwrap();
+        assert_eq!(out.status.code(), Some(130), "{out:?}");
+        assert!(interrupted.elapsed() < Duration::from_secs(5));
+        drop(reader);
     }
 }

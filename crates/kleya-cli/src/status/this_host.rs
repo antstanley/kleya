@@ -331,6 +331,7 @@ fn judge_space(host: &mut HostStatus, local: Local, configured: &[SpaceName], no
         node: None,
         is_configured: configured.contains(&space),
         mountpoint: elsewhere.as_deref(),
+        is_headless: false,
     };
     Judge {
         host,

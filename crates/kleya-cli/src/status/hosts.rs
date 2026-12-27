@@ -4,7 +4,7 @@ use super::report::HostStatus;
 use crate::bindings::BindingStore;
 use kleya_core::{Error, PluginName, Result};
 use kleya_ipc::{HostBinding, HostBindingState};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// How the output calls the host that runs the command.
 pub(super) const THIS_HOST: &str = "this-host";
@@ -98,12 +98,14 @@ fn choose_from(store: &BindingStore, handles: &[String]) -> Result<Targets> {
         tracing::warn!(%error, "the names of the Nodes cannot be read");
         BTreeMap::new()
     });
+    let every = store.every()?;
+    let host_ids: BTreeSet<String> = every.iter().map(|(host_id, _)| host_id.clone()).collect();
     let mut unreadable = Vec::new();
     let mut paired = Vec::new();
-    for (host_id, binding) in store.every()? {
+    for (host_id, binding) in every {
         match binding {
             Ok(binding) if binding.state == HostBindingState::Paired => {
-                let name = printable_name(&aliases, &host_id);
+                let name = printable_name(&aliases, &host_ids, &host_id);
                 paired.push(Paired { name, binding });
             }
             Ok(_) => {}
@@ -160,11 +162,21 @@ fn by_machine(paired: Vec<Paired>) -> Vec<Machine> {
     machines
 }
 
-/// How the output calls the Node `host_id`: never by the word for this host.
-fn printable_name(aliases: &BTreeMap<String, String>, host_id: &str) -> String {
+/// How the output calls the Node `host_id`: never by the word for this host, and only by a name
+/// that a printed command can use. A command takes a name that is also one of the `host_ids` for
+/// that Node, and one that begins with `-` for an option.
+fn printable_name(
+    aliases: &BTreeMap<String, String>,
+    host_ids: &BTreeSet<String>,
+    host_id: &str,
+) -> String {
     let names = aliases.iter().filter(|(_, id)| *id == host_id);
     let mut names = names.map(|(name, _)| name);
-    let usable = names.find(|name| !name.is_empty() && *name != THIS_HOST);
+    let is_usable = |name: &String| {
+        let is_word = !name.is_empty() && !name.starts_with('-') && *name != THIS_HOST;
+        is_word && !host_ids.contains(name)
+    };
+    let usable = names.find(|name| is_usable(name));
     usable.map_or_else(|| host_id.to_owned(), Clone::clone)
 }
 
@@ -239,6 +251,22 @@ mod tests {
         // No Node is called as this host is.
         assert_eq!(names(&all), [&["alpha", "zeta"][..], &["beta"], &["i-4"]]);
         assert_eq!(all.machines[0].names_beside("zeta"), ["alpha"]);
+    }
+
+    #[test]
+    fn a_name_that_a_command_takes_for_something_else_is_not_used() {
+        let host_ids = ["i-1", "i-2", "box"].map(str::to_owned).into();
+        for (names, expected) in [
+            (&["dev"][..], "dev"),
+            (&["box"], "i-1"),
+            (&["--yes"], "i-1"),
+            (&["--yes", "box", "", THIS_HOST, "zeta"], "zeta"),
+            (&[], "i-1"),
+        ] {
+            let aliases = names.iter().map(|it| ((*it).to_owned(), "i-1".to_owned()));
+            let name = printable_name(&aliases.collect(), &host_ids, "i-1");
+            assert_eq!(name, expected, "{names:?}");
+        }
     }
 
     #[test]

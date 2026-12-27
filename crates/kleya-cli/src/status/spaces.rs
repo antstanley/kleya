@@ -8,7 +8,8 @@ use super::{
 };
 use crate::space::utc;
 use kleya_core::limits::{
-    STATUS_BUCKET_SILENT_SECONDS, STATUS_END_SECONDS, STATUS_WORKSPACES_SHOWN,
+    STATUS_BUCKET_SILENT_SECONDS, STATUS_END_SECONDS, STATUS_PUBLISHING_SECONDS_MAX,
+    STATUS_WORKSPACES_SHOWN,
 };
 use space_core::{
     limits::RECORD_TIME_SKEW_SECONDS,
@@ -106,7 +107,9 @@ impl Judge<'_> {
         let Some((issued_at, expires_at)) = facts.grant else {
             // Somebody may have stopped the daemon on purpose, and then only its edits matter.
             if facts.is_retained && facts.is_running {
-                let text = format!("access has ended. To go on, {renew}");
+                // The daemon does not say which. Whoever took the access away must not give it back
+                // only because this line asks for it.
+                let text = format!("access has ended or was revoked. If it is to go on, {renew}");
                 self.problem(ProblemKind::AccessEnds, &text);
             }
             return false;
@@ -134,7 +137,13 @@ impl Judge<'_> {
 
     fn mount(&mut self, facts: &SpaceFacts, has_access: bool) {
         if let Some(stuck) = &facts.stuck_mount {
-            let text = cut(stuck);
+            // Its text ends with a command. That of a Node is a claim, and a part of one is no help.
+            let text = if self.place.node.is_none() {
+                format!("a mount of it hangs: {stuck}")
+            } else {
+                let look = self.look("status");
+                format!("a mount of it hangs, and programs on the host with it{look}")
+            };
             self.problem(ProblemKind::Mount, &text);
         }
         // Without access it cannot be mounted, and that is said already.
@@ -214,6 +223,10 @@ impl Judge<'_> {
         // Access that is new has not had the time.
         let since = shared.last_applied_at.unwrap_or(issued_at);
         if since > self.now.saturating_add(RECORD_TIME_SKEW_SECONDS) {
+            if shared.last_applied_at.is_none() {
+                // The line about the access has said that already.
+                return;
+            }
             self.unknown(&format!(
                 "whether it reaches its bucket, because it says that it did at {}, and that is \
                  not over yet. A clock is wrong. 'date -u' shows that of this host",
@@ -232,7 +245,8 @@ impl Judge<'_> {
         );
         let Some(error) = shared.last_error.as_deref() else {
             // It may be busy with much data, or the machine has just woken up.
-            if shared.state != SharedPublicationState::Publishing {
+            let is_storing = shared.state == SharedPublicationState::Publishing;
+            if !is_storing || silent >= STATUS_PUBLISHING_SECONDS_MAX {
                 self.unknown(&format!(
                     "{what}, and no reason is known{}",
                     self.look("status")
@@ -257,7 +271,10 @@ impl Judge<'_> {
     /// What a store has that no daemon can store at the moment.
     fn kept_store(&mut self, facts: &SpaceFacts) {
         if let Some(lost) = &facts.lost_writes {
-            let text = format!("{}. Check the files that were written last", cut(lost));
+            let text = format!(
+                "edits may be lost: {}. Check the files that were written last",
+                cut(lost)
+            );
             self.problem(ProblemKind::Edits, &text);
         }
         // With a key, the daemon has listed the edits themselves.
@@ -345,6 +362,7 @@ mod tests {
                 node,
                 is_configured,
                 mountpoint: None,
+                is_headless: false,
             },
             now: NOW,
         };
@@ -464,7 +482,10 @@ mod tests {
         ] {
             let mut facts = well();
             facts.grant = Some((NOW + ahead, NOW + 30 * DAY));
-            assert_eq!(report(facts).state(), state, "{ahead}");
+            shared(&mut facts).last_applied_at = None;
+            let host = report(facts);
+            assert_eq!(host.state(), state, "{ahead}");
+            assert!(host.unknown.len() <= 1, "one cause is one line: {host:?}");
             let mut facts = well();
             shared(&mut facts).last_applied_at = Some(NOW + ahead);
             assert_eq!(report(facts).state(), state, "{ahead}");
@@ -503,15 +524,20 @@ mod tests {
 
     #[test]
     fn a_silent_bucket_without_a_reason_is_unknown() {
-        for (state, expected) in [
-            (SharedPublicationState::Clean, HostState::Unknown),
-            (SharedPublicationState::Pending, HostState::Unknown),
-            (SharedPublicationState::Publishing, HostState::Ok),
+        use SharedPublicationState::{Clean, Pending, Publishing};
+        assert_eq!(STATUS_PUBLISHING_SECONDS_MAX, 3_600);
+        for (state, silent, expected) in [
+            (Clean, 300, HostState::Unknown),
+            (Pending, 300, HostState::Unknown),
+            (Publishing, 300, HostState::Ok),
+            (Publishing, 3_599, HostState::Ok),
+            (Publishing, 3_600, HostState::Unknown),
+            (Publishing, 3_601, HostState::Unknown),
         ] {
             let mut facts = well();
             shared(&mut facts).state = state;
-            shared(&mut facts).last_applied_at = Some(NOW - 300);
-            assert_eq!(report(facts).state(), expected, "{state}");
+            shared(&mut facts).last_applied_at = Some(NOW - silent);
+            assert_eq!(report(facts).state(), expected, "{state} {silent}");
         }
     }
 
@@ -595,8 +621,16 @@ mod tests {
         facts.mountpoint = None;
         assert_eq!(kinds(&report(facts)), [], "it is attached without a mount");
         let mut facts = well();
-        facts.stuck_mount = Some("programs still wait. To end that, restart".into());
-        assert_eq!(kinds(&report(facts)), [ProblemKind::Mount]);
+        let command = "sudo tee /sys/fs/nfs/0:52/shutdown";
+        facts.stuck_mount = Some(format!("{} until you run {command}", "x".repeat(400)));
+        let host = report(facts.clone());
+        assert_eq!(kinds(&host), [ProblemKind::Mount]);
+        let text = &host.problems[0].text;
+        assert!(text.ends_with(command), "it lacks its end: {text}");
+        let node = report_at(Some("dev"), true, facts);
+        let text = &node.problems[0].text;
+        assert!(!text.contains("sudo"), "a command of the Node: {text}");
+        assert!(text.contains("'kleya node exec dev -- kleya space status work'"));
         // It cannot be mounted before there is access, and one line says so.
         let mut facts = well();
         facts.is_mounted = false;

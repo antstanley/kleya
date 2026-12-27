@@ -1,7 +1,7 @@
 //! What a paired Node says of itself, over `kleya/core/1` and through the local `kleyad`.
 
 use super::{
-    advice::{about_absent, shell_word, Place},
+    advice::{about_absent, shell_word, state_at, Place},
     hosts::{Machine, Paired},
     limited,
     report::{cut, HostStatus, ProblemKind, SpaceReport},
@@ -59,13 +59,25 @@ pub(super) async fn ask(asker: &Asker, machine: &Machine) -> HostStatus {
     let mut awaited = Awaited::Node;
     let work = ask_everything(asker, machine, &mut host, &mut awaited);
     // It drops the connection to `kleyad`, which then ends the request.
-    let why = match timeout(ASKED, Box::pin(work)).await {
+    let (why, is_silent) = match timeout(ASKED, Box::pin(work)).await {
         Ok(Ok(())) => return host,
-        Ok(Err(error)) => format!("could not be asked: {}", cut(&error.to_string())),
-        Err(_) => format!("did not answer within {NODES_ASKED_SECONDS} s"),
+        // That says nothing about the Node.
+        Ok(Err(error)) => {
+            let error = cut(&error.to_string());
+            let why =
+                format!("could not be asked, because the kleyad of this host failed: {error}");
+            (why, false)
+        }
+        Err(_) => (
+            format!("did not answer within {NODES_ASKED_SECONDS} s"),
+            true,
+        ),
     };
     match awaited {
-        Awaited::Node => host.unknown(format!("{why}. {}", asker.about(&machine.names()[0]))),
+        Awaited::Node if is_silent => {
+            host.unknown(format!("{why}. {}", asker.about(&machine.names()[0])));
+        }
+        Awaited::Node => host.unknown(why),
         Awaited::Daemons => host.unknown(format!("which daemons and Spaces it has: it {why}")),
         Awaited::Spaces(spaces) => {
             for space in spaces {
@@ -102,7 +114,7 @@ async fn ask_everything(
         };
         // Another pairing may have replaced this one.
         let is_last = failure.code != BusErrorCode::Unauthorized;
-        refusal = refusal.or(Some(describe(&failure, begun, &asker.about(paired))));
+        refusal = refusal.or(Some(describe(&failure, begun, asker, paired)));
         if is_last {
             break;
         }
@@ -112,18 +124,22 @@ async fn ask_everything(
 }
 
 /// Why the Node could not be asked at all.
-fn describe(failure: &BusFailure, begun: Instant, about: &str) -> String {
+fn describe(failure: &BusFailure, begun: Instant, asker: &Asker, paired: &Paired) -> String {
     let reason = cut(&failure.reason);
     match failure.code {
         BusErrorCode::NoAnswer => {
             let seconds = begun.elapsed().as_secs();
-            format!("did not answer within {seconds} s. {about}")
+            format!("did not answer within {seconds} s. {}", asker.about(paired))
         }
         BusErrorCode::Unauthorized => format!(
             "does not accept this host: {reason}. 'kleya node enroll --help' says how to pair it \
              again"
         ),
-        _ => format!("could not be asked: {reason}. {about}"),
+        // It may well be there, so nothing here advises to forget it.
+        _ => match asker.listing.get(&paired.binding.provider) {
+            Some(provider) => format!("could not be asked: {reason}. {}", state_at(provider)),
+            None => format!("could not be asked: {reason}"),
+        },
     }
 }
 
@@ -328,6 +344,8 @@ fn report_space(
         node: Some(&paired.name),
         is_configured: asker.configured.contains(space),
         mountpoint: None,
+        // A daemon with a grant knows where it mounts.
+        is_headless: facts.grant.is_some() && facts.mountpoint.is_none(),
     };
     Judge {
         host,

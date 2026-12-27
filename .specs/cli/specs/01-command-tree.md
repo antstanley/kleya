@@ -45,7 +45,7 @@ Every operator and agent workflow enters through `kleya` ([`crates/kleya-cli/src
 $ kleya status
 problem	this-host	disk of /home/me: 3.9 GiB of 100.0 GiB free. Delete what is not needed, for example the output of old builds
 problem	dev	space 'work': access ends in 1h 40m. Before that, run kleya space attach work --node dev with the --ws or --shared-write that it should have
-unknown	dev-3	did not answer within 15 s. It may be starting, stopped or gone. 'kleya list --provider aws' shows its state, and 'kleya node revoke dev-3' forgets one that is gone
+unknown	dev-3	did not answer within 15 s. It may be starting, stopped or gone. 'kleya list --provider aws' shows its state. Only if it is gone for good, forget it with 'kleya node revoke dev-3', which cannot be undone
 host	this-host	problem	disk 97%	memory 48%	load 2.1/10	-
 host	dev	problem	-	-	-	-
 host	dev-2	ok	-	-	-	-
@@ -60,7 +60,7 @@ The first word of a line says what it is. All `problem` lines come first, then a
 
 The fourth column of a `space` line is the time for which the host still has access. It is `ended` if the access has ended and a local store is kept, `stopped` if a store is kept and no daemon runs, and `-` for a daemon without a Space.
 
-**Names.** A machine that is paired under several names is asked once, under the first name that it accepts, and has one line. `other_names` in `--json` has the others. An alias `this-host` is not shown, because that is the word for this host; the host ID stands for it.
+**Names.** A machine that is paired under several names is asked once, under the first name that it accepts, and has one line. `other_names` in `--json` has the others. An alias is only shown if a printed command can use it. The host ID stands for one that is `this-host`, the word for this host, for one that begins with `-`, and for one that is also the host ID of another binding, because every command would take it for that one.
 
 ### What is a problem
 
@@ -75,9 +75,9 @@ The fourth column of a `space` line is the time for which the host still has acc
 | `revision` | `kleyad` or `kleya-noded` is of another build than this `kleya`, so that commands are refused |
 | `nodes-stopped` | On a Node, `kleya-noded` is not registered |
 
-The text of each names the command that helps, if there is one. `pending` and `flushing` are normal, because every edit is flushed soon. Load is shown and is never a problem: a Node is there to be busy. A `kleya-spaced` of another build is shown in `--json` only, because a mounted Space [keeps the build that it was mounted with](../../core/specs/04-supervision-and-updates.md). So is a `kleyad` of another build that `kleya status` finds on the Node that it runs on, because the commands there are not refused.
+The text of each names the command that helps, if there is one. Only a Node that did not answer may be gone, so only then the line names `kleya node revoke`, and says that it cannot be undone. An access that a daemon no longer has may also have been revoked on purpose, and the line says so. For a Space that a Node has without a mount, the command to renew the access has `--no-mount`. `pending` and `flushing` are normal, because every edit is flushed soon. Load is shown and is never a problem: a Node is there to be busy. A `kleya-spaced` of another build is shown in `--json` only, because a mounted Space [keeps the build that it was mounted with](../../core/specs/04-supervision-and-updates.md). So is a `kleyad` of another build that `kleya status` finds on the Node that it runs on, because the commands there are not refused.
 
-**A bucket that is silent.** `kleya-spaced` looks at its bucket every `SHARED_POLL_SECONDS` (30), with or without a mount and also if there is nothing to store. `last_applied_at` of the shared data is the time at which it last succeeded, or the begin of the grant if it never did. While an expired login or a broken network stops this, `state` stays `clean` until there is something to store. That is why the age of `last_applied_at` decides, and not `state`. Without an error the reason is not known, for example just after a laptop has woken up, and the line is an `unknown` one. A pass that is `publishing` is given its time.
+**A bucket that is silent.** `kleya-spaced` looks at its bucket every `SHARED_POLL_SECONDS` (30), with or without a mount and also if there is nothing to store. `last_applied_at` of the shared data is the time at which it last succeeded, or the begin of the grant if it never did. While an expired login or a broken network stops this, `state` stays `clean` until there is something to store. That is why the age of `last_applied_at` decides, and not `state`. Without an error the reason is not known, for example just after a laptop has woken up, and the line is an `unknown` one. A pass that is `publishing` is given its time, but after `STATUS_PUBLISHING_SECONDS_MAX` (3,600) the line is an `unknown` one, because a bucket that takes a request and never answers looks the same.
 
 **A clock that is wrong.** The time left is counted by the clock of this host, which has signed the grants that it gave. A grant or a contact with the bucket that begins more than `RECORD_TIME_SKEW_SECONDS` (300) in the future is an `unknown` line that names the clock, and not a Space that is well.
 
@@ -104,7 +104,7 @@ This works on a Node that is not ready, starts no program, and does not wait for
 | No problem was found, but there is at least one `unknown` | `74` |
 | A `HANDLE` is not paired | `3`, or `2` if it is revoked. Nothing is asked |
 | The output cannot be written | `74` |
-| SIGINT. Nothing is printed on stdout | `130` |
+| SIGINT. Nothing is printed on stdout, unless printing had begun | `130` |
 
 `--json` emits an `items` envelope with one [`HostStatus`](canonical-types.schema.json) for each host, also with `1` and `74`. It has the problems, all measured values, every workspace, and times as Unix seconds.
 
@@ -113,6 +113,7 @@ This works on a Node that is not ready, starts no program, and does not wait for
 Everything in the answer is a claim of the Node. A Node can hide a problem or invent one. So nothing in Kleya acts on the answer, and the output is no proof that a Node is safe or that edits are stored: `kleya terminate` still asks each Space to unmount.
 
 - **No command from a claim.** A printed command contains only names that this host has itself, quoted for the shell. A Space that is not configured on this host appears in no command. The grant in `Status` is not checked, because that needs the root key. The line about access therefore never repeats the workspaces or the `--shared-write` that the Node says it has: an operator who copies the command would otherwise give a Node what it asks for.
+- **Marked.** A text from the Node only follows words of `kleya` that say what it is, because agents act on these lines. The text of `stuck_mount`, which ends with a command, is shown for this host only, and whole. For a Node, the line names `kleya space status`.
 - **Bounded.** An answer has at most the size of a frame. One that is too large, not valid or for another Space is `unknown` for that part. A text from the Node, such as a reason, is cut after `REMOTE_REASON_CHARS_MAX` (200) characters and [escaped](../../design-guidelines.md#text-from-other-hosts). A `space` line names at most `STATUS_WORKSPACES_SHOWN` (8) workspaces and the number of the others.
 - **Its own lines only.** Names of Nodes are those of this host, so a Node cannot speak for another.
 

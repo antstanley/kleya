@@ -13,17 +13,26 @@ pub(super) struct Place<'a> {
     pub(super) is_configured: bool,
     /// Where the daemon of this host says that the Space was mounted, if not at the usual place.
     pub(super) mountpoint: Option<&'a str>,
+    /// Whether a Node says that it has the Space without a mount, and may not be able to mount it.
+    pub(super) is_headless: bool,
 }
 
 impl Place<'_> {
     /// How the host gets access to `space` again, or for longer.
     pub(super) fn renew(&self, space: &SpaceName) -> String {
         match (self.node, self.is_configured) {
-            (Some(node), true) => format!(
-                "run kleya space attach {space} --node {} with the --ws or --shared-write that \
-                 it should have",
-                shell_word(node)
-            ),
+            (Some(node), true) => {
+                let headless = if self.is_headless {
+                    ", and with --no-mount, because it is not mounted there"
+                } else {
+                    ""
+                };
+                format!(
+                    "run kleya space attach {space} --node {} with the --ws or --shared-write \
+                     that it should have{headless}",
+                    shell_word(node)
+                )
+            }
             (None, true) => {
                 let mut command = format!("run kleya space mount {space}");
                 if let Some(path) = self.mountpoint {
@@ -50,19 +59,17 @@ impl Place<'_> {
 
 /// What to do about a Node that does not answer. `provider` is given if its plugin can list Nodes.
 pub(super) fn about_absent(node: &str, provider: Option<&PluginName>) -> String {
-    let node = shell_word(node);
-    let mut advice = "It may be starting, stopped or gone. ".to_owned();
-    if let Some(provider) = provider {
-        let _ = write!(
-            advice,
-            "'kleya list --provider {provider}' shows its state, and "
-        );
-    }
-    let _ = write!(
-        advice,
-        "'kleya node revoke {node}' forgets one that is gone"
-    );
-    advice
+    let state = provider.map_or_else(String::new, |it| format!("{}. ", state_at(it)));
+    format!(
+        "It may be starting, stopped or gone. {state}Only if it is gone for good, forget it with \
+         'kleya node revoke {}', which cannot be undone",
+        shell_word(node)
+    )
+}
+
+/// Where the state of a Node of `provider` can be seen.
+pub(super) fn state_at(provider: &PluginName) -> String {
+    format!("'kleya list --provider {provider}' shows its state")
 }
 
 /// `text` as one word for a shell.
@@ -101,6 +108,7 @@ mod tests {
             node: Some("dev"),
             is_configured: false,
             mountpoint: None,
+            is_headless: false,
         };
         assert_eq!(place.space_command("status", &space), None);
         assert!(!place.renew(&space).contains("work"));
@@ -110,9 +118,14 @@ mod tests {
         };
         let command = place.space_command("status", &space).unwrap();
         assert_eq!(command, "kleya node exec dev -- kleya space status work");
-        assert!(place
-            .renew(&space)
-            .starts_with("run kleya space attach work --node dev with"));
+        let renew = place.renew(&space);
+        assert!(renew.starts_with("run kleya space attach work --node dev with"));
+        assert!(!renew.contains("--no-mount"), "{renew}");
+        let place = Place {
+            is_headless: true,
+            ..place
+        };
+        assert!(place.renew(&space).contains("with --no-mount"));
     }
 
     #[test]
@@ -122,6 +135,7 @@ mod tests {
             node: None,
             is_configured: true,
             mountpoint,
+            is_headless: false,
         };
         assert_eq!(place(None).renew(&space), "run kleya space mount work");
         let elsewhere = place(Some("/mnt/my work")).renew(&space);
@@ -141,6 +155,9 @@ mod tests {
         );
         let other = about_absent("dev", None);
         assert!(!other.contains("kleya list"), "{other}");
-        assert!(other.contains("'kleya node revoke dev' forgets"), "{other}");
+        assert!(
+            other.contains("'kleya node revoke dev', which cannot"),
+            "{other}"
+        );
     }
 }
