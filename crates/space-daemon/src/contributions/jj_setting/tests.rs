@@ -77,6 +77,15 @@ fn a_file_that_is_too_large_is_no_pointer() {
     }
 }
 
+#[test]
+fn what_cannot_be_looked_at_is_an_error_and_not_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(matches!(entry_on_disk(dir.path(), "missing"), Ok(None)));
+    // No file system has names of this length.
+    let name = "x".repeat(4_096);
+    assert!(entry_on_disk(dir.path(), &name).is_err());
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_repository_is_looked_at_again_when_it_is_another_or_after_a_while() {
     let now = Instant::now();

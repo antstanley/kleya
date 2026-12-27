@@ -194,6 +194,55 @@ async fn a_repository_outside_the_space_is_left_alone() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pointer_that_is_too_large_is_not_followed() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0x9a);
+    let a = lab.host().await;
+    a.attach("agent-1", false).await;
+    // Another host could have put a file of any size there.
+    a.sh(
+        "cd ws/agent-1; jj git init --quiet x 2> /dev/null; mkdir .jj
+          { printf './%.0s' $(seq 512); printf ../x/.jj/repo; } > .jj/repo",
+    )
+    .await;
+    a.look().await;
+    a.sh("! ls ws/agent-1/x/.jj/repo/config-id 2> /dev/null")
+        .await;
+    assert_eq!(a.problem().await, None);
+    a.sh("printf ../x/.jj/repo > ws/agent-1/.jj/repo").await;
+    a.look().await;
+    assert_eq!(a.sh(&VALUE.replace("agent-1", "agent-1/x")).await, KEPT);
+    a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failure_in_a_repository_with_an_id_is_tried_again() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0x9b);
+    let a = lab.host().await;
+    a.attach("agent-1", false).await;
+    a.sh(JJ_REPOSITORY).await;
+    a.sh("cd ws/agent-1; jj config set --repo ui.color never
+          jj config path --repo > \"$HOME/path\"
+          echo 'broken =' > \"$(cat \"$HOME/path\")\"")
+        .await;
+    a.look().await;
+    let problem = a.problem().await.expect("the settings cannot be read");
+    assert!(problem.starts_with("jj may hide commits in ws/agent-1: "));
+    let id = a.sh("cat repo/.jj/repo/config-id").await;
+    a.sh("echo > \"$(cat \"$HOME/path\")\"").await;
+    a.attach("agent-1", false).await;
+    assert_eq!(a.problem().await, None);
+    assert_eq!(a.sh(VALUE).await, KEPT);
+    assert_eq!(a.sh("cat repo/.jj/repo/config-id").await, id);
+    a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_status_says_why_a_setting_is_missing_and_all_else_works() {
     if !can_mount() {
         return;
