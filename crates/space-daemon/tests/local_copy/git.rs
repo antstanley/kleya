@@ -1,7 +1,7 @@
 //! From the disk to the store: the repository, while Git works in it.
 
 use super::{
-    changes::Mapped,
+    disk_support::Mapped,
     local_copy_support::{dev, disk_dir, git_in, problems, Copy, Stored},
 };
 use space_core::local_copy::{CopyProblemReason, PassPurpose};

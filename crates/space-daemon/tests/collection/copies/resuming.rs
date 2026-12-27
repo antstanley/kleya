@@ -20,17 +20,6 @@ impl Copied {
         record["boot_id"] = "0f3c2a10-1b2c-4d5e-8f90-0a1b2c3d4e5f".into();
         fs::write(&path, record.to_string()).unwrap();
     }
-
-    fn kept(&self, path: &str) -> Vec<u8> {
-        fs::read(self.path().join(".kleya/ended").join(path)).unwrap()
-    }
-}
-
-/// The paths that the status names, without the way to them.
-fn named(status: &LocalCopyStatus) -> Vec<&str> {
-    let problems = status.problems.iter();
-    let kept = problems.filter(|it| it.reason == CopyProblemReason::Kept);
-    kept.map(|it| it.path.as_str()).collect()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

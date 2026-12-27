@@ -1,5 +1,6 @@
 //! From the disk to the store: files of a workspace.
 
+use super::disk_support::Mapped;
 use super::local_copy_support::{
     dev, disk_dir, problems, set_clock, workspace, Copy, DiskDir, Stored,
 };
@@ -21,7 +22,7 @@ use std::{
         net::UnixListener,
     },
     path::Path,
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -117,43 +118,6 @@ fn a_file_with_its_old_size_and_time_is_noticed() {
     fs::rename(at("tmp"), at("b")).unwrap();
     assert_eq!(copy.background().edits, 2);
     copy.assert_same();
-}
-
-/// A program that writes to a file through a mapping, one byte for each line it gets.
-pub struct Mapped(Child);
-
-impl Mapped {
-    pub fn new(path: &Path) -> Self {
-        let program = "import mmap,sys\n\
-            f=open(sys.argv[1],'r+b')\n\
-            m=mmap.mmap(f.fileno(),0)\n\
-            for line in sys.stdin:\n\
-            \x20m[0]=ord(line[0])\n\
-            \x20print('ok',flush=True)\n";
-        let child = Command::new("python3")
-            .args(["-c", program])
-            .arg(path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        Self(child)
-    }
-
-    pub fn write(&mut self, byte: char) {
-        writeln!(self.0.stdin.as_mut().unwrap(), "{byte}").unwrap();
-        let mut said = [0; 3];
-        let out = self.0.stdout.as_mut().unwrap();
-        out.read_exact(&mut said).unwrap();
-        assert_eq!(&said, b"ok\n");
-    }
-}
-
-impl Drop for Mapped {
-    fn drop(&mut self) {
-        drop(self.0.stdin.take());
-        let _ = self.0.wait();
-    }
 }
 
 fn stored(copy: &Copy, path: &str) -> String {

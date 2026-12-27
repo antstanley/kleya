@@ -1,7 +1,7 @@
 //! A Space as a local copy in real daemons. Programs work on real files, on a real disk.
 
 use super::*;
-use crate::disk_support::{disk_dir, git_in, DiskDir};
+use crate::disk_support::{disk_dir, git_in, DiskDir, Mapped};
 use space_core::{
     local_copy::CopyProblemReason,
     model::{LocalCopyState, LocalCopyStatus},
@@ -157,6 +157,23 @@ impl Copied {
         }
     }
 
+    /// Run Git in a directory of the copy.
+    fn git(&self, dir: &str, args: &[&str]) -> String {
+        let done = git_in(&self.path().join(dir), args);
+        let said = String::from_utf8_lossy(&done.stderr).into_owned();
+        assert!(done.status.success(), "{args:?}: {said}");
+        String::from_utf8(done.stdout).unwrap().trim().to_owned()
+    }
+
+    /// Make the first workspace a worktree of the repository, on a branch without a commit.
+    fn add_worktree(&self) {
+        let to = ["-b", "agent-1", "../ws/agent-1"];
+        self.git(
+            "repo",
+            &[&["worktree", "add", "--orphan"], &to[..]].concat(),
+        );
+    }
+
     async fn exec_env(&self) -> SpaceIpcResponse {
         let request = SpaceIpcRequest::ExecEnv {
             ipc_version: IPC_VERSION_V1,
@@ -220,6 +237,11 @@ impl Copied {
         fs::read(self.file(path)).unwrap()
     }
 
+    /// A file that has stayed after the end of its tree.
+    fn kept(&self, path: &str) -> Vec<u8> {
+        fs::read(self.path().join(".kleya/ended").join(path)).unwrap()
+    }
+
     /// End the daemon and start another one on the same state, without a grant.
     async fn restart(&mut self) {
         self.host.crash().await;
@@ -234,4 +256,11 @@ impl Copied {
 /// Files of the lease that this lab has stored, without those of Git.
 async fn committed(lab: &Lab) -> Files {
     lab.committed_files().await.unwrap()
+}
+
+/// The paths that the status names, without the way to them.
+fn named(status: &LocalCopyStatus) -> Vec<&str> {
+    let problems = status.problems.iter();
+    let kept = problems.filter(|it| it.reason == CopyProblemReason::Kept);
+    kept.map(|it| it.path.as_str()).collect()
 }

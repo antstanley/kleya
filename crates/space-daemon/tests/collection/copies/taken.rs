@@ -201,14 +201,101 @@ async fn passes_go_on_while_the_lease_cannot_be_checked() {
     let copied = Copied::ready(&lab).await;
     copied.host.line.before_each(|_| async { Act::Fail });
     copied.write_edits();
+    // The workspace is paused after that, which holds back the writes of a mount.
+    copied.find_out().await;
     copied.host.lab.clock.advance(3_600);
+    copied.host.heartbeat().await;
+    copied.write("agent-1/late", b"late");
     copied.tend().await;
-    assert_eq!(copied.copy().await.state, LocalCopyState::Ready);
+    let status = copied.copy().await;
+    assert_eq!(
+        (status.state, status.problem_count),
+        (LocalCopyState::Ready, 0)
+    );
     copied.host.line.clear();
     let other = lab.host().await;
     other.hold(true).await;
     copied.find_out().await;
-    assert_eq!(copied.host.quarantined_files().await, [files(&EDITS)]);
+    let wanted = files(&[EDITS[0], EDITS[1], ("late", b"late")]);
+    assert_eq!(copied.host.quarantined_files().await, [wanted]);
+    copied.stop().await;
+    other.stop().await;
+}
+
+/// A program that has a file mapped does not notice that it has moved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_through_a_mapping_after_a_takeover_stays_on_the_disk() {
+    let lab = Lab::new(0xc8).await;
+    let copied = Copied::ready(&lab).await;
+    copied.write("agent-1/a.txt", b"0bc");
+    let mut program = Mapped::new(&copied.file("agent-1/a.txt"));
+    program.write('1');
+    copied.tend().await;
+    program.write('2');
+    let other = lab.host().await;
+    other.hold(true).await;
+    copied.find_out().await;
+    let stored = copied.host.quarantined_files().await;
+    assert_eq!(stored, [files(&[("a.txt", b"2bc")])]);
+    program.write('3');
+    let said = io_error(copied.end(false, false, false).await);
+    assert!(said.contains(".kleya/ended/ws/agent-1/a.txt"), "{said}");
+    assert_eq!(copied.kept("ws/agent-1/a.txt"), b"3bc");
+    drop(program);
+    is_retained(&copied.end(true, false, true).await);
+    copied.stop().await;
+    other.stop().await;
+}
+
+/// Its worktree goes, and what was committed and staged is in quarantine with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn commits_and_the_index_of_a_lost_workspace_are_in_quarantine() {
+    let lab = Lab::new(0xc9).await;
+    let copied = Copied::ready(&lab).await;
+    copied.add_worktree();
+    copied.write_edits();
+    copied.git("ws/agent-1", &["add", "a.txt"]);
+    copied.git("ws/agent-1", &["commit", "-qm", "one"]);
+    let head = copied.git("ws/agent-1", &["rev-parse", "HEAD"]);
+    copied.git("ws/agent-1", &["add", "b.txt"]);
+    let staged = copied.git("ws/agent-1", &["rev-parse", ":b.txt"]);
+    let other = lab.host().await;
+    other.hold(true).await;
+    copied.find_out().await;
+    assert!(!copied.path().join("repo/.git/worktrees/agent-1").exists());
+    assert_eq!(copied.git("repo", &["rev-parse", "agent-1"]), head);
+    copied.git("repo", &["fsck", "--strict"]);
+    let vfs = copied.host.daemon().daemon().vfs().await.unwrap();
+    for object in [head, staged] {
+        let (dir, name) = object.split_at(2);
+        let path = format!("repo/.git/objects/{dir}/{name}");
+        assert!(vfs.lookup_rel_path(&path).unwrap().is_some(), "no {path}");
+    }
+    copied.end(false, false, false).await;
+    assert!(!copied.path().exists());
+    copied.stop().await;
+    other.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quarantine_is_deleted_with_its_files_on_the_disk() {
+    let lab = Lab::new(0xca).await;
+    let copied = Copied::ready(&lab).await;
+    copied.write_edits();
+    let other = lab.host().await;
+    other.hold(true).await;
+    copied.find_out().await;
+    fs::write(copied.lost().join("b.txt"), b"after").unwrap();
+    let listed = copied.host.listed().await;
+    assert_eq!(
+        copied.host.delete_listed(&listed).await,
+        SpaceIpcResponse::Ok
+    );
+    assert!(!copied.has_lost());
+    assert_eq!(copied.kept("kept-1/b.txt"), b"after");
+    assert!(!copied.path().join(".kleya/ended/kept-1/a.txt").exists());
+    assert_eq!(named(&copied.copy().await), [".kleya/ended/kept-1/b.txt"]);
+    is_retained(&copied.end(true, false, true).await);
     copied.stop().await;
     other.stop().await;
 }

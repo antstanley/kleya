@@ -48,7 +48,7 @@ impl Host {
     }
 
     /// The only quarantine there is.
-    async fn listed(&self) -> QuarantineInfo {
+    pub(super) async fn listed(&self) -> QuarantineInfo {
         let mut listed = self.list().await.quarantines;
         assert_eq!(listed.len(), 1, "{listed:?}");
         listed.remove(0)
@@ -82,7 +82,7 @@ impl Host {
         .await
     }
 
-    async fn delete_listed(&self, listed: &QuarantineInfo) -> SpaceIpcResponse {
+    pub(super) async fn delete_listed(&self, listed: &QuarantineInfo) -> SpaceIpcResponse {
         let stored = listed.stored.as_ref();
         self.delete(&listed.id, stored.map(|stored| stored.snapshot))
             .await
