@@ -247,6 +247,8 @@ fn a_node_that_has_ended_has_given_up_its_name() {
             let shown = lab.run(&["terminate", "dev", "--yes"]);
             assert_eq!(shown.code, 0, "{}", shown.err);
             assert_eq!(lab.ended(), ["n-2"]);
+            // Who had the name before is of no use to somebody whose Node was found.
+            assert!(!shown.err.contains("had this name"), "{}", shown.err);
         }
 
         let gone = [in_state("n-1", "dev", end)];
