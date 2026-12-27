@@ -178,6 +178,7 @@ fn skill(name: &str, body: &str) -> LibraryTree {
 }
 
 /// A Library with these skills and servers for each harness that has a file of its own.
+#[allow(clippy::needless_pass_by_value)] // Called with `json!`.
 fn library(name: &str, skills: &[(&str, &str)], servers: Value) -> Library {
     let mut sources = LibrarySources::default();
     let mut entries = serde_json::Map::new();
