@@ -24,8 +24,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// No scanner takes it for a real token, and no name or variable can look like it.
-const MARKER: &str = "Marker_value.0815";
+/// No scanner takes it for a real token, and no name or variable can look like it. It has no digits,
+/// because a part of a time in the output could look like them.
+const MARKER: &str = "Marker_value.Unspoken";
 
 struct Home(tempfile::TempDir);
 
@@ -110,7 +111,7 @@ impl Out {
     /// Whether any part of the marker is in the output.
     fn has_marker(&self) -> bool {
         let text = format!("{self:?}");
-        ["Marker", "_value", "0815"]
+        ["Marker", "_value", "Unspoken"]
             .iter()
             .any(|part| text.contains(part))
     }
