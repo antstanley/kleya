@@ -362,7 +362,8 @@ fn serve_kleyad(run: &Path) {
 async fn discard_starts_the_daemon_for_a_store_of_an_earlier_run() {
     let host = Host::new();
     let started = host.tmp.path().join("started");
-    let script = format!("echo \"$@\" > '{}'", started.display());
+    // It has to go on for a while: `kleya` takes one that ends for one that cannot start.
+    let script = format!("echo \"$@\" > '{}'\nexec sleep 5", started.display());
     write_exec(&host.bin.join("kleya-spaced"), &script);
     serve_kleyad(&host.run);
 
