@@ -108,7 +108,7 @@ fn enter_to_delete(dir: &File, name: &CStr, dev: u64) -> io::Result<File> {
         entered => entered?,
     };
     if entered.metadata()?.mode() & OWNER_ALL != OWNER_ALL {
-        nix::sys::stat::fchmod(&entered, Mode::from_bits_truncate(OWNER_ALL as _))?;
+        nix::sys::stat::fchmod(&entered, Mode::S_IRWXU)?;
     }
     Ok(entered)
 }
