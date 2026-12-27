@@ -445,7 +445,8 @@ impl SliceJob {
         // They are left out of what this host has, and are still as the others have stored them.
         let is_attributes = |path: &String| {
             let known = local.attributes.get(path);
-            matches!(there.get(path), Some(SharedEntry::File { payload, .. }) if known == Some(payload))
+            let is_known = |payload: &InodePayload| known == Some(payload);
+            matches!(there.get(path), Some(SharedEntry::File { payload, .. }) if is_known(payload))
         };
         let differ = names.filter(|path| here.get(*path) != there.get(*path));
         let differ = differ.filter(|path| !is_unknown(path) && !is_attributes(path));

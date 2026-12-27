@@ -715,3 +715,47 @@ async fn a_change_waits_while_another_host_writes_the_first_roots() {
     assert_eq!(b.shared_names().await, ["first", "second"]);
     stop_all([a, b]).await;
 }
+
+/// Another host has made a file of a directory. What a program puts into the directory while this
+/// host applies that is in nobody's listing yet, and must not go with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_that_comes_into_a_replaced_directory_is_kept() {
+    let lab = Lab::new(0x59).await;
+    let (a, b) = (lab.host().await, lab.host().await);
+    a.put("shared/d/old", b"old").await;
+    a.exchange().await;
+    b.exchange().await;
+    a.ask(Ask::Remove("shared/d/old")).await.unwrap();
+    a.ask(Ask::RemoveDir("shared/d")).await.unwrap();
+    a.put("shared/d", b"a file now").await;
+    a.exchange().await;
+
+    // `b` has something to publish, so it writes the root between its capture and its changes.
+    b.put("shared/other", b"of b").await;
+    let vfs = b.daemon().daemon().vfs().await.unwrap();
+    let hook = move |request: Request| {
+        let vfs = Arc::clone(&vfs);
+        Box::pin(async move {
+            let is_root = request.key == SharedSlice::Coord.root_key();
+            if is_root && matches!(request.op, Op::Put) {
+                let dir = vfs.lookup_rel_path("shared/d").unwrap().unwrap();
+                if vfs.lookup(dir, "new").is_err() {
+                    let how = CreateHow3::Unchecked(SAttr3::default());
+                    let new = vfs.create(dir, "new", how).await.unwrap().ino;
+                    vfs.write(new, 0, b"just written").await.unwrap();
+                }
+            }
+            Act::Go
+        }) as Step
+    };
+    *b.line.hook.lock().unwrap() = Some(Arc::new(hook));
+    // It may ask for another pass.
+    let _ = Box::pin(b.daemon().daemon().publish_shared()).await;
+    *b.line.hook.lock().unwrap() = None;
+    b.exchange().await;
+    let found = b.shared_files().await;
+    let written = Some(b"just written".to_vec());
+    assert!(found.values().any(|it| *it == written), "{found:?}");
+    a.stop().await;
+    b.stop().await;
+}

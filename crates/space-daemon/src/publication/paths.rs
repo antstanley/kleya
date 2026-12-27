@@ -245,6 +245,12 @@ fn has_only_own(change: &SharedChange<'_>, slice: SharedSlice, dir: &str) -> Res
     Ok(!files.is_empty())
 }
 
+/// Whether `path` is a directory with anything in it that hosts can share.
+fn has_entries(change: &SharedChange<'_>, path: &str) -> Result<bool> {
+    let names = change.entries(path)?;
+    Ok(names.is_some_and(|names| !names.is_empty()))
+}
+
 /// Give the file at `source` the name of its conflict copy, `path`.
 fn move_copy(
     change: &mut SharedChange<'_>,
@@ -295,15 +301,18 @@ fn apply_one(
     match (&here, &item.to) {
         (None, None) => {}
         (Some(_), None) => {
-            if change
-                .entries(&path)?
-                .is_some_and(|names| !names.is_empty())
-            {
+            if has_entries(change, &path)? {
                 // Otherwise something has been put into the directory since.
                 let is_kept = has_only_own(change, slice, &path)?;
                 return Ok(if is_kept { Made::Kept } else { Made::Changed });
             }
             change.remove(&path)?;
+        }
+        (Some(here), Some(SharedEntry::File { .. }))
+            if here.ftype == FType3::Dir && has_entries(change, &path)? =>
+        {
+            // The merge has emptied the directory, so this was put into it since.
+            return Ok(Made::Changed);
         }
         (here, Some(to)) => {
             let same = |here: &StoredInode| match (current(here), to) {
