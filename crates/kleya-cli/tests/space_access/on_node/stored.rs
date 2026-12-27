@@ -425,21 +425,27 @@ async fn an_interrupt_ends_the_wait_for_the_local_daemon() {
     let socket = caps.join("alpha.sock");
     let daemon = tokio::net::UnixListener::bind(&socket).unwrap();
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
-    let mut sync = setting.on_terminal(&[&SYNC[..], &["npm"]].concat());
-    sync.wait_for(QUESTION).await;
-    sync.enter("y\n");
-    let accepted = tokio::time::timeout(PATIENCE, daemon.accept()).await;
-    let (mut stream, _) = accepted.unwrap().unwrap();
-    let mut byte = [0];
-    let read = tokio::io::AsyncReadExt::read_exact(&mut stream, &mut byte);
-    read.await.unwrap();
-    let interrupted = Instant::now();
-    sync.interrupt();
-    let (code, stdout, screen) = sync.end().await;
-    assert_eq!((code, stdout.as_str()), (10, ""), "{screen}");
-    assert!(interrupted.elapsed() < INTERRUPT_MAX, "{screen}");
-    let advice = "this machine can have got the credentials. To wipe them there: kleya space \
-                  creds revoke alpha";
-    assert!(screen.contains(advice), "{screen}");
+    let send = [&SYNC[..], &["npm"]].concat();
+    for args in [&send[..], &["space", "creds", "revoke", "alpha"]] {
+        let is_sync = args.contains(&"sync");
+        let mut command = setting.on_terminal(args);
+        if is_sync {
+            command.wait_for(QUESTION).await;
+            command.enter("y\n");
+        }
+        let accepted = tokio::time::timeout(PATIENCE, daemon.accept()).await;
+        let (mut stream, _) = accepted.unwrap().unwrap();
+        let mut byte = [0];
+        let read = tokio::io::AsyncReadExt::read_exact(&mut stream, &mut byte);
+        read.await.unwrap();
+        let interrupted = Instant::now();
+        command.interrupt();
+        let (code, stdout, screen) = command.end().await;
+        assert_eq!((code, stdout.as_str()), (10, ""), "{screen}");
+        assert!(interrupted.elapsed() < INTERRUPT_MAX, "{screen}");
+        let advice = "this machine can have got the credentials. To wipe them there: kleya space \
+                      creds revoke alpha";
+        assert_eq!(screen.contains(advice), is_sync, "{screen}");
+    }
     setting.node.end().await;
 }

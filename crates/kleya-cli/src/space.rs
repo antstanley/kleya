@@ -4,7 +4,7 @@
 //! `kleya-cli` links zero `aws-sdk-s3`, zero `redb`, and zero `space-nfs` crates.
 
 use crate::{
-    bindings::{read_bounded_file, read_private_secret_file, BindingStore},
+    bindings::{read_bounded_file, read_private_secret_file},
     bus::{
         ask_space, invalid_reply, is_invalid_reply, resolve_bin_dir, resolve_runtime_paths,
         KleyadBus,
@@ -1061,21 +1061,6 @@ async fn invoke_spaced_worker(
     }
     serde_json::from_slice(&out_bytes)
         .map_err(|_| invalid_reply("kleya-spaced worker", "WorkerResponse"))
-}
-
-async fn dispatch_space_request(
-    cfg: &ParsedConfig,
-    space_name: &str,
-    node: Option<&str>,
-    req: &SpaceIpcRequest,
-    cancel: &CancellationToken,
-) -> Result<SpaceIpcResponse> {
-    if let Some(handle) = node {
-        let binding = BindingStore::open_default()?.resolve_trusted(handle)?;
-        send_remote_space_ipc(cfg, &binding, space_name, req, cancel).await
-    } else {
-        send_local_space_ipc(space_name, req).await
-    }
 }
 
 /// Have the daemon store every edit of a workspace. An interrupt ends only the wait for that.

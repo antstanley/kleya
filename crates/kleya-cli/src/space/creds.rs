@@ -1,8 +1,8 @@
 //! `kleya space creds`: give the daemon of a Space credentials for the programs in it.
 
 use super::{
-    dispatch_space_request, expect_space_ok, load_space_config, map_space_err, owner::Owner,
-    send_local_space_ipc, send_remote_space_ipc,
+    expect_space_ok, load_space_config, map_space_err, owner::Owner, send_local_space_ipc,
+    send_remote_space_ipc,
 };
 use crate::{
     bindings::BindingStore,
@@ -22,7 +22,7 @@ use kleya_ipc::{forbid_core_dumps, HostBinding, HostBindingState};
 use space_core::{
     crypto::seal_credentials,
     limits::IPC_VERSION_V1,
-    model::{SealedCredentials, SpaceIpcRequest},
+    model::{SealedCredentials, SpaceIpcRequest, SpaceIpcResponse},
 };
 use std::path::PathBuf;
 use tokio_util::sync::CancellationToken;
@@ -47,12 +47,34 @@ pub(super) async fn run(
             let req = SpaceIpcRequest::RevokeCreds {
                 ipc_version: IPC_VERSION_V1,
             };
-            let resp = dispatch_space_request(cfg, &name, node.as_deref(), &req, cancel).await?;
+            let node = node.as_deref();
+            let binding = node.map(|it| BindingStore::open_default()?.resolve_trusted(it));
+            let binding = binding.transpose()?;
+            let resp = ask_daemon(cfg, &name, binding.as_ref(), &req, cancel).await?;
             expect_space_ok(&name, None, resp)?;
             output::line(format_args!("revoked credentials for space '{name}'"))?;
             Ok(0)
         }
     }
+}
+
+/// Send `request` to the daemon of a Space on a Node, or on this machine without `binding`. An
+/// interrupt ends the wait for the answer.
+async fn ask_daemon(
+    cfg: &ParsedConfig,
+    space: &str,
+    binding: Option<&HostBinding>,
+    request: &SpaceIpcRequest,
+    cancel: &CancellationToken,
+) -> Result<SpaceIpcResponse> {
+    let Some(binding) = binding else {
+        return tokio::select! {
+            biased;
+            reply = send_local_space_ipc(space, request) => reply,
+            () = cancel.cancelled() => Err(Error::UserAborted),
+        };
+    };
+    send_remote_space_ipc(cfg, binding, space, request, cancel).await
 }
 
 /// Refuse a life of the copy that is outside the range.
@@ -224,16 +246,7 @@ impl Delivery<'_> {
             return Err(Error::UserAborted);
         }
         creds::record(self.store, &self.entries(stored, expires, now), now)?;
-        let reply = match self.binding {
-            Some(binding) => {
-                send_remote_space_ipc(self.cfg, binding, self.space, request, cancel).await
-            }
-            None => tokio::select! {
-                biased;
-                reply = send_local_space_ipc(self.space, request) => reply,
-                () = cancel.cancelled() => Err(Error::UserAborted),
-            },
-        };
+        let reply = ask_daemon(self.cfg, self.space, self.binding, request, cancel).await;
         if matches!(reply, Err(Error::UserAborted)) {
             output::hint(format_args!(
                 "interrupted; {} can have got the credentials. To wipe them there: kleya space \
