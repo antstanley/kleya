@@ -3202,6 +3202,7 @@ dependencies = [
  "base64 0.23.1",
  "blake3",
  "insta",
+ "jsonc-parser",
  "kleya-core",
  "rustix",
  "serde",
@@ -3209,6 +3210,7 @@ dependencies = [
  "serde_json",
  "sysinfo",
  "tempfile",
+ "toml_edit",
 ]
 
 [[package]]
@@ -4940,6 +4942,7 @@ dependencies = [
  "indexmap",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 

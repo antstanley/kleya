@@ -64,8 +64,9 @@ pub enum Error {
     #[error("{status}")]
     CloudInitFailed { status: String },
 
-    /// User declined a confirmation or consent prompt without `--yes`.
-    #[error("aborted by user (pass --yes to confirm)")]
+    /// User declined a confirmation or consent prompt, or interrupted the command. `kleya` adds
+    /// `--yes` to the message if the command has it.
+    #[error("aborted by user")]
     UserAborted,
 
     /// No default VPC exists in the region.
@@ -186,7 +187,7 @@ mod tests {
     #[test]
     fn user_aborted_renders() {
         let e = Error::UserAborted;
-        assert!(format!("{e}").contains("aborted by user"));
+        assert_eq!(format!("{e}"), "aborted by user");
     }
 
     #[test]

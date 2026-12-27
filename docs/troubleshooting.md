@@ -287,13 +287,19 @@ If this host knows the Node but its machine is gone, `kleya terminate` exits `3`
 - **Exit `6` (`LaunchWaitTimeout` / `NodeWaitTimeout`, 600s):** The instance started but did not reach `running` in time. Look at it with `kleya list`, and terminate it if you do not want to wait. A lack of capacity has its [own exit code](#no-capacity-exit-71-or-quota-reached-exit-72).
 - **Exit `8` (`CloudInitFailed`):** The EC2 instance runs, but its bootstrap failed or did not end within 15 minutes. stderr has the reason:
   - `the Node is not ready: ...` comes from the Node. Read the log of its bootstrap with the command that `kleya` prints, `kleya node exec <HANDLE> --ignore-readiness -- sudo tail -n 50 /var/log/cloud-init-output.log`. `cloud-init failed in stage ...` does not pass by itself: fix the cause, terminate the Node and launch another. `SSH is not off: ...` means that `kleya-noded` refuses to work beside an SSH server.
-  - `the Node did not connect within 15 min: ...` means that `kleyad` on the Node was never reached, so `kleya node exec` cannot reach it either.
+  - `the Node did not connect within 15 min: ...` means that `kleyad` on the Node was never reached, so `kleya node exec` cannot reach it either. The log of the bootstrap is in the console output of the instance: `aws ec2 get-console-output --latest --output text --region <REGION> --instance-id <ID>`, which needs `ec2:GetConsoleOutput`. If your binaries have `s3://` URLs, look for `fatal error: An error occurred (403) when calling the HeadObject operation`. Then the role of the instance profile lacks [`s3:GetObject`](nodes.md#2-automatic-workload-enrollment---enrollment-secret-default) for them.
 
   Check that the instance has outbound internet/S3 access to download its binaries from `https://dl.kleya.dev`, and that the instance's architecture (`arm64` vs `x86_64`) matches `ami_alias` and `instance_type`. If you name binaries in `[providers.aws.artifacts.*]`, also check that every `sha256` matches its file.
 
 ### `Node '...' did not answer within 30 s` (exit `74`)
 
 `kleyad` could not reach the Node. It may still be starting, for example shortly after a reboot, or it is stopped or has no network. `kleya list` shows its state. After 3 seconds the command says `waiting for Node '...' to answer`. Repeat it when the Node runs; only `kleya launch` waits for longer.
+
+### `the connection to Node '...' ended before the program did` (exit `74`)
+
+The session ended without the program's exit status. Most often `kleyad` or `kleya-noded` restarted on the Node, for example during `kleya node update`, or the Node stopped or lost its network. The program was then ended too, and what it had done until then stays. `kleya status` shows whether the Node answers. If it does, read `journalctl -u kleyad -u kleya-noded` there before you start long work again: [a lack of memory](#all-programs-on-a-node-ended-at-once) can be the cause.
+
+`node configure`, `node copy` and `node terminal` say `ended before it answered`. The Node may have carried out the request all the same, so check that before you repeat it.
 
 ### A Node is missing from `kleya list`
 
@@ -739,6 +745,21 @@ The message names the file or entry and the rule. The [Library Guide](library.md
 - **`the Library is in the Space that is mounted at …`:** Copy the Library to a directory outside the Space, for example `~/.config/kleya/libraries/<name>`.
 - **`fetches a program without an exact version`:** Name an exact version in `args`, or set `floating = true` for this server.
 - **`antigravity reads only literal headers`:** Give the server a `harnesses` list without `antigravity`.
+
+## `kleya library attach` or `detach` is refused (exit `2`)
+
+Nothing was changed on that Node. Each `conflict` row names the item and the reason:
+
+- **`exists already and was not written by Kleya`:** You or a harness have a skill or server of this name. Rename or remove it on the Node, or rename it in the Library. `--force` never replaces it.
+- **`cannot be parsed or has duplicate keys`:** Repair the file. The harness probably cannot read it either.
+- **`has mixed line endings or scattered dotted keys`:** Kleya could not write this TOML file back unchanged. Use one kind of line ending, and put dotted keys of one table next to each other.
+- **`leads through a symlink or is no regular file`:** Replace the link by a real directory or file.
+- **`exists beside another configuration file of the harness`:** Keep only one of `opencode.json` and `opencode.jsonc`.
+- **`is set by the machine settings of the Node`:** Remove the file or variable from the document of `kleya node configure`.
+
+`modified` and `missing` rows are items of Kleya that somebody has changed on the Node. Save what you need, and repeat the command with `--force`.
+
+If a command exits `74` with `the earlier state is not back yet`, or every `kleya library` command for the Node names a file that cannot be parsed, a change was interrupted. Repair the file that is named and run `kleya library status --node <handle>`, which completes or undoes the change. Other commands work meanwhile.
 
 ## `kleya update` issues
 

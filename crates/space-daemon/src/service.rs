@@ -880,7 +880,10 @@ impl SpaceDaemon {
             reason: "the Space is not attached here".into(),
         })?;
         // A directory can have many names, and the threads of the daemon have others to serve.
-        let listing = tokio::task::spawn_blocking(move || vfs.list_artifacts(after.as_deref()));
+        let runtime = tokio::runtime::Handle::current();
+        let listing = tokio::task::spawn_blocking(move || {
+            runtime.block_on(vfs.list_artifacts(after.as_deref()))
+        });
         let page = listing.await.map_err(std::io::Error::other)??;
         Ok(SpaceIpcResponse::Artifacts {
             artifacts: page.artifacts,

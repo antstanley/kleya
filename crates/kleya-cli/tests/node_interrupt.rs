@@ -4,27 +4,35 @@
 #![allow(missing_docs, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use kleya_cli::{bindings::BindingStore, bus::LOCAL_REVISION};
-use kleya_core::{remote::Enrollment, AlpnName, Blake3Digest, IrohEndpointId, PluginName};
+use kleya_core::{
+    remote::Enrollment, AlpnName, Blake3Digest, IrohEndpointId, LibraryName, PluginName,
+};
 use kleya_ipc::{
     read_frame, write_frame, BusErrorCode, BusHello, BusRequest, BusResponse, CoreFrame,
     HostBinding, HostBindingState, NodeKind, PrivateUnixListener, StreamClaimToken,
     StreamDirection, KLEYAD_SOCKET_NAME, KLEYAD_STREAMS_SOCKET_NAME,
 };
 use nix::sys::termios::LocalFlags;
-use node_core::{MemoryShortage, NodeFrame, NodeRequest, ShortageScope, StreamRole, Sum};
+use node_core::{
+    library::{LibraryOutcome, LibraryReport},
+    MemoryShortage, NodeFrame, NodeRequest, ShortageScope, StreamRole, Sum,
+};
 use rustix::process::{kill_process, Pid, Signal};
 use serde_json::json;
 use std::{
     fs,
     io::Read as _,
     os::{
-        fd::OwnedFd,
-        unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
+        fd::{AsFd as _, OwnedFd},
+        unix::{
+            fs::{OpenOptionsExt as _, PermissionsExt as _},
+            net::UnixStream as ControlStream,
+        },
     },
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
@@ -33,6 +41,8 @@ use tokio::{
     sync::Notify,
 };
 
+#[path = "node_interrupt/refusal.rs"]
+mod refusal;
 #[path = "on_terminal/settings.rs"]
 mod settings;
 use settings::settings;
@@ -138,6 +148,8 @@ struct Fake {
     tokens: u8,
     /// The end of what the client asked for.
     last: NodeFrame,
+    /// The control stream of the last session, on which a test speaks for the Node.
+    control: Arc<std::sync::Mutex<Option<ControlStream>>>,
 }
 
 /// The connections of one client. They stay open while the Node is silent.
@@ -157,6 +169,7 @@ impl Fake {
             silent: Arc::new(Notify::new()),
             tokens: 0,
             last: NodeFrame::finished(0),
+            control: Arc::default(),
         }
     }
 
@@ -236,6 +249,8 @@ impl Fake {
         };
         self.answer(&mut bus, opened).await;
         let mut control = self.opened(&mut bus).await;
+        let shared = control.as_fd().try_clone_to_owned().unwrap();
+        *self.control.lock().unwrap() = Some(shared.into());
         let mut revision = vec![0; usize::from(control.read_u8().await.unwrap())];
         self.step().await;
         let length = u8::try_from(LOCAL_REVISION.len()).unwrap();
@@ -272,6 +287,14 @@ impl Fake {
                 document.read_to_end(&mut Vec::new()).await.unwrap();
                 self.finished(&mut client).await;
             }
+            NodeRequest::LibraryAttach { bundle, .. } => {
+                let mut stream = self.opened(&mut client.bus).await;
+                stream.read_to_end(&mut Vec::new()).await.unwrap();
+                self.report(&mut client, Some(&bundle.blake3)).await;
+            }
+            NodeRequest::LibraryDetach { .. } => self.report(&mut client, None).await,
+            // Asks every Node at once, and begins with a connection of its own.
+            NodeRequest::LibraryStatus => panic!("no command of this test asks for it"),
             NodeRequest::Apply { .. } => self.apply(&mut client).await,
             NodeRequest::Store { .. } => self.store(&mut client).await,
             NodeRequest::Fetch { .. } => self.fetch(&mut client).await,
@@ -325,6 +348,23 @@ impl Fake {
     async fn finished(&mut self, client: &mut Client) {
         let last = self.last.clone();
         self.say(&mut client.control, last).await;
+    }
+
+    /// Say that the Library with this digest is attached, or none.
+    async fn report(&mut self, client: &mut Client, digest: Option<&Blake3Digest>) {
+        let report = LibraryReport {
+            name: digest.map(|_| LibraryName::new("team").unwrap()),
+            digest: digest.cloned(),
+            outcome: LibraryOutcome::Changed,
+            stale: false,
+            items: Vec::new(),
+            items_total: 0,
+            missing_commands: Vec::new(),
+            credentials_needed: Vec::new(),
+            credentials_expire: None,
+        };
+        self.say(&mut client.control, NodeFrame::Library { report })
+            .await;
     }
 
     async fn run(&mut self, client: &mut Client, pty: bool) {
@@ -467,7 +507,12 @@ async fn interrupt_at(user: &User, args: &[&str], silent_at: usize) -> Option<us
     }
     end_serving(serving).await;
     assert_eq!(code, Some(130), "{args:?} at step {silent_at}: {said}");
-    assert!(said.contains("cancelled: box-1"), "{said}");
+    let expected = match args[0] {
+        // The Node may complete the change, which the command cannot know.
+        "library" => "interrupted at node 'box-1', which may still complete the change",
+        _ => "cancelled: box-1",
+    };
+    assert!(said.contains(expected), "{said}");
     None
 }
 
@@ -571,6 +616,38 @@ async fn an_interrupt_ends_configure_and_apply() {
     assert_eq!(interrupt_everywhere(&user, &configure, |_| {}).await, 10);
     let apply = ["node", "apply", NODE, "job.json"];
     assert_eq!(interrupt_everywhere(&user, &apply, |_| {}).await, 19);
+}
+
+#[tokio::test]
+async fn an_interrupt_ends_a_change_of_the_library() {
+    let user = User::new();
+    fs::create_dir(user.path("team")).unwrap();
+    let library = "version = 1\nname = \"team\"\n[mcp.docs]\nurl = \"https://example.com\"\n";
+    fs::write(user.path("team/library.toml"), library).unwrap();
+    // Six of the session, two of the bundle, one of the report and one of the end.
+    let attach = ["library", "attach", "./team", "--node", NODE];
+    assert_eq!(interrupt_everywhere(&user, &attach, |_| {}).await, 10);
+    let detach = ["library", "detach", "--node", NODE];
+    assert_eq!(interrupt_everywhere(&user, &detach, |_| {}).await, 8);
+}
+
+/// `kleya` waits for the `kleyad` that it has started before it asks the first Node.
+#[tokio::test]
+async fn an_interrupt_ends_the_wait_of_a_status_for_kleyad() {
+    let user = User::new();
+    let kleyad = user.path("bin/kleyad");
+    fs::write(&kleyad, "#!/bin/sh\n: > \"$HOME/started\"\nexec sleep 8\n").unwrap();
+    fs::set_permissions(&kleyad, fs::Permissions::from_mode(0o700)).unwrap();
+    let child = user.kleya(&["library", "status"]).spawn().unwrap();
+    while !user.path("started").exists() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let started = Instant::now();
+    interrupt(&child);
+    let output = child.wait_with_output().await.unwrap();
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(130), "{said}");
+    assert!(started.elapsed() < Duration::from_secs(3), "{said}");
 }
 
 fn names(dir: &Path) -> Vec<String> {
