@@ -58,6 +58,7 @@ fn status(store_retained: bool, durability: Option<DurabilityStatus>) -> SpaceIp
         grant: None,
         stuck_mount: None,
         lost_writes: None,
+        manifest_missing: false,
     }
 }
 

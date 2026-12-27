@@ -54,10 +54,10 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 - [Keep a lack of memory inside one session](changes/2026-12-26-node_session_limits.md)
 - [Let agents on a Node go on without the caller](changes/2026-12-26-node_agent_jobs.md)
 - [See the state of all Nodes at once](changes/2026-12-26-node_health.md)
-- [`kleya space init` never makes a second Space in a prefix](changes/2026-12-26-space_init_prefix.md)
 
 ### Merged
 
+- [`kleya space init` never makes a second Space in a prefix](changes/merged/2026-12-26-space_init_prefix.md)
 - [`kleya space init` never replaces a Space](changes/merged/2026-12-26-space_init_keeps_keys.md)
 - [Durable Spaces edits](changes/merged/2026-12-23-spaces_durability.md)
 - [Parallel, adaptive and configurable Spaces hydration](changes/merged/2026-12-23-spaces_hydration.md)
