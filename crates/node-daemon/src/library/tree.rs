@@ -432,6 +432,15 @@ mod tests {
     }
 
     #[test]
+    fn a_file_of_another_user_is_refused() {
+        let tree = Tree::open(Path::new("/etc")).unwrap();
+        let found = tree.read("passwd", 0).unwrap();
+        let is_root = rustix::process::geteuid().is_root();
+        let is_refused = found == Found::Refused(LibraryCause::Owner);
+        assert_eq!(is_refused, !is_root, "{found:?}");
+    }
+
+    #[test]
     fn a_directory_that_is_not_durable_is_tried_again() {
         let root = tempfile::tempdir().unwrap();
         let mut tree = Tree::open(root.path()).unwrap();

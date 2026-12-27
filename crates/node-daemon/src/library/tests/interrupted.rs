@@ -395,6 +395,7 @@ fn rename(node: &Node) {
 fn stop_with_another_name(change: fn(&Node) -> Result<LibraryReport>, is_before: bool) {
     for at in 0.. {
         let mut node = edited();
+        node.replace(OPENCODE, "example.com/1", "example.com/mine");
         if is_before {
             rename(&node);
         }
@@ -408,12 +409,12 @@ fn stop_with_another_name(change: fn(&Node) -> Result<LibraryReport>, is_before:
         if !is_before {
             rename(&node);
         }
+        let has_begun = node.state().join("pending-library.json").exists();
         let status = node.status();
-        let has_items: Vec<_> = states(&status)
-            .into_iter()
-            .filter(|(item, _)| item.contains("opencode"))
-            .collect();
-        assert_eq!(has_items, [], "{at}");
+        // The consent to overwrite the entry is for the file with its new name too.
+        let items = states(&status);
+        let is_left = items.iter().any(|(item, _)| item.contains("opencode"));
+        assert!(!(has_begun && is_left), "{at}: {items:?}");
         let has_entry = node.read(RENAMED).contains("example.com");
         assert_eq!(has_entry, status.name.is_some(), "{at}: {status:?}");
         node.detach(FORCE);

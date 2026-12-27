@@ -450,6 +450,27 @@ fn a_new_file_never_replaces_one_that_appears_meanwhile() {
 }
 
 #[test]
+fn a_file_that_somebody_changes_meanwhile_is_not_removed() {
+    let mut node = Node::new();
+    node.attach(&first());
+    let path = node.home(SKILL);
+    node.hook = Some(Rc::new(move |step, at| {
+        if step == Step::Look && at == SKILL {
+            fs::write(&path, "mine").unwrap();
+        }
+        Ok(())
+    }));
+    node.with(|store| store.detach(Options::default()))
+        .unwrap_err();
+    node.hook = None;
+    assert_eq!(node.read(SKILL), "mine");
+    assert_eq!(
+        states(&node.status()),
+        [(".agents/skills/review", State::Modified)]
+    );
+}
+
+#[test]
 fn a_damaged_record_changes_nothing() {
     let node = Node::new();
     node.attach(&first());

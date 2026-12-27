@@ -194,3 +194,17 @@ fn a_repair_keeps_the_contents_that_servers_may_still_use() {
     );
     assert_eq!(node.stored(), stored);
 }
+
+#[test]
+fn a_stored_file_with_other_bytes_of_the_same_size_is_modified() {
+    let node = Node::new();
+    let library = with_plugin(false);
+    node.attach(&library);
+    let program = format!("library/{}/plugins/deploy/bin/serve", library.digest());
+    let program = node.state().join(program);
+    assert_eq!(fs::read_to_string(&program).unwrap(), "#!/bin/sh\n");
+    fs::write(&program, "#!/bin/zz\n").unwrap();
+    let status = node.status();
+    assert_eq!(status.items_total, 1);
+    assert_eq!(status.items[0].state, State::Modified);
+}
