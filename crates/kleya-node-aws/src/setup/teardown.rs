@@ -356,7 +356,7 @@ impl Teardown {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::identity::Identity;
+    use crate::{identity::Identity, limits::ROLE_INLINE_POLICY_CHARS_MAX};
 
     fn place() -> Place {
         let identity = Identity {
@@ -390,5 +390,37 @@ mod tests {
             let expected = format!("{start} {}", options.join(" "));
             assert_eq!(words.join(" "), expected);
         }
+    }
+
+    /// IAM bounds the text of all policies of a role, and so what a plan can have to name.
+    #[test]
+    fn the_longest_way_back_fits_into_a_plan() {
+        let place = place();
+        let mut most = 0;
+        for length in 1..=256 {
+            for bucket in ["b".repeat(3), "b".repeat(63)] {
+                let prefix = "p".repeat(length);
+                let access = SpaceAccess { bucket, prefix };
+                let policy = super::super::space::space_policy(&place, &access);
+                let count = ROLE_INLINE_POLICY_CHARS_MAX / policy.to_string().len();
+                let options = vec![format!("--space-access {}", said(&access)); count];
+                let all = Back {
+                    options: options.clone(),
+                    ..Back::default()
+                };
+                let mixed = Back {
+                    options: options[2..].to_vec(),
+                    bucket: vec!["--space NAME".into(), options[0].clone()],
+                    lost: vec![said(&access); 1],
+                };
+                for back in [all, mixed] {
+                    let lines = way_back(&place, &back);
+                    assert!(lines.iter().all(|l| l.len() <= SETUP_DETAIL_CHARS_MAX));
+                    most = most.max(lines.len());
+                }
+            }
+        }
+        // One more line can say how many keys cannot be read.
+        assert!(most < SETUP_NEXT_MAX, "{most}");
     }
 }

@@ -134,6 +134,62 @@ fn a_key_goes_only_if_it_is_named_and_can_come_back() {
 }
 
 #[test]
+fn the_key_that_comes_back_is_the_one_that_a_setup_takes() {
+    use KeyState::{Disabled, Enabled, Other, PendingDeletion};
+    let old = |state| key("old", state);
+    let foreign = |id: &str| Key {
+        tags: Tags::new(),
+        ..key(id, Enabled)
+    };
+    let creating = || Other("Creating".into());
+    for (alias, all, kept, deleted) in [
+        // The alias decides while it stays, and age once all of them wait for their end.
+        (
+            Some("new"),
+            vec![old(Enabled), key("new", Enabled)],
+            Some("new"),
+            Some("old"),
+        ),
+        (
+            None,
+            vec![old(PendingDeletion), key("new", Enabled)],
+            Some("new"),
+            Some("old"),
+        ),
+        (
+            None,
+            vec![old(Disabled), key("new", PendingDeletion)],
+            Some("old"),
+            Some("old"),
+        ),
+        (
+            None,
+            vec![old(creating()), key("new", Enabled)],
+            Some("new"),
+            Some("new"),
+        ),
+        // A setup does not take the alias from the key of somebody else.
+        (
+            Some("other"),
+            vec![foreign("other"), key("new", Enabled)],
+            None,
+            None,
+        ),
+        (None, vec![], None, None),
+    ] {
+        let keys = Keys {
+            aliased: alias.map(Into::into),
+            all,
+            unreadable: 0,
+        };
+        for (asked, expected) in [(false, kept), (true, deleted)] {
+            let taken = taken(&place(), asked, &keys).map(|key| key.id.as_str());
+            assert_eq!(taken, expected, "{asked}: {keys:?}");
+        }
+    }
+}
+
+#[test]
 fn a_kept_key_says_its_cost_unless_it_costs_nothing() {
     let detail = |state, tags| {
         let mut one = key("k-1", state);
