@@ -283,7 +283,7 @@ The `uv` that runs is older than 0.11.22 and does not know a setting that Kleya 
 
 ### `pnpm keeps its files in the mount` or `uv keeps its files in the mount`
 
-`kleya space exec` could not find out whether you or the project have chosen a place for packages, and so changed nothing for this tool. The rest of the line has the reason: a settings file that cannot be read, a `uv` that is too old, or a `uv` in `PATH` that another host can have put there, such as one in an activated `.venv` of the Space.
+`kleya space exec` could not find out whether you or the project have chosen a place for packages, and so changed nothing for this tool. The rest of the line has the reason: a settings file that cannot be read, a `uv` that is too old, or a `uv` in `PATH` that another host or the project can have put there, such as one in an activated `.venv` of the Space.
 
 ## Exit code `75` (`LeaseFenced`) recovery
 

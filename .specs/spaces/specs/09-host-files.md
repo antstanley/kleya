@@ -58,9 +58,10 @@ $XDG_CACHE_HOME/kleya/workspaces/<space_id>/<ws>/    # default below ~/.cache, m
 | uv | `uv.toml`, `[tool.uv]` in `pyproject.toml`; of the user `uv.toml` | `cache-dir` |
 
 - `exec` reads the files that the workspace tracks, and those in the start directory and all directories above it, up to `/`, because the tools look there too. With a Git worktree it lists the tracked ones with `git --git-dir=<mountpoint>/repo/.git/worktrees/<ws> -c core.fsmonitor=false ls-files -z`, and with `jj` alone with `jj --ignore-working-copy file list`, both without the `GIT_*` variables of the caller. Without either, no file is tracked. It never uses the file `.git` of the workspace, which another host can have written and which could name a repository whose settings start a program. `GIT_NO_LAZY_FETCH` and an empty `GIT_ALLOW_PROTOCOL` keep Git from fetching objects that a partial clone lacks, which it does with a program that the repository names.
-- The files of the user are where the tool looks for them: `PNPM_CONFIG_HOME`, `XDG_CONFIG_HOME` and `HOME` of the caller count, and on macOS the directory of pnpm is `~/Library/Preferences/pnpm`.
+- The files of the user are where the tool looks for them: `PNPM_CONFIG_HOME`, `XDG_CONFIG_HOME` and `HOME` of the caller count, and on macOS the directory of pnpm is `~/Library/Preferences/pnpm`. pnpm 11 and 12.0 do not know the first and read the other directory, so both count.
 - Only regular files are read, without waiting for a pipe. A link in the last part of the path is followed only for a file of the user, because tools that manage such files make links. A directory of the workspace that is a link is not followed either. A file that is something else, is larger than `HOST_FILES_SETTINGS_BYTES_MAX` or cannot be parsed counts as a doubt, and so do more than `HOST_FILES_PROJECT_FILES_MAX` files, a list of tracked files that cannot be had, and a look that takes longer than `HOST_FILES_LOOK_TIMEOUT_MS`. In doubt, `exec` sets nothing for the tool, and stderr has one line with the tool and the reason.
-- `exec` starts `git`, `jj` and `uv` only for the look, and none from a relative directory of `PATH` or from inside a mounted Space, where another host can have put it. A `git` or `jj` there is passed over, and a `uv` there is a doubt about uv. They are started in `/`, with `PWD` set to it: a version manager in their place takes its choice, and even the path of a program, from a file in the current directory.
+- An interrupt during the look ends `exec` with exit code `10`, and the program is not started.
+- `exec` starts `git`, `jj` and `uv` only for the look, and none from a relative directory of `PATH` from inside a mounted Space, where another host can have put it, or from the host files of any workspace, where a project decides what is installed. A link that is in one of these places counts like a program there, wherever it leads. A `git` or `jj` there is passed over, and a `uv` there is a doubt about uv. They are started in `/`, with `PWD` set to it: a version manager in their place takes its choice, and even the path of a program, from a file in the current directory.
 
 **Variables of the caller.** One that is set stays as it is, and `exec` then sets nothing for this tool. The same goes for one that the Space sets with its [credentials](04-mesh-and-credentials.md#space-attached-credentials-and-identities):
 
@@ -104,11 +105,11 @@ The next install after that writes into the mount.
 |---|---|
 | `node_modules/.modules.yaml` with another `storeDir`, or with a `virtualStoreDir` inside `node_modules/`, and pnpm gets its variables | The next install with pnpm 11 or later deletes `node_modules` |
 | A directory `.venv` with `pyvenv.cfg` beside a `pyproject.toml` without `managed = false`, and uv will make the environment outside | The next `uv sync` or `uv run` deletes `.venv`. A `.venv` without `pyvenv.cfg` is not deleted by uv |
-| Links to packages or an environment that are gone | How to install them again |
+| Links to packages or an environment that are gone, but not with `nodeLinker: hoisted`, whose packages are files in the mount | How to install them again |
 
 Whether uv makes it outside follows from its settings as uv reads them: those of the nearest directory with a `uv.toml` or `[tool.uv]` alone, then those of the user. `preview-features`, `preview`, `no-cache`, `UV_NO_CACHE`, `UV_NO_CONFIG` and `UV_PROJECT_ENVIRONMENT` count.
 
-`exec` does not name a `node_modules/` or `.venv` elsewhere, such as in a project below the start directory that Git does not track yet, nor a directory that `modulesDir` of pnpm names. It names a `.venv` in a member of a uv workspace, which uv does not delete, because the environment is beside the root.
+`exec` does not name a `node_modules/` or `.venv` elsewhere, such as in a project below the start directory that Git does not track yet, nor a directory that `modulesDir` of pnpm names. It does not name a `.venv` in a member of a uv workspace, which uv leaves alone because the environment is beside the root. Where versions of uv differ about a pattern in `members`, or it has a set of characters such as `[ab]`, `exec` names it all the same.
 
 `exec` deletes, moves and changes nothing itself.
 
