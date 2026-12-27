@@ -103,9 +103,9 @@ impl Look {
         let of_project = of_project.map(|file| root.join(file).with_file_name(CARGO_MANIFEST));
         let above = self.start.ancestors().filter(|dir| dir.starts_with(&root));
         let above = above.map(|dir| dir.join(CARGO_MANIFEST));
-        let named: BTreeSet<PathBuf> = of_project.chain(above).collect();
+        let possible: BTreeSet<PathBuf> = of_project.chain(above).collect();
         let mut manifests = Vec::new();
-        for path in named {
+        for path in possible {
             check_time(until)?;
             // Only one that is there counts for the limit.
             if is_there(&path) {

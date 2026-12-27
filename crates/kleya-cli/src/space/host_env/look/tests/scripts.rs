@@ -274,3 +274,23 @@ async fn a_missing_list_of_new_files_is_told_only_to_a_project_with_cargo() {
     host.track("other/Cargo.toml", CRATE);
     assert!(is_doubt(&host.cargo().await, "list the files that are new"));
 }
+
+/// What Git and uv have taken goes off the time for the scripts, and only Cargo loses by it.
+#[test]
+fn scripts_are_not_read_after_the_time_that_the_whole_look_leaves_them() {
+    let host = Host::new();
+    host.track("Cargo.toml", CRATE);
+    let wanted = [HostFilesTool::Pnpm, HostFilesTool::Cargo].into();
+    let listed = Listed {
+        tracked: vec!["Cargo.toml".into()],
+        untracked: Ok(Vec::new()),
+    };
+    let look = |end| {
+        let look = &host.look;
+        look.judge(&wanted, Finding::Choice, &listed, &host.home, end)
+    };
+    let seen = look(Instant::now());
+    assert!(is_doubt(&seen.cargo, "took too long"), "{seen:?}");
+    assert_eq!(seen.pnpm, Finding::Free);
+    assert_eq!(look(Instant::now() + SCRIPTS_END).cargo, Finding::Free);
+}
