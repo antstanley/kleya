@@ -316,7 +316,7 @@ async fn no_secret_is_sent_before_the_library_is_attached() {
         lab
     };
     let flags = |job| {
-        let work = ["--name", "new", "--remote-job", job, "--connect"];
+        let work = ["--remote-job", job, "--connect"];
         let with = ["--library", "team", "--preset", "npm"];
         launch_args(&[&work[..], &with].concat())
     };
