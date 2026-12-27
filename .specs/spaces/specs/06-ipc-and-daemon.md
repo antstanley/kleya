@@ -165,11 +165,11 @@ What a [local copy](08-local-copy.md) changes for each command. The help does no
 
 | Command | On a copy |
 |---|---|
-| `mount --copy` | Needs `--ws`, and signs a grant for that workspace only. It shows the progress on stderr and prints `copied space '<name>' to <path>` when the files are there. An interrupt ends only the wait, with exit `130`. If copying fails, it exits `74` with the reason |
+| `mount --copy` | Needs `--ws`, and signs a grant for that workspace only. It shows the progress on stderr and prints `copied space '<name>' to <path>` when the files are there. An interrupt ends only the wait, with exit `130`. If copying fails, it exits `74` with the reason. After a crash, it [goes on with the copy](08-local-copy.md#restarts) that was left |
 | `attach --node --copy` | The same, with a grant for the workspaces in `--ws`. `--mountpoint` names the directory. `--shared-write` and `--no-mount` are refused (`2`) |
-| `mount`, `attach` without `--copy` | Refused with exit `2` while the Space is a copy |
+| `mount`, `attach` without `--copy` | Refused with exit `2` while the Space is a copy, or files of one are left |
 | `status` | A line `copy path=<path> state=<state> copying=<workspaces> failed=<workspaces> files=<n> bytes=<n> last_pass=<time> pass_ms=<n> problems=<n> last_error=<error>`, and one line `copy-problem reason=<reason> path=<path>` for each that is named. Without a daemon, `state=left` and the path come from `copy.json`. `--json` has them as `copy` ([`LocalCopyStatus`](canonical-types.schema.json)). `mounted` is false |
-| `ws attach` | Copies one more workspace in, and ends when it is there. The workspace must be one of the grant |
+| `ws attach` | Copies one more workspace in, and ends when it is there. The workspace must be one of the grant. One that another host has taken is [copied in anew](08-local-copy.md#when-another-host-takes-the-workspace) |
 | `ws flush` | Runs a pass and flushes, with [this promise](08-local-copy.md#what-ws-flush-promises) |
 | `ws release`, `unmount`, `daemon stop` | [End the copy](08-local-copy.md#the-end), or that of the workspace, and delete its files |
 | `unmount --discard` | Deletes the files too. The question says so and names the directory |

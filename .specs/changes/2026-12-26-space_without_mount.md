@@ -128,7 +128,7 @@ Links in the quoted text resolve from the page that it goes to.
 > | State | Meaning | After a crash |
 > |---|---|---|
 > | `new` | It is being written in `.kleya/new/` | It is deleted and written again, unless it is already at its path. Then the rename was the last step, and it becomes `placed` |
-> | `placed` | It is at its path, and passes read it | The next pass goes on |
+> | `placed` | It is at its path, and passes read it | The next pass goes on. If this host does not hold the workspace any more, it becomes `ended` |
 > | `lost` | It is on its way to `ws/.quarantine/`, or there | Looked for at both paths, then [the takeover](#when-another-host-takes-the-workspace) goes on |
 > | `ended` | Everything in it that could be stored is in the store. It is being deleted | The deletion goes on |
 >
@@ -303,10 +303,10 @@ Links in the quoted text resolve from the page that it goes to.
 >
 > 1. `ws-lease` answers `fenced`, and `kleya space exec` begins to stop its program.
 > 2. Note the tree as `lost`, and rename `ws/<ws>/` to `ws/.quarantine/<ws>@epoch-<E>/`. New opens by the old path fail from now on. Programs that are in the directory or have files open go on there. The Git link in it leads nowhere any more, so they cannot commit from it.
-> 3. Run a pass over the renamed tree and `worktrees/<ws>/` that reads unsettled files again. This takes the place of the kernel's [write-back](05-loopback-nfs-and-recovery.md#nfsv3-correctness-and-mount-parameters).
-> 4. Make the workspace read-only in the store and go on as on a mount: upload, store the `QuarantineRecord`, and give the workspace up. Then delete `worktrees/<ws>/` from the disk.
+> 3. Run a pass over the renamed tree and the repository that reads unsettled files again. This takes the place of the kernel's [write-back](05-loopback-nfs-and-recovery.md#nfsv3-correctness-and-mount-parameters). Git commands in other workspaces of the copy can disturb the Git state, so the pass is repeated up to 3 times until it keeps still. After that the takeover goes on with what the store has.
+> 4. Make the workspace read-only in the store and go on as on a mount: upload, store the `QuarantineRecord`, and give the workspace up. Then delete `worktrees/<ws>/` from the disk, or set aside what of it the store does not have.
 >
-> If step 3 fails, the edits stay in the directory and the next heartbeat goes on there. What a program writes after step 3 is only in that directory. `status` names files that differ from what was stored, and [the end](#the-end) keeps them. A workspace without edits is noted as `ended` and deleted under the same rule. The tree of the new holder is not shown. Attaching the workspace again copies it in anew.
+> If step 3 fails, the edits stay in the directory and the next heartbeat goes on there. What a program writes after step 3 is only in that directory. `status` names files that differ from what was stored, and [the end](#the-end) keeps them. A workspace without edits is noted as `ended` and deleted under the same rule, before the store shows the tree of the new holder: what is noted of the old files would be gone after that. The tree of the new holder is not shown on the disk. Attaching the workspace again, also if that is refused because another host has it, first ends the directory in quarantine under the same rule, and then copies the workspace in anew. So does `quarantine delete`.
 >
 > `kleya space quarantine list` and `delete` work. `restore` into a workspace that is a copy is refused with exit `2`: it would have to put files in the place of those that a program may be writing. It runs on a host with a mount.
 >
@@ -336,22 +336,26 @@ Links in the quoted text resolve from the page that it goes to.
 >
 > **A file that differs is not deleted.** If the passes could not take over a file, or a program has changed one since, it stays with its path in `.kleya/ended/`. The command says so and exits `74`, `status` names it, and `copy.json` and the local store stay, with `flushed` false. So `kleya terminate` asks before it ends the Node. Only a write to a file that is still open, after the last look at it, is lost, as it would be after any deletion. The user copies such files out and ends the copy with `unmount --discard`, which deletes everything, also without a grant.
 >
+> **Kept files do not stand in the way.** After a `ws release` the rest of the copy goes on, and after the end of a grant the next one can go on with the copy. If the workspace is attached here again while files of it are kept, what is left of its tree becomes `.kleya/ended/kept-<n>/`, and the workspace is copied in beside it.
+>
 > With `--offline`, or when a grant ends, the edits are in the encrypted store and the plaintext is gone. The next attach copies the workspace in from that store. After a pause of the lease, the last pass of a grant takes over edits all the same, because it changes only the local store.
 >
 > ---
 >
 > ## Restarts
 >
-> A daemon that has crashed leaves the files and its store. Programs go on, and nothing is brought back until the Space is attached again. As the grant is only in memory, the operator has to do that, as with a mount. The daemon then goes on from the [state of each tree](#copying-in), runs a pass before anything else, and [resumes the store](05-loopback-nfs-and-recovery.md#retained-local-store). Edits made without a daemon are therefore edits like any other, as long as the host has not been restarted. If another host has taken the workspace meanwhile, they go to quarantine.
+> A daemon that has crashed leaves the files and its store. Programs go on, and nothing is brought back until the Space is attached again. As the grant is only in memory, the operator has to do that, as with a mount. The daemon then goes on from the [state of each tree](#copying-in), also if the attach is refused because another host holds the workspace, runs a pass before anything else, and [resumes the store](05-loopback-nfs-and-recovery.md#retained-local-store). Edits made without a daemon are therefore edits like any other, as long as the host has not been restarted. If another host has taken the workspace meanwhile, they go to quarantine.
 >
 > **A copy belongs to the boot in which it was made.** After a power failure the disk can have an older version of a file than the store: the store was synced, and the pages of the file were not. Nothing on the disk tells an older file from a newer one, because even its times can be older or newer than its content. A pass would take the older file for an edit, and replace the newer content in the store and then in the bucket. So the daemon compares the `boot_id` in the record with `/proc/sys/kernel/random/boot_id`. If they differ, **no pass ever reads these trees again**, whatever ended the last boot:
 >
 > 1. Note each tree as `ended`, and rename it to `.kleya/ended/`.
 > 2. Delete each file that is as the store has noted it. The store has this version or a newer one.
-> 3. Keep every other file there, and name it in `status` as `kept`. It is an edit that no pass had seen, or an older version. The user decides, and nothing is lost either way.
-> 4. Write a new record, and copy the trees in anew from the store, with all edits that it has.
+> 3. Keep every other file in `.kleya/ended/kept-<n>/`, and name it in `status` as `kept`. It is an edit that no pass had seen, or an older version. The user decides, and nothing is lost either way.
+> 4. Write the new `boot_id` to the record, and copy the trees in anew from the store, with all edits that it has. The `copy-id` stays.
 >
 > Until then `status` works without a key and without a daemon: it says that the store is kept, that `flushed` is false, and where the files are.
+>
+> If the directory of a copy is gone, or nothing but its own empty directories is left, the copy is forgotten with a warning, and copied in anew from the store. That is no deletion.
 >
 > A `copy.json` without a store is what somebody has left who deleted the store by hand. Nothing says which files are stored, so the attach fails with `Validation` and names the directory. `unmount --discard` deletes it. The reverse is refused too, with a mount and with a copy: a store that notes the files of a copy which no `copy.json` names. Nothing would keep what it notes in step with the files.
 >
@@ -452,7 +456,7 @@ Becomes:
 > | `COPY_PROBLEMS_MAX` / `COPY_PROBLEMS_BYTES_MAX` | `64` / `8_192` | Files that `Status` names, and the length of their paths together. It counts all, and names those whose content would be lost before others |
 > | `COPY_ERROR_CHARS_MAX` | `1_024` | Characters of the last error in the status of a copy |
 > | `COPY_RECORD_BYTES_MAX` | `32_768` | Largest `copy.json` that is read |
-> | `COPY_KEPT_ASIDE_MAX` | `10_000` | Names `kept-<n>` for files that stay in `.kleya/ended/` and cannot keep their path |
+> | `COPY_KEPT_ASIDE_MAX` | `10_000` | Names `kept-<n>` for files and trees that stay in `.kleya/ended/` and cannot keep their path |
 >
 > Compile-time assertions keep `COPY_PASS_GAP_MIN_SECONDS` below `COPY_PASS_GAP_MAX_SECONDS`, that at or below `FLUSH_DELAY_MAX_SECONDS`, `COPY_PROBE_TIMEOUT_SECONDS` below `IPC_TIMEOUT`, `COPY_LAST_PASS_TIMEOUT_SECONDS` at or below half of `SPACE_STOP_TIMEOUT_SECONDS`, and `COPY_PROBLEMS_BYTES_MAX` below a quarter of `FRAME_MAX`, because `kleyad` forwards the answer.
 
@@ -841,7 +845,7 @@ No crate and no dependency edge is added. `kleya-cli` learns only the new IPC ty
 
 ### Pull requests
 
-Each can be tested on an ordinary Linux host without AWS. The store is `space-core::fakes` or MinIO, and the daemons are real ones on loopback. Until C6 a copy needs `--copy`, which is hidden in the help, and until C5 it is only for tests. The message of exit `2` therefore names `--copy` from C6 on, and until then only the reason. It also names `kleya space daemon stop`, because the daemon goes on running with its answer, and a host that has been repaired is tried again only by a new one.
+Each can be tested on an ordinary Linux host without AWS. The store is `space-core::fakes` or MinIO, and the daemons are real ones on loopback. Until C6 a copy needs `--copy`, which is hidden in the help, and until C5b it is only for tests. The message of exit `2` therefore names `--copy` from C6 on, and until then only the reason. It also names `kleya space daemon stop`, because the daemon goes on running with its answer, and a host that has been repaired is tried again only by a new one.
 
 | PR | Content | After | Tests |
 |---|---|---|---|
@@ -850,8 +854,9 @@ Each can be tested on an ordinary Linux host without AWS. The store is `space-co
 | C3 | Taking over in `space-nfs` | — | Same store content as after the same calls over NFS; refused while fenced or not leased; power failure after each transaction; full volume |
 | C4a | The engine: copying in, passes for workspaces and repository, settling and the end, as a library of `space-daemon` that nothing calls yet | C1–C3 | [Below](#boundary-and-failure-tests), on real files with real Git and a real local store |
 | C4b | `--copy`, the record with its `boot_id`, `ws flush`, the end, `status`. An attach over a copy that a daemon has left is refused, in the same boot or a later one. So is a workspace that comes with branches and commits of another host, also of an earlier copy on the same one | C4a | [Below](#boundary-and-failure-tests), with real daemons |
-| C5 | Attaching a workspace again that another host had taken, which C4b refuses while its old files are there, because a pass would take them for edits. Refs and objects of others, with which a workspace can be copied in that has them, fence, pause, narrower grant, expiry, `SIGTERM`, crash and resume, with the rule for [another boot](#restarts) | C4b | Two hosts, one with a mount and one with a copy: commits, index, an unfinished rebase and a contributed pack cross in both directions; Git changes refs while the daemon writes its own 1,000 times; a crash after each step; edits made while no daemon ran; a program that goes on writing |
-| C6 | `attach`, `launch` and `harness` choose the form, `exec` waits and warns, `shared/`, documentation and skill | C5 | `unified_cli` against loopback daemons; the whole path in a container without `CAP_SYS_ADMIN` |
+| C5a | Attaching a workspace again that another host had taken, which C4b refuses while its old files are there, because a pass would take them for edits. Fence, pause, narrower grant, expiry, `SIGTERM`, crash and resume, with the rule for [another boot](#restarts) | C4b | A crash after each step, also of a takeover and of the end of a grant; edits made while no daemon ran; a program that goes on writing |
+| C5b | Refs and objects of others, with which a workspace can be copied in that has them | C5a | Two hosts, one with a mount and one with a copy: commits, index, an unfinished rebase and a contributed pack cross in both directions; Git changes refs while the daemon writes its own 1,000 times |
+| C6 | `attach`, `launch` and `harness` choose the form, `exec` waits and warns, `shared/`, documentation and skill | C5b | `unified_cli` against loopback daemons; the whole path in a container without `CAP_SYS_ADMIN` |
 
 C1, C2 and C3 can start at once. Live runs on Fargate and a MicroVM belong to the pull requests of the AWS backends.
 
@@ -923,6 +928,6 @@ The Decision on NFSv3 and NFSv4 describes what exists and can be merged at once.
 - *Should the owner's `kleya space mount` fall back to a copy as well?* **Recommendation:** no. On an own machine an impossible mount is a surprise, and exit `2` with the name of the option is the better answer.
 - *Should agents on a copy take claims themselves?* It needs a command, such as `kleya space claim take`, because a file on the local disk decides nothing. **Recommendation:** a change spec of its own once several agents on such hosts choose their own tasks. Until then the orchestrator claims for them.
 - *Should `artifact publish` and `get` work on a copy?* The daemon would read and write the files that `kleya` names. **Recommendation:** add it when an agent on such a host has to hand over build results. Small ones can be committed.
-- *Is `jj` needed on these Nodes?* **Recommendation:** leave it out until somebody uses `jj` there. It would be one more pull request after C5, for operations and their heads.
+- *Is `jj` needed on these Nodes?* **Recommendation:** leave it out until somebody uses `jj` there. It would be one more pull request after C5b, for operations and their heads.
 - *Should `quarantine restore` work into a copy?* **Recommendation:** not now. A host with a mount can do it, after the workspace was released.
 - *How long may an attach take before `kleya launch --space` gives up?* Copying a large repository takes minutes. **Recommendation:** no limit as long as bytes arrive, and an interrupt that leaves the daemon copying.
