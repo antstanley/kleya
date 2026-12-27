@@ -26,7 +26,7 @@ use crate::{
 /// Dispatch a parsed CLI invocation.
 ///
 /// Commands that do not require a cloud compute provider (`daemon`, `cap` local,
-/// `node provider`, `space` local, `update`, `config`, `completions`, and paired
+/// `node provider`, `status`, `space` local, `update`, `config`, `completions`, and paired
 /// bare-metal/macOS `node` operations) never require or spawn a compute plugin.
 pub async fn run(cli: Cli, cancel: CancellationToken) -> Result<i32> {
     if let Cmd::Completions(args) = &cli.command {
@@ -74,6 +74,7 @@ pub async fn run(cli: Cli, cancel: CancellationToken) -> Result<i32> {
         }
         Cmd::Launch(ref args) => crate::node::run_launch(args, &cli, &cfg, &cancel).await,
         Cmd::List(ref args) => crate::node::run_list(args, &cli, &cfg, &cancel).await,
+        Cmd::Status(ref args) => crate::status::run(&args.handles, args.json, &cfg, &cancel).await,
         Cmd::Connect(ref args) => crate::node::run_connect(args, &cli, &cfg, &cancel).await,
         Cmd::Terminate(ref args) => crate::terminate::run(args, &cli, &cfg, &cancel).await,
         Cmd::Node { action } => {

@@ -1,6 +1,6 @@
 # 06 — Local Spaces IPC, Daemon Lifecycle and CLI Dispatch
 
-**Status:** Draft · **Date:** 2026-12-26 · **Owner:** Ant Stanley · **Scope:** spaces
+**Status:** Draft · **Date:** 2026-12-27 · **Owner:** Ant Stanley · **Scope:** spaces
 
 **Read first:** [`../../cli/specs/01-command-tree.md`](../../cli/specs/01-command-tree.md), [`../../core/specs/03-capability-bus-ipc.md`](../../core/specs/03-capability-bus-ipc.md), and [`../../07-error-model.md`](../../07-error-model.md).
 
@@ -206,7 +206,7 @@ A `clean` workspace shows an error too if the last heartbeat could not accept it
 shared state=<state> last_published=<time> last_applied=<time> diverged_refs=<refs> conflict_paths=<paths> local_only=<names> last_error=<error>
 ```
 
-`clean`, `pending`, `publishing` and `failing` have the meaning that they have for a workspace. A host with an unlimited grant publishes also without a workspace. On any other, nothing waits while no workspace is held and the state is `clean`; the unpublished areas tell what only this host has. `diverged_refs` and `conflict_paths` name the copies that this host has made and that still exist. `local_only` names what stays here, such as a stash, an artifact that was not renamed into place, or a tag of a host with a limited grant. If the Space is not attached, it reports a retained store and, from `store.json`, whether that may hold unflushed edits. This needs no running daemon.
+`clean`, `pending`, `publishing` and `failing` have the meaning that they have for a workspace. A host with an unlimited grant publishes also without a workspace. On any other, nothing waits while no workspace is held and the state is `clean`; the unpublished areas tell what only this host has. `last_applied` is when this host last had everything of the others. A limited grant gets that in two ways, the shared data and, only with a mount, the contributions of others; the earlier time counts, so that a failure of one is not hidden by the other. `diverged_refs` and `conflict_paths` name the copies that this host has made and that still exist. `local_only` names what stays here, such as a stash, an artifact that was not renamed into place, or a tag of a host with a limited grant. If the Space is not attached, it reports a retained store and, from `store.json`, whether that may hold unflushed edits. This needs no running daemon.
 
 While the Space is attached under a live grant, a line shows what the grant allows (`shared-write` or its workspaces), its role and when it ends. `Status` carries that `SpaceGrant` as `grant`, and `--json` has its `role`, `workspaces`, `shared_write`, `site`, `issued_at` and `expires_at`, or `null` without one.
 

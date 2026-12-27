@@ -256,6 +256,14 @@ If this host knows the Node but its machine is gone, `kleya terminate` exits `3`
 
 `kleya list` asks the provider about one region of one account. If it does not show a Node that you have paired, it says on stderr `paired, but not in this answer: dev (123456789012/us-west-1)`. Such a Node can still run and cost money. List its region with `kleya --region us-west-1 list`, or its account with the matching `--profile`. If it was ended without `kleya`, forget it with `kleya node revoke dev`.
 
+### `kleya status` says `did not answer`
+
+The Node may be starting, stopped or gone. The other lines are complete all the same.
+
+- If its provider still lists it, start it or wait. `kleya list --provider aws` shows its state.
+- If it was ended without `kleya`, for example a spot instance that was taken back, forget it with `kleya node revoke dev-3`. That cannot be undone. Until then, `kleya status` exits with `74` or `1`.
+- `does not accept this host` means that the Node is paired with another machine, or no longer with this one. Pair it again with [`kleya node enroll`](cli-reference.md#kleya-node-enroll).
+
 ### LAN / loopback peer dialing
 
 When testing or running Nodes on a private network without public iroh discovery/relays, supply direct address hints:
@@ -348,7 +356,20 @@ Something has written to the directory while the Space was not mounted there, fo
 
 Its grant has probably expired, or `kleya-spaced` or the host was restarted. `kleya space status` then shows `mounted=false` and `store=retained`. Run `kleya space mount <NAME>` with the same `--mountpoint`. For a Space on a Node, which is mounted at the same place again, run `kleya space attach <NAME> --node <HANDLE>` with a `--ws` for each workspace that the Node had, or with `--shared-write` if it had that. Edits that were not flushed come back. See [When the grant expires](spaces.md#when-the-grant-expires).
 
+[`kleya status`](cli-reference.md#kleya-status) shows for all your hosts when access ends, before it does.
+
 A program that had a file of the Space open may get `Stale file handle`, or hang when it next uses the file. End it with `kill -9`.
+
+### `nothing complete from its bucket since ...`
+
+`kleya status` says this about a Space that has not heard from its bucket for five minutes or longer. Until that is over, edits stay on this host, and nothing arrives from other hosts. `kleya space status` can show `state=clean` meanwhile, because there is nothing to store.
+
+- **On your own machine**, the usual cause is a login that has expired. The error is then often no more than `dispatch failure`. With AWS IAM Identity Center, run `aws sso login` with the profile of the Space. `kleya-spaced` tries again by itself within a minute.
+- **Otherwise** check the network, and whether the bucket and its access keys still exist.
+- **On a Node**, its network may be gone, or its credentials have expired. Run `kleya space attach <NAME> --node <HANDLE>` again, with the `--ws` or `--shared-write` that it had.
+- **If the error is not about the network or the login**, the bucket may be reached all the same. A host whose access is limited to workspaces is also named here if it cannot apply what another host has contributed. The error says why, for example a lock file that Git has left, or `large objects are still being fetched`, which ends by itself.
+
+If the line begins with `unknown` and says that no reason is known, the machine has probably just woken up. Run `kleya status` again after a minute.
 
 ### Commits of another host do not appear
 
