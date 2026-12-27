@@ -8,6 +8,7 @@ mod claims;
 mod containers;
 mod contributed;
 mod edit_times;
+mod for_disk;
 mod keep;
 mod links;
 mod marks;
@@ -22,6 +23,7 @@ pub use {
     capture::{Capture, HeldFile},
     contributed::{NewFile, NewObject, SharedChange, QUARANTINE_PATH},
     edit_times::EditTimes,
+    for_disk::StoredFile,
     keep::{Kept, RemoteFile},
     marks::UnflushedContent,
     reclaim::{Carrier, FlushedFile, Reclaimed},

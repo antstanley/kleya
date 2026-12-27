@@ -707,6 +707,23 @@ async fn only_artifacts_that_were_renamed_into_place_leave_the_host() {
     assert_eq!(b.shared().await.unpublished, Vec::<String>::new());
     a.follow().await;
     a.prints(list, all).await;
+
+    // A file in which macOS keeps attributes is there on every host, and is an artifact on none.
+    b.sh(
+        "cd artifacts; printf '\\000\\005\\026\\007\\000' > .attributes
+          mv .attributes ._done.txt; echo mine > .mine; mv .mine ._mine",
+    )
+    .await;
+    b.publish("agent-1").await;
+    a.follow().await;
+    a.prints(
+        "ls -A artifacts/.ws/agent-1 | grep '^[.]_'",
+        "._done.txt\n._mine",
+    )
+    .await;
+    let mut listed = a.artifacts().await;
+    listed.retain(|(key, _)| key.contains("._"));
+    assert_eq!(listed, [(".ws/agent-1/._mine".to_owned(), true)]);
     a.stop().await;
     b.stop().await;
 }

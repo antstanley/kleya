@@ -66,6 +66,15 @@ impl DiskState {
         }
         self != now
     }
+
+    /// Whether a file that is somewhere else `now` can be this one after a rename. The number of a
+    /// deleted file soon belongs to a new one, which has another time or size. A directory has no
+    /// content but the names in it, which are looked at themselves.
+    #[must_use]
+    pub fn may_have_moved(&self, now: &Self) -> bool {
+        let is_same = self.size == now.size && self.mtime == now.mtime;
+        self.ino == now.ino && self.kind == now.kind && is_same && !self.kind.is_dir()
+    }
 }
 
 /// What the store has noted about a file when it was last read or written.
