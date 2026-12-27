@@ -22,6 +22,7 @@ use space_nfs::proto::{nfs_proc, CreateHow3, NfsStat3, SAttr3, NFS_PROGRAM};
 use std::{
     io::{Read as _, Write as _},
     sync::atomic::Ordering,
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -731,6 +732,11 @@ fn nobody_reaches_a_daemon_that_has_answered_an_unmount() {
         let node = Node::new().await;
         let daemon = Timed::plain(0xBC).spawn(&node);
         let socket = daemon.control_socket().to_path_buf();
+        let mesh = Arc::clone(daemon.daemon().mesh());
+        wait_until(PATIENCE, || async { mesh.is_registered() }).await;
+        let registrations = mesh.registration_count();
+        let router = Arc::clone(&node.kleyad.router);
+        assert_eq!(router.list_capabilities().len(), 1);
         let holding_up = tokio::spawn(std::future::poll_fn(|context| {
             std::thread::sleep(HELD_UP);
             context.waker().wake_by_ref();
@@ -745,10 +751,13 @@ fn nobody_reaches_a_daemon_that_has_answered_an_unmount() {
             client.write_all(&request).unwrap();
             client.read_exact(&mut [0; 4]).unwrap();
             assert!(!socket.exists(), "the old daemon can still be reached");
+            // `kleyad` would forward the request of another host to it.
+            assert_eq!(router.list_capabilities(), [], "kleyad still lists it");
         });
         client.await.unwrap();
         holding_up.abort();
         timeout(PATIENCE, daemon.wait()).await.unwrap().unwrap();
+        assert_eq!(mesh.registration_count(), registrations);
         node.kleyad.stop().await;
     });
 }

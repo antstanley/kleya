@@ -271,6 +271,10 @@ pub struct Mesh {
     /// Route key under which `kleyad` knows this capability now.
     registered: Mutex<Option<[u8; 32]>>,
     registrations: AtomicU64,
+    /// Cancelled once this daemon registers no more.
+    leaving: CancellationToken,
+    /// Locked while the registration loop runs.
+    registering: tokio::sync::Mutex<()>,
     content: Arc<ContentStore>,
     announcements: Announcements,
     clock: Arc<dyn Clock>,
@@ -298,6 +302,8 @@ impl Mesh {
             ended: Arc::default(),
             registered: Mutex::new(None),
             registrations: AtomicU64::new(0),
+            leaving: CancellationToken::new(),
+            registering: tokio::sync::Mutex::default(),
             content,
             announcements: Announcements::default(),
             clock,
@@ -383,10 +389,18 @@ impl Mesh {
     }
 
     /// Explicitly disconnect peers and send `UnregisterCapability` to `kleyad.sock` on unmount.
+    ///
+    /// This is for good: `kleyad` does not list the Space again until another daemon serves it.
     pub async fn unregister(&self) {
+        // Before the route key changes, which would make the loop register again.
+        self.leaving.cancel();
         let _ = self.set_auth(None).await;
         self.set_registered(None);
-        let gone = unregister(&self.sockets, &self.space);
+        let gone = async {
+            // A registration under way would otherwise come after the end of the last one.
+            drop(self.registering.lock().await);
+            unregister(&self.sockets, &self.space).await
+        };
         if tokio::time::timeout(KLEYAD_FAREWELL_TIMEOUT, gone)
             .await
             .is_err()
@@ -522,9 +536,20 @@ impl Mesh {
     }
 
     /// Spawn the `kleyad.sock` registration loop with jittered `200 ms`–`2 s` reconnect backoff.
+    /// It ends with `cancel` or [`Self::unregister`].
     pub fn spawn_registration(self: &Arc<Self>, cancel: CancellationToken) -> JoinHandle<()> {
         let mesh = Arc::clone(self);
-        tokio::spawn(async move { mesh.registration_loop(cancel).await })
+        tokio::spawn(async move {
+            let _registering = mesh.registering.lock().await;
+            let leaving = mesh.leaving.clone();
+            let _leaves = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+                cancel.cancelled().await;
+                leaving.cancel();
+            }));
+            Arc::clone(&mesh)
+                .registration_loop(mesh.leaving.clone())
+                .await;
+        })
     }
 
     async fn registration_loop(self: Arc<Self>, cancel: CancellationToken) {
