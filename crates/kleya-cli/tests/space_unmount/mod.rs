@@ -464,7 +464,8 @@ async fn host_files_are_deleted_on_request_by_a_running_daemon() {
 async fn host_files_of_an_ended_daemon_are_deleted_by_one_that_is_ended_again() {
     let host = Host::new();
     let started = host.tmp.path().join("started");
-    let script = format!("echo \"$@\" > '{}'", started.display());
+    // It runs until its socket is there. One that has ended is not waited for.
+    let script = format!("echo \"$@\" > '{}'; exec sleep 5", started.display());
     write_exec(&host.bin.join("kleya-spaced"), &script);
     serve_kleyad(&host.run);
     let (code, _, stderr) = host.run(&CLEAN).await;
