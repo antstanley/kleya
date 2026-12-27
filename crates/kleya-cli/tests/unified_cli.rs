@@ -33,7 +33,9 @@ use std::{
 };
 
 mod display_text;
+mod handles;
 mod launch_progress;
+mod node_session;
 mod on_terminal;
 mod provider_setup;
 mod space_exec;
@@ -929,6 +931,7 @@ async fn full_cli_to_kleyad_to_noded_loopback_e2e() {
         kleyad_socket: None,
         run_dir: Some(node_run.clone()),
         system_node: false,
+        helper: None,
     };
     let noded_task = tokio::spawn(run_node_daemon(noded_opts, cancel.clone()));
     for _ in 0..60 {

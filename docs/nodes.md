@@ -70,7 +70,7 @@ Every EC2 instance launched by `kleya-node-aws` enforces:
 - **SSH disabled:** First-boot user-data masks `ssh.service`, `ssh.socket`, `sshd.service`, and `sshd.socket`, verifies zero listeners on TCP port 22 via `/usr/local/libexec/kleya-check-ssh`, and never creates or attaches EC2 key pairs.
 - **Idempotent launches & tagging:** Uses the 64-hex `launch_nonce` as the EC2 `ClientToken` and tags the instance, its volumes, its network interface and its spot request with `Name=<name>`, `kleya:managed=true`, and `kleya:transport=iroh`. A new `kleya-service` group gets the same tags with its own name, and `kleya:setup` and `kleya:region`. `kleya terminate` refuses to terminate unmanaged instances (exit `9`).
 - **Tools:** The first boot installs zsh, tmux, Git, GitHub CLI, Rust, Node.js, Python, uv, `jj` and the coding harnesses Claude Code and Codex. If Codex cannot be installed, the Node becomes ready without it, and `/var/log/cloud-init-output.log` has a warning. To add another harness, install it with a job (`kleya node apply`) into `~/.local/bin`, which is on the `PATH` of every program that Kleya starts.
-- **Independent systemd units:** Installs binaries to `/opt/kleya/bin/` (symlinked at `/usr/local/bin/kleya`) and enables `kleyad.service` and `kleya-noded.service`. When `"spaces"` is enabled, it also installs `nfs-utils` and `kleya-spaced@.service`, which `kleyad` starts for each Space. `kleyad.service` is limited to half of the instance's memory and restarts if it exceeds it.
+- **Independent systemd units:** Installs binaries to `/opt/kleya/bin/` (symlinked at `/usr/local/bin/kleya`) and enables `kleyad.service` and `kleya-noded.service`. When `"spaces"` is enabled, it also installs `nfs-utils` and `kleya-spaced@.service`, which `kleyad` starts for each Space. `kleyad.service` is limited to half of the instance's memory and restarts if it exceeds it. All programs together get [85 % of the memory](#memory).
 - **Restart rule:** Installs `/etc/sudoers.d/90-kleya-restart`, which lets `kleyad` restart capability services and [nothing else](#letting-kleyad-restart-services).
 
 ### Disk size
@@ -273,9 +273,12 @@ Apply a full atomic replacement of persistent machine settings with `kleya node 
   "files": {
     ".config/example/settings.toml": "mode = \"fast\"\n"
   },
-  "terminal": null
+  "terminal": null,
+  "memory": "8GiB"
 }
 ```
+
+`memory` limits [the memory of each session](#memory) that starts from then on. It is a whole number with `MiB` or `GiB`, from `64MiB` to `16384GiB`. Leave it out, or use `null`, for the usual part. A Node that cannot limit memory refuses the document with exit code `2`.
 
 Validation rules enforced strictly by `node-core` (`#[serde(deny_unknown_fields)]`):
 - `version`: must be `1`.
@@ -327,13 +330,60 @@ kleya node harness dev --pty --space work --ws agent-1 -- claude
 kleya connect dev
 ```
 
-- Foreground `connect`, `node exec`, and `node harness` return the remote child's exit code directly.
+- Foreground `connect`, `node exec`, and `node harness` return the remote child's exit code directly. `node exec` and `node harness` return `77` instead if the program failed after its session [ran out of memory](#memory).
 - A program on the Node starts with `HOME`, `USER`, `LANG`, `PATH`, `KLEYA_RUNTIME_DIR`, and `TERM` with `--pty`, then the `env` of `RemoteMachine`. Nothing else is taken from `kleya-noded`. `KLEYA_RUNTIME_DIR` names the runtime directory of the daemons there, so `kleya` on the Node finds them: `kleya node exec dev -- kleya cap list` shows what runs on `dev`.
 - If the program does not exist on the Node, the error names it and the directories that were searched: `program 'codex' not found in /home/ec2-user/.local/bin:…`.
 - Pipe-mode `exec` and `harness` compress stdin, stdout, and stderr with zstd (fastest level, max 8 MiB decoder window). On multi-gigabit links or incompressible binary streams, set `KLEYA_NO_COMPRESSION=1` to bypass zstd.
 - Pipe mode carries stdout and stderr apart. If you send both to one file or terminal, lines of one may appear earlier or later among those of the other than the program wrote them. To keep the order, join them on the Node (`sh -c 'make 2>&1'`) or use `--pty`.
 - PTY sessions and interactive shells are not compressed and require a local TTY. Disconnecting stops attached foreground programs.
 - Ctrl-C ends `connect`, `node exec`, `node harness`, `node apply`, `node configure` and `node copy` at once with exit code `130`, also while they wait for a Node that does not answer. A program that already runs on the Node gets `SIGTERM`, and `SIGKILL` 5 seconds later if it is still there. `kleya` does not wait for that, and does not show what the program still writes. In a PTY session, Ctrl-C goes to the program as soon as it runs.
+
+## Memory
+
+On a launched Node, a program that uses too much memory does not take the others down with it:
+
+- All programs together may use 85 % of the memory. The rest is for `kleyad`, `kleya-spaced` and the system.
+- One session may use 80 % of that, which is 68 % of the memory. A session is what one `connect`, `node exec`, `node harness`, `node terminal` or `node apply` starts, with everything that its programs start.
+
+If a session reaches its limit, the kernel ends the process in it that uses the most, usually a compiler or linker. The build then fails with an error that its agent can read. Other sessions go on. When the program ends, `kleya` says on stderr what happened:
+
+```text
+memory ran out: the kernel ended 1 process of this session, which reached its limit of 20.9 GiB. The program ended with status 101
+```
+
+If the program failed, `node exec`, `node harness` and `node apply` exit `77`. If it coped with the loss and ended with `0`, they exit `0`. `connect` always keeps the status of the shell.
+
+- **Another limit.** `--memory` sets one for a session, and `memory` in [the machine settings](#persistent-machine-settings-remotemachine) one for each session without `--memory`:
+
+  ```bash
+  kleya node exec dev --memory 8GiB -- cargo build
+  ```
+
+- **Several large sessions.** Two sessions that both use much can reach the 85 % together. The kernel then ends the largest process of all of them. If you run several agents, give each a limit so that all of them together stay below the 85 %.
+- **`/tmp` is memory.** On Amazon Linux 2023, files in `/tmp` count as memory of the session that writes them, and stay after it. Put large ones on the disk, for example with `TMPDIR=/var/tmp`.
+- **Change the 85 %.** `sudo systemctl set-property kleya.slice MemoryMax=90%` on the Node changes it at once, also for programs that run. Sessions that start later get 80 % of the new value.
+
+### Nodes that you set up or launched earlier
+
+`kleya node update` replaces binaries and not systemd units. Without the units below, sessions have no limit, and a lack of memory can stop `kleya-noded` with all its programs. Run this on such a host. It ends running sessions, also the one that you run it in:
+
+```bash
+sudo tee /etc/systemd/system/kleya.slice >/dev/null <<'UNIT'
+[Slice]
+MemoryMax=85%
+UNIT
+sudo mkdir -p /etc/systemd/system/kleya-noded.service.d
+sudo tee /etc/systemd/system/kleya-noded.service.d/sessions.conf >/dev/null <<'UNIT'
+[Service]
+Slice=kleya.slice
+Delegate=memory
+OOMPolicy=continue
+UNIT
+sudo systemctl daemon-reload
+sudo systemctl restart kleya-noded
+```
+
+`journalctl -u kleya-noded` then has the line `each session gets a control group of its own`. If it has `sessions have no memory limit`, the line gives the reason. This needs systemd and cgroup v2. macOS and most containers have no control groups that Kleya can use, so there a program can use up all memory, and `--memory` is refused with `this Node cannot limit memory: …`.
 
 ## External terminals (`TerminalAdapter`)
 
@@ -492,9 +542,9 @@ Any executable named `kleya-node-<provider>` installed in trusted `bin_dir` (val
   - `describe-provider` → reply `provider-info` (`provider`, `protocol`, `version`, `node_kinds`, `enrollment_modes`).
   - `enrollment-preflight` (`provider_config`) → reply `preflight` (`scope`, `delivery_key`).
   - `launch` (`spec`: `NodeLaunchSpec`) → reply `launched` (`dry_run_summary` OR `node`). `spec` has `disk_gib` only with `--disk`. Refuse a size that you cannot give with `config-invalid`.
-  - `wait-running` (`node_id`, `timeout_seconds`, `provider_config`) → reply `node`.
-  - `list` (`name`, `provider_config`) → reply `nodes`.
-  - `describe` (`node_id`, `provider_config`) → reply `node`.
+  - `wait-running` (`node_id`, `timeout_seconds`, `provider_config`) → reply `node` with the same `node_id`.
+  - `list` (`name`, `provider_config`) → reply `nodes`. With `name`, answer with the Nodes that have exactly this name: `kleya` ignores others, also those without a name.
+  - `describe` (`node_id`, `provider_config`) → reply `node` with the same `node_id`. `kleya` asks this first for any handle, also for a name, and before `kleya terminate` asks its question. Answer `not-found` or `config-invalid` if it is not the ID of a Node. After any other error `kleya` does not look for a name. `kleya` refuses a Node whose `managed` is `false` (exit `9`).
   - `find-by-nonce` (`launch_nonce`, `provider_config`) → reply `nodes`.
   - `terminate` (`node_id`, `provider_config`) → reply `ok`.
   - `enrollment-seal` (`delivery_key`, `host_id`, `nonce`, `controller`, `node_endpoint`, `secret_b64`, `provider_config`) → reply `sealed` (`envelope_b64`).
