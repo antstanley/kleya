@@ -151,10 +151,10 @@ During enrollment, `kleya-node-aws` seals a 32-byte random secret with KMS bound
 `kleya launch` executes post-bootstrap steps in deterministic order (waiting up to 15 minutes for enrollment and `kleya-noded` readiness unless `--no-wait-bootstrap` is set):
 
 1. Enroll and verify `kleya-noded` readiness (`cloud-init` ended without errors, and SSH masked/closed).
-2. Attach a Space if `--space <SPACE>` is given (default workspace `main`, which is then the only one that the Node [may change](spaces.md#what-a-node-may-change), default `--lease-mode strict`, 24-hour grant TTL).
+2. Attach a Space and mount it at `~/space/<SPACE>` if `--space <SPACE>` is given (default workspace `main`, which is then the only one that the Node [may change](spaces.md#what-a-node-may-change), default `--lease-mode strict`, 24-hour grant TTL).
 3. Apply persistent machine config if `--machine <FILE>` is given.
 4. Run a job snapshot if `--remote-job <FILE>` is given.
-5. Open an interactive PTY login shell if `--connect` is given (requires a local TTY).
+5. Open an interactive PTY login shell if `--connect` is given (requires a local TTY). With `--space` it is in the [workspace](spaces.md#programs-in-a-workspace), with the credentials and the author of the Space. The job of step 4 runs in its own directory.
 
 ```bash
 kleya launch --name worker \
@@ -165,7 +165,37 @@ kleya launch --name worker \
   --connect
 ```
 
+stderr says what the launch waits for. Times count from the start of the command, and a reason that stays the same is repeated once a minute:
+
+```text
+launched: id=i-0123456789abcdef0 name=dev provider=aws scope=123456789012/us-west-1
+running: 0 min 21 s; waiting for the Node to connect, for at most 15 min
+paired: 1 min 40 s; waiting until the Node is ready
+waiting: 1 min 41 s; cloud-init is running: stage 'modules-final'
+waiting: 2 min 41 s; cloud-init is running: stage 'modules-final'
+```
+
+stdout gets `ready: id=<id> name=<name>` as soon as the Node is ready, before step 2, and `connect with: kleya connect <name>` at the end unless `--connect` is given. With `--no-wait-bootstrap` or `--enrollment fingerprint` the first line is `running: id=<id> name=<name>` instead, because nothing is known about the bootstrap yet.
+
+A failed bootstrap ends the launch at once with exit `8`, and so does a Node of another version with exit `74`. The Node keeps running in both cases. See [A Node that is not ready](#a-node-that-is-not-ready).
+
 Use `--no-wait-bootstrap` only when you want `launch` to return immediately after EC2 reports `running` (cannot be combined with `--wait-bootstrap`, `--connect`, `--space`, `--machine`, or `--remote-job`).
+
+### A Node that is not ready
+
+`kleya-noded` does no work before its Node is ready. Every command then fails with exit `8` and the reason, for example:
+
+```text
+the Node is not ready: cloud-init failed in stage 'modules-final': <first error>
+```
+
+Add `--ignore-readiness` to `kleya node exec` or `kleya connect` to look at such a Node, which has no SSH. The reason is then only printed on stderr:
+
+```bash
+kleya node exec dev --ignore-readiness -- sudo tail -n 50 /var/log/cloud-init-output.log
+```
+
+The flag also passes over the check that SSH is off, and the Node can be half installed, so use it to examine a Node and not to work on it. If the bootstrap has failed, fix the cause, end the Node with `kleya terminate dev` and launch another: `cloud-init` does not run it again.
 
 ## Bare-metal, macOS, and container Nodes
 
@@ -268,7 +298,7 @@ kleya node harness dev -- codex exec -
 # Coding harness in PTY mode (merged output, raw terminal, SIGWINCH resize)
 kleya node harness dev --pty -- claude
 
-# Attach a Space automatically before starting the harness
+# Attach and mount a Space, and start the harness in its workspace
 kleya node harness dev --pty --space work --ws agent-1 -- claude
 
 # Interactive login shell over PTY
@@ -280,6 +310,7 @@ kleya connect dev
 - Pipe-mode `exec` and `harness` compress stdin, stdout, and stderr with zstd (fastest level, max 8 MiB decoder window). On multi-gigabit links or incompressible binary streams, set `KLEYA_NO_COMPRESSION=1` to bypass zstd.
 - Pipe mode carries stdout and stderr apart. If you send both to one file or terminal, lines of one may appear earlier or later among those of the other than the program wrote them. To keep the order, join them on the Node (`sh -c 'make 2>&1'`) or use `--pty`.
 - PTY sessions and interactive shells are not compressed and require a local TTY. Disconnecting stops attached foreground programs.
+- Ctrl-C ends `connect`, `node exec`, `node harness`, `node apply`, `node configure` and `node copy` at once with exit code `130`, also while they wait for a Node that does not answer. A program that already runs on the Node gets `SIGTERM`, and `SIGKILL` 5 seconds later if it is still there. `kleya` does not wait for that, and does not show what the program still writes. In a PTY session, Ctrl-C goes to the program as soon as it runs.
 
 ## External terminals (`TerminalAdapter`)
 

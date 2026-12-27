@@ -488,6 +488,7 @@ impl<T> Places<T> {
         &self,
         held: &Held<D>,
         want: Option<&EndpointId>,
+        admits: impl Fn(&D) -> bool,
         flying: &HashMap<&Source, Tally>,
     ) -> Vec<Next> {
         let mut first: HashMap<&Source, Next> = HashMap::new();
@@ -497,6 +498,9 @@ impl<T> Places<T> {
                 (Source::Relay(_), Some(_)) => true,
                 _ => false,
             };
+            if !admits(&entry.dial) {
+                continue;
+            }
             let order = if entry.passed { usize::MAX - at } else { at };
             let place = (entry.passed, order);
             let next = first.entry(&entry.source).or_insert_with(|| {
@@ -563,9 +567,16 @@ impl<T> Places<T> {
         gives.map(|(.., at)| at).ok_or(due)
     }
 
-    /// Decide which held dial (if any) should begin greeting at `now`.
+    /// Decide which held dial (if any) of those that `admits` selects should begin greeting at
+    /// `now`. The others stay as they are.
     #[must_use]
-    pub fn plan<D>(&self, held: &Held<D>, want: Option<&EndpointId>, now: Instant) -> Plan {
+    pub fn plan<D>(
+        &self,
+        held: &Held<D>,
+        want: Option<&EndpointId>,
+        admits: impl Fn(&D) -> bool,
+        now: Instant,
+    ) -> Plan {
         let ahead = self.paced.saturating_duration_since(now);
         let spare = PACE * (BURST - 1);
         if let Some(early) = ahead.checked_sub(spare).filter(|early| !early.is_zero()) {
@@ -577,7 +588,7 @@ impl<T> Places<T> {
         let had: Vec<Tally> = self.flights.iter().map(|f| flying[&f.source]).collect();
         let mut turn: Option<(u64, Plan)> = None;
         let mut due = None;
-        for next in self.ranked(held, want, &flying) {
+        for next in self.ranked(held, want, admits, &flying) {
             let instead = if self.flights.len() < GREETING_MAX {
                 None
             } else {
@@ -778,12 +789,38 @@ mod tests {
         held.hold(now, Source::Relay(*want_key.as_bytes()), DummyDial);
         let places: Places<()> = Places::new(now);
         assert_eq!(
-            places.plan(&held, Some(&want_key), now),
+            places.plan(&held, Some(&want_key), |_| true, now),
             Plan::Start {
                 dial: 1,
                 instead: None,
                 wanted: true,
             }
         );
+    }
+
+    #[test]
+    fn dials_that_are_not_admitted_are_passed_over_within_one_source() {
+        let now = Instant::now();
+        let mut held = Held::new(WAITING_DIALS_MAX, STALE_DIAL_TIMEOUT);
+        let ended = [(); 3].map(|()| Ended::default());
+        for dial in &ended {
+            held.hold(now, host(1), dial.clone());
+        }
+        let places: Places<()> = Places::new(now);
+        let is = |at: usize| {
+            let wanted = ended[at].clone();
+            move |dial: &Ended| Arc::ptr_eq(&dial.0, &wanted.0)
+        };
+        for at in 0..ended.len() {
+            let start = Plan::Start {
+                dial: at,
+                instead: None,
+                wanted: false,
+            };
+            assert_eq!(places.plan(&held, None, is(at), now), start);
+        }
+        let nobody = places.plan(&held, None, |_| false, now);
+        assert_eq!(nobody, Plan::Wait(None));
+        assert_eq!(held.dials.len(), ended.len());
     }
 }

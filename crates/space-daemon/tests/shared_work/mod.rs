@@ -78,10 +78,13 @@ impl Lab {
     fn new(seed: u8) -> Self {
         let clock = Arc::new(FakeClock::new(T0));
         let time = Arc::clone(&clock) as Arc<dyn Clock>;
+        let auth = SpaceAuthority::new("alpha", seed);
+        let store = InMemoryObjectStore::new(time);
+        auth.init(&store);
         Self {
-            auth: SpaceAuthority::new("alpha", seed),
+            auth,
             clock,
-            store: Arc::new(InMemoryObjectStore::new(time)),
+            store: Arc::new(store),
             limit: 4 * STEP_LIMIT,
         }
     }
@@ -153,8 +156,14 @@ impl Lab {
         let workspaces = workspaces.iter().map(|workspace| name(workspace)).collect();
         let mut attach =
             build_custom_attach_request(&self.auth, &enroll, role, workspaces, from, until);
-        if let SpaceIpcRequest::AttachGrant { mountpoint, .. } = &mut attach {
+        if let SpaceIpcRequest::AttachGrant {
+            mountpoint,
+            headless,
+            ..
+        } = &mut attach
+        {
             *mountpoint = Some(mount.display().to_string());
+            *headless = mountpoint.is_none();
         }
         attach
     }

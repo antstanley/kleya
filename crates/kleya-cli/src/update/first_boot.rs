@@ -12,7 +12,6 @@ use node_core::{ArtifactTarget, ReleaseArtifact, RELEASE_ARTIFACTS_MAX};
 use semver::Version;
 use serde_json::Value;
 use std::io::ErrorKind;
-use tokio_util::sync::CancellationToken;
 
 /// Where every release binary is published, below `v<version>/`.
 const DOWNLOADS: &str = "https://dl.kleya.dev/releases";
@@ -137,14 +136,16 @@ pub async fn release_artifacts(
     provider: &PluginName,
     provider_config: &Value,
     revision: &str,
-    cancel: &CancellationToken,
 ) -> Result<Vec<ReleaseArtifact>> {
     let version = current()?;
-    tokio::select! {
-        biased;
-        () = cancel.cancelled() => Err(Error::UserAborted),
-        found = resolve(Source::from_env, &version, revision, provider, provider_config) => found,
-    }
+    resolve(
+        Source::from_env,
+        &version,
+        revision,
+        provider,
+        provider_config,
+    )
+    .await
 }
 
 #[cfg(test)]

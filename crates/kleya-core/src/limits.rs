@@ -76,6 +76,9 @@ pub const CORE_UPDATE_CONFIRM_SECONDS_MAX: u64 = 240;
 pub const CORE_UPDATE_POLL_SECONDS: u64 = 2;
 /// Controller: a revocation notice to a Node in all, with the wait for other requests.
 pub const REVOKE_NOTICE_TIMEOUT_SECONDS: u64 = 30;
+/// `kleyad`: requests to Nodes that set up a `kleya/core/1` session at the same time. Further ones
+/// wait.
+pub const CORE_SETUPS_MAX: usize = 32;
 /// `kleyad`: data that a peer may have in flight on one connection before it is authenticated.
 pub const UNAUTHENTICATED_RECEIVE_WINDOW_BYTES: u32 = 65_536;
 /// `kleyad`: bidirectional streams that a peer may have open before it is authenticated.
@@ -136,6 +139,18 @@ pub const SETUP_STEP_WAIT_SECONDS_MAX: u64 = 1_800;
 pub const SPACE_GRANTS_MAX: usize = 16;
 /// Longest reason in a `NodeFrame` or `CoreFrame`, in characters.
 pub const REMOTE_REASON_CHARS_MAX: usize = 200;
+/// Node: `kleya-noded` that refuses the revision of a controller waits so long for its end of the
+/// session, so that the controller learns the other revision.
+pub const NODE_REVISION_REFUSAL_SECONDS: u64 = 3;
+/// CLI: wait for a Node to say whether it is ready. Its slowest probe asks systemd for six units,
+/// with 5 s for each.
+pub const NODE_READY_REPLY_SECONDS_MAX: u64 = 45;
+/// CLI: `kleya launch` says at least this often why it still waits.
+pub const LAUNCH_PROGRESS_SECONDS: u64 = 60;
+/// CLI: a command says after this time that it waits for a Node to answer.
+pub const NODE_WAIT_HINT_SECONDS: u64 = 3;
+/// CLI: paired Nodes that `kleya list` names because the answer of the provider lacks them.
+pub const LIST_MISSING_NODES_MAX: usize = 10;
 
 const _: () = assert!(LAUNCH_POLL_INTERVAL_SECONDS <= LAUNCH_WAIT_SECONDS_MAX);
 const _: () = assert!(SSH_PROBE_INTERVAL_SECONDS <= SSH_PROBE_TIMEOUT_SECONDS);
@@ -172,6 +187,7 @@ const _: () = assert!(
     CORE_UPDATE_POLL_SECONDS > 0 && CORE_UPDATE_POLL_SECONDS < CORE_UPDATE_CONFIRM_SECONDS_MAX
 );
 const _: () = assert!(UNAUTHENTICATED_RECEIVE_WINDOW_BYTES == 65_536);
+const _: () = assert!(CORE_SETUPS_MAX > 0 && CORE_SETUPS_MAX < HANDSHAKING_DIALS_MAX);
 const _: () = assert!(UNAUTHENTICATED_BI_STREAMS_MAX > UNAUTHENTICATED_UNI_STREAMS_MAX);
 const _: () = assert!(UNAUTHENTICATED_BI_STREAMS_MAX < AUTHENTICATED_STREAMS_MAX);
 const _: () = assert!(UNAUTHENTICATED_SESSIONS_MAX > 0);
@@ -188,6 +204,11 @@ const _: () = assert!(SETUP_STEP_POLL_SECONDS > 0);
 const _: () = assert!(SETUP_STEP_WAIT_SECONDS_MAX.is_multiple_of(SETUP_STEP_POLL_SECONDS));
 const _: () = assert!(SPACE_GRANTS_MAX < SETUP_STEPS_MAX);
 const _: () = assert!(REMOTE_REASON_CHARS_MAX * 4 < IPC_FRAME_BYTES_MAX);
+const _: () = assert!(NODE_REVISION_REFUSAL_SECONDS > 0);
+const _: () = assert!(NODE_READY_REPLY_SECONDS_MAX < CLOUD_INIT_TIMEOUT_SECONDS);
+const _: () = assert!(LAUNCH_PROGRESS_SECONDS < CLOUD_INIT_TIMEOUT_SECONDS);
+const _: () = assert!(NODE_WAIT_HINT_SECONDS < NODE_READY_REPLY_SECONDS_MAX);
+const _: () = assert!(LIST_MISSING_NODES_MAX > 0);
 
 #[cfg(test)]
 mod tests {

@@ -7,7 +7,11 @@ use space_core::{
     crypto::sign_workspace_lease, limits::FLUSH_COMMIT_SECONDS_MAX, model::worker::PlanSource,
     ports::LeaseMarkStore as _,
 };
-use space_daemon::{lease_marks::LeaseMarksFile, limits::ACCESS_READ_TIMEOUT, service::error_code};
+use space_daemon::{
+    lease_marks::LeaseMarksFile,
+    limits::{ACCESS_READ_TIMEOUT, LEASE_UPDATE_TIMEOUT},
+    service::error_code,
+};
 use std::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     task::Poll,
@@ -120,18 +124,21 @@ impl Gate {
     }
 
     /// Whether `err` only says that a request was held back for longer than a daemon waits for the
-    /// store. That limit is in real time, which passes quickly on a busy machine.
+    /// store. That limit is in real time, which passes quickly on a busy machine. It is shorter
+    /// for the requests of a flush that the state of the daemon is held for.
     ///
     /// It is a defect if the gate did not hold requests back for that long, or if the request was
     /// let through and the daemon did not go on with it.
     pub(super) fn outlasted(&self, err: &SpaceError) -> bool {
-        let SpaceError::Storage { source, .. } = err else {
-            return false;
+        let (cause, limit) = match err {
+            SpaceError::Storage { source, .. } => (source.downcast_ref(), ACCESS_READ_TIMEOUT),
+            SpaceError::Io(cause) => (Some(cause), LEASE_UPDATE_TIMEOUT),
+            _ => return false,
         };
-        let cause = source.downcast_ref::<std::io::Error>();
-        let timed_out = cause.is_some_and(|err| err.kind() == std::io::ErrorKind::TimedOut);
+        let timed_out =
+            cause.is_some_and(|err: &std::io::Error| err.kind() == std::io::ErrorKind::TimedOut);
         let delays = self.delays.lock().unwrap();
-        let held_long = delays.held >= ACCESS_READ_TIMEOUT / 2;
+        let held_long = delays.held >= limit / 2;
         timed_out && held_long && delays.abandoned && !delays.neglected
     }
 }
@@ -139,13 +146,18 @@ impl Gate {
 #[tokio::test(start_paused = true)]
 async fn only_a_request_that_the_gate_held_back_for_long_may_time_out() {
     use std::io::ErrorKind::TimedOut;
-    let late = || SpaceError::storage("test", std::io::Error::from(TimedOut));
-    let long = ACCESS_READ_TIMEOUT;
-    for (held, let_through, excused) in [
-        (long, false, true),
-        (NEGLECT, false, false),
+    let late_read = || SpaceError::storage("test", std::io::Error::from(TimedOut));
+    let late_update = || SpaceError::Io(TimedOut.into());
+    let (read, update) = (ACCESS_READ_TIMEOUT, LEASE_UPDATE_TIMEOUT);
+    let tick = Duration::from_millis(1);
+    for (late, held, let_through, excused) in [
+        (late_read as fn() -> SpaceError, read, false, true),
+        (late_read, (read / 2).saturating_sub(tick), false, false),
+        (late_update, update, false, true),
+        (late_update, (update / 2).saturating_sub(tick), false, false),
         // What this test is for: a daemon that waits for something else meanwhile.
-        (long, true, false),
+        (late_read, read, true, false),
+        (late_update, update, true, false),
     ] {
         let gate = Gate::new();
         let mut request = Box::pin(gate.pass());
@@ -157,8 +169,9 @@ async fn only_a_request_that_the_gate_held_back_for_long_may_time_out() {
         assert!(!gate.outlasted(&late()), "nobody has given up yet");
         drop(request);
         assert_eq!(gate.outlasted(&late()), excused, "{held:?} {let_through}");
-        let cut = SpaceError::storage("test", std::io::Error::other("cut"));
-        assert!(!gate.outlasted(&cut));
+        let cut = || std::io::Error::other("cut");
+        assert!(!gate.outlasted(&SpaceError::storage("test", cut())));
+        assert!(!gate.outlasted(&SpaceError::Io(cut())));
     }
 }
 

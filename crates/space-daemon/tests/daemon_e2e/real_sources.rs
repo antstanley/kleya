@@ -138,12 +138,14 @@ impl World {
         ];
         let auth = SpaceAuthority::new("alpha", 0x61);
         let store = Arc::new(InMemoryObjectStore::new(Arc::new(SystemClock)));
+        auth.init(store.as_ref());
         let daemons = [0, 1].map(|n: usize| {
             let options = DaemonOptions {
                 follows_contributions: false,
                 space: SpaceName::new("alpha").unwrap(),
                 run_dir: hosts[n].run_dir.clone(),
                 state_dir: dirs[n].path().join("state"),
+                home_dir: None,
                 sockets: KleyadSockets::in_run_dir(&hosts[n].run_dir),
                 object_store_override: Some(Arc::clone(&store) as Arc<dyn ObjectStore>),
                 cache_max_bytes_override: Some(1 << 30),

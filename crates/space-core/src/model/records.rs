@@ -255,6 +255,14 @@ pub fn validate_bucket_name(bucket: &str) -> Result<()> {
 }
 
 impl SpaceConfig {
+    /// Where the Space is stored, as messages name it: `s3://my-bucket/work/`.
+    #[must_use]
+    pub fn location(&self) -> String {
+        let (bucket, prefix) = (&self.bucket, self.prefix.trim_matches('/'));
+        let slash = if prefix.is_empty() { "" } else { "/" };
+        format!("s3://{bucket}/{prefix}{slash}")
+    }
+
     /// Validate configuration invariants required by the canonical schema.
     pub fn validate(&self) -> Result<()> {
         validate_bucket_name(&self.bucket)?;

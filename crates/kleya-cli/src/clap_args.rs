@@ -328,6 +328,9 @@ pub struct ListArgs {
 pub struct ConnectArgs {
     /// Managed Node name or provider ID
     pub handle: String,
+    /// Open the shell although the Node is not ready, to examine a failed or unfinished bootstrap
+    #[arg(long)]
+    pub ignore_readiness: bool,
 }
 
 #[derive(Args, Debug)]
@@ -367,6 +370,9 @@ pub enum NodeCommand {
     Exec {
         /// Paired Node name or host ID
         handle: String,
+        /// Run it although the Node is not ready, to examine a failed or unfinished bootstrap
+        #[arg(long)]
+        ignore_readiness: bool,
         /// Remote executable and literal arguments
         #[arg(last = true, required = true)]
         argv: Vec<String>,
@@ -514,46 +520,64 @@ pub struct SetupArgs {
     pub json: bool,
 }
 
+/// Options of `kleya space init`.
+#[derive(Args, Debug)]
+pub struct SpaceInitArgs {
+    /// Local Space handle
+    pub name: String,
+    /// S3 bucket name
+    #[arg(long)]
+    pub bucket: String,
+    /// Optional key prefix within the bucket. Nothing of another Space may be there
+    #[arg(long)]
+    pub prefix: Option<String>,
+    /// Optional custom S3-compatible endpoint URL
+    #[arg(long)]
+    pub endpoint_url: Option<String>,
+    /// Optional S3 region name
+    #[arg(long)]
+    pub region: Option<String>,
+    /// Keyring backend storing the root KeyEnvelope [default: file]
+    #[arg(long, value_enum)]
+    pub key_store: Option<KeyStoreArg>,
+    /// Selector required when --key-store op is used
+    #[arg(long)]
+    pub key_selector: Option<String>,
+    /// Enabled VCS mode for this Space [default: both]
+    #[arg(long, value_enum)]
+    pub vcs: Option<VcsModeArg>,
+    /// Local NVMe cache LRU budget in GiB [default: 20]
+    #[arg(long)]
+    pub cache_max_gib: Option<u32>,
+    /// Disable unattended per-(workspace, epoch) commit signing
+    #[arg(long)]
+    pub no_commit_signing: bool,
+    /// Default commit author name
+    #[arg(long)]
+    pub author_name: Option<String>,
+    /// Default commit author email
+    #[arg(long)]
+    pub author_email: Option<String>,
+    /// The file of the global `--config`, for the commands that messages print.
+    #[arg(skip)]
+    pub config_file: Option<String>,
+}
+
+impl SpaceCommand {
+    /// Tell a command that prints other commands which `--config` the user gave.
+    #[must_use]
+    pub fn with_config_file(mut self, config_file: Option<String>) -> Self {
+        if let Self::Init(args) = &mut self {
+            args.config_file = config_file;
+        }
+        self
+    }
+}
+
 #[derive(Subcommand, Debug)]
 pub enum SpaceCommand {
     /// Initialize a new encrypted Space and store its root KeyEnvelope
-    Init {
-        /// Local Space handle
-        name: String,
-        /// S3 bucket name
-        #[arg(long)]
-        bucket: String,
-        /// Optional key prefix within the bucket
-        #[arg(long, default_value = "")]
-        prefix: String,
-        /// Optional custom S3-compatible endpoint URL
-        #[arg(long)]
-        endpoint_url: Option<String>,
-        /// Optional S3 region name
-        #[arg(long)]
-        region: Option<String>,
-        /// Keyring backend storing the root KeyEnvelope
-        #[arg(long, value_enum, default_value_t = KeyStoreArg::File)]
-        key_store: KeyStoreArg,
-        /// Selector required when --key-store op is used
-        #[arg(long)]
-        key_selector: Option<String>,
-        /// Enabled VCS mode for this Space
-        #[arg(long, value_enum, default_value_t = VcsModeArg::Both)]
-        vcs: VcsModeArg,
-        /// Local NVMe cache LRU budget in GiB
-        #[arg(long, default_value_t = 20)]
-        cache_max_gib: u32,
-        /// Disable unattended per-(workspace, epoch) commit signing
-        #[arg(long)]
-        no_commit_signing: bool,
-        /// Default commit author name
-        #[arg(long)]
-        author_name: Option<String>,
-        /// Default commit author email
-        #[arg(long)]
-        author_email: Option<String>,
-    },
+    Init(SpaceInitArgs),
     /// Mount a Space locally via kleya-spaced and loopback NFSv3
     Mount {
         /// Space handle
@@ -621,9 +645,13 @@ pub enum SpaceCommand {
         /// hosts, and not only workspaces that you name
         #[arg(long)]
         shared_write: bool,
-        /// Remote mountpoint override
+        /// Absolute path on the Node at which to mount the Space [default: where it was mounted
+        /// there before, or else ~/space/<NAME>]
         #[arg(long)]
         mountpoint: Option<String>,
+        /// Attach the Space without mounting it
+        #[arg(long, conflicts_with = "mountpoint")]
+        no_mount: bool,
         /// What happens to workspaces while the Node cannot check their leases
         #[arg(long, value_enum, default_value_t = LeaseModeArg::Strict)]
         lease_mode: LeaseModeArg,
@@ -669,16 +697,24 @@ pub enum SpaceCommand {
     },
     /// OpenSSH ssh-keygen -Y compatible commit signing shim for git and jj
     SignCommit(SignCommitArgs),
-    /// Run a child command with scoped Space workspace credentials
-    #[command(override_usage = "kleya space exec [OPTIONS] --ws <WS> <NAME>\n       -- <ARGV>...")]
+    /// Run a program in a workspace, with the credentials and the author of the Space
+    ///
+    /// The program starts in the directory of the workspace, or in the current one if that is
+    /// inside it.
+    #[command(
+        override_usage = "kleya space exec [OPTIONS] --ws <WS> <NAME>\n       [-- <ARGV>...]"
+    )]
     Exec {
         /// Space handle
         name: String,
         /// Target leased workspace
         #[arg(long)]
         ws: String,
-        /// Executable and literal arguments
-        #[arg(last = true, required = true)]
+        /// Let the program go on if this host loses the workspace. Its writes then fail
+        #[arg(long)]
+        no_watch: bool,
+        /// Executable and literal arguments [default: your login shell]
+        #[arg(last = true)]
         argv: Vec<String>,
     },
     /// Garbage-collect unreachable Space snapshots and packlets

@@ -16,7 +16,7 @@ Every preset enforces a strict allowlist of non-blank, NUL-free environment vari
 | `gcp` | `CLOUDSDK_AUTH_ACCESS_TOKEN` | Verified via `https://oauth2.googleapis.com/tokeninfo` (`email_verified == "true"` and expiry) |
 | `azure` | `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_CLIENT_SECRET` | All 3 required; `tenant-id/client-id` must match expected `<guid>/<guid>` identity |
 | `cloudflare` | `CLOUDFLARE_API_TOKEN` | Identity must be the 32-hex-digit token ID |
-| `git` | One or more approved fields from `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME`, `GIT_COMMITTER_EMAIL` | Identity is the single loaded `ssh-agent` key's `SHA256:...` fingerprint; built-in grants expire after 15 minutes (900s) |
+| `git` | One or more approved fields from `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME`, `GIT_COMMITTER_EMAIL` | Identity is the single loaded `ssh-agent` key's `SHA256:...` fingerprint; built-in grants expire after 15 minutes (900s). These fields replace the [author of the Space](spaces.md#author-of-commits) |
 
 The serialized combined `SessionPacket` is capped at **48 KiB** (`SESSION_PACKET_MAX`).
 

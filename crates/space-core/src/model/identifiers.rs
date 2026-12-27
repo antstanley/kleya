@@ -658,6 +658,14 @@ impl AuthorIdentity {
         Ok(id)
     }
 
+    /// The author of commits in `workspace` if nobody has said who that is.
+    pub fn invented(space: &SpaceName, workspace: &WorkspaceName) -> Result<Self> {
+        Self::new(
+            format!("kleya-space-{workspace}"),
+            format!("{workspace}@{space}.kleya.invalid"),
+        )
+    }
+
     /// Enforce schema bounds on `author_name` and `author_email`.
     pub fn validate(&self) -> Result<()> {
         if self.author_name.is_empty()

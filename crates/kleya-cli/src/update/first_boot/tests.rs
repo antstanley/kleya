@@ -171,13 +171,3 @@ fn every_missing_binary_is_named_in_one_error() {
     let archives = whole.replace("linux-gnu\n", "linux-gnu.tar.xz\n");
     assert!(from_sums(&archives, &version).is_err());
 }
-
-#[tokio::test]
-async fn an_interrupt_ends_the_search_for_the_release() -> Result<()> {
-    let cancel = CancellationToken::new();
-    cancel.cancel();
-    let both = json!({"artifacts": {"arm64": {}, "x86_64": {}}});
-    let ended = release_artifacts(&PluginName::new("aws")?, &both, COMMIT, &cancel).await;
-    assert!(matches!(ended, Err(Error::UserAborted)));
-    Ok(())
-}

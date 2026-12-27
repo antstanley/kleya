@@ -5,8 +5,10 @@ pub mod access_search;
 pub mod durability;
 pub mod hydration;
 pub mod identifiers;
+pub mod init_state;
 pub mod ipc;
 pub mod lease_mark;
+pub mod mount_support;
 pub mod quarantine;
 pub mod records;
 pub mod root_mark;
@@ -35,8 +37,10 @@ pub use identifiers::{
     AuthorIdentity, Blake3Digest, ClaimName, CommitVcs, EndpointToken, GrantRole, IrohEndpointId,
     KeyId, KeyStoreKind, LeaseMode, OpId, SliceKind, SpaceId, SpaceName, VcsMode, WorkspaceName,
 };
+pub use init_state::{InitState, LayoutName};
 pub use ipc::{SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse};
 pub use lease_mark::LeaseMark;
+pub use mount_support::MountSupport;
 pub use quarantine::{
     short_reason, QuarantineContent, QuarantineId, QuarantineInfo, QuarantineName, QuarantinePage,
     RefusedQuarantine, RestoreOutcome, RestoreReport, RestoredFile, ShownCommits, StoredQuarantine,
