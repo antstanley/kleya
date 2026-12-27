@@ -25,7 +25,9 @@ use std::{
 };
 
 /// No scanner takes it for a real token, and no name or variable can look like it.
-const MARKER: &str = "Marker_value.0815";
+const MARKER: &str = "Marker_value.Trailer";
+/// Each has letters, because the time in a log line can have any digits.
+const MARKER_PARTS: [&str; 3] = ["Marker", "_value", "Trailer"];
 
 struct Home(tempfile::TempDir);
 
@@ -110,9 +112,7 @@ impl Out {
     /// Whether any part of the marker is in the output.
     fn has_marker(&self) -> bool {
         let text = format!("{self:?}");
-        ["Marker", "_value", "0815"]
-            .iter()
-            .any(|part| text.contains(part))
+        MARKER_PARTS.iter().any(|part| text.contains(part))
     }
 }
 

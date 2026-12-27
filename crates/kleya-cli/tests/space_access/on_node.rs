@@ -55,8 +55,10 @@ impl UnitController for NoUnits {
     async fn restart(&self, _: &CapabilityName, _: &str) -> kleya_core::Result<()> {
         Err(std::io::Error::other("no unit may be restarted").into())
     }
+    /// A daemon is not registered for a moment when its route key changes. `kleyad` waits for one
+    /// that runs, and would restart any other.
     async fn is_running(&self, _: &CapabilityName, _: &str) -> kleya_core::Result<bool> {
-        Ok(false)
+        Ok(true)
     }
     async fn enable(&self, _: &CapabilityName, _: &str) -> kleya_core::Result<()> {
         Err(std::io::Error::other("no unit may be enabled").into())

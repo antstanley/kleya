@@ -23,7 +23,7 @@ Global flags apply to every `kleya` subcommand and override environment variable
 - **Stdout:** Result payloads only (tables, lines, child stdout, or versioned JSON envelopes).
 - **Stderr:** Diagnostics (`tracing`), confirmation prompts (`[y/N]`), session consent prompts, and progress hints.
 - **`--json` envelopes:** Every `--json` subcommand prints a single versioned JSON document on stdout (`"version": "1"`):
-  - List commands (`list --json`, `status --json`, `cap list --json`, `node provider list --json`, `space ws list --json`, `space artifact list --json`, `space quarantine list --json`, `space members --json`) emit `{"version": "1", "items": [...]}` (including when empty).
+  - List commands (`list --json`, `status --json`, `cap list --json`, `node provider list --json`, `space ws list --json`, `space artifact list --json`, `space quarantine list --json`, `space members --json`, `library attach --json`, `library detach --json`, `library status --json`) emit `{"version": "1", "items": [...]}` (including when empty).
   - Single-object commands (`node revoke --json`, `space status --json`, `space verify-commit --json`, `creds status --json`, `library check --json`, `update --check --json`) emit `{"version": "1", "data": {...}}`.
 - **Control characters are shown, not sent to your terminal.** Names, reasons and paths can come from a Node, a plugin or a bucket. In everything `kleya` prints, a line feed, carriage return or tab in such a value appears as `\n`, `\r` or `\t`, and other control characters and bidirectional controls as `\u001b` and the like. A list row therefore always has the same number of columns. Text in any language is printed as it is.
 - **Use `--json` for exact values.** Text output is for reading. JSON output escapes the same characters, and a parser restores them.
@@ -672,7 +672,7 @@ kleya space artifact get <NAME> <KEY> <DEST>
 ```
 
 - `publish` copies `<FILE>` to `<mountpoint>/artifacts/<KEY>`, where it appears once it is complete. `--key` defaults to the basename of `<FILE>` and can contain directories. An existing artifact is replaced as a whole, and programs that are reading it can finish. `publish` exits `74` if `<FILE>` changes while it is copied. A key that names a directory, begins with `.ws/` or leads out of `artifacts/` is refused with status `2`.
-- `list` prints the keys of all [published](spaces.md#artifacts-and-shared) files, including those in directories. Artifacts of other hosts are below `.ws/<ws>/`. `--json` emits `JsonList` of `{"key": "..."}`. Files that were written directly to their path are not published, and are mentioned on stderr only.
+- `list` prints the keys of all [published](spaces.md#artifacts-and-shared) files, including those in directories. Artifacts of other hosts are below `.ws/<ws>/`. `--json` emits `JsonList` of `{"key": "..."}`. Files that were written directly to their path are not published, and are mentioned on stderr only. Files `._<name>` in which macOS keeps [extended attributes](spaces.md#namespace-layout--four-consistency-slices) are left out.
 - `get` copies an artifact to the file `<DEST>`, which it replaces as a whole. A pipe or device is written directly.
 
 Ctrl-C and `SIGTERM` end `publish` and `get` with status `130` and leave everything as it was, apart from what a pipe or device has received. If `kleya-spaced` does not answer, the command says after 20 seconds that a hidden file can be left. A later `publish` removes one in `artifacts/`. On Linux, the process can then stay until the kernel gives up what it still wants to store. If you no longer need the unflushed data, repeat `sudo umount -f MOUNTPOINT` until the process has ended.
@@ -889,6 +889,44 @@ Validates a Library and prints its digest, skills, servers with their commands, 
 `--json` emits `JsonData`: `name`, `digest`, `size` (bytes), `harnesses`, `skills`, `servers` (each as in `library.toml`, with its `harnesses` written out) and `notes` (`item`, `note`).
 
 An invalid Library exits `2` and names the first rule that it breaks. A file that cannot be read exits `74`.
+
+### `kleya library attach` and `kleya library detach`
+
+```text
+kleya library attach <LIBRARY> --node HANDLE... [--dry-run] [--force] [--json]
+kleya library detach --node HANDLE... [--dry-run] [--force] [--json]
+```
+
+Install, update or remove the Library of paired Nodes, one after another. Repeat `--node` for each. All handles and the Library are checked before the first Node is changed. A failure on one Node does not stop the next.
+
+| Flag | Meaning |
+|---|---|
+| `--node HANDLE` | Node to change, required and repeatable |
+| `--dry-run` | Print what would change, and change nothing |
+| `--force` | Also overwrite or remove what was changed on the Node since Kleya wrote it. Never anything that Kleya did not write |
+| `--json` | Print `JsonList` |
+
+Each Node gets a row `<node>`, `planned`, `unchanged`, `changed`, `refused` or `failed`, and the name and digest of the Library that it has now, or the reason of a failure. Rows with `create`, `update`, `remove`, `modified`, `missing`, `conflict` (with a reason), `missing-command` and `missing-credential` follow.
+
+| Exit | Meaning |
+|---|---|
+| `0` | Done, or a dry run without a conflict |
+| `1` | Attached, but the command or credential of a server is missing on the Node |
+| `2` | The Library is not valid, or a Node refused because of a conflict or a changed item. Nothing was changed there |
+| `74` | A Node did not answer, or a write failed there. The Node has put the earlier state back, or does so with the next request |
+| `130` | Interrupted. No further Node is changed. The Node that was being changed may complete it. `--json` prints the Nodes that were done before, if there are any |
+
+If Nodes end differently, the first of `74`, `2` and `1` is the exit code.
+
+### `kleya library status`
+
+```text
+kleya library status [<LIBRARY>] [--node HANDLE...] [--json]
+```
+
+Shows each named Node, or every paired one, as `current`, `outdated`, `drifted`, `unknown`, `none` or `unreachable`, with the rows of `attach` for what is wrong. See the [Library Guide](library.md#status). Exits `0` if every Node is `current` with nothing missing, `74` if one is `unreachable`, and otherwise `1`. A Node without a Library counts only if you name it.
+
+`--json` of all three emits items with `node`, `state` (null for a change that was not made), `report` (null if the Node gave none) and `reason`.
 
 ---
 

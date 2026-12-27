@@ -9,6 +9,9 @@
     clippy::too_many_lines
 )]
 
+#[path = "loopback_e2e/library.rs"]
+mod library;
+
 use kleya_core::{AlpnName, CapabilityName};
 use kleya_ipc::{read_frame, write_frame};
 use kleya_net::{
