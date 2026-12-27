@@ -7,6 +7,7 @@
 
 use super::{
     disk::{at, is_replaced, set_mode, Disk, OWN_DIR},
+    end::set_dir_aside,
     pass::Stop,
     reading::Clock,
 };
@@ -29,6 +30,8 @@ const OWN_REFS: [&str; 2] = [MANAGED_REMOTE, SHOWN_REMOTE];
 const SIGNERS_DIR: &str = "repo/.git/kleya-space";
 const SIGNERS: &str = "repo/.git/kleya-space/allowed_signers";
 const FILE_MODE: u32 = 0o644;
+/// No file with one ref is longer, in bytes: an object ID and the end of its line.
+const REF_BYTES_MAX: u64 = 1_024;
 
 /// Whether only the daemon writes the ref `name`.
 #[must_use]
@@ -40,6 +43,12 @@ pub fn is_own_ref(name: &str) -> bool {
     OWN_REFS.iter().any(is_in)
 }
 
+/// Whether a ref with this name is in the place of a directory of the daemon. Git can then write
+/// no ref below it.
+fn is_in_the_way(name: &str) -> bool {
+    OWN_REFS.contains(&name)
+}
+
 /// What Git has to change so that the disk has the refs of the daemon.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct RefsToBring {
@@ -49,15 +58,16 @@ pub struct RefsToBring {
     pub update: Branches,
 }
 
-/// Refs in the list `packed`, each with its commit, if that can be read.
-fn packed_refs(packed: &[u8]) -> BTreeMap<String, Option<Oid>> {
+/// Refs in the list `packed` that `is_wanted` takes, each with its commit, if that can be read.
+fn packed_refs(packed: &[u8], is_wanted: fn(&str) -> bool) -> BTreeMap<String, Option<Oid>> {
     let packed = String::from_utf8_lossy(packed);
     let lines = packed
         .lines()
         .filter(|line| !line.starts_with(['#', '^']))
         .filter_map(|line| line.split_once(' '));
-    let own = lines.filter(|(_, name)| is_own_ref(name));
-    own.map(|(oid, name)| (name.to_owned(), Oid::new(oid).ok()))
+    let wanted = lines.filter(|(_, name)| is_wanted(name));
+    wanted
+        .map(|(oid, name)| (name.to_owned(), Oid::new(oid).ok()))
         .collect()
 }
 
@@ -86,7 +96,7 @@ fn stored_refs(change: &SharedChange<'_>) -> Result<Branches> {
 pub fn unpack_own_refs(vfs: &SpaceVfs) -> Result<()> {
     let unpacked = vfs.change_shared(|change| {
         let packed = change.read(&format!("{GIT_DIR}/packed-refs"))?;
-        let packed = packed_refs(&packed.unwrap_or_default());
+        let packed = packed_refs(&packed.unwrap_or_default(), is_own_ref);
         if packed.is_empty() {
             return Ok(None);
         }
@@ -156,19 +166,55 @@ fn add_loose(
             if end.is_some_and(|end| end == "lock") {
                 continue;
             }
-            let content = match seen.state.kind {
-                DiskKind::File => read_small(disk, &path)?,
-                _ => None,
+            let can_be_ref = seen.state.kind == DiskKind::File && seen.state.size <= REF_BYTES_MAX;
+            let content = if can_be_ref {
+                read_small(disk, &path)?
+            } else {
+                None
             };
             let oid = content.as_deref().and_then(loose_value);
             if oid.is_some() && RefName::new(name.as_str()).is_ok() {
                 found.insert(name, oid);
                 continue;
             }
-            match disk.delete_file(&path) {
-                Err(err) if !is_replaced(&err) => return Err(at("delete", &path, &err)),
-                _ => {}
-            }
+            delete_if_there(disk, &path)?;
+        }
+    }
+    Ok(())
+}
+
+fn delete_if_there(disk: &Disk, path: &str) -> Result<()> {
+    match disk.delete_file(path) {
+        Err(err) if !is_replaced(&err) => Err(at("delete", path, &err)),
+        _ => Ok(()),
+    }
+}
+
+/// See to it that `dir`, which only the daemon writes, is a directory or not there. A link in its
+/// place would lead what is written to it out of the copy.
+fn clear_own_dir(disk: &Disk, dir: &str) -> Result<()> {
+    let seen = disk.state(dir).map_err(|err| at("look at", dir, &err))?;
+    if seen.is_some_and(|seen| !seen.state.kind.is_dir()) {
+        delete_if_there(disk, dir)?;
+    }
+    Ok(())
+}
+
+/// Fail if a directory above the refs of the daemon is a link or a file. It is not that of the
+/// daemon, so it stays.
+fn check_dirs_above(disk: &Disk) -> Result<()> {
+    for dir in ["refs", "refs/remotes"] {
+        let path = format!("{GIT_DIR}/{dir}");
+        let seen = disk
+            .state(&path)
+            .map_err(|err| at("look at", &path, &err))?;
+        if seen.is_some_and(|seen| !seen.state.kind.is_dir()) {
+            return Err(SpaceError::Conflict {
+                reason: format!(
+                    "'{path}' in the local copy is no directory; the refs of other hosts are \
+                     shown once it is one"
+                ),
+            });
         }
     }
     Ok(())
@@ -187,14 +233,19 @@ pub fn compare_refs(
     })?;
     // Git moves refs from their files to the list, so the files are read first.
     let mut loose = BTreeMap::new();
+    check_dirs_above(disk)?;
     for dir in OWN_REFS {
+        clear_own_dir(disk, &format!("{GIT_DIR}/{dir}"))?;
         add_loose(disk, dir, &mut loose, &|| stop.check(clock()))?;
     }
-    let packed = read_small(disk, &format!("{GIT_DIR}/packed-refs"))?;
-    let mut found = packed_refs(&packed.unwrap_or_default());
+    let packed = read_small(disk, &format!("{GIT_DIR}/packed-refs"))?.unwrap_or_default();
+    let mut found = packed_refs(&packed, is_own_ref);
     found.extend(loose);
     let mut bring = RefsToBring::default();
-    for name in found.keys() {
+    for name in found
+        .keys()
+        .chain(packed_refs(&packed, is_in_the_way).keys())
+    {
         // Git ignores a name in the list that it would not write.
         let name = RefName::new(name.as_str()).ok();
         bring
@@ -212,6 +263,14 @@ pub fn compare_refs(
 /// Write the file with the trusted signers, unless it has that content. Git reads it whole or not
 /// at all.
 pub fn bring_signers(disk: &Disk, content: &[u8]) -> Result<()> {
+    clear_own_dir(disk, SIGNERS_DIR)?;
+    let there = disk
+        .state(SIGNERS)
+        .map_err(|err| at("look at", SIGNERS, &err))?;
+    if there.is_some_and(|there| there.state.kind.is_dir()) {
+        // No file takes the place of a directory, and what programs have in it may be all there is.
+        set_dir_aside(disk, SIGNERS)?;
+    }
     if read_small(disk, SIGNERS)?.as_deref() == Some(content) {
         return Ok(());
     }
@@ -273,8 +332,8 @@ mod tests {
             ("refs/remotes/space-shared/main", Some(oid)),
         ];
         let expected = expected.map(|(name, oid)| (name.to_owned(), oid));
-        assert_eq!(packed_refs(packed.as_bytes()), expected.into());
-        assert_eq!(packed_refs(b"\xff\xfe"), BTreeMap::new());
+        assert_eq!(packed_refs(packed.as_bytes(), is_own_ref), expected.into());
+        assert_eq!(packed_refs(b"\xff\xfe", is_own_ref), BTreeMap::new());
         assert_eq!(loose_value(format!("{one}\n").as_bytes()), Some(oid));
         for damaged in ["", "ref: refs/heads/main\n", &one[1..]] {
             assert_eq!(loose_value(damaged.as_bytes()), None, "{damaged}");

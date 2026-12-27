@@ -293,9 +293,9 @@ impl Taking<'_, '_> {
             return Err(invalid(path, "was never on the disk"));
         }
         if inode.ftype == FType3::Dir {
-            if self.holds_own_refs(change, path)? {
-                // Git deletes a directory as soon as it is empty. The daemon writes its refs to
-                // the disk again, and so this directory.
+            if self.waits_for_the_disk(change, path)? {
+                // Git deletes a directory as soon as it is empty. The daemon writes what is in it
+                // to the disk, and so this directory.
                 let inode = StoredInode {
                     on_disk: None,
                     ..inode
@@ -309,12 +309,26 @@ impl Taking<'_, '_> {
         Ok(())
     }
 
-    /// Whether the directory at `path` has only what the daemon writes itself.
-    fn holds_own_refs(&self, change: &SharedChange<'_>, path: &str) -> Result<bool> {
+    /// Whether the directory at `path` has only what the daemon still has to write to the disk:
+    /// its refs, and objects from elsewhere that were not there yet.
+    fn waits_for_the_disk(&self, change: &SharedChange<'_>, path: &str) -> Result<bool> {
         let rules = rules(self.tree, self.ignore);
-        let names = change.names(&format!("{}/{path}", self.tree.path()))?;
-        let is_own = |name: &String| rules.part(&format!("{path}/{name}")) == Part::Daemon;
-        Ok(!names.is_empty() && names.iter().all(is_own))
+        let full = format!("{}/{path}", self.tree.path());
+        let names = change.names(&full)?;
+        for name in &names {
+            let waits = match rules.part(&format!("{path}/{name}")) {
+                Part::Daemon => true,
+                Part::Object => {
+                    let on_disk = change.known(&format!("{full}/{name}"))?.on_disk;
+                    on_disk.is_none_or(|it| it.placement != self.placement)
+                }
+                Part::File | Part::GitState | Part::Skipped | Part::Foreign(_) => false,
+            };
+            if !waits {
+                return Ok(false);
+            }
+        }
+        Ok(!names.is_empty())
     }
 
     /// Fail if the directory at `path` still has something. What passes skip, such as ignored

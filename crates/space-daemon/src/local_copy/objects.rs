@@ -66,7 +66,7 @@ impl Placing<'_> {
                 let made = self.disk.ensure_dir(&path);
                 made.and_then(|()| self.disk.set_dir_mode(&path, file.inode.mode))
             } else {
-                self.disk.rename(&place_of(number), &path)
+                self.show_object(&place_of(number), &path)
             };
             there.map_err(|err| at("show", &path, &err))?;
             shown.push((file, path));
@@ -89,6 +89,19 @@ impl Placing<'_> {
             }
         }
         self.vfs.note_written(&plan.tree, &notes)
+    }
+
+    /// Give the object at `from` its name `path`. Git deletes the directory of objects that it has
+    /// all packed, so that can be gone although the store has noted it.
+    fn show_object(&self, from: &str, path: &str) -> std::io::Result<()> {
+        match self.disk.rename(from, path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+                self.disk.ensure_dir(dir)?;
+                self.disk.rename(from, path)
+            }
+            shown => shown,
+        }
     }
 }
 

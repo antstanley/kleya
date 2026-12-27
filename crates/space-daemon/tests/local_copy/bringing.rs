@@ -488,3 +488,115 @@ async fn git_changes_refs_while_the_daemon_writes_its_own() {
     assert_eq!(last.lines().count(), 7);
     git(&kept.repo(), &["fsck", "--connectivity-only"]);
 }
+
+/// `git gc` deletes a directory once it has packed all objects in it, also one that is about to
+/// get another object.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_directory_of_objects_that_git_deletes_comes_back_with_the_next_object() {
+    for passes_first in [true, false] {
+        let kept = Kept::new().await;
+        kept.commit("one");
+        kept.store_objects();
+        kept.bring().await;
+        kept.pass().await;
+        // Every directory in which a new object can be is on the disk before, and then gone.
+        let objects = kept.repo().join("objects");
+        let second = kept.commit("two");
+        for dir in 0..=u8::MAX {
+            fs::create_dir_all(objects.join(format!("{dir:02x}"))).unwrap();
+        }
+        kept.pass().await;
+        for dir in 0..=u8::MAX {
+            // Those with an object stay.
+            let _ = fs::remove_dir(objects.join(format!("{dir:02x}")));
+        }
+        kept.store_objects();
+        if passes_first {
+            kept.pass().await;
+        }
+        let refs = [("space/agent-1/main", &*second)];
+        kept.store_refs(&refs);
+        assert!(kept.bring().await.is_empty(), "{passes_first}");
+        assert_eq!(kept.remotes(), shown(&refs));
+        git(&kept.repo(), &["fsck", "--strict", "--connectivity-only"]);
+        kept.pass().await;
+        assert_eq!(kept.vfs.objects_not_on_disk().unwrap().len(), 0);
+        let log = git(&kept.repo(), &["log", "--format=%s", "space/agent-1/main"]);
+        assert_eq!(log, "two\none", "nothing is lost in the store either");
+    }
+}
+
+/// A program can put a file or a link where the daemon has a directory. Git would follow the link
+/// and write outside the copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_in_the_place_of_a_directory_of_the_daemon_holds_it_up_or_leads_away() {
+    let kept = Kept::new().await;
+    let first = kept.commit("one");
+    kept.store_objects();
+    let refs = [
+        ("space/agent-1/main", &*first),
+        ("space-shared/main", &first),
+    ];
+    kept.store_refs(&refs);
+    kept.bring().await;
+    let (repo, outside) = (kept.repo(), kept.dir.path().join("outside"));
+    fs::create_dir(&outside).unwrap();
+    let remotes = repo.join("refs/remotes");
+    let own = [remotes.join("space"), remotes.join("space-shared")];
+    let signers = repo.join("kleya-space");
+    let clear = || {
+        for dir in own.iter().chain([&signers]) {
+            fs::remove_dir_all(dir).unwrap();
+        }
+    };
+    let run = |args: &[&str]| {
+        git(&repo, args);
+    };
+    let changes: [&dyn Fn(); 5] = [
+        &|| {
+            clear();
+            for path in own.iter().chain([&signers]) {
+                std::os::unix::fs::symlink(&outside, path).unwrap();
+            }
+        },
+        &|| {
+            clear();
+            for path in own.iter().chain([&signers]) {
+                fs::write(path, format!("{first}\n")).unwrap();
+            }
+        },
+        &|| {
+            clear();
+            fs::create_dir_all(signers.join("allowed_signers/more")).unwrap();
+        },
+        &|| {
+            run(&["update-ref", "-d", "refs/remotes/space-shared/main"]);
+            run(&["update-ref", "refs/remotes/space-shared", &first]);
+            run(&["pack-refs", "--all"]);
+        },
+        &|| {
+            // Git has deleted the directory when it packed the refs.
+            fs::create_dir_all(&own[0]).unwrap();
+            fs::write(own[0].join("large"), vec![b'x'; 70_000_000]).unwrap();
+        },
+    ];
+    for (number, change) in changes.into_iter().enumerate() {
+        change();
+        kept.pass().await;
+        let brought = kept.copy.bring_refs(&kept.tools).await;
+        assert!(brought.is_ok(), "{number}: {brought:?}");
+        assert_eq!(kept.remotes(), shown(&refs), "{number}");
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0, "{number}");
+        let found = fs::read(signers.join("allowed_signers")).unwrap();
+        assert_eq!(found, kept.vfs.allowed_signers(), "{number}");
+        kept.pass().await;
+    }
+
+    // This directory is that of the user, so it stays as it is and is named.
+    let away = kept.dir.path().join("away");
+    fs::rename(&remotes, &away).unwrap();
+    std::os::unix::fs::symlink(&outside, &remotes).unwrap();
+    let refused = kept.copy.bring_refs(&kept.tools).await.unwrap_err();
+    assert!(refused.to_string().contains("refs/remotes"), "{refused}");
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+}

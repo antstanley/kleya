@@ -543,6 +543,37 @@ fn a_directory_that_has_only_refs_of_the_daemon_stays() {
     assert!(is_invalid(remove()));
 }
 
+/// `git gc` deletes a directory of objects once it has packed them. One from elsewhere can be in the
+/// store by then that is not on the disk yet.
+#[test]
+fn a_directory_stays_for_the_object_that_was_not_on_the_disk_yet() {
+    let (_dir, vfs) = placed();
+    let repository = DiskTree::Repository;
+    let ab = ".git/objects/ab";
+    let object = |end: &str| format!("{ab}/{}", end.repeat(38));
+    let dirs = || [".git", ".git/objects", ab].map(dir);
+    store(&vfs, repository.clone(), dirs()).unwrap();
+    let packed = file(&vfs, &repository, &object("1"), b"packed", 1);
+    store(&vfs, repository.clone(), [packed]).unwrap();
+    let waiting = format!("repo/{}", object("2"));
+    vfs.change_shared(|change| {
+        change.put(&waiting, Staged::local(0o444, b"waits".to_vec()))?;
+        Ok(Some(()))
+    })
+    .unwrap();
+    // The packed one was on the disk and is not deleted there.
+    assert!(is_invalid(remove(&vfs, repository.clone(), &[ab])));
+    let packed = object("1");
+    let removed = remove(&vfs, repository.clone(), &[&packed, ab]).unwrap();
+    assert_eq!(removed.edited, [packed]);
+    let there = inode(&vfs, &format!("repo/{ab}")).unwrap();
+    assert_eq!(there.on_disk, None);
+    assert!(inode(&vfs, &waiting).is_some());
+    let missing = vfs.objects_not_on_disk().unwrap();
+    let missing: Vec<_> = missing.iter().map(|file| file.path.as_str()).collect();
+    assert_eq!(missing, [ab, &object("2")]);
+}
+
 #[test]
 fn a_pack_that_git_got_from_the_daemon_is_that_of_another_host() {
     let (_dir, vfs) = placed();
