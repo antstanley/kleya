@@ -443,7 +443,7 @@ jj status; ls; jj bookmark list --all
 | Change spec | What it means here |
 |---|---|
 | [`space_repository`](2026-12-26-space_repository.md) | Its pull request 3 makes checkouts with a Git worktree, and with them the losses above. So it needs J0, and sets the managed setting itself when it makes the repository |
-| [`space_without_mount`](2026-12-26-space_without_mount.md) | C5c needs J0 and J2. Until J1 is merged, its text means `refs/remotes/space/` where it says `refs/space/` |
+| [`space_without_mount`](2026-12-26-space_without_mount.md) | C5c needs J0 and J2, and works with contributions at both places. C5b rewrites the line of `08-local-copy.md` that J1 changes too: whichever is merged second uses the new name |
 | [`node_agents`](2026-12-26-node_agents.md) | J3 answers its open question on signatures of `jj` commits. The variables of `exec` get `JJ_CONFIG` |
 | [`macos_mount_files`](2026-12-26-macos_mount_files.md) | Stays the place for `._` files in the index of `jj` |
 | Native Spaces (pull request 120, not merged) | Its Spaces have no Git repository and no `jj` program, so nothing here applies to them. It leaves Spaces with `--vcs git`, `jj` and `both` as they are, so everything here is needed in any case |
