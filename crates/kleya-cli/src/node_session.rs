@@ -267,9 +267,10 @@ async fn ask_readiness(ctrl: &mut UnixStream) -> Result<Option<NotReady>> {
 /// Whether the other end closed the session, as a Node does that refuses a revision. An answer
 /// that comes late or is not understood is no refusal.
 pub(crate) fn is_hang_up(error: &Error) -> bool {
-    use io::ErrorKind::{BrokenPipe, ConnectionReset, UnexpectedEof};
+    // macOS says `NotConnected` at the end of a stream that the other end has closed.
+    use io::ErrorKind::{BrokenPipe, ConnectionReset, NotConnected, UnexpectedEof};
     matches!(error, Error::Io(e)
-        if matches!(e.kind(), BrokenPipe | ConnectionReset | UnexpectedEof))
+        if matches!(e.kind(), BrokenPipe | ConnectionReset | NotConnected | UnexpectedEof))
 }
 
 /// Open a session and ask whether the Node is ready. The caller drops this at an interrupt, and

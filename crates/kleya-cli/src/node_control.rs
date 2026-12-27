@@ -288,8 +288,13 @@ mod tests {
         assert!(done.unwrap_err().to_string().contains("space"));
         assert_eq!(started.elapsed(), Duration::ZERO);
         // One of a connection is not of this host only.
-        let pipe = Error::Io(rustix::io::Errno::PIPE.into());
-        assert!(!is_of_this_host(&pipe));
+        for errno in [
+            rustix::io::Errno::PIPE,
+            rustix::io::Errno::CONNRESET,
+            rustix::io::Errno::NOTCONN,
+        ] {
+            assert!(!is_of_this_host(&Error::Io(errno.into())), "{errno}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
