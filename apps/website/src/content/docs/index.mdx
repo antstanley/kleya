@@ -1,6 +1,6 @@
 ---
 title: kleya
-description: Modular, post-quantum-secured remote development Nodes and encrypted, sparse S3-backed Spaces over outbound iroh QUIC tunnels — with zero SSH and zero FUSE.
+description: Run coding agents on machines of your own or in the cloud (Nodes), share encrypted workspaces between them (Spaces), and give every coding harness the same skills and tools (Library).
 template: splash
 editUrl: false
 hero:
@@ -18,7 +18,7 @@ curl --proto '=https' --tlsv1.2 -LsSf https://dl.kleya.dev/install.sh | bash -s 
     <a class="kleya-feature-card" href="/guides/nodes/">
       <h3 class="kleya-heading-nodes">Nodes</h3>
       <p>
-        {"Launch on-demand cloud dev boxes or connect your own Linux and Mac machines over a private, encrypted mesh with no SSH, no open ports, and no VPNs to maintain. Give yourself and your coding agents fast, isolated compute wherever you work."}
+        {"Start a development machine in AWS when you need one, or connect a Linux or Mac machine that you have. You and your coding agents work on it through an encrypted connection, without SSH, open ports or a VPN."}
       </p>
       <span class="kleya-feature-link">Read the Nodes guide &rarr;</span>
     </a>
@@ -26,9 +26,17 @@ curl --proto '=https' --tlsv1.2 -LsSf https://dl.kleya.dev/install.sh | bash -s 
     <a class="kleya-feature-card" href="/guides/spaces/">
       <h3 class="kleya-heading-spaces">Spaces</h3>
       <p>
-        {"Mount an encrypted, S3-backed workspace on your laptop and every remote Node like a normal local folder — no FUSE or kernel extensions required. Your code stays in sync everywhere while heavy build folders stay local and fast, letting agents work in parallel without conflicts."}
+        {"Open the same encrypted repository as a folder on your laptop and on every Node. The files are stored in your own S3 bucket, and build folders stay on the local disk. Each agent has a workspace of its own, so several can work at the same time."}
       </p>
       <span class="kleya-feature-link">Read the Spaces guide &rarr;</span>
+    </a>
+
+    <a class="kleya-feature-card" href="/guides/library/">
+      <h3 class="kleya-heading-library">Library</h3>
+      <p>
+        {"Write down once which skills, MCP servers and plugins your coding agents should have. Kleya sets them up on your Nodes for Claude Code, Codex, OpenCode and other harnesses, each in the format that it reads."}
+      </p>
+      <span class="kleya-feature-link">Read the Library guide &rarr;</span>
     </a>
 
   </div>
@@ -54,14 +62,14 @@ curl --proto '=https' --tlsv1.2 -LsSf https://dl.kleya.dev/install.sh | bash -s 
       </td>
       <th scope="row">Transport</th>
       <td>
-        Outbound <code>iroh</code> QUIC · zero SSH · zero FUSE
+        Encrypted, outgoing connections only (<code>iroh</code> QUIC) · no SSH · no FUSE
       </td>
     </tr>
     <tr>
       <th scope="row">Verification</th>
       <td>
-        <code>blake3.sum</code> (<code>b3sum</code>) + Sigstore (<code>cosign</code>) · no SHA-256
-        fallback
+        Checksums in <code>blake3.sum</code> (<code>b3sum</code>) · Sigstore signatures (
+        <code>cosign</code>)
       </td>
       <th scope="row">Updates</th>
       <td>
@@ -76,6 +84,7 @@ curl --proto '=https' --tlsv1.2 -LsSf https://dl.kleya.dev/install.sh | bash -s 
     <a href="/architecture/">Architecture</a> ·
     <a href="/guides/nodes/">Nodes</a> ·
     <a href="/guides/spaces/">Spaces</a> ·
+    <a href="/guides/library/">Library</a> ·
     <a href="/guides/capabilities/">Capabilities</a> ·
     <a href="/guides/networking/">Networking</a> ·
     <a href="/guides/credentials/">Credentials</a> ·

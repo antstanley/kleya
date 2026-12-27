@@ -56,6 +56,14 @@ const DIAGRAM_ROUTES = [
 ];
 const DIAGRAM_LABEL_CHARS_MIN = 40;
 
+// Colors of the highlighter mark, as in custom.css.
+const CAPABILITY_RGB = {
+  dark: { nodes: "59, 130, 246", spaces: "34, 197, 94", library: "204, 168, 0" },
+  light: { nodes: "125, 211, 252", spaces: "130, 255, 173", library: "253, 224, 71" },
+};
+const OTHER_RGB = { dark: "249, 115, 22", light: "253, 186, 116" };
+const TEXT_CONTRAST_MIN = 4.5;
+
 const EXPECTED_INSTALL_CMD =
   "curl --proto '=https' --tlsv1.2 -LsSf https://dl.kleya.dev/install.sh | bash -s -- --pre";
 
@@ -581,7 +589,7 @@ describe("Kleya docs website UI", () => {
     assert.equal(copyState.overflow, false);
   });
 
-  it("renders borderless Nodes & Spaces cards, compact 4-col spec table, doc links, and clean HTML", async () => {
+  it("renders borderless Nodes, Spaces & Library cards, compact 4-col spec table, doc links, and clean HTML", async () => {
     await goto("/", { width: 1440, height: 900, theme: "dark" });
 
     const info = await client.eval(`(() => {
@@ -597,8 +605,7 @@ describe("Kleya docs website UI", () => {
       const gridStyle = getComputedStyle(grid);
       return {
         cardsGapBelowPill: Math.round(gridRect.top - ecRect.bottom),
-        gridDirection: gridStyle.flexDirection,
-        gridJustify: gridStyle.justifyContent,
+        gridColumns: gridStyle.gridTemplateColumns.split(" ").length,
         gridLeft: gridRect.left,
         gridRight: gridRect.right,
         cards: cards.map((card) => {
@@ -635,29 +642,31 @@ describe("Kleya docs website UI", () => {
     })()`);
 
     assert(info.cardsGapBelowPill >= 95 && info.cardsGapBelowPill <= 120);
-    assert.equal(info.gridDirection, "row");
-    assert.equal(info.gridJustify, "space-around");
-    assert.equal(info.cards.length, 2);
+    assert.equal(info.gridColumns, 3);
+    assert.equal(info.cards.length, 3);
     assert.equal(info.cards[0].title, "Nodes");
     assert.equal(info.cards[0].href, "/guides/nodes/");
     assert.equal(info.cards[1].title, "Spaces");
     assert.equal(info.cards[1].href, "/guides/spaces/");
+    assert.equal(info.cards[2].title, "Library");
+    assert.equal(info.cards[2].href, "/guides/library/");
     for (const card of info.cards) {
       assert(card.h3Font.includes("Nordwand Mono"), `${card.title} h3 font=${card.h3Font}`);
       assert.equal(card.border, "0px");
       assert.equal(card.bg, "rgba(0, 0, 0, 0)");
       assert(
-        card.widthRatio >= 0.36 && card.widthRatio <= 0.44,
+        card.widthRatio >= 0.27 && card.widthRatio <= 0.34,
         `${card.title} ratio=${card.widthRatio}`,
       );
       assert.equal(card.pCount, 1, `${card.title} expected 1 <p>, got ${card.pCount}`);
       assert.equal(card.emptyPs, 0, `${card.title} has empty split <p> elements`);
     }
-    assert(Math.abs(info.cards[0].top - info.cards[1].top) <= 2);
-    assert(info.cards[0].right < info.cards[1].left);
-    const leftGap = info.cards[0].left - info.gridLeft;
-    const rightGap = info.gridRight - info.cards[1].right;
-    assert(Math.abs(leftGap - rightGap) <= 4, `asymmetric spacing: ${leftGap} vs ${rightGap}`);
+    const [nodes, spaces, library] = info.cards;
+    assert(Math.abs(nodes.top - spaces.top) <= 2 && Math.abs(spaces.top - library.top) <= 2);
+    assert(Math.abs(nodes.left - info.gridLeft) <= 2, "first card is not at the left edge");
+    assert(Math.abs(library.right - info.gridRight) <= 2, "last card is not at the right edge");
+    const gaps = [spaces.left - nodes.right, library.left - spaces.right];
+    assert(gaps[0] > 0 && Math.abs(gaps[0] - gaps[1]) <= 2, `uneven gaps: ${gaps.join(" vs ")}`);
 
     assert(info.tableGapBelowCards >= 95 && info.tableGapBelowCards <= 120);
     assert.deepEqual(info.rowCellCounts, [4, 4, 4]);
@@ -670,7 +679,7 @@ describe("Kleya docs website UI", () => {
     assert(info.linksGapBelowTable >= 16 && info.linksGapBelowTable <= 26);
     assert.equal(info.linksBorder, "0px");
     assert.equal(info.linksAlign, "center");
-    assert.equal(info.linkCount, 9);
+    assert.equal(info.linkCount, 10);
     assert.equal(info.overflow, false);
 
     for (const href of info.internalHrefs) {
@@ -679,7 +688,7 @@ describe("Kleya docs website UI", () => {
     }
   });
 
-  it("renders light theme, tablet (768px), and mobile (390px) cleanly with intact pill shape", async () => {
+  it("renders light theme, tablet (768px), and mobile (360px, 390px) cleanly with intact pill shape", async () => {
     await goto("/", { width: 1440, height: 900, theme: "light" });
     await maybeScreenshot("landing-desktop-light.png");
     assertNoPageProblems("landing 1440px light");
@@ -691,16 +700,38 @@ describe("Kleya docs website UI", () => {
     assert.equal(light.overflow, false);
     assert.notEqual(light.bg, light.fg);
 
-    await goto("/", { width: 768, height: 900, theme: "dark" });
-    const tablet = await client.eval(`(() => {
-      const cards = [...document.querySelectorAll(".kleya-feature-card")].map((c) => c.getBoundingClientRect());
-      return {
-        overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
-        sideBySide: Math.abs(cards[0].top - cards[1].top) <= 2 && cards[0].right < cards[1].left,
-      };
-    })()`);
-    assert.equal(tablet.overflow, false);
-    assert.equal(tablet.sideBySide, true);
+    for (const theme of ["dark", "light"]) {
+      for (const { width, columns } of [
+        { width: 360, columns: 1 },
+        { width: 768, columns: 3 },
+        { width: 1440, columns: 3 },
+      ]) {
+        await goto("/", { width, height: 900, theme });
+        await maybeScreenshot(`landing-${width}-${theme}.png`);
+        assertNoPageProblems(`landing ${width}px ${theme}`);
+        const layout = await client.eval(`(() => {
+          const box = (el) => {
+            const { left, right, top, bottom } = el.getBoundingClientRect();
+            return { left, right, top, bottom };
+          };
+          return {
+            overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+            grid: box(document.querySelector(".kleya-feature-grid")),
+            cards: [...document.querySelectorAll(".kleya-feature-card")].map(box),
+          };
+        })()`);
+        const at = `landing ${width}px ${theme}`;
+        assert.equal(layout.overflow, false, `${at}: horizontal overflow`);
+        assert.equal(layout.cards.length, 3, `${at}: cards`);
+        // One full row or one full column: no card stands alone beside an empty place.
+        const tops = new Set(layout.cards.map((card) => Math.round(card.top)));
+        assert.equal(tops.size, columns === 3 ? 1 : 3, `${at}: rows at ${[...tops].join(", ")}`);
+        const ends = columns === 3 ? [layout.cards.at(-1)] : layout.cards;
+        for (const card of ends) {
+          assert(Math.abs(card.right - layout.grid.right) <= 2, `${at}: gap at the right edge`);
+        }
+      }
+    }
 
     await goto("/", { width: 390, height: 844, theme: "dark" });
     await maybeScreenshot("landing-mobile-dark.png");
@@ -723,7 +754,7 @@ describe("Kleya docs website UI", () => {
         preFits: preRect.right <= vw + 1,
         btnFits: btnRect.right <= vw + 1,
         sameRow: Math.abs(btnRect.top + btnRect.height / 2 - (preRect.top + preRect.height / 2)) <= 4,
-        stacked: cards[1].top >= cards[0].bottom - 1,
+        stacked: cards.slice(1).every((card, i) => card.top >= cards[i].bottom - 1),
       };
     })()`);
     assert(mobile.scrollWidth <= mobile.vw, `mobile overflow ${mobile.scrollWidth}/${mobile.vw}`);
@@ -737,7 +768,7 @@ describe("Kleya docs website UI", () => {
     assert.equal(mobile.stacked, true);
   });
 
-  it("renders all 11 doc pages with icon-free lowercase wordmark, Nordwand Mono H1-H4, valid media, and zero overflow", async () => {
+  it("renders all 13 doc pages with icon-free lowercase wordmark, Nordwand Mono H1-H4, valid media, and zero overflow", async () => {
     const checkedLinks = new Set();
 
     for (const route of DOC_ROUTES) {
@@ -873,7 +904,7 @@ describe("Kleya docs website UI", () => {
     }
   });
 
-  it("applies orange accents, silhouette favicon, and left-to-right hover highlighter on Nodes/Spaces cards", async () => {
+  it("applies orange accents, silhouette favicon, and left-to-right hover highlighter on Nodes/Spaces/Library cards", async () => {
     const faviconResp = await fetch(`${baseUrl}/favicon.svg`);
     assert.equal(faviconResp.status, 200);
     const faviconSvg = await faviconResp.text();
@@ -884,60 +915,56 @@ describe("Kleya docs website UI", () => {
     await goto("/", { width: 1440, height: 900, theme: "dark" });
     const darkPalette = await client.eval(`(() => {
       const root = getComputedStyle(document.documentElement);
-      const nodesBefore = getComputedStyle(document.querySelector(".kleya-heading-nodes"), "::before");
-      const spacesBefore = getComputedStyle(document.querySelector(".kleya-heading-spaces"), "::before");
-      const nodesCard = document.querySelector('a.kleya-feature-card[href="/guides/nodes/"]').getBoundingClientRect();
-      const spacesCard = document.querySelector('a.kleya-feature-card[href="/guides/spaces/"]').getBoundingClientRect();
       return {
         accent: root.getPropertyValue("--sl-color-accent").trim(),
         accentHigh: root.getPropertyValue("--sl-color-accent-high").trim(),
-        nodesRestClip: nodesBefore.clipPath,
-        spacesRestClip: spacesBefore.clipPath,
-        nodesBg: nodesBefore.backgroundImage,
-        spacesBg: spacesBefore.backgroundImage,
-        nodesPt: { x: nodesCard.left + nodesCard.width / 2, y: nodesCard.top + nodesCard.height / 2 },
-        spacesPt: { x: spacesCard.left + spacesCard.width / 2, y: spacesCard.top + spacesCard.height / 2 },
       };
     })()`);
-
     assert.equal(darkPalette.accent, "#f97316");
     assert.equal(darkPalette.accentHigh, "#fb923c");
-    assert.match(darkPalette.nodesRestClip, /^inset\(0px 100% 0px 0px\)$/);
-    assert.match(darkPalette.spacesRestClip, /^inset\(0px 100% 0px 0px\)$/);
-    assert(darkPalette.nodesBg.includes("59, 130, 246"), `nodes bg=${darkPalette.nodesBg}`);
-    assert(darkPalette.spacesBg.includes("34, 197, 94"), `spaces bg=${darkPalette.spacesBg}`);
 
-    // Hover Nodes card -> blue highlight sweeps open, Spaces stays clipped
-    await client.send("Input.dispatchMouseEvent", {
-      type: "mouseMoved",
-      x: darkPalette.nodesPt.x,
-      y: darkPalette.nodesPt.y,
-    });
-    const afterNodesHover = await client.eval(`(async () => {
-      await new Promise((r) => setTimeout(r, 420));
-      return {
-        nodesClip: getComputedStyle(document.querySelector(".kleya-heading-nodes"), "::before").clipPath,
-        spacesClip: getComputedStyle(document.querySelector(".kleya-heading-spaces"), "::before").clipPath,
-      };
-    })()`);
-    assert.equal(afterNodesHover.nodesClip, "inset(0px)");
-    assert.match(afterNodesHover.spacesClip, /^inset\(0px 100% 0px 0px\)$/);
+    const names = Object.keys(CAPABILITY_RGB.dark);
+    for (const theme of ["dark", "light"]) {
+      await goto("/", { width: 1440, height: 900, theme });
+      const marks = () =>
+        client.eval(`Object.fromEntries(${JSON.stringify(names)}.map((name) => {
+          const mark = getComputedStyle(document.querySelector(".kleya-heading-" + name), "::before");
+          const card = document
+            .querySelector('a.kleya-feature-card[href="/guides/' + name + '/"]')
+            .getBoundingClientRect();
+          return [name, {
+            clip: mark.clipPath,
+            background: mark.backgroundImage,
+            x: card.left + card.width / 2,
+            y: card.top + card.height / 2,
+          }];
+        }))`);
+      await client.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 1, y: 1 });
+      await client.eval("new Promise((r) => setTimeout(r, 420))");
+      const rest = await marks();
+      for (const name of names) {
+        assert.match(rest[name].clip, /^inset\(0px 100% 0px 0px\)$/, `${name} ${theme}: at rest`);
+        assert(
+          rest[name].background.includes(CAPABILITY_RGB[theme][name]),
+          `${name} ${theme}: background=${rest[name].background}`,
+        );
+      }
 
-    // Hover Spaces card -> green highlight sweeps open, Nodes sweeps back closed
-    await client.send("Input.dispatchMouseEvent", {
-      type: "mouseMoved",
-      x: darkPalette.spacesPt.x,
-      y: darkPalette.spacesPt.y,
-    });
-    const afterSpacesHover = await client.eval(`(async () => {
-      await new Promise((r) => setTimeout(r, 420));
-      return {
-        nodesClip: getComputedStyle(document.querySelector(".kleya-heading-nodes"), "::before").clipPath,
-        spacesClip: getComputedStyle(document.querySelector(".kleya-heading-spaces"), "::before").clipPath,
-      };
-    })()`);
-    assert.match(afterSpacesHover.nodesClip, /^inset\(0px 100% 0px 0px\)$/);
-    assert.equal(afterSpacesHover.spacesClip, "inset(0px)");
+      // The mark of the card under the pointer sweeps open, and those of the others stay closed.
+      for (const hovered of names) {
+        const { x, y } = rest[hovered];
+        await client.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+        await client.eval("new Promise((r) => setTimeout(r, 420))");
+        if (hovered === "library") {
+          await maybeScreenshot(`landing-hover-library-${theme}.png`, { fullPage: false });
+        }
+        const now = await marks();
+        for (const name of names) {
+          const expected = name === hovered ? /^inset\(0px\)$/ : /^inset\(0px 100% 0px 0px\)$/;
+          assert.match(now[name].clip, expected, `${theme}: ${name} while over ${hovered}`);
+        }
+      }
+    }
 
     // Light theme orange tokens
     await goto("/", { width: 1440, height: 900, theme: "light" });
@@ -971,10 +998,11 @@ describe("Kleya docs website UI", () => {
 
   it("highlights active sidebar items by color with zero layout shift, zero focus flash, and Configuration Reference first", async () => {
     const cases = [
-      { route: "/getting-started/", expectedRgb: "249, 115, 22" },
-      { route: "/guides/nodes/", expectedRgb: "59, 130, 246" },
-      { route: "/guides/spaces/", expectedRgb: "34, 197, 94" },
-      { route: "/reference/configuration/", expectedRgb: "249, 115, 22" },
+      { route: "/getting-started/", expectedRgb: OTHER_RGB.dark },
+      { route: "/guides/nodes/", expectedRgb: CAPABILITY_RGB.dark.nodes },
+      { route: "/guides/spaces/", expectedRgb: CAPABILITY_RGB.dark.spaces },
+      { route: "/guides/library/", expectedRgb: CAPABILITY_RGB.dark.library },
+      { route: "/reference/configuration/", expectedRgb: OTHER_RGB.dark },
     ];
 
     let baselineGeometry = null;
@@ -1065,6 +1093,75 @@ describe("Kleya docs website UI", () => {
           );
         }
       }
+    }
+  });
+
+  it("keeps the Library mark yellow, unlike orange, with readable text in both themes", async () => {
+    for (const theme of ["dark", "light"]) {
+      for (const { route, selector, open } of [
+        { route: "/", selector: ".kleya-heading-library", open: true },
+        {
+          route: "/guides/library/",
+          selector: '#starlight__sidebar a[aria-current="page"] > span',
+          open: false,
+        },
+      ]) {
+        const at = `${route} ${theme}`;
+        await goto(route, { width: 1440, height: 900, theme });
+        // Show the mark without its motion, and hide the text to see only what is behind it.
+        const target = await client.eval(`(async () => {
+          const el = document.querySelector(${JSON.stringify(selector)});
+          const color = getComputedStyle(el).color;
+          const weight = Number(getComputedStyle(el.closest("a") ?? el).fontWeight);
+          const style = document.createElement("style");
+          style.textContent = ${JSON.stringify(selector)} + "{color:transparent!important}" +
+            ${JSON.stringify(selector)} + "::before{animation:none!important;transition:none!important" +
+            (${open} ? ";clip-path:inset(0)!important" : "") + "}";
+          document.head.append(style);
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          const { x, y, width, height } = range.getBoundingClientRect();
+          return { color, weight, clip: { x, y, width, height, scale: 1 } };
+        })()`);
+        const { data } = await client.send("Page.captureScreenshot", {
+          format: "png",
+          clip: target.clip,
+        });
+        const worst = await client.eval(`(async () => {
+          const image = new Image();
+          image.src = "data:image/png;base64,${data}";
+          await image.decode();
+          const canvas = document.createElement("canvas");
+          canvas.width = image.width;
+          canvas.height = image.height;
+          const context = canvas.getContext("2d");
+          context.drawImage(image, 0, 0);
+          const { data } = context.getImageData(0, 0, image.width, image.height);
+          const linear = (c) => (c / 255 <= 0.04045 ? c / 255 / 12.92 : ((c / 255 + 0.055) / 1.055) ** 2.4);
+          const luminance = ([r, g, b]) => 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b);
+          const text = luminance(${JSON.stringify(target.color)}.match(/\\d+/g).map(Number));
+          let contrast = Infinity;
+          let pixel;
+          for (let i = 0; i < data.length; i += 4) {
+            const behind = luminance(data.slice(i, i + 3));
+            const ratio = (Math.max(text, behind) + 0.05) / (Math.min(text, behind) + 0.05);
+            if (ratio < contrast) [contrast, pixel] = [ratio, [...data.slice(i, i + 3)]];
+          }
+          return { contrast, pixel };
+        })()`);
+        console.log(`${at}: contrast >= ${worst.contrast.toFixed(2)}:1 at rgb(${worst.pixel})`);
+        assert(worst.contrast >= TEXT_CONTRAST_MIN, `${at}: contrast ${worst.contrast}`);
+      }
+
+      // Yellow lies near 50 degrees and the orange of the other pages near 25 to 30.
+      const hue = (rgb) => {
+        const [r, g, b] = rgb.split(", ").map(Number);
+        assert(r > g && g > b, `${rgb} is neither yellow nor orange`);
+        return (60 * (g - b)) / (r - b);
+      };
+      const apart = hue(CAPABILITY_RGB[theme].library) - hue(OTHER_RGB[theme]);
+      assert(apart >= 15, `${theme}: yellow is only ${apart} degrees from orange`);
     }
   });
 });
