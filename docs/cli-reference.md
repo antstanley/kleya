@@ -115,7 +115,7 @@ kleya launch [--name <NAME>] [--instance-type <TYPE>] [--disk <GIB>]
 
 | Flag | Default | Description |
 |---|---|---|
-| `--name <NAME>` | Auto-generated (`kleya-<8-hex>`) | Node name (`^[a-z0-9][a-z0-9-]{0,62}$`). On AWS not one that looks like an instance ID (`i-0abc`) |
+| `--name <NAME>` | Auto-generated (`kleya-<8-hex>`) | Node name (`^[a-z0-9][a-z0-9-]{0,62}$`). On AWS not one that looks like an instance ID (`i-0abc`). It must be [free](#names-of-nodes) |
 | `--instance-type <TYPE>` | Provider default (`m8g.xlarge` on AWS) | Override compute instance type |
 | `--disk <GIB>` | Provider default (100 on AWS) | Size of the root disk in GiB. On AWS 8 to 16,384, and not smaller than the AMI |
 | `--market <MARKET>` | Provider default (`spot` on AWS) | `spot` or `on-demand` |
@@ -134,6 +134,17 @@ kleya launch [--name <NAME>] [--instance-type <TYPE>] [--disk <GIB>]
 | `--lease-mode <MODE>` | `strict` (requires `--space`) | Offline lease mode for the attached Space workspace: `strict` or `optimistic` |
 | `--site <LABEL>` | Unset (requires `--space`) | Site of the Node for [rules about sources](spaces.md#choosing-sources-yourself) |
 | `--preset <NAME[=VARIABLE]>` | Unset (requires `--remote-job` or `--connect`) | Give the job and the shell a [secret](#secrets-for-the-program---preset). Repeatable. Asks before the provider is contacted, and not at all with `--dry-run`. Not with `--enrollment fingerprint` |
+
+#### Names of Nodes
+
+A name has 1 to 63 lower-case letters, digits and hyphens, and does not begin with a hyphen. It belongs to one Node. `kleya launch` starts nothing and exits `2` if the name is taken, also with `--dry-run`:
+
+- on this host, by a Node of any provider, account and region, by one that you revoked, or by one that you enrolled by hand
+- at the provider, in the account and region of the launch, by a Node that has not ended. Another host can have started it
+
+Choose another name. If the Node on this host is gone, [`kleya terminate`](#kleya-terminate) removes its record, and the name is free again. A launch that failed after its Node was started keeps the name, because that Node can still run.
+
+If two launches on one host ask for the same name at the same moment, the first Node gets it. The other is known only by its ID, which stderr says and which `ready:` shows in place of the name. On two hosts, both Nodes get the name, and each host means its own by it.
 
 stderr has one line for each stage and says at least once a minute what the launch waits for. stdout has the result:
 
@@ -375,7 +386,7 @@ Pairs a cloud Node launched with `--enrollment fingerprint` (or switches a pendi
 | Flag | Default | Description |
 |---|---|---|
 | `--fingerprint <HEX>` | Required | Full 64-hex composite BLAKE3 host fingerprint obtained out-of-band |
-| `--endpoint <HEX>` | Unset (required when no pending launch exists) | Explicit 64-hex `iroh::EndpointId` of the target Node |
+| `--endpoint <HEX>` | Unset (required when no pending launch exists) | Explicit 64-hex `iroh::EndpointId` of the target Node. If the handle is already paired with another one, the command exits `2`: a machine that was installed again needs a new handle |
 | `--node-kind <KIND>` | `bare-metal` | Node OS/environment class for manual enrollments: `aws-ec2`, `bare-metal`, `macos`, `container` |
 
 ### `kleya node revoke`

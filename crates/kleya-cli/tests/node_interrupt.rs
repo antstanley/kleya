@@ -536,6 +536,7 @@ async fn an_interrupt_ends_a_launch_wherever_it_waits() {
         "managed": true,
     });
     let answers = [
+        json!({"kind": "nodes", "id": 0, "nodes": []}),
         json!({"kind": "preflight", "id": 0, "scope": "lab", "delivery_key": "key"}),
         json!({"kind": "launched", "id": 0, "dry_run_summary": null, "node": node}),
         json!({"kind": "node", "id": 0, "node": node}),
@@ -580,7 +581,7 @@ async fn an_interrupt_ends_the_look_for_the_release_before_anything_is_launched(
     fs::set_permissions(&provider, fs::Permissions::from_mode(0o700)).unwrap();
     let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api = format!("https://{}", server.local_addr().unwrap());
-    let mut launch = user.kleya(&["--provider", "mock", "launch", "--name", NODE]);
+    let mut launch = user.kleya(&["--provider", "mock", "launch", "--name", "new"]);
     let child = launch.env("KLEYA_UPDATE_API_URL", api).spawn().unwrap();
     // The server says nothing.
     let asked = tokio::time::timeout(LIMIT, server.accept()).await;
@@ -590,7 +591,7 @@ async fn an_interrupt_ends_the_look_for_the_release_before_anything_is_launched(
     let ended = ended.expect("goes on").unwrap();
     let said = String::from_utf8(ended.stderr).unwrap();
     assert_eq!(ended.status.code(), Some(130), "{said}");
-    assert!(said.contains("cancelled: box-1"), "{said}");
+    assert!(said.contains("cancelled: new"), "{said}");
     assert!(!user.path("started").exists(), "the provider was started");
 }
 
