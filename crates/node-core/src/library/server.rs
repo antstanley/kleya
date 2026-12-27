@@ -382,6 +382,14 @@ impl LibraryServer {
                  out with harnesses",
             ));
         }
+        let is_empty = |value: &Setting| matches!(value, Setting::Literal(text) if text.is_empty());
+        let empty = headers.iter().find(|(_, value)| is_empty(value));
+        if let Some((header, _)) = empty.filter(|_| harnesses.contains(&HarnessId::Omp)) {
+            return Err(config_invalid(format!(
+                "omp leaves out the header '{header}', because it is empty. Give it a value, or \
+                 leave omp out with harnesses"
+            )));
+        }
         Ok(())
     }
 }

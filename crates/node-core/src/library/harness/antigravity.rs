@@ -20,6 +20,7 @@ pub(super) fn table(servers: &BTreeMap<LibraryServerName, Resolved>) -> Result<C
         harness: HarnessId::Antigravity,
         files: FILES,
         format: ConfigFormat::Jsonc,
+        is_strict_json: false,
         keys: &["mcpServers"],
         entries,
     })

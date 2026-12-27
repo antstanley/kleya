@@ -8,8 +8,7 @@ use crate::{
     config::AwsProviderConfig,
     ec2::{AwsEc2Provider, LaunchOutcome},
     enrollment::{self, SealRequest},
-    identity,
-    setup::{self, Place, Prepared, Setup, Stepped},
+    setup::{self, Prepared, Stepped},
     AwsPluginError, Result,
 };
 use async_trait::async_trait;
@@ -128,28 +127,8 @@ impl AwsBackend {
         load_sdk_config(&cfg.region, endpoint.as_deref(), cfg.profile.as_deref()).await
     }
 
-    /// The EC2 provider for `cfg`. If the account is pinned, nothing but it is asked for before
-    /// it is known to be the right one.
     async fn build_ec2(cfg: &AwsProviderConfig) -> Result<AwsEc2Provider> {
-        let sdk = Self::sdk(cfg).await;
-        let setup = match identity::resolve(&sdk, cfg.account_id.as_deref()).await {
-            Ok(identity) => {
-                let place = Place::of(&identity, &cfg.region, cfg.profile.as_deref());
-                Some(Setup::new(&sdk, place))
-            }
-            Err(err) if cfg.account_id.is_some() => return Err(err),
-            Err(_) => None,
-        };
-        let scope = setup
-            .as_ref()
-            .map_or_else(|| cfg.region.clone(), |setup| setup.place().scope());
-        Ok(AwsEc2Provider {
-            ec2: aws_sdk_ec2::Client::new(&sdk),
-            ssm: aws_sdk_ssm::Client::new(&sdk),
-            region: cfg.region.clone(),
-            scope,
-            setup,
-        })
+        AwsEc2Provider::connect(&Self::sdk(cfg).await, cfg).await
     }
 }
 
@@ -399,6 +378,7 @@ async fn write_response<W: AsyncWrite + Unpin>(
             id: response.id(),
             code: ProviderErrorCode::Provider,
             message: "response exceeded FRAME_MAX".into(),
+            scope: None,
         };
         encode_rpc_line(&fallback).unwrap_or_else(|_| {
             r#"{"id":0,"kind":"error","code":"provider","message":"encoding error"}"#.into()
@@ -414,6 +394,18 @@ fn error_response(id: u64, err: &AwsPluginError) -> NodeProviderResponse {
         id,
         code: err.code(),
         message: err.sanitized_message(),
+        scope: None,
+    }
+}
+
+/// The answer to `describe` for a Node that could not be shown. No other one says where the plugin
+/// has looked.
+fn not_shown(id: u64, err: &AwsPluginError) -> NodeProviderResponse {
+    NodeProviderResponse::Error {
+        id,
+        code: err.code(),
+        message: err.sanitized_message(),
+        scope: err.verified_absence().map(str::to_owned),
     }
 }
 
@@ -551,7 +543,7 @@ async fn execute_request(
             ..
         } => match backend.describe(&node_id, &provider_config).await {
             Ok(node) => NodeProviderResponse::Node { id, node },
-            Err(err) => error_response(id, &err),
+            Err(err) => not_shown(id, &err),
         },
         NodeProviderRequest::FindByNonce {
             launch_nonce,
@@ -661,6 +653,7 @@ async fn write_frame_error<W: AsyncWrite + Unpin>(
             id: 0,
             code: ProviderErrorCode::ConfigInvalid,
             message: message.into(),
+            scope: None,
         },
     )
     .await
@@ -801,6 +794,7 @@ fn parse_and_check_request(
             id: 0,
             code: ProviderErrorCode::ConfigInvalid,
             message: e.to_string(),
+            scope: None,
         })
     })?;
     if let Err(e) = req.validate() {
@@ -808,6 +802,7 @@ fn parse_and_check_request(
             id: req.id(),
             code: ProviderErrorCode::ConfigInvalid,
             message: e.to_string(),
+            scope: None,
         }));
     }
     if req.id() <= *last_id {
@@ -815,6 +810,7 @@ fn parse_and_check_request(
             id: req.id(),
             code: ProviderErrorCode::ConfigInvalid,
             message: "request id must be strictly monotonic".into(),
+            scope: None,
         }));
     }
     *last_id = req.id();

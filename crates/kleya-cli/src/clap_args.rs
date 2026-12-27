@@ -1190,6 +1190,9 @@ pub enum SpaceScratchCommand {
     Clean {
         /// Space handle
         name: String,
+        /// Delete what tools keep outside the mount instead, for every workspace on this host
+        #[arg(long)]
+        host_files: bool,
     },
 }
 

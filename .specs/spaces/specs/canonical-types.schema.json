@@ -274,6 +274,64 @@
       "if": { "required": ["strategy"], "properties": { "strategy": { "const": "never" } } },
       "then": { "not": { "required": ["max_concurrency"] } }
     },
+    "HostFilesTool": { "enum": ["pnpm", "uv", "cargo"] },
+    "HostFilesConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "disabled": {
+          "type": "array",
+          "uniqueItems": true,
+          "maxItems": 3,
+          "default": [],
+          "items": { "$ref": "#/$defs/HostFilesTool" },
+          "description": "Tools that keep their files in the mount."
+        }
+      }
+    },
+    "HostFilesStatus": {
+      "type": "object",
+      "description": "What one workspace has outside the mount.",
+      "additionalProperties": false,
+      "required": ["workspace", "path", "bytes", "complete"],
+      "properties": {
+        "workspace": { "$ref": "#/$defs/WorkspaceName" },
+        "path": { "type": "string", "pattern": "^/", "maxLength": 4096 },
+        "left": {
+          "type": "boolean",
+          "default": false,
+          "description": "Whether this is what a deletion could not remove."
+        },
+        "bytes": {
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/HostFilesTool" },
+          "additionalProperties": { "type": "integer", "minimum": 0 }
+        },
+        "complete": { "type": "boolean", "description": "False if the sizes are lower bounds." }
+      }
+    },
+    "HostFilesPlace": {
+      "type": "object",
+      "description": "The directory for the host files of a workspace, or why it cannot be used.",
+      "additionalProperties": false,
+      "required": ["tools"],
+      "properties": {
+        "path": { "type": "string", "pattern": "^/", "maxLength": 4096 },
+        "created": {
+          "type": "boolean",
+          "default": false,
+          "description": "Whether this request has created the directory."
+        },
+        "error": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "tools": {
+          "type": "array",
+          "uniqueItems": true,
+          "description": "The tools that the Space has not disabled. Empty with an error.",
+          "items": { "$ref": "#/$defs/HostFilesTool" }
+        }
+      },
+      "oneOf": [{ "required": ["path"] }, { "required": ["error"] }]
+    },
     "HydrationPolicy": {
       "type": "object",
       "additionalProperties": false,
@@ -365,7 +423,8 @@
         "author_template": {
           "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/AuthorIdentity" }]
         },
-        "hydration": { "$ref": "#/$defs/HydrationPolicy" }
+        "hydration": { "$ref": "#/$defs/HydrationPolicy" },
+        "host_files": { "$ref": "#/$defs/HostFilesConfig" }
       },
       "if": {
         "required": ["key_store"],
@@ -1600,7 +1659,8 @@
         { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "id", "snapshot", "workspace"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "restore-quarantine" }, "id": { "$ref": "#/$defs/QuarantineId" }, "snapshot": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }, "workspace": { "$ref": "#/$defs/WorkspaceName" }, "dry_run": { "type": "boolean", "default": false } } },
         { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "id", "workspace"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "restore-progress" }, "id": { "$ref": "#/$defs/QuarantineId", "description": "The quarantine that another request restores." }, "workspace": { "$ref": "#/$defs/WorkspaceName", "description": "The workspace that gets the files." } } },
         { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "id"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "delete-quarantine" }, "id": { "$ref": "#/$defs/QuarantineId" }, "snapshot": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest", "description": "The snapshot that its record names, as the user was told. Absent if there was no record." }, "discard_commits": { "type": "boolean", "default": false, "description": "Delete it also if it has commits, branches or artifacts that the host has nowhere else." } } },
-        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "workspace", "sign_program"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "exec-env" }, "workspace": { "$ref": "#/$defs/WorkspaceName" }, "sign_program": { "type": "string", "pattern": "^/", "maxLength": 4096 } } },
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "workspace", "sign_program"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "exec-env" }, "workspace": { "$ref": "#/$defs/WorkspaceName" }, "sign_program": { "type": "string", "pattern": "^/", "maxLength": 4096 }, "host_files": { "type": "boolean", "default": false, "description": "Whether to create the directory for host files, and to answer with it." } } },
+        { "type": "object", "description": "Delete the host files of every workspace of the Space on this host. Answered with ok, or with error and code io if something is left.", "additionalProperties": false, "required": ["ipc_version", "kind"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "clean-host-files" } } },
         { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "workspace", "vcs", "payload_b64"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "sign-commit" }, "workspace": { "$ref": "#/$defs/WorkspaceName" }, "vcs": { "enum": ["jj", "git"] }, "payload_b64": { "type": "string", "minLength": 1 } } },
         { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "rev"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "verify-commit" }, "rev": { "type": "string", "minLength": 1 } } },
         { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "sealed", "persist_s3"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "install-creds" }, "sealed": { "$ref": "#/$defs/SealedCredentials" }, "persist_s3": { "type": "boolean" } } },
@@ -1803,6 +1863,7 @@
               "$ref": "#/$defs/UnrestoredQuarantines",
               "description": "Quarantines of this host that are not restored. Absent while the Space is not attached, and from a daemon of an earlier version."
             },
+            "host_files": { "type": "array", "items": { "$ref": "#/$defs/HostFilesStatus" } },
             "durability": {
               "$ref": "#/$defs/DurabilityStatus",
               "description": "Absent if the daemon has had no key for the local store since it started."
@@ -1843,6 +1904,12 @@
           "properties": {
             "kind": { "const": "unmounted" },
             "store_retained": { "type": "boolean" },
+            "host_files_left": {
+              "type": "string",
+              "pattern": "^/",
+              "maxLength": 4096,
+              "description": "Directory of the Space in which host files are left that could not be deleted."
+            },
             "durability": {
               "$ref": "#/$defs/DurabilityStatus",
               "description": "What the local store had when it was closed. Absent if the daemon never had a key for it, or could not read it."
@@ -1950,7 +2017,7 @@
             "leftover": { "type": "string", "minLength": 1, "description": "Path of an old store that could not be deleted." }
           }
         },
-        { "type": "object", "additionalProperties": false, "required": ["kind", "env"], "properties": { "kind": { "const": "exec-env" }, "env": { "type": "object", "additionalProperties": { "type": "string" } }, "mountpoint": { "type": "string", "pattern": "^/", "maxLength": 4096, "description": "Absent if the Space is not mounted." } } },
+        { "type": "object", "additionalProperties": false, "required": ["kind", "env"], "properties": { "kind": { "const": "exec-env" }, "env": { "type": "object", "additionalProperties": { "type": "string" } }, "mountpoint": { "type": "string", "pattern": "^/", "maxLength": 4096, "description": "Absent if the Space is not mounted." }, "host_files": { "$ref": "#/$defs/HostFilesPlace", "description": "Absent if it was not asked for, or if this host does not have the workspace mounted and writable." } } },
         { "type": "object", "additionalProperties": false, "required": ["kind", "code", "reason"], "properties": { "kind": { "const": "error" }, "code": { "enum": ["invalid", "fenced", "unauthorized", "not-found", "io"] }, "reason": { "type": "string", "minLength": 1 } } }
       ]
     },

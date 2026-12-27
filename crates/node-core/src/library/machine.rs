@@ -21,7 +21,7 @@ pub fn moved<'a>(
 ) -> impl Iterator<Item = &'static str> + 'a {
     let variables = harnesses
         .iter()
-        .filter_map(|harness| harness.directory_variable());
+        .flat_map(|harness| harness.directory_variables().iter().copied());
     let all = ["HOME"].into_iter().chain(variables);
     all.filter(|name| machine.env.contains_key(*name))
 }
@@ -80,6 +80,23 @@ mod tests {
         });
         let manifest: LibraryManifest = serde_json::from_value(manifest).unwrap();
         assemble(&manifest, LibrarySources::default()).unwrap().0
+    }
+
+    #[test]
+    fn each_variable_of_a_harness_excludes_only_that_harness() {
+        let mut count = 0;
+        for harness in HarnessId::ALL {
+            for name in harness.directory_variables() {
+                count += 1;
+                let text = serde_json::json!({ "version": 1, "env": { *name: "x" } });
+                let machine = RemoteMachine::parse(text.to_string().as_bytes()).unwrap();
+                let others = HarnessId::ALL.into_iter().filter(|other| *other != harness);
+                let others: Vec<_> = others.collect();
+                assert_eq!(moved(&[harness], &machine).collect::<Vec<_>>(), [*name]);
+                assert_eq!(moved(&others, &machine).count(), 0, "{name}");
+            }
+        }
+        assert!(count >= 8, "{count}");
     }
 
     #[test]
