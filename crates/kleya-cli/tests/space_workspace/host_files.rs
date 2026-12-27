@@ -166,10 +166,18 @@ const NEW_CRATE: &str = r#"
     echo 'fn main() { println!("runs"); }' > src/main.rs
     echo '#[test] fn t() { std::fs::metadata(env!("CARGO_BIN_EXE_p")).unwrap(); }' > tests/t.rs"#;
 /// Builds, and prints how many files are in `target/`, and how many Cargo has outside.
+/// macOS keeps attributes of files in a mount in further files, `._<name>`, which do not count.
 const BUILD: &str = "cargo build --quiet --offline
     target/debug/p
-    find target -type f | grep -c / || true
+    find target -type f ! -name '._*' | grep -c / || true
     find \"${KLEYA_HOST_DIR:-/nowhere}/cargo\" -type f 2>/dev/null | grep -c / || true";
+
+/// `cargo clean` ends at a file `._<name>` that macOS has removed with `<name>` in between.
+const CLEAN: &str = if cfg!(target_os = "macos") {
+    "for _ in 1 2 3 4 5; do cargo clean --quiet && break; done"
+} else {
+    "cargo clean --quiet"
+};
 
 /// A `PATH` with the Cargo that runs these tests.
 fn cargo_path() -> std::ffi::OsString {
@@ -213,7 +221,7 @@ async fn cargo_builds_outside_and_leaves_what_was_asked_for_in_the_mount() {
     let clean = format!("{kleya} space scratch clean demo --host-files >&2\n{BUILD}");
     assert_eq!(with_cargo(&host, &[], &clean).await, build);
     let clean = format!(
-        "cargo clean --quiet\n! find target \"$KLEYA_HOST_DIR/cargo\" -type f 2>/dev/null | grep .
+        "{CLEAN}\n! find target \"$KLEYA_HOST_DIR/cargo\" -type f 2>/dev/null | grep .
         {BUILD}"
     );
     assert_eq!(with_cargo(&host, &[], &clean).await, build);
