@@ -513,11 +513,12 @@ impl Restore {
                     if code == SpaceIpcErrorCode::Invalid && reason.starts_with(OLDER_REASON) =>
                 {
                     // A daemon of an earlier version cannot say it.
-                    return std::future::pending().await;
+                    break;
                 }
                 _ => {}
             }
         }
+        std::future::pending().await
     }
 
     fn request(&self, id: &QuarantineId, snapshot: Blake3Digest) -> SpaceIpcRequest {

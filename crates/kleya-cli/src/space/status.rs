@@ -93,7 +93,11 @@ pub(super) async fn run_status(cfg: &ParsedConfig, space: &SpaceName, json: bool
                 _ => None,
             };
             let places = Places::find(cfg, space, told)?;
+            let unrestored = Unrestored::of(&status).filter(|_| !json);
             print_status(space, status, &places, json)?;
+            if let Some(unrestored) = unrestored {
+                unrestored.hint(space, None);
+            }
             places.hint_move(cfg, space).map(|()| 0)
         }
         Err(err) if is_invalid_reply(&err) => Err(err),
@@ -179,7 +183,6 @@ fn print_status(
     places: &Places,
     json: bool,
 ) -> Result<()> {
-    let unrestored = Unrestored::of(&status);
     let SpaceIpcResponse::Status {
         space_name,
         space_id,
@@ -255,9 +258,6 @@ fn print_status(
         print_hydration(&hydration)?;
     }
     hint_each([stuck_mount, lost_writes]);
-    if let Some(unrestored) = unrestored {
-        unrestored.hint(space, None);
-    }
     Ok(())
 }
 

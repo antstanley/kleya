@@ -422,6 +422,16 @@ pub enum RestoreState {
     Storing,
 }
 
+/// Refuse an answer that says it has done more than there is to do.
+fn check_progress(what: &str, done_bytes: u64, total_bytes: u64) -> Result<()> {
+    if done_bytes <= total_bytes {
+        return Ok(());
+    }
+    Err(SpaceError::Validation {
+        reason: format!("a {what} cannot have done more than there is to do"),
+    })
+}
+
 fn validate_path(field: &str, path: &str, bytes_max: usize) -> Result<()> {
     if !path.starts_with('/') || path.len() > bytes_max {
         return Err(SpaceError::Validation {
@@ -661,11 +671,7 @@ impl SpaceIpcResponse {
                 done_bytes,
                 total_bytes,
                 ..
-            } if done_bytes > total_bytes => {
-                return Err(SpaceError::Validation {
-                    reason: "a restore cannot have copied more than there is".into(),
-                });
-            }
+            } => check_progress("restore", *done_bytes, *total_bytes)?,
             Self::CommitSigned { sshsig_pem, .. } if sshsig_pem.is_empty() => {
                 return Err(SpaceError::Validation {
                     reason: "sshsig_pem must not be empty".into(),
@@ -677,12 +683,10 @@ impl SpaceIpcResponse {
                 quarantines,
                 ..
             } => {
-                durability
-                    .as_ref()
-                    .map_or(Ok(()), DurabilityStatus::validate)?;
-                quarantines
-                    .as_ref()
-                    .map_or(Ok(()), UnrestoredQuarantines::validate)?;
+                let durability = durability.as_ref();
+                durability.map_or(Ok(()), DurabilityStatus::validate)?;
+                let quarantines = quarantines.as_ref();
+                quarantines.map_or(Ok(()), UnrestoredQuarantines::validate)?;
             }
             Self::Unmounted {
                 durability: Some(durability),
@@ -706,11 +710,7 @@ impl SpaceIpcResponse {
                 done_bytes,
                 total_bytes,
                 ..
-            } if done_bytes > total_bytes => {
-                return Err(SpaceError::Validation {
-                    reason: "a move cannot have done more than there is to do".into(),
-                });
-            }
+            } => check_progress("move", *done_bytes, *total_bytes)?,
             Self::Error { reason, .. } if reason.is_empty() => {
                 return Err(SpaceError::Validation {
                     reason: "error reason must not be empty".into(),

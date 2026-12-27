@@ -679,12 +679,12 @@ impl SpaceDaemon {
                 discard,
                 ..
             } => {
-                self.handle_unmount(Teardown {
+                let how = Teardown {
                     force,
                     offline,
                     discard,
-                })
-                .await
+                };
+                self.handle_unmount(how).await
             }
             SpaceIpcRequest::WsAttach {
                 workspace,
@@ -705,12 +705,7 @@ impl SpaceDaemon {
                 dry_run,
                 ..
             } => {
-                let wanted = RestoreRequest {
-                    id,
-                    snapshot,
-                    workspace,
-                    dry_run,
-                };
+                let wanted = RestoreRequest::new(id, snapshot, workspace, dry_run);
                 Box::pin(self.handle_restore_quarantine(&wanted)).await
             }
             SpaceIpcRequest::RestoreProgress { id, workspace, .. } => {
@@ -959,14 +954,13 @@ impl SpaceDaemon {
                 cache: local.cache_status(),
             })
         });
-        let quarantines = match &state.space {
-            SpaceState::Attached(space) => Some(space.unrestored_quarantines()?),
-            SpaceState::Suspended(_) | SpaceState::Detached => None,
-        };
-        let grant = match &state.space {
-            SpaceState::Attached(space) => Some(Box::new(space.grant.clone())),
-            // It has ended, or was never here.
-            SpaceState::Suspended(_) | SpaceState::Detached => None,
+        let (grant, quarantines) = match &state.space {
+            SpaceState::Attached(space) => {
+                let grant = Box::new(space.grant.clone());
+                (Some(grant), Some(space.unrestored_quarantines()?))
+            }
+            // The grant has ended, or was never here.
+            SpaceState::Suspended(_) | SpaceState::Detached => (None, None),
         };
         Ok(SpaceIpcResponse::Status {
             space_name: config.space_name.clone(),

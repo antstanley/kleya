@@ -107,7 +107,7 @@
 | `COPY_PROBE_TIMEOUT_SECONDS` | `5` | Trial whether the host can mount |
 | `MOUNT_REASON_CHARS_MAX` | `1_024` | Characters of the reason in `MountSupport` |
 | `RESTORED_PATHS_BYTES_MAX` | `32_768` | Files that the answer to `restore-quarantine` names, as it encodes them (32 KiB). It counts all |
-| `RESTORE_FETCHES_MAX` / `RESTORE_CHUNKS_AHEAD` | `8` / `8` | Files that a restore fetches at the same time, and chunks of each that it asks for ahead (`space-daemon`) |
+| `RESTORE_FETCHES_MAX` / `RESTORE_CHUNKS_AHEAD` | `8` / `64` | Files that a restore copies at the same time, and chunks that all of them together ask for ahead (`space-daemon`) |
 | `RESTORE_ATTEMPTS_MAX` | `5` | How often a restore looks again at files that programs change meanwhile (`space-daemon`) |
 | `REPLACED_KEPT_SECONDS` | `600` | How long programs can still write to a file that a restore has replaced (`space-nfs`) |
 | `CONFLICT_NAMES_MAX` | `1_024` | Conflict names that are tried for one file (`space-nfs`) |

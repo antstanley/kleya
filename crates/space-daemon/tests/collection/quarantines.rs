@@ -1087,6 +1087,7 @@ async fn cost_of_a_restore() {
     tokio::join!(cost_of_one_restore(true), cost_of_one_restore(false));
 }
 
+#[allow(clippy::print_stdout)] // The measurement is what this prints.
 async fn cost_of_one_restore(is_own: bool) {
     let delay = Duration::from_millis(setting("DELAY_MS", 236));
     let large: usize = setting("LARGE_MIB", 8);

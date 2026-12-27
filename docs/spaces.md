@@ -693,6 +693,7 @@ kleya space quarantine delete work main@epoch-3
 - A file goes to its path if the workspace has nothing there, or still has the version that the edit started from.
 - Otherwise the present file stays, and yours is put beside it as `<file>.conflict-<host>`. Compare the two and delete the copy.
 - Files that you had deleted are named, and stay.
+- On the host where you made the edits, they are read from its disk. Another host reads them from the bucket. If it takes long, `restore` says how far it is.
 - If a program has a file open that `restore` replaces and still writes to it within 10 minutes, its version gets the path back, and the restored one is put beside it.
 
 Restore into another workspace with `--ws <WS>` if you want to look at the edits on their own. A workspace without the other files then gets only those that were edited.

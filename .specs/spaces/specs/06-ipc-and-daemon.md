@@ -227,11 +227,13 @@ A quarantine counts as restored once a restore on the same host, to any workspac
 
 **`quarantine delete`** deletes one quarantine, here and in the bucket. It asks first. The question names the quarantine, the Space, the workspace, the epoch, the host, and the number of files, edits and bytes that are lost. It defaults to no; declining, or having no terminal without `--yes`, exits `10` and changes nothing. With `--yes` nobody is told that commits, branches or artifacts are lost. The command is then [refused](05-loopback-nfs-and-recovery.md#restoring-and-deleting-a-quarantine) with exit `2` if this host has some of them nowhere else, unless `--discard-commits` is given too. After a confirmed question it sends `discard_commits` itself.
 
+**Progress of a restore.** The answer to `restore-quarantine` comes at the end. Meanwhile `kleya` asks every second, on another connection, with `restore-progress` (`id` and `workspace`), which is answered at once: `state` is `reading` until it is known what the workspace needs, `copying` with `done_bytes` of `total_bytes`, and `storing` once the files have their names. `total_bytes` can grow if programs change files meanwhile. If no such restore is running, the answer is `not-found`. `kleya` prints a line on stderr when copying and storing begin, and otherwise every `STORE_MOVE_PROGRESS_SECONDS`, also with `--json`. A restore that takes less than a second prints none. No failure of these requests changes the result, and a daemon of an earlier version, which does not know them, is not asked again.
+
 `restore-quarantine` and `delete-quarantine` name the snapshot that the list has shown. If the record names another one by now, they change nothing. An interrupt ends only the wait of a command with exit `130`, and says that the daemon can still finish.
 
 | Request | Grant |
 |---|---|
-| `list-quarantines` | Any |
+| `list-quarantines`, `restore-progress` | Any |
 | `restore-quarantine` | One that may write the workspace that gets the files. It may read every quarantine, as it may read every snapshot |
 | `delete-quarantine` of this host | One that may write the workspace |
 | `delete-quarantine` of another host | One for the whole Space |

@@ -545,6 +545,7 @@ Works on edits that a host made to a workspace which another one had taken over.
 | `missing` | The content of the file is gone |
 
 - `--dry-run` prints the same and changes no file.
+- The host that made the edits reads them from its disk, another one from the bucket. If that takes longer than a second, progress is on stderr: how much is to be copied, `copied 100 of 300 MiB` every five seconds, and when the workspace is being stored.
 - Exits `74`, after printing the result, if a file is `missing`, if the restored files are not stored in the bucket yet, or if not all commits and artifacts are shown. Keep the quarantine until `kleya space ws flush` succeeds, or until another `restore` shows the commits.
 - Exits `3` if this host does not hold the workspace. Attach it first with `kleya space ws attach`.
 

@@ -53,12 +53,28 @@ const RESTORED: &str = "restored-quarantines";
 
 /// What a client asks to be restored.
 pub(super) struct RestoreRequest {
-    pub(super) id: QuarantineId,
+    id: QuarantineId,
     /// The snapshot that the client was shown.
-    pub(super) snapshot: Blake3Digest,
+    snapshot: Blake3Digest,
     /// The workspace that gets the files.
-    pub(super) workspace: WorkspaceName,
-    pub(super) dry_run: bool,
+    workspace: WorkspaceName,
+    dry_run: bool,
+}
+
+impl RestoreRequest {
+    pub(super) const fn new(
+        id: QuarantineId,
+        snapshot: Blake3Digest,
+        workspace: WorkspaceName,
+        dry_run: bool,
+    ) -> Self {
+        Self {
+            id,
+            snapshot,
+            workspace,
+            dry_run,
+        }
+    }
 }
 
 /// What these requests use of an attachment while the state of the daemon is not locked.
