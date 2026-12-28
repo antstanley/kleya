@@ -4,6 +4,7 @@ use super::status::{code_of_error, combined, Asked, Here, LibraryNodeStatus, Sta
 use crate::{
     bindings::{refuse_revoked, BindingStore},
     bus::{resolve_runtime_paths, KleyadBus},
+    caller::Kleya,
     clap_args::{Cli, LibraryChangeArgs},
     envelope,
     interrupt::wait_or_cancel,
@@ -91,6 +92,19 @@ struct Message {
     bundle: Option<Arc<Library>>,
 }
 
+impl Message {
+    fn to_attach(library: &Arc<Library>, dry_run: bool, force: bool) -> Self {
+        Self {
+            request: NodeRequest::LibraryAttach {
+                bundle: library.payload(),
+                dry_run,
+                force,
+            },
+            bundle: Some(Arc::clone(library)),
+        }
+    }
+}
+
 /// Ask a Node about its Library.
 async fn ask(cfg: &ParsedConfig, binding: &HostBinding, message: Message) -> Result<LibraryReport> {
     let (mut bus, session, mut control) = open_verified_node_session(cfg, binding).await?;
@@ -163,6 +177,19 @@ async fn ask_within(
     Ok(report)
 }
 
+/// Install `library` on the Node of a launch, and return what the Node reports.
+pub(super) async fn attach_at_launch(
+    cfg: &ParsedConfig,
+    binding: &HostBinding,
+    library: &Arc<Library>,
+    cancel: &CancellationToken,
+) -> Result<LibraryReport> {
+    let dry_run = false;
+    let message = Message::to_attach(library, dry_run, false);
+    let request = (message, Asked::Attach { library, dry_run });
+    ask_within(cfg, binding, request, CHANGE_TIMEOUT, cancel).await
+}
+
 /// Install `library` on one Node after another.
 pub(super) async fn attach(
     cfg: &ParsedConfig,
@@ -172,14 +199,7 @@ pub(super) async fn attach(
     cancel: &CancellationToken,
 ) -> Result<i32> {
     let library = Arc::new(library);
-    let message = || Message {
-        request: NodeRequest::LibraryAttach {
-            bundle: library.payload(),
-            dry_run: args.dry_run,
-            force: args.force,
-        },
-        bundle: Some(Arc::clone(&library)),
-    };
+    let message = || Message::to_attach(&library, args.dry_run, args.force);
     let asked = Asked::Attach {
         library: &library,
         dry_run: args.dry_run,
@@ -218,7 +238,7 @@ async fn change(
         if cancel.is_cancelled() && answer.is_err() {
             output::hint(format_args!(
                 "interrupted at node '{node}', which may still complete the change; \
-                 to see its state, run: kleya library status --node {node}"
+                 to see its state, run: {Kleya} library status --node {node}"
             ));
             // The Nodes before it are done, and nobody else says how that went.
             if json && !results.is_empty() {

@@ -5,7 +5,7 @@
 //! is the one in the record.
 
 use super::disk::{at, set_mode, Disk, COPY_ID_FILE, OWN_DIR};
-use crate::lease_marks::replace_file;
+use crate::{host_files::is_among_host_files, lease_marks::replace_file};
 use nix::unistd::{geteuid, AccessFlags};
 use space_core::{
     model::{LocalCopyRecord, SpaceId},
@@ -83,6 +83,10 @@ pub fn check_place(path: &Path) -> Result<()> {
     if let Some(copy) = copy_around(&fs::canonicalize(there)?) {
         let around = copy.display();
         return Err(refused(format!("it is inside the local copy at {around}")));
+    }
+    if is_among_host_files(&resolved(path)?) {
+        let why = "it is among the host files of a Space, which are deleted with it";
+        return Err(refused(why.into()));
     }
     file_system::check(there).map_err(refused)
 }
@@ -203,6 +207,20 @@ mod file_system {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_copy_is_not_made_among_files_that_are_deleted_with_a_space() {
+        let dir = tempfile::tempdir().unwrap();
+        let space = space_core::model::Blake3Digest::hash(b"a Space").to_hex();
+        let among = dir.path().join("kleya/workspaces").join(space);
+        for (place, is_made) in [(among.join("agent-1/copy"), false), (among, true)] {
+            if is_made {
+                fs::create_dir_all(&place).unwrap();
+            }
+            let said = check_place(&place).unwrap_err().to_string();
+            assert!(said.contains("among the host files"), "{said}");
+        }
+    }
 
     #[cfg(target_os = "linux")]
     fn record(path: &Path) -> Result<LocalCopyRecord> {

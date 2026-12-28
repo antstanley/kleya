@@ -5,11 +5,11 @@ use super::{
     hosts::{not_attached, reply, said, Asked, FakeNode},
     revoke, Bench, Out,
 };
-use kleya_ipc::{BusErrorCode, BusResponse, CoreFrame, HostBindingState};
+use kleya_ipc::{BusErrorCode, BusResponse, CoreErrorCode, CoreFrame, HostBindingState};
 use space_core::{
     model::{
         DurabilityStatus, LeaseMode, SharedPublicationState, SharedPublicationStatus, SpaceGrant,
-        SpaceIpcResponse, SpaceName, UnrestoredQuarantines, WorkspaceDurability,
+        SpaceIpcErrorCode, SpaceIpcResponse, SpaceName, UnrestoredQuarantines, WorkspaceDurability,
         WorkspaceFlushState, WorkspaceName,
     },
     ports::Clock as _,
@@ -53,6 +53,7 @@ fn suspended(bench: &Bench) -> BusResponse {
         store_retained: true,
         durability: None,
         hydration: None,
+        host_files: Vec::new(),
         grant: None,
         store_dir: None,
         quarantines: None,
@@ -114,6 +115,7 @@ fn space_status(
             },
         }),
         hydration: None,
+        host_files: Vec::new(),
         grant: grant.map(Box::new),
         store_dir: None,
         quarantines: None,
@@ -184,6 +186,79 @@ async fn an_attach_that_names_no_workspace_signs_nothing() {
     machine.bind("box-1", &member, HostBindingState::Paired);
     let out = machine.run(&ATTACH[1..]).await.exits(2);
     assert!(out.stderr.contains("does not say what it holds"), "{out:?}");
+}
+
+/// `kleyad` of a Node lists a daemon for a moment after it has ended, and it can end at any step.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_attach_during_an_unmount_on_the_node_waits_for_the_next_daemon() {
+    let (bench, member) = scene().await;
+    let failed = |code, reason: &str| {
+        let reason = reason.to_owned();
+        reply(CoreFrame::Error { code, reason })
+    };
+    let stopping = said(&SpaceIpcResponse::Error {
+        code: SpaceIpcErrorCode::Io,
+        reason: "io: kleya-spaced is stopping; repeat the command".into(),
+    });
+    let kept = "the daemon of space 'alpha' is not running, and its local store may have edits";
+    let args = [&ATTACH[..], &["--ws", "main"]].concat();
+    let mut node = FakeNode::new(not_attached());
+    node.ending = vec![
+        failed(CoreErrorCode::Io, "connection refused"),
+        failed(CoreErrorCode::Io, "entity not found"),
+        failed(
+            CoreErrorCode::NotFound,
+            "capability spaces/alpha is not registered",
+        ),
+        failed(CoreErrorCode::Io, kept),
+        stopping,
+    ];
+    let (out, asked) = node.run(&bench, &member, &args).await;
+    let out = out.exits(0);
+    let again = ["start", "ending"].repeat(5);
+    let steps = [
+        &["status"][..],
+        &again,
+        &["start", "enroll", "attach", "status"],
+    ]
+    .concat();
+    assert_eq!(asked.requests, steps, "{out:?}");
+    let waits = "space 'alpha' is being unmounted; waiting";
+    assert_eq!(out.stderr.matches(waits).count(), 1, "{out:?}");
+
+    // Anything else is no unmount.
+    let mut node = FakeNode::new(not_attached());
+    node.ending = vec![failed(
+        CoreErrorCode::Io,
+        "capability control socket timed out",
+    )];
+    let (out, asked) = node.run(&bench, &member, &args).await;
+    assert!(out.exits(74).stderr.contains("timed out"));
+    assert_eq!(asked.requests, ["status", "start", "ending"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_does_not_say_what_it_has_gets_a_new_grant_and_the_reason_is_told() {
+    let (bench, member) = scene().await;
+    let silent = || BusResponse::Error {
+        code: BusErrorCode::Busy,
+        reason: "another command is in the way".into(),
+    };
+    let (out, asked) = harness(&bench, &member, silent(), &["--ws", "main"]).await;
+    let says = "does not say what it has of space 'alpha', so it gets a new grant: another";
+    assert!(out.stderr.contains(says), "{out:?}");
+    assert_eq!(asked.grants.len(), 1);
+
+    // A first grant is nothing to explain, whether or not the daemon of the Space runs already.
+    let without_space = said(&SpaceIpcResponse::Error {
+        code: SpaceIpcErrorCode::NotFound,
+        reason: "not found: 'attached space 'alpha''".into(),
+    });
+    for first in [not_attached(), without_space] {
+        let (out, asked) = harness(&bench, &member, first, &["--ws", "main"]).await;
+        assert!(!out.stderr.contains("does not say"), "{out:?}");
+        assert_eq!(asked.grants.len(), 1);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -388,6 +463,7 @@ async fn a_harness_does_not_go_by_a_grant_that_gives_nothing() {
         store_retained: false,
         durability: None,
         hydration: None,
+        host_files: Vec::new(),
         grant: Some(Box::new(good)),
         store_dir: None,
         quarantines: None,

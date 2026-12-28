@@ -1,6 +1,6 @@
 # Nodes (`kleya-noded` and `node-provider/v1`) — Design Overview
 
-**Status:** Draft · **Date:** 2026-12-22 · **Owner:** Ant Stanley · **Scope:** nodes
+**Status:** Draft · **Date:** 2026-12-27 · **Owner:** Ant Stanley · **Scope:** nodes
 
 **Read first:** [`../../architecture-principles.md`](../../architecture-principles.md) and [`../../core/specs/03-capability-bus-ipc.md`](../../core/specs/03-capability-bus-ipc.md).
 
@@ -16,7 +16,7 @@ The Nodes capability spans two cleanly separated roles backed by shared `node-co
 1. Decouple `kleya-noded` completely from `iroh`, NAT traversal, and cloud provider SDKs by consuming `kleyad`'s `0600` Unix-socket capability bus (`v1`).
 2. Isolate every cloud compute SDK (`aws-sdk-ec2`, `aws-sdk-ssm`, `aws-sdk-iam`, `aws-sdk-kms`, future Hetzner/GCP/Docker SDKs) inside standalone `kleya-node-<provider>` stdio JSON-RPC plugins invisible to `kleyad`, `kleya-noded`, and `kleya-spaced`.
 3. Preserve 100% of Kleya's execution guarantees: atomic `.config/` rollback, BLAKE3 payload checks, zstd level-1 pipe streaming, PTY raw-mode/resize handling, 4,096-entry op-ID replay protection, and resumable BLAKE3 file copy.
-4. Support heterogeneous compute targets (`aws-ec2`, `bare-metal`, `macos`, `container`) via pluggable `NodeReadinessProbe` checks and provider-neutral `node-provider/v1` schemas.
+4. Support heterogeneous compute targets (`aws-ec2`, `aws-fargate`, `aws-microvm`, `bare-metal`, `macos`, `container`) via pluggable `NodeReadinessProbe` checks and provider-neutral `node-provider/v1` schemas.
 5. Keep pure-client operator laptops free of remote-execution attack surface by never installing `kleya-noded` unless explicitly enabled.
 
 ## Non-goals

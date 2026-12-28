@@ -15,17 +15,18 @@ use crate::{
     flush_pace::FlushPace,
     lease_marks::LeaseMarksFile,
     limits::{SHARED_FIRST_TIMEOUT, SHARED_PASS_GAP},
-    publication::{put_scope, scope, CoordTurn, Memory, PassReport, SliceJob},
+    publication::{forget_adopted, put_scope, scope, CoordTurn, Memory, PassReport, SliceJob},
 };
 use space_core::{
     access::KnownAccess,
     crypto::AttachSubkeys,
     limits::{FLUSH_COMMIT_ATTEMPTS_MAX, SHARED_POLL_SECONDS},
     model::{IrohEndpointId, SpaceConfig, SpaceGrant, StoreCopyWindow},
+    shared::{RefName, SHOWN_REMOTE},
     slices::SpaceIgnore,
     Result, SpaceError,
 };
-use space_nfs::SpaceVfs;
+use space_nfs::{beside_tasks, SpaceVfs};
 use std::{
     collections::BTreeSet,
     path::PathBuf,
@@ -264,7 +265,7 @@ impl SpaceDaemon {
         let state = self.state.lock().await;
         let now = self.options.clock.now_unix();
         let attached = state.attached(&self.options.space, now).ok()?;
-        if state.closing || attached.mounted_at().is_none() {
+        if state.closing || attached.repository_at().is_none() {
             return None;
         }
         let pace = self.publications.state().pace;
@@ -280,6 +281,7 @@ impl SpaceDaemon {
         let mut memory = self.publications.memory.lock().await;
         self.publications.is_asked.store(false, Ordering::Release);
         drop(self.lock_attached().await?);
+        self.keep_unreachable_commits(false).await;
         let _running = self.publications.begin();
         let (keys, stop) = self.flushes.keys().await;
         let began = Instant::now();
@@ -287,6 +289,21 @@ impl SpaceDaemon {
             biased;
             () = stop.cancelled() => return Err(super::stopped("the publication")),
             passed = self.publish_steps(&mut memory, &keys) => passed,
+        };
+        let shown = match &passed {
+            Ok(_) => self.show_in_copy(&keys, &stop).await,
+            Err(_) => Ok(BTreeSet::new()),
+        };
+        let passed = match shown {
+            Ok(lost) => {
+                let is_shared = |name: &RefName| name.as_str().starts_with(SHOWN_REMOTE);
+                if lost.iter().any(is_shared) && memory.look_again() {
+                    let source = self.lock_attached().await?.job_source();
+                    beside_tasks(|| forget_adopted(&source.vfs))?;
+                }
+                passed
+            }
+            Err(error) => Err(error),
         };
         drop(keys);
         let now = self.options.clock.now_unix();
@@ -334,6 +351,7 @@ impl SpaceDaemon {
         let mut job = self.job(&source, attached.known.clone(), keys);
         job.held = attached.leases.keys().cloned().collect();
         job.is_mounted = attached.mounted_at().is_some();
+        job.is_copied = !job.is_mounted && attached.repository_at().is_some();
         job.applier = attached.applier(&self.contributions, keys, self.scratch_dir("publication"));
         job.creates_roots = self.publications.creates_roots.load(Ordering::Acquire);
         Ok(job)
@@ -360,6 +378,7 @@ impl SpaceDaemon {
             ignore: source.ignore.clone(),
             packlet_index: Arc::clone(&self.packlet_index),
             is_mounted: false,
+            is_copied: false,
             applier: self
                 .contributions
                 .applier(PathBuf::new(), vfs, guard, scratch),
@@ -489,15 +508,23 @@ impl AttachedSpace {
         }
     }
 
-    /// What changes the shared areas, and asks Git and `jj` while the Space is mounted.
+    /// Where Git can read the repository: in the mount, or in a local copy that has it.
+    pub(super) fn repository_at(&self) -> Option<PathBuf> {
+        let copy = self.live_copy().filter(|copy| copy.has_repository());
+        let copied_to = copy.map(|copy| copy.path().to_path_buf());
+        self.mounted_at().or(copied_to)
+    }
+
+    /// What changes the shared areas, and asks Git and `jj` while they can read the repository.
     pub(super) fn applier(
         &self,
         shared: &Contributions,
         keys: &HasKeys,
         scratch: PathBuf,
     ) -> Applier {
-        let mountpoint = self.mounted_at().unwrap_or_default();
+        let at = self.repository_at().unwrap_or_default();
         let guard = Arc::clone(keys) as Arc<_>;
-        shared.applier(mountpoint, Arc::clone(&self.vfs), guard, scratch)
+        let applier = shared.applier(at, Arc::clone(&self.vfs), guard, scratch);
+        applier.in_copy(self.live_copy().cloned())
     }
 }

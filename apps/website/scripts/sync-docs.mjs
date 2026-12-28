@@ -16,7 +16,7 @@ export const DOC_MAP = Object.freeze({
     route: "/getting-started/",
     title: "Getting Started",
     description:
-      "Install Kleya, enable capabilities and compute providers, launch or enroll your first Node, create and mount your first Space, and keep binaries up to date.",
+      "Install Kleya, start a Node in AWS or connect a machine of your own, share a repository through a Space, give your coding agents a Library, and keep everything up to date.",
     order: 1,
   },
   "architecture.md": {
@@ -24,7 +24,7 @@ export const DOC_MAP = Object.freeze({
     route: "/architecture/",
     title: "Architecture",
     description:
-      "Core (kleyad), Tier 1 AF_UNIX capability bus, Tier 2 stdio plugins, and post-quantum security (Ed25519 + ML-DSA-65, ML-KEM-768, BLAKE3, ChaCha20-Poly1305).",
+      "Which programs Kleya consists of, what each one does, how they talk to each other, and how your keys and credentials are kept apart.",
     order: 2,
   },
   "nodes.md": {
@@ -32,7 +32,7 @@ export const DOC_MAP = Object.freeze({
     route: "/guides/nodes/",
     title: "Nodes Guide",
     description:
-      "AWS EC2 provisioning (kleya-node-aws), bare-metal/macOS/container Nodes, RemoteMachine, RemoteJob, PTY/pipe exec & harness, terminals, resumable BLAKE3 copy, and custom plugins.",
+      "Remote machines for you and your coding agents: start them in AWS or connect your own, run programs and jobs, copy files, limit memory, and update or end them.",
     order: 1,
   },
   "spaces.md": {
@@ -40,7 +40,7 @@ export const DOC_MAP = Object.freeze({
     route: "/guides/spaces/",
     title: "Spaces Guide",
     description:
-      "Client-side-encrypted, sparse S3-backed workspaces over loopback NFSv3 (zero FUSE), typical topologies, storage backends & plugins, jj/git workspaces, commit signing, and epoch fencing.",
+      "Encrypted folders that several machines share: make and open a Space, give each agent a workspace, make commits, work offline, and get edits back.",
     order: 2,
   },
   "library.md": {
@@ -48,7 +48,7 @@ export const DOC_MAP = Object.freeze({
     route: "/guides/library/",
     title: "Library Guide",
     description:
-      "One definition of skills, MCP servers and plugins for Claude Code, Codex, OpenCode, Grok Build and Antigravity CLI, checked with kleya library check.",
+      "One definition of skills, MCP servers and plugins for Claude Code, Codex, OpenCode, Grok Build, Antigravity CLI, Kiro CLI and OMP, and how to put it on your Nodes.",
     order: 3,
   },
   "capabilities.md": {
@@ -56,7 +56,7 @@ export const DOC_MAP = Object.freeze({
     route: "/guides/capabilities/",
     title: "Capabilities & Plugins",
     description:
-      "How Kleya's pluggable Tier 1 daemons and Tier 2 stdio plugins work, plus a complete reference for building new capabilities on kleya-ipc v1.",
+      "Which parts of Kleya you can add, update and remove, and a reference for writing a capability or a plugin of your own.",
     order: 4,
   },
   "networking.md": {
@@ -64,7 +64,7 @@ export const DOC_MAP = Object.freeze({
     route: "/guides/networking/",
     title: "Networking & Encryption",
     description:
-      "Deep dive into iroh 1.7 QUIC transport, NAT traversal, DoS fairness, post-quantum ML-KEM-768 and ML-DSA-65 handshakes, route_key multiplexing, and at-rest encryption.",
+      "How machines connect without open ports, how they prove who they are, and how traffic and stored files are encrypted, also against quantum computers.",
     order: 5,
   },
   "credentials.md": {
@@ -72,7 +72,7 @@ export const DOC_MAP = Object.freeze({
     route: "/guides/credentials/",
     title: "Credentials Guide",
     description:
-      "Session presets, built-in providers, detached kleya-session-v2 mldsa65-ed25519 issuer pins, interactive consent, and custom kleya-auth-<name> plugins.",
+      "Give programs on a Node a login or a secret, for one program or for a whole Space, and see which Nodes got it.",
     order: 6,
   },
   "aws-setup.md": {
@@ -80,7 +80,7 @@ export const DOC_MAP = Object.freeze({
     route: "/guides/aws-setup/",
     title: "AWS Setup",
     description:
-      "Make the KMS key, IAM role and instance profile for EC2 Nodes with one command, the rights it needs, what it changes, and how to remove it.",
+      "Make the KMS key, IAM role and bucket for Nodes in AWS with one command, the permissions it needs, what it changes, and how to remove it.",
     order: 7,
   },
   "configuration.md": {
@@ -88,7 +88,7 @@ export const DOC_MAP = Object.freeze({
     route: "/reference/configuration/",
     title: "Configuration Reference",
     description:
-      "Configuration search order (TOML, YAML, JSON, JSONC), annotated config.toml, per-Space JSON configuration, local state paths, and environment variables.",
+      "The configuration file with every setting, the settings of each Space, the files that Kleya keeps, and environment variables.",
     order: 1,
   },
   "cli-reference.md": {
@@ -96,7 +96,7 @@ export const DOC_MAP = Object.freeze({
     route: "/reference/cli/",
     title: "CLI Reference",
     description:
-      "Complete reference for every kleya subcommand, flag, default, --json envelope, exit code (0-130), and companion daemon/helper binary.",
+      "Every kleya command with its options, defaults, output and exit codes, and the programs that run in the background.",
     order: 2,
   },
   "troubleshooting.md": {
@@ -104,7 +104,7 @@ export const DOC_MAP = Object.freeze({
     route: "/reference/troubleshooting/",
     title: "Troubleshooting",
     description:
-      "Diagnosis and recovery for kleyad Unix sockets (SUN_LEN), trusted bin_dir checks, AWS KMS enrollment, loopback NFSv3 mounts, exit code 75 fencing, and updates.",
+      "What the error messages of Kleya mean and what to do about them: connections, AWS, mounts, workspaces, credentials, Libraries and updates.",
     order: 3,
   },
   "e2e-aws.md": {
@@ -112,7 +112,7 @@ export const DOC_MAP = Object.freeze({
     route: "/reference/e2e-aws/",
     title: "Live AWS E2E Checks",
     description:
-      "Opt-in Floci emulator and live AWS sandbox verification procedures, IAM permissions, and orphan cleanup for kleya-node-aws.",
+      "For people who work on Kleya: checks of the AWS plugin against an emulator or a real AWS account, run by hand.",
     order: 4,
   },
 });

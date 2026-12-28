@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use crate::bindings::read_bounded_file;
 use kleya_core::limits::CONFIG_BYTES_MAX;
 use kleya_core::{Config, Error, ParsedConfig, Result};
+use kleya_ipc::store_place::quoted;
 
 /// Load and parse the Kleya config from disk (or return defaults if none found).
 pub fn load(explicit: Option<&str>) -> Result<ParsedConfig> {
@@ -83,6 +84,15 @@ pub(crate) fn file_to_edit(file: Option<&Path>) -> PathBuf {
         home.unwrap_or_default().join(".config/kleya/config.toml")
     };
     file.map_or_else(usual, Path::to_path_buf)
+}
+
+/// How a message names the file in which a setting of `cfg` can be changed.
+pub(crate) fn shown_file(cfg: &ParsedConfig) -> String {
+    let file = quoted(&file_to_edit(cfg.file.as_deref()));
+    let option = unusual_file(cfg).map_or_else(String::new, |_| {
+        format!(", which other commands read only with --config {file} or KLEYA_CONFIG")
+    });
+    file + &option
 }
 
 #[cfg(test)]

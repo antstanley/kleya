@@ -39,7 +39,9 @@ pub use iroh::{endpoint::Connection, Endpoint, EndpointId};
 pub use leaving::{Commitment, Commitments};
 pub use peers::{CoreRegistration, PeerRole};
 pub use records::{TrustRecord, TrustRecords};
-pub use router::{BusRouter, BusServer, CoreSessionHandler, RemoteCoreAnswer, RevokedHost};
+pub use router::{
+    BusRouter, BusServer, CoreSessionHandler, Registration, RemoteCoreAnswer, RevokedHost,
+};
 pub use streams::{BridgedStream, StreamBridge};
 pub use transport::{
     bind_endpoint, build_endpoint_addr, close_endpoint, dial_alpn, export_channel_binding,

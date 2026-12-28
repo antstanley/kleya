@@ -252,7 +252,7 @@ Six parts. The first three are in this order, and the others are independent.
 2. **Progress.** One type `WaitReport` in `kleya-cli` decides when to print. It takes the current time as an argument, so tests need no clock. `enroll_and_wait_node_ready` passes it the error of each attempt instead of dropping it, and gives up on `is_final`. The line `ready:` moves into `finish_launch_bootstrap`, behind the wait.
 3. **`--ignore-readiness`.** The server reads the `Start` that follows a refused `Check`. The replay rules stay the same.
 4. **Unanswered Nodes.** The last error of `acquire_fresh_controller_session` in `crates/kleya-daemon/src/core_session.rs`, which also covers a dial that failed, gets its own `BusErrorCode`, `no-answer`, from which `kleya` makes the text. The hint is printed by `kleya`, which knows how long its request to `kleyad` has taken.
-5. **`kleya list`.** Reads the records with `BindingStore` and compares `host_id`. *More AWS compute backends for Nodes* (`2026-12-26-aws_compute_backends.md` on the branch `spec/aws-compute-backends`) changes the columns of the same command and adds `unread`, the backends that the plugin could not read. Whichever is merged second leaves out the hint while `unread` is not empty.
+5. **`kleya list`.** Reads the records with `BindingStore` and compares `host_id`. *More AWS compute backends for Nodes* ([`2026-12-26-aws_compute_backends.md`](2026-12-26-aws_compute_backends.md)) changed the columns of the same command and added `unread`, the backends that the plugin could not read. The hint is left out while `unread` is not empty.
 6. **Versions.** `exchange_node_revision` in `node.rs` and `verify_revision` in `session.rs` change the order. `kleya_core::Error` gets `RevisionMismatch { reason }`.
 
 Tests:

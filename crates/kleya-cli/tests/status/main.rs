@@ -5,6 +5,8 @@
 mod loopback;
 mod many;
 mod nodes;
+#[path = "../own_config/mod.rs"]
+mod own_config;
 mod this_host;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -183,8 +185,8 @@ async fn finish(child: tokio::process::Child) -> Out {
     let out = ended.unwrap().unwrap();
     Out {
         code: out.status.code().unwrap(),
-        stdout: String::from_utf8(out.stdout).unwrap(),
-        stderr: String::from_utf8(out.stderr).unwrap(),
+        stdout: own_config::without_config(&String::from_utf8(out.stdout).unwrap()),
+        stderr: own_config::without_config(&String::from_utf8(out.stderr).unwrap()),
     }
 }
 
@@ -384,6 +386,7 @@ fn space_status(name: &str, left: u64) -> SpaceIpcResponse {
         copy: None,
         store_dir: None,
         quarantines: None,
+        host_files: Vec::new(),
         manifest_missing: false,
     }
 }

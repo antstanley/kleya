@@ -1,9 +1,10 @@
 //! `kleya space exec`: run a command in a workspace for as long as this host may write to it.
 
 use super::{
-    author, enter, map_space_ipc_error, parse_space_name, parse_ws_name, send_local_space_ipc,
-    sign_commit,
+    author, enter, host_env, map_space_ipc_error, parse_space_name, parse_ws_name,
+    send_local_space_ipc, sign_commit, start::is_absent,
 };
+use crate::caller::Kleya;
 use crate::output;
 use kleya_core::{secrets::other_logins, Error, Result};
 use kleya_ipc::hide_memory;
@@ -15,10 +16,12 @@ use nix::{
     unistd::{getpgrp, tcgetpgrp, tcsetpgrp, Pid},
 };
 use space_core::{
-    limits::{EXEC_LEASE_POLL_SECONDS, EXEC_STOP_GRACE_SECONDS, IPC_VERSION_V1},
+    limits::{
+        EXEC_LEASE_POLL_SECONDS, EXEC_STOP_GRACE_SECONDS, EXEC_STUCK_LOOK_SECONDS, IPC_VERSION_V1,
+    },
     model::{
-        SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, SpaceName, WorkspaceLeaseState,
-        WorkspaceName,
+        HostFilesPlace, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, SpaceName,
+        WorkspaceLeaseState, WorkspaceName,
     },
 };
 use std::{
@@ -26,19 +29,35 @@ use std::{
     process::ExitStatus, time::Duration,
 };
 use tokio::process::{Child, Command};
+use tokio_util::sync::CancellationToken;
+
+mod stuck;
 
 const LEASE_POLL: Duration = Duration::from_secs(EXEC_LEASE_POLL_SECONDS);
+/// Checks of the lease from one look for a build that waits for itself to the next.
+const POLLS_PER_LOOK: u64 = EXEC_STUCK_LOOK_SECONDS / EXEC_LEASE_POLL_SECONDS;
 const STOP_GRACE: Duration = Duration::from_secs(EXEC_STOP_GRACE_SECONDS);
 
 /// How a `kleya-spaced` from before `sign_program` begins its answer to `exec-env`.
 ///
 /// `kleya update` leaves the daemon of a mounted Space running, so this is what follows one.
 const OLD_DAEMON_REFUSAL: &str = "invalid SpaceIpcRequest JSON: unknown field `sign_program`";
+/// How one from before `host_files` does.
+const NO_HOST_FILES_REFUSAL: &str = "invalid SpaceIpcRequest JSON: unknown field `host_files`";
 
 /// Workspace in which a command runs.
 struct Target {
     space: SpaceName,
     workspace: WorkspaceName,
+    /// Whether tools keep their files outside the mount.
+    has_host_files: bool,
+}
+
+/// The answer of the daemon to `exec-env`.
+struct Environment {
+    variables: BTreeMap<String, String>,
+    mountpoint: Option<PathBuf>,
+    host_files: Option<HostFilesPlace>,
 }
 
 /// Why the command may not go on.
@@ -64,11 +83,11 @@ impl Lost {
 }
 
 /// The terminal as it was before the command, which cannot restore it itself if it is killed.
-struct Terminal(Termios);
+pub(super) struct Terminal(Termios);
 
 impl Terminal {
     /// `None` without a terminal, or in the background of its shell, which then uses it itself.
-    fn read() -> Option<Self> {
+    pub(super) fn read() -> Option<Self> {
         let stdin = io::stdin();
         let modes = tcgetattr(&stdin).ok()?;
         // A terminal that does not control this session has no foreground.
@@ -76,7 +95,7 @@ impl Terminal {
         (!others).then_some(Self(modes))
     }
 
-    fn restore(&self) {
+    pub(super) fn restore(&self) {
         let stdin = io::stdin();
         // The command may have made another group the foreground, and changing a terminal from the
         // background stops the program that does it.
@@ -91,31 +110,41 @@ impl Terminal {
     }
 }
 
-/// Dispatch `kleya space exec NAME --ws WS [--no-watch] [-- COMMAND...]`.
+/// Dispatch `kleya space exec NAME --ws WS [--no-watch] [--no-host-files] [-- COMMAND...]`.
 ///
 /// Exits with the status of the command, or fails with `LeaseFenced` after stopping it. Without
 /// `is_watched`, this process becomes the command. `own_variables` of this process win over those
 /// of the Space.
 pub(super) async fn run_space_exec(
-    name: &str,
-    ws: &str,
+    (name, ws): (&str, &str),
     own_variables: &[String],
     command: &[String],
-    is_watched: bool,
+    (is_watched, has_host_files): (bool, bool),
+    cancel: &CancellationToken,
 ) -> Result<i32> {
     let target = Target {
         space: parse_space_name(name)?,
         workspace: parse_ws_name(ws)?,
+        has_host_files,
     };
     // Credentials of the program pass through this process. The limit that other commands set would
     // also hold for the program, and this ends when it is started.
     hide_memory()?;
-    let command = target.command(own_variables, command).await?;
-    if let Some(lost) = target.lost().await {
-        return Err(target.refusal(lost, "not started"));
-    }
+    let ready = async {
+        let ready = target.command(own_variables, command).await?;
+        match target.lost().await {
+            Some(lost) => Err(target.refusal(lost, "not started")),
+            None => Ok(ready),
+        }
+    };
+    // Once the program runs, an interrupt is a matter between it and the terminal.
+    let (command, builds) = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(Error::UserAborted),
+        ready = ready => ready?,
+    };
     if is_watched {
-        return target.watch(command).await;
+        return target.watch(command, builds).await;
     }
     // Whoever started this process so signals the program itself, and sees how it ended.
     Err(Error::Io(command.into_std().exec()))
@@ -152,16 +181,19 @@ async fn stop(child: &mut Child) -> io::Result<()> {
     child.kill().await
 }
 
-/// Whether nothing listens on a socket.
-fn is_absent(err: &io::Error) -> bool {
-    use io::ErrorKind::{ConnectionRefused, NotFound};
-    matches!(err.kind(), NotFound | ConnectionRefused)
-}
-
 impl Target {
-    /// The process for `argv`, with the environment of the workspace and in its directory.
-    async fn command(&self, own: &[String], asked: &[String]) -> Result<Command> {
-        let (mut env, mountpoint) = self.exec_env().await?;
+    /// The process for `argv`, with the environment of the workspace and in its directory, and
+    /// where Cargo keeps its build files if that is outside the mount.
+    async fn command(
+        &self,
+        own: &[String],
+        asked: &[String],
+    ) -> Result<(Command, Option<PathBuf>)> {
+        let Environment {
+            variables: mut env,
+            mountpoint,
+            host_files,
+        } = self.exec_env().await?;
         let Some(mountpoint) = mountpoint else {
             return Err(enter::not_mounted(&self.space, &self.workspace));
         };
@@ -185,20 +217,37 @@ impl Target {
         for name in other_logins(&env) {
             command.env_remove(name);
         }
-        command.args(words).envs(env);
+        command.args(words).envs(&env);
+        let site = host_env::Site {
+            space: &self.space,
+            workspace: &self.workspace,
+            mountpoint: &mountpoint,
+            start: &dir,
+        };
+        let edits = host_env::prepare(host_files, &site, &env).await;
+        let builds = host_env::cargo_builds(&edits);
+        for (name, value) in edits {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
         command.current_dir(&dir).env("PWD", &dir);
-        Ok(command)
+        Ok((command, builds))
     }
 
-    /// Run `command`, and stop it if this host loses the workspace.
-    async fn watch(&self, mut command: Command) -> Result<i32> {
+    /// Run `command`, and stop it if this host loses the workspace. `builds` is where Cargo has its
+    /// build files if that is outside the mount.
+    async fn watch(&self, mut command: Command, builds: Option<PathBuf>) -> Result<i32> {
         let terminal = Terminal::read();
         let mut child = command.spawn()?;
+        let builds = builds.zip(child.id());
+        let builds = builds.map(|(builds, program)| stuck::Watch::new(builds, program));
         // `biased`, so that a command which has ended by itself is never reported as stopped.
         let lost = tokio::select! {
             biased;
             status = child.wait() => return Ok(exit_code(status?)),
-            lost = self.wait_until_lost() => lost,
+            lost = self.wait_until_lost(builds) => lost,
         };
         output::hint(format_args!(
             "stopping the command, because workspace '{}' of space '{}' is {}",
@@ -217,27 +266,34 @@ impl Target {
     }
 
     /// The variables for a program, and where the Space is mounted, if it is.
-    async fn exec_env(&self) -> Result<(BTreeMap<String, String>, Option<PathBuf>)> {
-        let request = SpaceIpcRequest::ExecEnv {
-            ipc_version: IPC_VERSION_V1,
-            workspace: self.workspace.clone(),
-            sign_program: sign_commit::program()?,
-        };
-        let not_mounted = || enter::not_mounted(&self.space, &self.workspace);
-        let answer = match send_local_space_ipc(self.space.as_str(), &request).await {
-            // No daemon runs for the Space.
-            Err(Error::Io(err)) if is_absent(&err) => return Err(not_mounted()),
-            answer => answer?,
-        };
+    async fn exec_env(&self) -> Result<Environment> {
+        let mut answer = self.ask_exec_env(self.has_host_files).await?;
+        let is_old = matches!(&answer, SpaceIpcResponse::Error { reason, .. }
+            if reason.starts_with(NO_HOST_FILES_REFUSAL));
+        if is_old {
+            output::hint(format_args!(
+                "packages and build files go into the mount, because the kleya-spaced that serves \
+                 space '{space}' is older than this kleya; to change that, run \
+                 `{Kleya} space unmount {space}` and mount the space again",
+                space = self.space
+            ));
+            answer = self.ask_exec_env(false).await?;
+        }
         match answer {
-            SpaceIpcResponse::ExecEnv { env, mountpoint } => {
-                Ok((env, mountpoint.map(PathBuf::from)))
-            }
+            SpaceIpcResponse::ExecEnv {
+                env,
+                mountpoint,
+                host_files,
+            } => Ok(Environment {
+                variables: env,
+                mountpoint: mountpoint.map(PathBuf::from),
+                host_files,
+            }),
             // The daemon runs, and has not been given the Space.
             SpaceIpcResponse::Error {
                 code: SpaceIpcErrorCode::NotFound,
                 ..
-            } => Err(not_mounted()),
+            } => Err(enter::not_mounted(&self.space, &self.workspace)),
             SpaceIpcResponse::Error { reason, .. } if reason.starts_with(OLD_DAEMON_REFUSAL) => {
                 Err(self.old_daemon())
             }
@@ -249,12 +305,28 @@ impl Target {
         }
     }
 
+    async fn ask_exec_env(&self, host_files: bool) -> Result<SpaceIpcResponse> {
+        let request = SpaceIpcRequest::ExecEnv {
+            ipc_version: IPC_VERSION_V1,
+            workspace: self.workspace.clone(),
+            sign_program: sign_commit::program()?,
+            host_files,
+        };
+        match send_local_space_ipc(self.space.as_str(), &request).await {
+            // No daemon runs for the Space.
+            Err(Error::Io(err)) if is_absent(&err) => {
+                Err(enter::not_mounted(&self.space, &self.workspace))
+            }
+            answer => answer,
+        }
+    }
+
     fn old_daemon(&self) -> Error {
         let space = &self.space;
         Error::ConfigInvalid {
             reason: format!(
                 "the kleya-spaced that serves space '{space}' is older than this kleya; run \
-                 `kleya space unmount {space}` and mount the space again"
+                 `{Kleya} space unmount {space}` and mount the space again"
             ),
         }
     }
@@ -277,11 +349,22 @@ impl Target {
         }
     }
 
-    async fn wait_until_lost(&self) -> Lost {
+    /// Also tells of a build that waits for itself, which takes one more file to read.
+    async fn wait_until_lost(&self, mut builds: Option<stuck::Watch>) -> Lost {
+        let mut polls = 0_u64;
         loop {
             tokio::time::sleep(LEASE_POLL).await;
+            polls = polls.wrapping_add(1);
             if let Some(lost) = self.lost().await {
                 return lost;
+            }
+            let is_due = polls.is_multiple_of(POLLS_PER_LOOK);
+            if let Some(told) = builds
+                .as_mut()
+                .filter(|_| is_due)
+                .and_then(stuck::Watch::look)
+            {
+                output::hint(told);
             }
         }
     }
@@ -330,6 +413,7 @@ mod tests {
         let target = Target {
             space: SpaceName::new("demo").unwrap(),
             workspace: WorkspaceName::new("main").unwrap(),
+            has_host_files: true,
         };
         for (stopped, told) in [
             (Ok(()), "the command was stopped: "),

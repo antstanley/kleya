@@ -1,15 +1,20 @@
 //! Out-of-process compute provider plugin (`node-provider/v1`) stdio JSON-RPC types.
 
 use crate::{
+    backend::{BackendName, NodeProviderInfo, UnreadBackend, BACKENDS_MAX},
     config_invalid, is_lower_hex_64, is_valid_node_name, is_valid_slug,
     setup::{validate_step_id, SetupPlan, SetupSpec, SetupStepOutcome},
     FRAME_MAX,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use kleya_core::{
-    limits::INSTANCE_NAME_BYTES_MAX, model::market::MarketKind, remote::Enrollment, Result,
+    limits::INSTANCE_NAME_BYTES_MAX,
+    model::market::MarketKind,
+    remote::{Enrollment, NodeKind},
+    Result,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 /// Protocol version string for stdio JSON-RPC compute provider plugins.
 pub const NODE_PROVIDER_PROTOCOL: &str = "node-provider/v1";
@@ -35,6 +40,9 @@ const _: () = assert!(RELEASE_ARTIFACTS_MAX * ARTIFACT_URL_BYTES_MAX < FRAME_MAX
 /// Largest root disk that a launch may ask any provider for, in GiB. Each provider sets its own
 /// narrower range.
 pub const NODE_DISK_GIB_MAX: u32 = 65_536;
+
+/// Maximum length of the size of a Node (`instance_type`) in bytes.
+pub const INSTANCE_TYPE_BYTES_MAX: usize = 64;
 
 const _: () = assert!(PROVIDER_NODE_ID_MAX == 128);
 const _: () = assert!(WAIT_RUNNING_TIMEOUT_MAX_SECONDS == 3600);
@@ -96,28 +104,27 @@ pub enum ProviderNodeState {
     Pending,
     /// Node is running and reachable over the network.
     Running,
-    /// Node is shutting down / stopping.
+    /// Node is being stopped, and can come back.
     Stopping,
-    /// Node is stopped.
+    /// Node is stopped, and can come back.
     Stopped,
+    /// Node is being terminated, and never runs again.
+    Terminating,
     /// Node has been permanently terminated.
     Terminated,
     /// Provider reported an unrecognized or transitional state.
     Unknown,
 }
 
-/// Compute target kind supported by a provider plugin.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum NodeKind {
-    /// AWS EC2 virtual machine.
-    AwsEc2,
-    /// Bare-metal Linux host.
-    BareMetal,
-    /// Enrolled macOS host.
-    Macos,
-    /// Containerized Linux host.
-    Container,
+impl ProviderNodeState {
+    /// Whether the Node never runs again. Its name is then free for another one.
+    #[must_use]
+    pub const fn has_ended(self) -> bool {
+        match self {
+            Self::Terminating | Self::Terminated => true,
+            Self::Pending | Self::Running | Self::Stopping | Self::Stopped | Self::Unknown => false,
+        }
+    }
 }
 
 /// Provider-neutral summary of a compute Node.
@@ -133,10 +140,26 @@ pub struct ProviderNode {
     /// Optional human-readable Node name (`1..=63` chars).
     #[serde(default)]
     pub name: Option<String>,
+    /// The backend that runs it.
+    pub backend: BackendName,
+    /// What it runs on.
+    pub node_kind: NodeKind,
     /// Current lifecycle state.
     pub state: ProviderNodeState,
     /// `true` when tagged/owned as a Kleya-managed Node.
     pub managed: bool,
+    /// Its size, in the form that the backend uses (`1..=`[`INSTANCE_TYPE_BYTES_MAX`] bytes).
+    #[serde(default)]
+    pub instance_type: Option<String>,
+    /// The market that it was bought in, if the backend has markets.
+    #[serde(default)]
+    pub market: Option<MarketKind>,
+    /// When it was started (RFC 3339).
+    #[serde(default)]
+    pub started_at: Option<String>,
+    /// When the provider will end it by itself (RFC 3339).
+    #[serde(default)]
+    pub expires_at: Option<String>,
     /// Optional operator-facing single-line summary (e.g. instance type / AZ).
     #[serde(default)]
     pub summary: Option<String>,
@@ -147,7 +170,8 @@ impl ProviderNode {
     ///
     /// # Errors
     ///
-    /// Returns [`kleya_core::Error::ConfigInvalid`] if `provider`, `scope`, or `name` is invalid.
+    /// Returns [`kleya_core::Error::ConfigInvalid`] if `provider`, `scope`, `name`, the size, or a
+    /// time is invalid.
     pub fn validate(&self) -> Result<()> {
         if !is_valid_slug(&self.provider) {
             return Err(config_invalid("invalid provider plugin name"));
@@ -158,6 +182,12 @@ impl ProviderNode {
         if let Some(name) = &self.name {
             if !is_node_name(name) {
                 return Err(config_invalid("provider node name must be 1..=63 chars"));
+            }
+        }
+        check_instance_type(self.instance_type.as_deref())?;
+        for time in [&self.started_at, &self.expires_at].into_iter().flatten() {
+            if OffsetDateTime::parse(time, &Rfc3339).is_err() {
+                return Err(config_invalid("a time of a provider node must be RFC 3339"));
             }
         }
         Ok(())
@@ -171,45 +201,17 @@ pub fn is_node_name(name: &str) -> bool {
     (1..=INSTANCE_NAME_BYTES_MAX).contains(&name.len()) && !name.chars().any(char::is_control)
 }
 
-/// Static capability advertisement returned by `describe-provider`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct NodeProviderInfo {
-    /// Validated plugin identifier (for example `"aws"`).
-    pub provider: String,
-    /// Protocol identifier (must equal [`NODE_PROVIDER_PROTOCOL`]).
-    pub protocol: String,
-    /// Plugin version string (`1..=64` chars).
-    pub version: String,
-    /// Compute kinds supported by this plugin (nonempty).
-    pub node_kinds: Vec<NodeKind>,
-    /// Enrollment methods supported by this plugin (nonempty).
-    pub enrollment_modes: Vec<Enrollment>,
-}
-
-impl NodeProviderInfo {
-    /// Validate provider advertisement fields.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`kleya_core::Error::ConfigInvalid`] on malformed protocol, version, or empty lists.
-    pub fn validate(&self) -> Result<()> {
-        if !is_valid_slug(&self.provider) {
-            return Err(config_invalid("invalid provider plugin name"));
-        }
-        if self.protocol != NODE_PROVIDER_PROTOCOL {
-            return Err(config_invalid("unsupported node provider protocol"));
-        }
-        if self.version.is_empty() || self.version.len() > 64 {
-            return Err(config_invalid("provider version must be 1..=64 chars"));
-        }
-        if self.node_kinds.is_empty() || self.enrollment_modes.is_empty() {
-            return Err(config_invalid(
-                "provider must advertise at least one node kind and enrollment mode",
-            ));
-        }
-        Ok(())
+/// Check the size of a Node, if one is given.
+fn check_instance_type(size: Option<&str>) -> Result<()> {
+    let valid = |size: &str| {
+        (1..=INSTANCE_TYPE_BYTES_MAX).contains(&size.len()) && !size.chars().any(char::is_control)
+    };
+    if size.is_none_or(valid) {
+        return Ok(());
     }
+    Err(config_invalid(
+        "instance_type must be 1..=64 bytes without control characters",
+    ))
 }
 
 /// A Linux target that release binaries for Nodes are built for.
@@ -309,6 +311,12 @@ pub struct NodeLaunchSpec {
     pub launch_nonce: String,
     /// Controller's 64-hex `iroh::EndpointId`.
     pub controller: String,
+    /// The backend to run it on: the one that the preflight has settled.
+    ///
+    /// `kleya` always sets it. Without it the request comes from a `kleya` from before backends,
+    /// which cannot read a Node in the reply, so a plugin can refuse it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<BackendName>,
     /// Selected trust ceremony (`secret` or `fingerprint`).
     pub enrollment: Enrollment,
     /// Public delivery key identifier (required for `secret`, absent for `fingerprint`).
@@ -356,25 +364,8 @@ impl NodeLaunchSpec {
         if !is_lower_hex_64(&self.controller) {
             return Err(config_invalid("controller must be 64 lowercase hex chars"));
         }
-        match self.enrollment {
-            Enrollment::Secret => {
-                if self.delivery_key.as_deref().is_none_or(str::is_empty) {
-                    return Err(config_invalid(
-                        "secret enrollment requires a nonempty delivery_key",
-                    ));
-                }
-            }
-            Enrollment::Fingerprint => {
-                if self.delivery_key.is_some() {
-                    return Err(config_invalid(
-                        "fingerprint enrollment must not carry a delivery_key",
-                    ));
-                }
-            }
-        }
-        if self.instance_type.as_deref().is_some_and(str::is_empty) {
-            return Err(config_invalid("instance_type override must be nonempty"));
-        }
+        check_delivery_key(self.enrollment, self.delivery_key.as_deref())?;
+        check_instance_type(self.instance_type.as_deref())?;
         if self
             .disk_gib
             .is_some_and(|gib| !(1..=NODE_DISK_GIB_MAX).contains(&gib))
@@ -396,23 +387,42 @@ impl NodeLaunchSpec {
     }
 }
 
+/// A delivery key belongs to `secret` enrollment and to no other.
+fn check_delivery_key(enrollment: Enrollment, key: Option<&str>) -> Result<()> {
+    match (enrollment, key) {
+        (Enrollment::Secret, None | Some("")) => Err(config_invalid(
+            "secret enrollment requires a nonempty delivery_key",
+        )),
+        (Enrollment::Fingerprint, Some(_)) => Err(config_invalid(
+            "fingerprint enrollment must not carry a delivery_key",
+        )),
+        (Enrollment::Secret, Some(_)) | (Enrollment::Fingerprint, None) => Ok(()),
+    }
+}
+
 /// Line-delimited UTF-8 JSON-RPC request from `kleya` CLI to `kleya-node-<provider>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum NodeProviderRequest {
-    /// Query provider identity, supported Node kinds, and enrollment modes.
+    /// Query provider identity and its backends.
     DescribeProvider {
         /// Monotonic request ID (`>= 1`).
         id: u64,
         /// Must equal [`NODE_PROVIDER_PROTOCOL`].
         protocol: String,
     },
-    /// Verify cloud prerequisites for `--enrollment secret`.
+    /// Settle the backend and the enrollment mode of a launch, and verify what both need.
     EnrollmentPreflight {
         /// Monotonic request ID (`>= 1`).
         id: u64,
         /// Must equal [`NODE_PROVIDER_PROTOCOL`].
         protocol: String,
+        /// The backend that was asked for. The plugin uses its configured one without it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backend: Option<BackendName>,
+        /// The mode that was asked for. The plugin uses the first one of the backend without it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enrollment: Option<Enrollment>,
         /// Provider configuration object.
         provider_config: serde_json::Value,
     },
@@ -729,8 +739,13 @@ pub enum NodeProviderResponse {
         id: u64,
         /// Verified account/region scope string.
         scope: String,
-        /// Pinned delivery key identifier.
-        delivery_key: String,
+        /// The backend that the launch will use.
+        backend: BackendName,
+        /// The enrollment mode that the launch will use.
+        enrollment: Enrollment,
+        /// Pinned delivery key identifier, for `secret` and for nothing else.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delivery_key: Option<String>,
     },
     /// Reply to `launch` (either `dry_run_summary` or live `node`).
     Launched {
@@ -755,6 +770,8 @@ pub enum NodeProviderResponse {
         id: u64,
         /// Matching Node records.
         nodes: Vec<ProviderNode>,
+        /// Backends whose Nodes are missing here, because access to them was denied.
+        unread: Vec<UnreadBackend>,
     },
     /// Reply to `enrollment-seal`.
     Sealed {
@@ -785,6 +802,10 @@ pub enum NodeProviderResponse {
         code: ProviderErrorCode,
         /// Operator-facing diagnostic message.
         message: String,
+        /// Only with `not-found` for `describe`: the verified scope in which no machine has the
+        /// ID. `kleya` may then remove the record of the Node with its key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
     },
 }
 
@@ -817,13 +838,14 @@ impl NodeProviderResponse {
             Self::ProviderInfo { info, .. } => info.validate(),
             Self::Preflight {
                 scope,
+                enrollment,
                 delivery_key,
                 ..
             } => {
-                if scope.is_empty() || delivery_key.is_empty() {
-                    return Err(config_invalid("preflight scope and delivery_key required"));
+                if scope.is_empty() {
+                    return Err(config_invalid("preflight scope must be nonempty"));
                 }
-                Ok(())
+                check_delivery_key(*enrollment, delivery_key.as_deref())
             }
             Self::Launched {
                 dry_run_summary,
@@ -844,7 +866,13 @@ impl NodeProviderResponse {
                 Ok(())
             }
             Self::Node { node, .. } => node.validate(),
-            Self::Nodes { nodes, .. } => {
+            Self::Nodes { nodes, unread, .. } => {
+                if unread.len() > BACKENDS_MAX {
+                    return Err(config_invalid("unread names more than 8 backends"));
+                }
+                for backend in unread {
+                    backend.validate()?;
+                }
                 for node in nodes {
                     node.validate()?;
                 }
@@ -858,9 +886,12 @@ impl NodeProviderResponse {
             }
             Self::SetupPlan { plan, .. } => plan.validate(),
             Self::SetupStep { outcome, .. } => outcome.validate_reply(),
-            Self::Error { message, .. } => {
+            Self::Error { message, scope, .. } => {
                 if message.is_empty() {
                     return Err(config_invalid("error message must be nonempty"));
+                }
+                if scope.as_deref().is_some_and(str::is_empty) {
+                    return Err(config_invalid("error scope must be nonempty when set"));
                 }
                 Ok(())
             }
@@ -926,6 +957,25 @@ mod tests {
     }
 
     #[test]
+    fn only_a_state_from_which_no_node_returns_is_an_end() {
+        use ProviderNodeState as State;
+        for (state, name, ended) in [
+            (State::Pending, "pending", false),
+            (State::Running, "running", false),
+            (State::Stopping, "stopping", false),
+            (State::Stopped, "stopped", false),
+            (State::Terminating, "terminating", true),
+            (State::Terminated, "terminated", true),
+            (State::Unknown, "unknown", false),
+        ] {
+            assert_eq!(state.has_ended(), ended, "{name}");
+            assert_eq!(serde_json::to_value(state).unwrap(), name);
+            let read: ProviderNodeState = serde_json::from_value(json!(name)).unwrap();
+            assert_eq!(read, state);
+        }
+    }
+
+    #[test]
     fn provider_node_id_bounds() {
         assert!(ProviderNodeId::new("").is_err());
         assert!(ProviderNodeId::new("bad\nid").is_err());
@@ -947,6 +997,8 @@ mod tests {
             NodeProviderRequest::EnrollmentPreflight {
                 id: 2,
                 protocol: NODE_PROVIDER_PROTOCOL.into(),
+                backend: Some(BackendName::new("ec2").unwrap()),
+                enrollment: Some(Enrollment::Secret),
                 provider_config: json!({"region": "eu-west-1"}),
             },
             NodeProviderRequest::Launch {
@@ -956,6 +1008,7 @@ mod tests {
                     name: "devbox-1".into(),
                     launch_nonce: hex64.clone(),
                     controller: hex64.clone(),
+                    backend: Some(BackendName::new("ec2").unwrap()),
                     enrollment: Enrollment::Fingerprint,
                     delivery_key: None,
                     instance_type: Some("m8g.xlarge".into()),
@@ -1123,6 +1176,7 @@ mod tests {
             name: "devbox".into(),
             launch_nonce: "a".repeat(64),
             controller: "b".repeat(64),
+            backend: None,
             enrollment: Enrollment::Fingerprint,
             delivery_key: None,
             instance_type: None,
@@ -1171,17 +1225,144 @@ mod tests {
         }
     }
 
-    #[test]
-    fn provider_responses_match_schema() {
-        let node = ProviderNode {
+    fn node() -> ProviderNode {
+        ProviderNode {
             provider: "aws".into(),
             scope: "123456789012/eu-west-1".into(),
             node_id: ProviderNodeId::new("i-01234567").unwrap(),
             name: Some("devbox".into()),
+            backend: BackendName::new("ec2").unwrap(),
+            node_kind: NodeKind::AwsEc2,
             state: ProviderNodeState::Running,
             managed: true,
+            instance_type: Some("m8g.xlarge".into()),
+            market: Some(MarketKind::Spot),
+            started_at: Some("2026-12-27T08:00:00Z".into()),
+            expires_at: None,
             summary: Some("m8g.xlarge".into()),
+        }
+    }
+
+    #[test]
+    fn the_size_of_a_node_is_bounded_in_a_launch_and_in_a_reply() {
+        for (length, valid) in [(0, false), (1, true), (63, true), (64, true), (65, false)] {
+            let size = Some("a".repeat(length));
+            let (mut spec, mut node) = (launch_spec(None), node());
+            spec.instance_type.clone_from(&size);
+            node.instance_type = size;
+            assert_eq!(spec.validate().is_ok(), valid, "{length}");
+            assert_eq!(node.validate().is_ok(), valid, "{length}");
+        }
+        let mut node = node();
+        node.instance_type = Some("a\u{1b}[2J".into());
+        assert!(node.validate().is_err());
+    }
+
+    #[test]
+    fn the_times_of_a_node_are_rfc_3339() {
+        for (time, valid) in [
+            ("2026-12-27T08:00:00Z", true),
+            ("2026-12-27T08:00:00.123+01:00", true),
+            ("2026-12-27", false),
+            ("2026-13-27T08:00:00Z", false),
+            ("soon", false),
+            ("", false),
+        ] {
+            let (mut started, mut expires) = (node(), node());
+            started.started_at = Some(time.into());
+            expires.expires_at = Some(time.into());
+            assert_eq!(started.validate().is_ok(), valid, "{time}");
+            assert_eq!(expires.validate().is_ok(), valid, "{time}");
+        }
+    }
+
+    #[test]
+    fn a_node_without_backend_or_kind_is_not_read() {
+        let sent = serde_json::to_value(node()).unwrap();
+        assert_eq!(sent["node_kind"], "aws-ec2");
+        for field in ["backend", "node_kind"] {
+            let mut old = sent.clone();
+            old.as_object_mut().unwrap().remove(field);
+            assert!(serde_json::from_value::<ProviderNode>(old).is_err());
+        }
+        // What a backend does not know may be missing.
+        let mut plain = sent;
+        for field in ["instance_type", "market", "started_at", "expires_at"] {
+            plain.as_object_mut().unwrap().remove(field);
+        }
+        let plain: ProviderNode = serde_json::from_value(plain).unwrap();
+        plain.validate().unwrap();
+    }
+
+    #[test]
+    fn an_unset_backend_is_not_sent() {
+        let mut spec = launch_spec(None);
+        assert!(!encode_rpc_line(&spec).unwrap().contains("backend"));
+        spec.backend = Some(BackendName::new("ec2").unwrap());
+        let line = encode_rpc_line(&spec).unwrap();
+        assert!(line.contains(r#""backend":"ec2""#), "{line}");
+        let preflight = NodeProviderRequest::EnrollmentPreflight {
+            id: 1,
+            protocol: NODE_PROVIDER_PROTOCOL.into(),
+            backend: None,
+            enrollment: None,
+            provider_config: json!({}),
         };
+        let line = encode_rpc_line(&preflight).unwrap();
+        assert!(!line.contains("backend") && !line.contains("\"enrollment\""));
+        assert_eq!(
+            decode_rpc_line::<NodeProviderRequest>(&line).unwrap(),
+            preflight
+        );
+    }
+
+    #[test]
+    fn a_preflight_has_a_delivery_key_for_a_secret_only() {
+        use Enrollment::{Fingerprint, Secret};
+        for (enrollment, key, valid) in [
+            (Secret, Some("key"), true),
+            (Secret, Some(""), false),
+            (Secret, None, false),
+            (Fingerprint, None, true),
+            (Fingerprint, Some("key"), false),
+        ] {
+            let mut spec = launch_spec(None);
+            spec.enrollment = enrollment;
+            spec.delivery_key = key.map(str::to_owned);
+            assert_eq!(spec.validate().is_ok(), valid, "{enrollment:?} {key:?}");
+            let reply = NodeProviderResponse::Preflight {
+                id: 1,
+                scope: "lab".into(),
+                backend: BackendName::new("ec2").unwrap(),
+                enrollment,
+                delivery_key: spec.delivery_key,
+            };
+            assert_eq!(reply.validate().is_ok(), valid, "{enrollment:?} {key:?}");
+        }
+    }
+
+    #[test]
+    fn a_list_names_the_backends_that_it_could_not_read() {
+        let unread = |count: usize| NodeProviderResponse::Nodes {
+            id: 1,
+            nodes: vec![node()],
+            unread: (0..count)
+                .map(|n| UnreadBackend {
+                    backend: BackendName::new(format!("b{n}")).unwrap(),
+                    reason: "denied".into(),
+                })
+                .collect(),
+        };
+        for (count, valid) in [(0, true), (7, true), (8, true), (9, false)] {
+            assert_eq!(unread(count).validate().is_ok(), valid, "{count}");
+        }
+        let without = r#"{"kind":"nodes","id":1,"nodes":[]}"#;
+        assert!(decode_rpc_line::<NodeProviderResponse>(without).is_err());
+    }
+
+    #[test]
+    fn provider_responses_match_schema() {
+        let node = node();
         let launched = NodeProviderResponse::Launched {
             id: 3,
             dry_run_summary: None,
@@ -1193,6 +1374,26 @@ mod tests {
         assert!(line.contains(r#""dry_run_summary":null"#));
         let decoded: NodeProviderResponse = decode_rpc_line(&line).unwrap();
         assert_eq!(decoded, launched);
+    }
+
+    #[test]
+    fn an_error_names_a_scope_only_if_it_has_one() {
+        let error = |scope: Option<&str>| NodeProviderResponse::Error {
+            id: 2,
+            code: ProviderErrorCode::NotFound,
+            message: "none".into(),
+            scope: scope.map(str::to_owned),
+        };
+        // A `kleya` from before this field reads every other error.
+        let line = encode_rpc_line(&error(None)).unwrap();
+        assert!(!line.contains("scope"), "{line}");
+        for sent in [error(None), error(Some("123456789012/eu-west-1"))] {
+            sent.validate().unwrap();
+            let line = encode_rpc_line(&sent).unwrap();
+            let read: NodeProviderResponse = decode_rpc_line(&line).unwrap();
+            assert_eq!(read, sent);
+        }
+        assert!(error(Some("")).validate().is_err());
     }
 
     #[test]

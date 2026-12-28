@@ -1,44 +1,57 @@
 # Spaces Guide
 
-Use **Spaces** when you want the same Git or Jujutsu repository available across your laptop and every remote Node like an ordinary local folder — without slow rsync loops, fragile FUSE kernel extensions, network-attached filesystem bills, or coding agents colliding in the same working tree. Spaces back your repository with client-side-encrypted S3-compatible object storage, keep heavy build directories (`target/`, `node_modules/`, `.venv/`) local and fast on NVMe, isolate each human or agent in its own leased workspace, and deliver short-lived credentials strictly in memory.
+A **Space** holds a Git or `jj` repository in your own S3-compatible storage. You open it as an ordinary folder on each of your machines, and on the [Nodes](nodes.md) where your agents work.
 
-Under the hood, a **Space** is a client-side-encrypted, sparse S3-backed distributed workspace mounted locally via loopback **NFSv3** (an owner-only Unix socket on macOS or `127.0.0.1` on Linux) by `kleya-spaced` and synchronized peer-to-peer over `kleya/space/1` through `kleyad`.
+- **Work in one place, go on in another.** What you write is stored in your bucket within about half a minute, and commits and branches reach your other machines without a push.
+- **Agents do not get in each other's way.** Each person or agent works in a **workspace**: a checkout of its own, which only one machine can change at a time.
+- **Nobody else can read it.** Everything is encrypted before it leaves your machine. Your storage provider sees only encrypted objects.
+- **It works like a local folder.** Files are fetched when a program reads them, and you can go on working for a while without a network.
+
+A Space needs a bucket and the program `kleya-spaced`, which opens the Space on each machine. In short:
+
+```bash
+kleya cap enable spaces                                           # installs kleya-spaced
+kleya space init work --bucket my-bucket --region eu-west-1       # once, on your own machine
+kleya space mount work --ws main                                  # opens it at ~/space/work
+cd ~/space/work/ws/main                                           # work here
+kleya space unmount work                                          # stores everything and closes it
+```
+
+[Getting Started](getting-started.md#5-create-and-mount-your-first-space) goes through these steps one by one. **Keep a copy of the [root key](#initialize-kleya-space-init)** that `init` makes. Without it, nobody can open the Space as its owner.
 
 ## Typical topologies
 
 ### 1. Laptop + ephemeral cloud Nodes sharing one repository
 
-Edit code in your local editor on macOS or Linux (`ws/main`) while delegating heavy builds, test suites, or interactive agents to disposable AWS EC2 [Nodes](nodes.md) (`ws/agent-1`). Each host exposes its workspace through an owner-only loopback NFSv3 mount backed by `kleya-spaced`, keeping heavy build directories (`target/`, `node_modules/`) strictly local on NVMe while syncing repository edits directly peer-to-peer over `kleya/space/1` and persisting encrypted `.spack` packlets, snapshots, and CAS leases to S3-compatible storage.
+Edit on your laptop in `ws/main`, and let a Node in AWS build, test or run an agent in `ws/agent-1`. Build folders such as `target/` stay on the disk of each machine. The machines exchange changes directly where they can, and otherwise through the bucket.
 
-![Laptop and remote Node sharing one Space diagram: on the laptop, an editor and CLI access ws/main through an owner-only loopback NFSv3 mount served by kleya-spaced; on the remote Node, a coding agent and build tools access ws/agent-1 the same way. Both kleya-spaced daemons keep encrypted redb caches and build folders like target/ and node_modules/ strictly on local NVMe, sync deltas directly peer-to-peer over end-to-end post-quantum kleya/space/1, and read and write encrypted .spack packlets, snapshots, and conditional leases in S3, R2, or Tigris.](assets/spaces-topology-hybrid.svg)
+![Laptop and Node with one Space: the laptop has ws/main open as a folder, the Node has ws/agent-1. kleya-spaced on each serves the folder and keeps an encrypted cache and the build folders on the local disk. The two exchange changes directly over an encrypted connection, and store encrypted data in S3, R2 or Tigris.](assets/spaces-topology-hybrid.svg)
 
 ### 2. Multi-agent parallel swarm on one Space
 
-Run multiple coding agents concurrently against the same repository without branch fights or worktree stomping. A single shared Space (`repo/`) fans out into isolated, exclusively leased workspaces (`ws/agent-1` on Node A, `ws/agent-2` on Node B, and `ws/main` on your laptop), each guarded by a monotonic `WorkspaceLease` epoch and memory-only hybrid commit signing, while all three publish immutable build or test outputs into `artifacts/` and coordinated files into `shared/`.
+Several agents work on the same repository at once, each on its own Node and in its own workspace. One of them, or you, [merges their work](#merging-the-work-of-several-agents). Results go to `artifacts/`, and agents divide tasks among themselves with [claims](#claiming-tasks-in-sharedclaims).
 
-![Multi-agent parallel swarm diagram: a single shared Space repository (repo/) on the left fans out to three exclusively leased workspaces in the middle — ws/agent-1 at epoch 1 on Node A, ws/agent-2 at epoch 1 on Node B, and ws/main at epoch 4 on a laptop — each with post-quantum commit signing. All three workspaces feed into shared outputs on the right: immutable build outputs in artifacts/ and coordinated cross-host files in shared/.](assets/spaces-topology-swarm.svg)
+![Several agents on one Space: one repository with three workspaces, each held by one machine: ws/agent-1 on Node A, ws/agent-2 on Node B and ws/main on a laptop. All of them share results in artifacts/ and files in shared/.](assets/spaces-topology-swarm.svg)
 
 ### 3. Multi-workstation personal sync across any S3-compatible store
 
-Mount the same Space across your personal MacBook, Linux desktop, and lab server using AWS S3, Cloudflare R2, Tigris, or self-hosted MinIO. Because every snapshot, `.spack` packlet, control record, and S3 object key is encrypted and anonymized client-side with `ChaCha20-Poly1305` and `BLAKE3`, the storage provider never sees plaintext source code, workspace names, or peer topology.
+Open the same Space on your laptop, your desktop and a server at home, with a bucket at AWS, Cloudflare, or a MinIO of your own. To give another machine access, [attach the Space to it](#attaching-spaces-to-remote-nodes). Its files are encrypted, and so are the names of workspaces and machines.
 
 ### 4. Offline-tolerant travel and intermittent links
 
-Continue reading cached files and editing your leased workspace while offline using `kleya-spaced`'s `k_local`-encrypted `redb` metadata store and local NVMe upper extents. On your own machine a workspace stays writable for as long as you are offline (`--lease-mode optimistic`, the default of `kleya space mount`), and your edits go to `ws/.quarantine/` if another host takes it over meanwhile. Use `--lease-mode strict` when preventing divergence matters most: the workspace is then read-only after 120 seconds without S3. See [Lease heartbeats and offline modes](#lease-heartbeats-and-offline-modes).
+You can go on without a network. Files that you have opened before can be read, and your own workspace can be changed. The changes are stored when the network is back. If another machine has taken your workspace meanwhile, your edits are [kept apart](#epoch-fencing-exitcode75--wsquarantine) for you. See [Lease heartbeats and offline modes](#lease-heartbeats-and-offline-modes).
 
 ## Available plugins, storage backends, and adapters
 
-Spaces are decoupled from compute providers (Spaces crates never depend on `node-core` or cloud compute SDKs) and compose cleanly across four pluggable layers:
+You choose these when you create a Space. The rest works the same with every choice:
 
-| Layer | Component / plugin | Available options | Role |
-|---|---|---|---|
-| **Tier 1 daemon** | `kleya-spaced` (`kleya/space/1`) | Shipped (`spaces` capability) | One process per mounted Space; registers on `kleyad.sock` with `auth_policy = "capability-e2e"` and an opaque 32-byte `route_key`, serves loopback `MOUNTv3`/`NFSv3`, and runs the S3 + peer sync engine. |
-| **Object store backend** | `space-s3` (`ObjectStore`) | AWS S3, Cloudflare R2, Tigris, MinIO, Ceph RGW | Any S3-compatible store supporting `If-Match`, `If-None-Match: "*"`, and HTTP `Range` GETs. Configured via `--bucket`, `--region`, `--endpoint-url`, and `--prefix`. |
-| **Root key store** | `--key-store` | `file` (`0600`), `macos-keychain`, `op` (1Password CLI), `windows-credential-manager` *(reserved)* | Holds the `< 400`-byte root `KeyEnvelope` strictly on the operator workstation; unlocked only by `kleya` CLI to mint time-bounded `SpaceGrant`s. |
-| **Session credential plugins & adapters** | Built-in + `kleya-auth-<preset>` | Built-in: `aws-sso` (`kleya-auth-aws`), `credsd`, `gh`, `gcloud`, `az`, `ssh-agent`, `op`, `macos-keychain`, `windows-credential-manager` (WSL bridge). Custom: `kleya-auth-<preset>` in trusted `bin_dir` or `KLEYA_SESSION_PROVIDER`. | Supplies verified, interactively approved, expiring credentials (`aws`, `github`, `agent`, `gcp`, `azure`, `cloudflare`, `git`) directly into `kleya-spaced` RAM — never written inside the NFS mount. |
-| **VCS engine** | `--vcs` | `both` *(default)*, `jj`, `git` | Manages isolated `ws/<ws>/` checkouts plus unattended per-`(workspace, epoch)` `mldsa65-ed25519` + OpenSSH `SSHSIG` commit signing. |
+| Choice | Option of `kleya space init` | What you can take |
+|---|---|---|
+| Storage | `--bucket`, `--prefix`, `--region`, `--endpoint-url` | AWS S3, Cloudflare R2, MinIO, or [another S3-compatible store](#prerequisites--s3-compatible-storage-setup) |
+| Where the root key is | `--key-store` | `file` (the default), or `macos-keychain`. 1Password works [with a step by hand](#initialize-kleya-space-init) |
+| Version control | `--vcs` | `both` Git and `jj` (the default), `git` or `jj` |
 
-See [Capabilities](capabilities.md) for how `kleya-spaced` integrates with `kleyad`'s Unix-socket bus and how to write custom `kleya-auth-<preset>` plugins, [Credentials Guide](credentials.md) for session preset rules, and [Networking & Encryption](networking.md) for the `kleya/space/1` post-quantum tunnel and S3 cryptographic hierarchy.
+Credentials for programs in a Space come from [stored secrets, logins on your machine or plugins](credentials.md). How the connections and the encryption work is in [Networking & Encryption](networking.md).
 
 ## Prerequisites & S3-compatible storage setup
 
@@ -60,14 +73,16 @@ On AWS, `kleya node provider setup aws --space <name>` [makes a bucket](aws-setu
 
 Each Node needs to read, write and delete objects under the prefix and to list the bucket. On AWS that is `s3:GetObject`, `s3:PutObject` and `s3:DeleteObject` on `arn:aws:s3:::<bucket>/<prefix>/*`, and `s3:ListBucket` on the bucket, limited to the prefix. Do not allow deleting object versions, writing replicas, or changing bucket settings.
 
-Enable the `spaces` capability on each host that will mount the Space:
+Each machine that opens the Space needs `kleya-spaced`:
 
 ```bash
-kleya cap enable spaces          # local workstation
-kleya cap enable spaces --node dev  # paired remote Node
+kleya cap enable spaces             # on this machine
+kleya cap enable spaces --node dev  # send it from this machine to a Node with the same operating system
 ```
 
-On Linux hosts, ensure `nfs-utils` (providing `mount.nfs`) is installed. When `"spaces"` is enabled at AWS Node launch, `kleya-node-aws` installs `nfs-utils` automatically. On macOS, `/sbin/mount_nfs` is built in.
+A Node that you launch with `--space` has it already. From a Mac you cannot send it to a Linux Node: launch the Node with `--space`, or run `kleya cap enable spaces` on the Node.
+
+**On Linux**, install `nfs-utils` (`nfs-common` on Debian and Ubuntu), and let your user run `sudo` without a password: `kleya-spaced` uses `sudo -n` for the mount. Nodes in AWS have both. A Mac needs neither.
 
 ## Initialize and mount a Space
 
@@ -84,16 +99,18 @@ kleya space init work \
   --author-email "alice@example.com"
 ```
 
-What `init` does:
-1. Looks whether the prefix is free, before it writes anything here or there. It refuses a prefix that holds a Space or parts of one (exit `2`) and one that it may not list (exit `74`). Other files, such as a `README`, and Spaces under prefixes of their own do not matter. This needs `kleya-spaced` on this machine (`kleya cap enable spaces`). See [the prefix is in use](troubleshooting.md#the-prefix-of-a-new-space-is-in-use-or-unknown-exit-2-or-74).
-2. Generates a hybrid `ML-DSA-65 + Ed25519` root signing keypair (`space_id = BLAKE3(root_public_key)`) and a 32-byte Space Master AEAD key.
-3. Saves `~/.config/kleya/spaces/work.json` (`0600`) and stores the root `KeyEnvelope` (`< 400` bytes JSON) in the selected `--key-store`:
-   - `file` *(default)*: written directly by `space init` to `~/.config/kleya/spaces/<name>.key` (`0600` in a `0700` directory)
-   - `macos-keychain` *(macOS only)*: written directly by `space init` as a generic password under service `dev.kleya.space.<name>`, account `<space_id>`
-   - `op`: initialize with `--key-store file`, import the `KeyEnvelope` JSON into 1Password, then set `"key_store": "op"` and `"key_selector": "op://..."` in `<name>.json` (subsequent unlocks run `op read <key_selector>`; passing `--key-store op` directly to `space init` exits `2`)
-   - `windows-credential-manager`: reserved in schema (`space init` and unlock currently reject it with exit `2`)
-4. Uploads the signed and encrypted `manifest.sealed` to S3. `init` says `initialized space` and exits `0` only when it is stored. If that fails, run the same command again: it finishes the Space with the same root key.
-5. Prints the [author](#author-of-commits) that commits will have. Without `--author-name` and `--author-email` it takes `user.name` and `user.email` from your global Git settings and the files that they include.
+**First** it looks whether the prefix is free, before it writes anything. It refuses a prefix that holds a Space or parts of one (exit `2`), and one that it may not list (exit `74`). Other files, such as a `README`, and Spaces under prefixes of their own do not matter. See [the prefix is in use](troubleshooting.md#the-prefix-of-a-new-space-is-in-use-or-unknown-exit-2-or-74).
+
+**Then** it makes the root key, with which only you can give access to the Space, and stores it on this machine. The settings of the Space go to `~/.config/kleya/spaces/work.json`. `--key-store` says where the key goes:
+
+- `file` *(default)*: `~/.config/kleya/spaces/<name>.key`, which only your user can read
+- `macos-keychain` *(macOS only)*: the Keychain, under the service `dev.kleya.space.<name>`
+- 1Password needs a step by hand. Run `init` with `--key-store file`, and import the content of the key file into 1Password. Then set `"key_store": "op"` and `"key_selector": "op://..."` in `<name>.json`. `--key-store op` itself exits `2`
+- `windows-credential-manager` does not work yet, and exits `2`
+
+**Last** it stores the description of the Space, signed and encrypted, in the bucket. Only then it says `initialized space` and exits `0`. If that fails, run the same command again: it finishes the Space with the same root key.
+
+It also prints the [author](#author-of-commits) that commits will have. Without `--author-name` and `--author-email`, it takes `user.name` and `user.email` from your global Git settings and the files that they include.
 
 **Keep a copy of the root key.** Nobody can open a Space as its owner without it. `init` never replaces one: if this machine has a configuration, a root key or an access record of that name, it exits `2` and changes nothing here or in the bucket. The one exception is a Space whose `init` did not finish: the same command finishes it with the key that is there. To use the Space, run `kleya space mount <name>`. To change its settings, edit `<name>.json`. For a new Space, choose another name. A Space of which nothing is in the bucket or on the host cannot be mounted: see [there is nothing of the Space](troubleshooting.md#there-is-nothing-of-the-space-or-the-space-has-no-manifest). See also [`this host already has a Space`](troubleshooting.md#this-host-already-has-a-space-exit-2).
 
@@ -107,8 +124,8 @@ kleya space mount work --ws main
 kleya space mount work --mountpoint ~/work-space --ws main --lease-mode strict
 ```
 
-`kleya space mount` auto-starts `kleya-spaced serve --space work` with its own runtime directory if not already running, mints a 24-hour signed `SpaceGrant`, wraps the derived domain subkeys to the daemon's ephemeral `ML-KEM-768` encapsulation key, zeroizes the root key, and mounts the loopback NFSv3 export:
-- **macOS:** `/sbin/mount_nfs -o vers=3,proto=ticotsord,port=<S>,mountport=<S>,locallocks,nobrowse,nosuid,nodev,acregmin=1,acregmax=3,acdirmin=1,acdirmax=3,nonegnamecache :/<space>/<token> <mountpoint>`, where `<S>` is a Unix socket that only you can open
+`kleya space mount` starts `kleya-spaced` for this Space, gives it access [for 24 hours](#when-the-grant-expires), and opens the Space as a folder. The access has keys of its own: `kleya-spaced` never gets your root key. The folder is a network file system (NFS) that only this machine can reach. These are the exact commands:
+- **macOS:** `/sbin/mount_nfs -o vers=3,proto=ticotsord,port=<S>,mountport=<S>,locallocks,nobrowse,nosuid,nodev,acregmin=1,acregmax=3,acdirmin=1,acdirmax=3,nonegnamecache,nordirplus :/<space>/<token> <mountpoint>`, where `<S>` is a Unix socket that only you can open
 - **Linux:** `mount -t nfs -o vers=3,tcp,port=<P>,mountport=<P>,nolock,local_lock=all,noresvport,noacl,nosuid,nodev,acregmin=1,acregmax=3,acdirmin=1,acdirmax=3,lookupcache=positive 127.0.0.1:/<space>/<token> <mountpoint>` (uses `sudo -n` when non-root)
 
 `<token>` is a random value that works for this one mount.
@@ -164,24 +181,45 @@ site=home policy_blocked_reads=0 cache_used_bytes=27262976 cache_limit_bytes=214
 
 `policy_blocked_reads` counts reads that failed while a rule with `never` excluded a connected source.
 
-## Namespace layout & four consistency slices
+## What is in a Space
 
-Inside a mounted Space (for example `~/space/work/`), every path routes deterministically to one of four consistency slices:
+A Space has these folders. They differ in who can change them and in where the files go:
 
-| Path | Consistency slice | Behavior |
+| Path | What it is for | Who can change it, and where it goes |
 |---|---|---|
-| `repo/.git/objects/`, `repo/.jj/repo/{store,op_store,index}/`, `artifacts/` | **Slice 1 — Union-CAS** | Append-only content-addressed objects (FastCDC 16–256 KiB chunks, 64 KiB average, bundled into 8–16 MiB `.spack` packlets, files up to 1 KiB inline). `artifacts/` is publish-once and read-only once committed. |
-| `repo/.git/refs/`, `repo/.git/packed-refs`, `repo/.jj/repo/op_heads/`, `shared/`, `repo/.git/kleya-space/allowed_signers` | **Slice 2 — Coordinated** | Strongly coordinated metadata. Branches and tags are [merged between hosts](#branches-that-all-hosts-share) with access to the whole Space, and those of other hosts appear [below the name of their workspace](#commits-of-other-hosts). Files in `shared/claims/` are [claims](#claiming-tasks-in-sharedclaims). In the rest of `shared/`, the bucket decides who creates a file exclusively, renames or removes, so these fail while offline. `allowed_signers` is a virtual read-only OpenSSH signers file. |
-| `ws/<ws>/...`, `repo/.git/worktrees/<ws>/...` | **Slice 3 — Leased workspace** | Single-writer checkout governed by an exclusive `WorkspaceLease` with monotonically increasing `epoch`. Edits are [stored in the bucket](#when-edits-are-stored) in the background, as encrypted snapshots and `.spack` uploads. |
-| `.spaceignore` matches inside `ws/<ws>/` | **Slice 4 — Local scratch** | Strictly host-local NVMe storage; never uploaded to S3 or replicated to peers. (Top-level paths outside `repo/`, `ws/`, `artifacts/`, and `shared/` are read-only.) |
+| `ws/<ws>/` | **Your work.** One checkout for each workspace | Only the machine that holds the workspace. Edits are [stored in the bucket](#when-edits-are-stored) in the background |
+| `repo/` | The repository itself: `repo/.git/`, and `repo/.jj/` if you use `jj` | You use it through Git and `jj`. Hosts with access to the whole Space [share branches and tags](#branches-that-all-hosts-share). The work of the others appears [below the name of their workspace](#commits-of-other-hosts). `repo/.git/kleya-space/allowed_signers`, the list of keys that sign commits, is read-only |
+| `artifacts/` | [Results](#artifacts-and-shared) such as test reports and builds | Whoever publishes them. A published file is read-only |
+| `shared/` | [Files that all hosts share](#files-in-shared), and [claims](#claiming-tasks-in-sharedclaims) on tasks in `shared/claims/` | Hosts with access to the whole Space. The bucket decides who creates, renames or removes a file, so these fail while you are offline. A host that is limited to workspaces can only make claims |
+| [Ignored files](#spaceignore-and-local-scratch) in `ws/<ws>/` | Build folders such as `target/`, and local secrets | Only this host. Never uploaded, and not sent to other hosts |
 
-Direct file creation in `repo/` outside `.git/` and `.jj/` is forbidden (`NFS3ERR_ACCES`) — always edit inside a leased workspace under `ws/<ws>/`.
+All other paths at the top are read-only.
 
-**On macOS, extended attributes such as Finder tags are kept in files named `._<name>`**, as on every volume that has no attributes of its own. They stay with a workspace when it moves to another host, and in `shared/` all hosts have them. Git and `jj` do not add them, because `repo/.git/info/exclude` of a new Space repository names them. If you replace that file with your own, add the line `._*`. `git add -f` adds them all the same. Attributes cannot be set on `ws/<ws>/` itself and the other directories at the top. The NFS client of macOS also refuses to set the first attribute of a file if it has just listed the whole directory. `cp -R` then copies everything, reports `unable to copy extended attributes` and exits with status 1. Use `cp -X`, which leaves attributes out.
+You cannot create files in `repo/` itself. Always work in `ws/<ws>/`.
+
+### Extended attributes on macOS
+
+macOS keeps extended attributes, such as Finder tags, in files named `._<name>`, as on every volume that has no attributes of its own. **They stay on the Mac that made them:**
+
+- They do not move with a workspace. Other hosts do not get them in `shared/` or `artifacts/`, and `kleya space status` does not count them.
+- Unmounting the Space deletes them with the local store. If the Mac loses power, the last attributes can be lost, and with them an empty file with such a name, but no other file.
+- You can also set attributes on `ws/<ws>/` itself and on the other directories at the top. The files for them, such as `ws/._<ws>`, are the only ones that can be created there. An empty file with such a name can be created there as well, but no other host gets it.
+
+**Do not give your own files such names.** A file of your own named `._<name>` is shared like any other, also an empty one, with two exceptions:
+
+- If it has the format of these files (AppleDouble), as in some archives from a Mac, it is never stored in the bucket, and `kleya space status` does not say so.
+- Several hosts can each create the same `._<name>` in `shared/` exclusively, so it does not work as a lock.
+
+**Git and `jj` do not add these files**, because `repo/.git/info/exclude` of a new Space repository names them. If you replace that file with your own, add the line `._*`. `git add -f` adds them all the same. In `repo/`, and in each `.git` and `.jj` in a workspace, `ls` does not show them, and you can remove a directory that has nothing else. In a bare repository of your own in a workspace, `git fsck` complains about them.
+
+**If a command fails because of them:**
+
+- `cp -R` can copy everything, report `unable to copy extended attributes` and exit with status 1, if an older version mounted the Space. Unmount the Space and mount it again, or use `cp -X`, which leaves attributes out.
+- `rm -r` and `cargo clean` can end with `No such file or directory` for a `._<name>`, because macOS removes it together with `<name>` before they get to it. Use `rm -rf`, or run `cargo clean` again.
 
 ### `.spaceignore` and local scratch
 
-Built-in default `.spaceignore` patterns automatically route heavy build caches and local secrets to Slice 4 (never uploaded):
+Files in a workspace that match one of these patterns stay on this host and are never uploaded:
 
 ```gitignore
 **/target/
@@ -193,16 +231,13 @@ Built-in default `.spaceignore` patterns automatically route heavy build caches 
 **/.env.local
 ```
 
-Inspect or clean the `<mountpoint>/scratch` helper path if present on disk:
+You cannot change this list in this release: a file `.spaceignore` that you write has no effect. `.gitignore` has none on it either, so other build folders are uploaded. To keep a folder out of the bucket, have your tool write it into one of the folders above, such as `target/`, or outside the Space.
 
-```bash
-kleya space scratch path work
-kleya space scratch clean work
-```
+Packages of pnpm and uv, and most of what Cargo writes, are [outside the mount](#packages-and-build-files-outside-the-mount) for programs in `kleya space exec`.
 
 ## Workspaces (`jj` workspaces & `git` worktrees)
 
-Spaces support `git`, `jj`, or `both` (the default). Each concurrent human or agent gets its own leased workspace under `ws/<ws>/`:
+A workspace is a checkout of its own in `ws/<ws>/`: a worktree of Git, or a workspace of `jj`. Give one to each person and each agent. One host holds it at a time, and only that host can change its files. This is called its **lease**.
 
 ```bash
 # Attach a workspace locally
@@ -219,9 +254,11 @@ kleya space ws flush work agent-1
 # Store the edits and release a workspace lease. The workspace is read-only from then on
 kleya space ws release work agent-1
 
-# Explicitly take over a lease held by a dead or disconnected host (bumps epoch)
+# Take over a workspace from another host, for example one that is gone
 kleya space ws attach work agent-1 --takeover
 ```
+
+In every Space, Git checks files out with 16 processes from 100 files on, because each new file waits for the disk. `kleya-spaced` keeps `checkout.workers` in `repo/.git/config` at 16. To use another number for one command, run `git -c checkout.workers=4 worktree add ...`.
 
 ### Branches that all hosts share
 
@@ -277,6 +314,16 @@ With `jj`, run `jj git import` first. The bookmarks are then `agent-1/feature@sp
 
 This needs Git 2.48 or newer, and `jj` 0.39.0 or newer if you use `jj`, installed where `kleya-spaced` runs. Older versions of Git refuse the repository of a Space with `unknown repository extension found: relativeworktrees`. A repository with SHA-256 objects or the `reftable` format, and a partial or shallow clone, stay on their host. `status` says why.
 
+### Using `jj` in a Space
+
+`jj` normally hides the commits of a Git branch or tag that is gone, and removes their files from your workspace. In a Space a branch can go because another host has deleted it, so `kleya-spaced` switches that off in each `jj` repository of a workspace that you have attached. It sets `git.abandon-unreachable-commits = false` in [the settings of the repository](https://docs.jj-vcs.dev/latest/config/), which `jj` keeps in your configuration directory on each host. Your other settings stay as they are.
+
+- **Commits of deleted branches stay visible** in `jj log`. Remove those that you no longer need with `jj abandon`.
+- **If `jj` says that the working copy is stale**, another host has rewritten a commit that your work is built on. Run `jj workspace update-stale`. Your edits stay. Until the other host's operations arrive, both versions of the commit can show as divergent.
+- **If you set the value to `true` yourself** in a repository, with `jj config set --repo`, Kleya leaves it, and `jj` can remove files again. A `true` in your own `config.toml` has no effect in a Space.
+- **Setting up a new repository:** the setting is there after the next flush, usually within seconds, and always before anything of another host arrives. In a repository that you make in a subdirectory of a workspace with the Git repository of the Space, run `jj config set --repo git.abandon-unreachable-commits false` yourself.
+- **If the setting cannot be made**, `kleya space status` says [`jj may hide commits`](troubleshooting.md#jj-may-hide-commits-or-files-disappeared-after-a-jj-command).
+
 ### Merging the work of several agents
 
 **Let one agent on a Node of its own merge what the others commit.** The others need access to their own workspace only. The merging agent needs [access to the whole Space](#what-a-node-may-change), because it moves a [branch that all hosts share](#branches-that-all-hosts-share):
@@ -320,13 +367,13 @@ An agent that only assigns or follows work does not need `--shared-write`. It ca
 - **If you need to know that everything is stored**, for example before you end a machine, run `kleya space ws flush work agent-1`. It also includes what the system has not written to the mount yet, and returns when all of it is in the bucket. You can interrupt the command; the flush goes on.
 - **Losing the host** loses what was not stored yet: usually the last half minute of edits, and the time that uploading them takes. An application that keeps several files consistent, such as a database, finds them as after a power failure.
 
-A workspace can have about 250,000 files. Ignore directories with many generated files in [`.spaceignore`](#spaceignore-and-local-scratch). They are then not uploaded.
+A workspace can have about 250,000 files. Keep directories with many generated files in one of the [folders that are not uploaded](#spaceignore-and-local-scratch), such as `target/`.
 
 Every snapshot stays in the bucket for at least 24 hours, so a workspace that changes all day needs more space there until you run [`kleya space gc`](#garbage-collection-unmounting-and-daemon-lifecycle).
 
 ## Artifacts and `/shared`
 
-Publish immutable build outputs, logs, or test bundles into `artifacts/` (Slice 1). They are stored with the next flush of a workspace that the host holds, and the other hosts show them [in `artifacts/.ws/<ws>/`](#commits-of-other-hosts):
+Put build results, logs or test reports into `artifacts/`. They are stored with the next flush of a workspace that the host holds, and the other hosts show them [in `artifacts/.ws/<ws>/`](#commits-of-other-hosts):
 
 ```bash
 # Publish a local file (defaults to the file's basename if --key is omitted)
@@ -361,7 +408,7 @@ echo "$RESULT" > shared/result.tmp
 mv shared/result.tmp shared/result
 ```
 
-- **Creating a file exclusively, `mkdir`, links, renames and removals are decided by the bucket**, so of several hosts exactly one succeeds. The others get the error of a local disk, such as `File exists` or `No such file or directory`, or on macOS `Permission denied`. When the command returns, the change is stored, and what others find under a new name is complete. That takes a few tenths of a second.
+- **Creating a file exclusively, `mkdir`, links, renames and removals are decided by the bucket**, so of several hosts exactly one succeeds. The only exception is a file whose name begins with [`._`](#extended-attributes-on-macos). The others get the error of a local disk, such as `File exists` or `No such file or directory`, or on macOS `Permission denied`. When the command returns, the change is stored, and what others find under a new name is complete. That takes a few tenths of a second.
 - They fail with `Input/output error` if the bucket does not answer within 10 seconds or you are offline. The change can still have taken effect, so look before you repeat it.
 - **Changes of the content** of a file are stored in the background, usually within half a minute, and also work offline. Connected hosts then get them at once, and others within another 30 seconds. With tens of thousands of files in `shared/`, each creation or removal takes a second or more, so keep large collections in `artifacts/` or a workspace. Appending to one file from several hosts makes `.conflict-` copies: give each agent a file of its own.
 
@@ -412,13 +459,12 @@ In other languages, open the file with `O_CREAT | O_EXCL`. Do not look whether t
 kleya space attach work --node dev --ws agent-1 --grant-ttl-hours 24
 ```
 
-`kleya` fetches the remote `kleya-spaced`'s `EnrollInfo` over `kleyad` (`CoreFrame::CapabilityControl`), unlocks your local root `KeyEnvelope`, reads the current access record from the bucket through your local `kleya-spaced`, mints a bounded `SpaceGrant` (clamped to `1..=720` hours, default `24`), wraps `AttachSubkeys` under the daemon's `ML-KEM-768` encapsulation key, sends `AttachGrant`, and zeroizes the root key immediately. The remote Node never receives your root key. Your own machine therefore needs `kleya-spaced` (`kleya cap enable spaces`) and access to the bucket.
+Your own machine gives the Node access for a limited time: 24 hours, or `--grant-ttl-hours` from 1 to 720. The Node gets keys of its own and never your root key. Your machine therefore needs `kleya-spaced` (`kleya cap enable spaces`), the root key and access to the bucket.
 
-`--ws` names the [workspaces that the Node may change](#what-a-node-may-change). Optional overrides:
+`--ws` names the [workspaces that the Node may change](#what-a-node-may-change). Other options:
 - `--mountpoint <PATH>`: where to mount the Space on the Node. Without it, the Space is mounted where it was before on that Node, or else at `~/space/<NAME>` of the Node's user
 - `--no-mount`: attach without a mount, for a Node that may not mount, or that only passes file contents on to other hosts
 - `--lease-mode strict|optimistic`: [offline lease policy](#lease-heartbeats-and-offline-modes) (default `strict` on Nodes; use `optimistic` if the Node has an unreliable connection)
-- `--grant-ttl-hours <HOURS>`: grant validity window (default `24`)
 - `--site <LABEL>`: where the Node is, for [rules about sources](#choosing-sources-yourself)
 
 A Space that is mounted stays where it is: another `--mountpoint`, or `--no-mount`, is then refused with exit `2`. If the directory for the mount has files in it, nothing is mounted and the command exits `2`, because the mount would hide them.
@@ -451,6 +497,8 @@ kleya space attach work --node dev --ws agent-1 --ws agent-2  # two; the first o
 kleya space attach work --node dev --shared-write             # the whole Space
 ```
 
+On a machine of your own, [start `kleya-spaced` there first](nodes.md#a-space-on-your-own-machine).
+
 With `--shared-write`, the Node is not limited: everything that uses the Space there can change any workspace, and the [branches, tags, artifacts and `shared/`](#branches-that-all-hosts-share) of all hosts. A branch or file that is deleted there is deleted on every host. Give it only to a Node that needs it. Without it, the Node can read shared data but not change it, except for [claims](#claiming-tasks-in-sharedclaims). `kleya launch --space` and `kleya node harness --space` take one `--ws`, by default `main`, and `--shared-write`. `kleya space members work` shows what each host may change. Your own machine can always change everything: it has the root key.
 
 **The limit protects changes, not secrets.** Other hosts do not accept a workspace or shared data from a Node that may not change it. The commits, branches and artifacts that the Node makes do reach them, [under the name of a workspace](#commits-of-other-hosts) that it may change. The Node can still read the whole Space, and with its access to the bucket it can delete or overwrite objects. Put work that must be kept apart from a Node into another Space.
@@ -458,6 +506,38 @@ With `--shared-write`, the Node is not limited: everything that uses the Space t
 **Renew a grant before it ends** by repeating `kleya space attach`, with a longer time if you like (`--grant-ttl-hours`, at most 720). Repeat every other option too, because each attach sets them anew: without `--shared-write` the Node loses full access, and without `--site` its label. The command says on stderr what the Node loses. The last grant is replaced, not revoked: whoever has tampered with the Node could go on using it until it ends. If you no longer trust a Node, [remove it](#removing-a-member) instead.
 
 **A workspace that the new grant leaves out** becomes read-only on the Node. The Node stores its edits, commits and branches first. If the new grant does not take effect, the Node goes on with the last one. If it cannot, for example because the bucket does not answer, it keeps them, and the command says so. Until they are stored, `kleya space unmount` on the Node fails, and with `--force` it keeps the local store. Attach again with a `--ws` for that workspace too, and the Node goes on where it was. A Node that loses full access stores its shared data first in the same way. If it cannot, its commits and artifacts go out with a workspace that it may still change, and other changes in `shared/` wait until it has full access again. Before another host can use the workspace, it has to [take it over](#lease-heartbeats-and-offline-modes) with `kleya space ws attach work <ws> --takeover`: the Node cannot release what it may not change.
+
+### A Node that cannot mount: a local copy
+
+**This is a preview for tests, and parts of it are missing.** `kleya --help` therefore does not show the option.
+
+Most containers, and some small virtual machines, do not allow a mount. `kleya-spaced` can keep the workspace there as ordinary files, and take over what programs change every few seconds:
+
+```bash
+kleya space attach work --node ci --ws agent-1 --copy
+```
+
+On the Linux machine itself, `kleya space mount work --ws agent-1 --copy` does the same. If a mount is impossible and you leave `--copy` out, the command fails and says why. It never makes a copy by itself.
+
+**What works today:**
+
+- Work with Git in `ws/<ws>/`, also in `kleya space exec` and `kleya node harness --space`. Edits and commits are stored in the bucket like those of a mount, and `kleya space ws flush` waits for them.
+- Commits and branches of other hosts arrive. A branch that exists in the copy already is not moved: the other value is at `space-diverged/<branch>-<host>`.
+- After a crash or a restart, repeat the command to go on. If another host takes the workspace, your edits are kept.
+
+**What does not work yet:**
+
+- **`jj`.** The copy has no `.jj/`. Use Git there. A workspace that has only a `jj` checkout and no Git worktree is refused.
+- `shared/`, claims and `artifacts/` are not there. `kleya space artifact list` lists artifacts, but `publish` and `get` need a mount, and so does `kleya space quarantine restore`.
+- `--shared-write` is refused. A copy is always limited to its workspaces.
+- `kleya launch --space` has no `--copy`. Launch the Node first, and then attach.
+
+**What you should know:**
+
+- **The files are not encrypted**, neither those of the workspace nor the whole history in `repo/`. Root, and whoever has the disk, can read them. They are deleted at the unmount, but not if the daemon is killed.
+- **Everything is copied before you can begin**, up to 1,000,000 files, and not only what is read. The disk needs room for all of it, and must be ext4, XFS or the disk of a container. macOS refuses `--copy`.
+- **A program is not stopped** when another host takes the workspace or the bucket cannot be reached, unless it runs in `kleya space exec` without `--no-watch`. Its folder is then moved to `ws/.quarantine/`.
+- **At the unmount**, a file that could not be stored stays on the disk. The command names it and exits `74`.
 
 ## Removing a member
 
@@ -547,7 +627,9 @@ If the command is interrupted, run it again. If it then finds nothing lost, but 
 
 ## Unattended hybrid commit signing & `verify-commit`
 
-When `commit_signing` is enabled (the default; pass `--no-commit-signing` to `space init` to disable), `kleya-spaced` automatically derives scoped per-`(workspace, epoch)` signing keys, and Git signs with them in `kleya space exec`. No other program or file has to be installed. Commits of `jj` are unsigned unless you have set up signing for it yourself.
+Git signs every commit that you make in `kleya space exec`, without a question and without a key of your own. Each workspace has its own key for this, which `kleya-spaced` keeps in memory. You can then [check](#author-of-commits) from which workspace a commit came. To switch it off, give `space init` the option `--no-commit-signing`. Commits of `jj` are unsigned unless you have set up signing for it yourself.
+
+How it works:
 
 - **`kleya space exec work --ws agent-1 -- <cmd>`** runs `<cmd>` with the workspace's active session credentials, author identity (`GIT_AUTHOR_*`, `GIT_COMMITTER_*`, `JJ_USER`, `JJ_EMAIL`), `KLEYA_SPACE`, `KLEYA_SPACE_WS`, and `GIT_CONFIG_*` entries that turn on signing and point `gpg.ssh.program` at the `kleya` that runs `exec` and `gpg.ssh.allowedSignersFile` at `<mountpoint>/repo/.git/kleya-space/allowed_signers`. It [stops `<cmd>`](#programs-in-a-workspace-that-was-lost) if the workspace is lost.
 - **`kleya space sign-commit -Y sign`** is what Git calls then, as `kleya -Y sign`. `kleya-spaced` signs the commit for the workspace in `KLEYA_SPACE` and `KLEYA_SPACE_WS` and adds an OpenSSH `SSHSIG` signature and a hybrid `mldsa65-ed25519` commit attestation. The key never leaves its memory.
@@ -569,7 +651,7 @@ To give a Space that you made earlier an author, add `author_template` to that f
 
 `kleya space verify-commit` prints the author that the Space has for the workspace, also if the commit was made with that of the `git` preset.
 
-Verify any commit's hybrid PQ attestation chain (works whether the Space is mounted locally or unmounted via `kleya-spaced worker`):
+Check who signed a commit. The Space need not be mounted:
 
 ```bash
 kleya space verify-commit work HEAD
@@ -582,32 +664,32 @@ Commits can be signed while the store is unreachable. Their attestations wait on
 
 ## Space credentials (`kleya space creds`)
 
-Sync short-lived, interactively approved session credentials (AWS, GitHub, coding agent API keys, GCP, Azure, Cloudflare, Git identity) directly into `kleya-spaced`'s memory — locally or on a paired remote Node:
+Give programs in a Space a login, such as one for GitHub or for a coding agent. Kleya asks you first, unless you have [approved a stored secret in advance](credentials.md#approving-secrets-in-advance), and keeps the values only in the memory of `kleya-spaced`:
 
 ```bash
-# Authorize and push credentials into local kleya-spaced (memory-only)
+# For programs on this machine
 kleya space creds sync work --preset github --preset agent
 
-# Push directly to a paired remote Node
+# For programs on a Node
 kleya space creds sync work --preset github --preset aws --node dev
 
 # Secrets that you have stored with `kleya creds store`, one of them under another variable
 kleya space creds sync work --preset agent --preset npm=NODE_AUTH_TOKEN --node dev
 
-# Optionally also persist the root-signed SealedCredentials packet to S3
+# Also store them encrypted in the bucket, where every member of the Space can read them
 kleya space creds sync work --preset github --persist-s3
 
-# Run a command with the workspace's active credentials injected
+# Run a command with these credentials
 kleya space exec work --ws agent-1 -- gh pr status
 
-# Immediately zeroize and revoke cached credentials
+# Remove them from memory
 kleya space creds revoke work
 kleya space creds revoke work --node dev
 ```
 
 `creds revoke` ends the session credentials and not the host's access to the Space. For that, see [Removing a member](#removing-a-member).
 
-See the [Credentials Guide](credentials.md) for preset allowlists, [stored secrets](credentials.md#stored-secrets), provider bindings, and issuer signature setup.
+The [Credentials Guide](credentials.md) says which names (`--preset`) there are and where the values come from.
 
 ## Offline writes, epoch fencing (exit `75`), and quarantine recovery
 
@@ -629,7 +711,7 @@ Attach a workspace again with `--lease-mode` to change its mode. It applies at o
 
 Time in which the host sleeps counts too. When a `strict` workspace has reached its limit, for example after your laptop has slept, writes wait for up to 5 seconds for one more check, so work goes on if the network is back by then.
 
-- **Cold reads while offline:** Wait for a source and fail with an I/O error after 15 seconds (`COLD_READ_TIMEOUT_SECONDS`). Files that are cached or changed locally stay readable meanwhile. See [Where file contents come from](#where-file-contents-come-from).
+- **Files that this host does not have**, while you are offline: a read waits for a source and fails with an I/O error after 15 seconds. Files that are cached or changed locally stay readable meanwhile. See [Where file contents come from](#where-file-contents-come-from).
 
 ### Programs in a workspace
 
@@ -638,6 +720,39 @@ Time in which the host sleeps counts too. When a `strict` workspace has reached 
 The variables of [synced credentials](#space-credentials-kleya-space-creds) replace those that you have set. If the Space has one of `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `CODEX_API_KEY` and `OPENAI_API_KEY`, the others are removed, so that a coding agent never finds two logins.
 
 `kleya node harness --space` and `kleya launch --space --connect` also take `--preset`, for a [secret of one program](credentials.md#secrets-for-one-program). It replaces what the Space has for that variable, in this program only.
+
+### Packages and build files outside the mount
+
+Installing packages creates tens of thousands of files, which takes minutes in a mount. For programs in `kleya space exec`, `pnpm` and `uv` therefore keep them on the disk of the host, in `~/.cache/kleya/workspaces/<space-id>/<workspace>/`. An install then takes seconds. `node_modules/` and `.venv` in the workspace have links to them. `cargo` keeps its intermediate files there, and the finished programs in `target/`. You need pnpm 11.23, uv 0.11.25 or Cargo 1.91, or a later version. With an older one, everything goes on as before.
+
+```bash
+kleya space exec work --ws main -- pnpm install
+kleya space exec work --ws main -- uv sync
+kleya space exec work --ws main -- cargo build
+```
+
+What you should know:
+
+- **They are not encrypted,** unlike the files in the mount. That includes your compiled code, and what a build puts into it. Other users of the host cannot read them, but whoever gets the disk can.
+- **`store_dir` does not move them.** They stay in `~/.cache/kleya/workspaces/`, also if the [local store](#put-the-local-store-on-another-disk) is on another disk. `XDG_CACHE_HOME` in the environment of `kleya space mount` moves them.
+- **They are deleted** when the Space is unmounted or its access ends, and when another host takes the workspace. Install and build again after the next mount. If the links are left and lead nowhere, `kleya space exec` says so. Delete `node_modules/` before you repeat `pnpm install`, because some versions answer `Already up to date` and repair nothing.
+- **Your own settings win.** If the project, your own configuration or a variable says where packages or build files go, `kleya space exec` leaves that tool alone. If it cannot tell, it does so too and says why. It also leaves Cargo alone if a build script, or a crate that it uses, seems to start another Cargo, because the two could wait for each other for ever.
+- **A directory that you have already is replaced.** The next install deletes a `node_modules/` or `.venv` that is in the mount, with everything that you have put into it. `kleya space exec` names it before it starts the program, if it is in the directory where you start, in one above it, or beside a lock file or settings file that the project tracks. It deletes nothing itself.
+- **Install global programs outside `kleya space exec`,** or with `--no-host-files`. What `pnpm add -g` installs inside is a link to these packages and stops working at the unmount.
+- **Start pnpm, uv and Cargo through `kleya space exec`,** also from an editor. Elsewhere they do not know the place, and install or build in the mount again.
+- **An old `target/` stays.** The first build compiles everything once more. Delete `target/` before it to free the space. `cargo clean` in `kleya space exec` deletes both parts.
+
+To keep packages and build files in the mount:
+
+| For | Do this |
+|---|---|
+| One command or shell | `kleya space exec work --ws main --no-host-files -- pnpm install` |
+| A project | pnpm: `virtualStoreType: project` in `pnpm-workspace.yaml`. uv: `preview-features = []` under `[tool.uv]` in `pyproject.toml`. Cargo: `target-dir = "target"` under `[build]` in `.cargo/config.toml` |
+| A Space | [`host_files`](configuration.md#per-space-configuration-configkleyaspacesnamejson) in its file |
+
+`npm` and `pip` can only install into the project and stay slow. An environment of `python -m venv "$KLEYA_HOST_DIR/venv"` is outside the mount, and `kleya space exec` sets that variable.
+
+`kleya space status` shows what they take for each workspace and tool. There is no limit. `kleya space scratch clean work --host-files` deletes them all without an unmount. Some bundlers and TypeScript projects do not work with links, and some scripts look for build files in `target/`, see Troubleshooting for [packages](troubleshooting.md#cannot-find-module-or-ts2307-in-a-space) and [Cargo](troubleshooting.md#cargo-hangs-or-build-files-are-missing-in-target).
 
 ### Programs in a workspace that was lost
 
@@ -666,10 +781,10 @@ The limit takes effect when the daemon of the Space next starts. A different val
 
 ### Epoch fencing (`ExitCode::75`) & `ws/.quarantine/`
 
-If another host takes over a workspace (`kleya space ws attach <space> <ws> --takeover`), the old holder finds out at its next check or flush:
+**Exit code `75` means that another host has taken over your workspace** (`kleya space ws attach <space> <ws> --takeover`). Your edits are not lost. This is what happens on the host that held it before:
 
-1. `kleya-spaced` stores what open files still have in the kernel's cache, switches the workspace read-only (`ROFS`), and surfaces `Error::LeaseFenced` (**exit code `75`**) to `kleya`.
-2. Any unflushed dirty local edits are preserved safely under the read-only recovery tree:
+1. `kleya-spaced` notices it at its next check or flush. The workspace becomes read-only, and commands for it exit `75`.
+2. Edits that were not stored yet are kept in **quarantine**, a read-only folder:
    ```text
    <mountpoint>/ws/.quarantine/<ws>@epoch-<N>/
    ```

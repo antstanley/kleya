@@ -83,13 +83,13 @@ An error about a name or variable that is not allowed does not repeat what was t
 
 **Storage.** `~/.config/kleya/creds/secrets/<name>.json` holds the variable, the fingerprint and the time. On Linux it also holds the value, not encrypted, like the key file of a Space, so every program of the user can read it. On macOS the value is in the Keychain, service `dev.kleya.creds`, account `<name>`. The Keychain is reached through its API and never with the value as an argument of a program. macOS can ask at the screen before it gives the value to a `kleya` that did not store it, for example after an update. If stdin or stderr is not a terminal, `kleya` does not let macOS ask, sends nothing and exits `10`. `store` and `remove` also delete an item that another version of `kleya` has stored, and every item of this service and account if several keychains of the user have one. macOS does not say why it keeps an item, and the command then exits `74` and says what helps. If `store` is stopped after it has deleted the old value, the file has no value that matches it, so nothing is sent until the secret is stored again.
 
-Files below `creds/` have mode `0600` in directories with `0700`. Those of secrets are replaced atomically. One that is a symbolic link, belongs to somebody else, can be read by others or is not valid is not used, and neither is a directory of that kind: the command exits `2` and names the path. `store` replaces and `remove` deletes such a file of a secret without reading it.
+Files below `creds/` have mode `0600` in directories with `0700`. Those of secrets and approvals are replaced atomically. One that is a symbolic link, belongs to somebody else, can be read by others or is not valid is not used, and neither is a directory of that kind: the command exits `2` and names the path. `store` replaces and `remove` deletes such a file of a secret without reading it. An [approval](#approval-in-advance) that is not used counts as none, and the reason that is given names its path.
 
 **Fingerprint.** `store` makes a random salt of 32 bytes and keeps it in the file. The fingerprint is the first 16 hexadecimal digits of the BLAKE3 digest of the value, keyed with the salt. It says which stored value is meant and does not help somebody without the file to guess a short password. Each `store` gives a new one, also for the same value. If a value does not match the fingerprint in its file, it is not used (`2`). The operator is shown the name, the variable and the fingerprint as the identity. It means only that the operator stored the secret on this machine.
 
 **Expiry.** Kleya does not know when a stored secret ends and does not claim to. `expires` of its packet is the time at which Kleya wipes its copy in a daemon: `SECRET_COPY_HOURS` after the question, or what `--ttl-hours` says, from 1 to `SECRET_COPY_HOURS_MAX`. No daemon keeps the copy for a single program that long: `kleya-noded` gives it to the program within `RUN_CREDENTIALS_SECONDS` or wipes it. For a source with an expiry, `--ttl-hours` can only shorten it. A value outside the range is a usage error (`2`). A packet from several sources ends as a whole with the first of them. This source is the one exception from the rule that an expiry must come from the issuer.
 
-**Where it may go.** Only into the memory of one host for each consent: to the programs of one command, or to the `kleya-spaced` of the host that `kleya space creds sync` names. The operator consents at the terminal. `--persist-s3` together with a stored secret is refused (`2`) before anything is asked or sent. Every member of a Space can read `grants/current.sealed`, also a Node with access to a single workspace, and whoever has read a stored secret can use it until its issuer ends it.
+**Where it may go.** Only into the memory of one host for each consent: to the programs of one command, or to the `kleya-spaced` of the host that `kleya space creds sync` names. The operator consents at the terminal, or with an [approval in advance](#approval-in-advance). `--persist-s3` together with a stored secret is refused (`2`) before anything is asked or sent. Every member of a Space can read `grants/current.sealed`, also a Node with access to a single workspace, and whoever has read a stored secret can use it until its issuer ends it.
 
 **Core dumps.** `kleya creds store`, `kleya space creds sync`, every command with `--preset` and `kleya-spaced` forbid their core dumps before they hold a value. On macOS the limit is 0. On Linux it is 1 byte: with 0, the kernel still gives the memory to the program that `core_pattern` names, such as `systemd-coredump`, and with 1 it gives it to nobody. On Linux, `kleya space exec` makes itself undumpable until its program starts, and `kleyad serve` and `kleya-noded serve` for as long as they run, because a packet passes through both. Then they leave no core dump, and other programs of the same user cannot read their memory. The programs that `kleya-noded` starts are ordinary ones. macOS has nothing like it.
 
@@ -113,7 +113,7 @@ Every command that starts a program on a Node takes `--preset NAME[=VARIABLE]`, 
 
 **All or nothing.** If one secret is missing, has ended, is refused or cannot be delivered, none is sent and no program starts. stderr names the secret and the command that helps. Two secrets for the same variable are refused (`2`), and so are two variables of the `agent` preset, whichever names they have. A program thus gets one login, which the operator chooses: `--preset agent -- claude` or `--preset codex -- codex exec`. A command names at most `PRESETS_MAX` secrets. All of this holds for `kleya space creds sync` too.
 
-**The question.** Presets with an expiry ask one by one. All stored secrets are in one question. An operator who wants only some of them declines and names fewer:
+**The question.** Presets with an expiry ask one by one. All stored secrets that no [approval](#approval-in-advance) covers are in one question. An operator who wants only some of them declines and names fewer:
 
 ```text
 Programs on the Node can read and keep these secrets, and each works until its issuer ends it:
@@ -132,41 +132,95 @@ The end of the last line says who gets them:
 | `kleya launch` | `to the new node 'dev' for its job?`, `for its shell?` or `for its job and its shell?` |
 | `kleya space creds sync` | `… for programs in space 'work', until 2026-12-27 18:30 UTC?` |
 
+If a secret has an approval that does not cover this delivery, a line before the question says why, such as `npm (8c11d0e2a97b3f46) needs an answer: its approval ended at 2026-12-27 06:30 UTC`. Without any approval, the question stands alone.
+
 The question comes before the terminal becomes raw. A Node that waits for its first contact is paired before the question, so that it names a machine that is known.
 
-If stdin or stderr is not a terminal, no source is asked for a value, nothing is sent, stderr says why, and the exit code is `10`.
+If stdin or stderr is not a terminal and an approval does not cover every secret, no source is asked for a value, nothing is sent, stderr says why, and the exit code is `10`.
 
 **Delivery.** The same steps serve every command. For `kleya space creds sync`, `kleya-spaced` keeps the copy, and steps 2 and 4 are left out:
 
-1. `kleya` resolves the handle once, to a `HostBinding`, and keeps to it even if another Node gets the name later. It checks the sources and variables, asks, and gets the values. The question names the Node and its immutable host ID. A binding that is not `paired` is refused (`2`). `kleya launch` checks and asks before it contacts the provider, and gets the values once the Node is ready.
+1. `kleya` resolves the handle once, to a `HostBinding`, and keeps to it even if another Node gets the name later. It checks the sources, variables and approvals, asks what no approval covers, and gets the values. The question names the Node and its immutable host ID. A binding that is not `paired` is refused (`2`). `kleya launch` checks the sources before it contacts the provider, asks once the provider has settled the launch and before it starts anything, and gets the values once the Node is ready.
 2. It opens the `kleya/node/1` session in which the program will start. A Node that is [not ready](06-launch-and-connect.md#commands-on-a-node-that-is-not-ready) (`8`), unless that is ignored, or that has [another revision](nodes/specs/01-protocol-and-readiness.md#stream-roles-and-control-framing-kleyanode1) (`74`) is refused there, before it has got anything. If `KLEYA_ALLOW_REVISION_MISMATCH=1` admits another revision, `kleya` first asks its [control socket](nodes/specs/01-protocol-and-readiness.md#control-socket) for `health`. An older `kleya-noded` says that all is well whatever it is sent, but not in the present form, and gets nothing (`74`).
-3. It reads the binding and the clock again. If the binding is gone or not `paired` any more, or has another `nonce` or `node_endpoint`, or if a grant has ended, nothing is sent (`2`). Then it [records the delivery](#deliveries-of-stored-secrets) of each stored secret, and sends the packet. For a program that is `run-credentials`, with an identifier of 32 random bytes, in `CoreFrame::CapabilityControl` over `kleya/core/1`, after its post-quantum handshake. A packet that is too large is refused (`2`) before it is recorded.
+3. It reads the binding, the approvals and the clock again. If the binding is gone or not `paired` any more, or has another `nonce` or `node_endpoint`, or if a grant has ended, nothing is sent (`2`). The same holds if an approval that was needed does not cover the delivery any more (`10`). A secret about which a person has just answered needs none. Then it [records the delivery](#deliveries-of-stored-secrets) of each stored secret, and writes the line of each secret that goes without a question. Both can wait, for a disk or for a terminal that is paused, so it then looks at the binding, the approvals and the clock once more, and sends the packet. For a program that is `run-credentials`, with an identifier of 32 random bytes, in `CoreFrame::CapabilityControl` over `kleya/core/1`, after its post-quantum handshake. A packet that is too large is refused (`2`) before it is recorded.
 4. The `Run`, `Shell`, `Terminal` or `Apply` request names the identifier. `kleya-noded` puts the values into the environment of the program and forgets them. For a job it keeps them until the last step has started. For an identifier that it does not hold it starts nothing, and gives the reason `credentials of this run are gone`; `kleya` exits `74`. An answer to `run-credentials` other than `ok` ends the command too (`74`).
 
-`kleya launch` delivers to the job and to the shell separately, with steps 2 to 4 for each, and gets the values anew for each. If a session of another program has ended by then, the session with the Node cannot be opened, or a delivery fails, the job or shell and everything after it is left out. The Node keeps running, and stderr has the commands that do the rest. `kleya-noded` wipes a packet that no request has named within `RUN_CREDENTIALS_SECONDS`, and holds at most `RUN_CREDENTIALS_MAX`. A packet of a run is at most `RUN_CREDENTIALS_BYTES_MAX`, less than the 48 KiB of others, because it has to fit one IPC frame after base64. A packet that is too many, too large, expired or under an identifier in use is refused.
+`kleya launch` delivers to the job and to the shell separately, with steps 2 to 4 for each, and gets the values anew for each. If a session of another program or an approval has ended by then, the session with the Node cannot be opened, or a delivery fails, the job or shell and everything after it is left out. The Node keeps running, and stderr has the commands that do the rest. `kleya-noded` wipes a packet that no request has named within `RUN_CREDENTIALS_SECONDS`, and holds at most `RUN_CREDENTIALS_MAX`. A packet of a run is at most `RUN_CREDENTIALS_BYTES_MAX`, less than the 48 KiB of others, because it has to fit one IPC frame after base64. A packet that is too many, too large, expired or under an identifier in use is refused.
 
 **What a variable does not protect.** The program and everything that it starts inherit the values. Every other program of the same user on the Node can read them from the running process. It lasts as long as the last of these processes, also after the session has ended. A program can print or store them, and files in the directory where it runs can make it send them elsewhere: an `.npmrc` in a repository decides which registry gets the token of `npm`. Kleya cannot take them back, also not with `kleya node revoke`. Kleya itself never puts a value into the arguments of a program, a log, an error message, the output of `status`, a shell profile or any file on a Node. `kleya` overwrites its packet when it is sent, and `kleya-noded` when the program, or the last step of a job, has the values. Other copies are not overwritten: those in the frames that pass through `kleya` and `kleyad` on both machines, and those that `kleya-noded` makes to read a packet and to start a program. They can stay in freed memory of these processes until it is used again. On Linux no other program of the user can read that of `kleyad` and `kleya-noded` (see **Core dumps** above).
 
+## Approval in advance
+
+`kleya creds approve NAME...` allows Kleya to send these stored secrets without a question to the Nodes that this machine launches, for a limited time. An agent or script on the operator's machine can then replace a Node with nobody at the terminal.
+
+```text
+kleya creds approve NAME... [--hours HOURS]
+kleya creds approve --end [NAME...]
+```
+
+**Giving it.** The operator names each secret, and nothing approves all of them. The command reads them, says what it allows and asks. The answer defaults to no and counts for all names:
+
+```text
+Programs on these Nodes can read and keep these secrets, and each works until its issuer ends it, also after this approval has ended:
+  agent  CLAUDE_CODE_OAUTH_TOKEN  3f2a91c04b1d7e55
+  npm    NPM_TOKEN                8c11d0e2a97b3f46
+Send them without asking to every Node that this machine has launched or launches, for 12 hours, until 2026-12-27 06:30 UTC? [y/N] (60 s, then no)
+```
+
+stdin and stderr must both be terminals, and what was typed before the question does not count. There is no `--yes`, no variable and no configuration key that gives an approval. Each secret has at most one approval, and a new one replaces it. If one is in force, a line before the question says until when, so a no shows it and leaves it as it is. If a secret is stored again or removed while the question waits, or the clock is set back or passes the end, nothing is approved (`2`). stdout has a line for each approval, such as `approved npm until 2026-12-27 06:30 UTC`, and stderr says that every program of the user can use it. If a Space has a source of its own for a name, stderr says that the approval does not count there. `--end` ends the approvals of the names, or all without a name. It asks nothing, needs no terminal, and succeeds if there is none.
+
+**What it covers.** A secret goes without a question if all of this is true:
+
+- It comes from the source `stored`, and the fingerprint of the value that is about to be sent is that of its approval. The variable of a single use does not matter. What a plugin, a binding or a preset with an expiry supplies is not covered, so `github` still asks.
+- It is for the programs of one command or, with `kleya space creds sync --node`, for the programs in a Space.
+- The Node was launched by this machine and enrolled by itself: its `HostBinding` here is `paired` and has the enrollment `secret`. Only a machine that could open the secret of that launch gets such a binding. It does not matter whether the launch was before or after the approval. A name counts for nothing, so a Node that somebody else launched in the same account has no binding here and gets nothing. A machine that was enrolled with a fingerprint is not covered, also not one that took the place of a launch or of a binding that was removed. Neither is this machine itself.
+- The copy on the Node ends after at most `SECRET_COPY_HOURS`. A longer `--ttl-hours` needs a person.
+- The approval has not ended.
+
+`kleya launch` checks this before it contacts the provider, when there is no binding yet, with the enrollment that the launch will have. The binding itself is checked before anything is sent.
+
+Storing or removing a secret ends its approval, and `store` says so on stderr. Each `store` makes a new fingerprint, so the approval does not come back when the same value is stored again.
+
+Nothing is sent unless a command names the secret. If a command names others too, those still ask. Each secret that goes without a question writes a line to stderr before anything is sent:
+
+```text
+sending npm as NODE_AUTH_TOKEN (8c11d0e2a97b3f46) to node 'dev-2' (i-0123456789abcdef0) without asking: approved until 2026-12-27 06:30 UTC
+```
+
+**Three different ends.** `kleya creds approve --end` says on stderr that Nodes which got a secret can still use it, that `kleya creds status` names them, and that only the issuer can end that:
+
+| What ends | When | What it means |
+|---|---|---|
+| The approval | After its hours, with `--end`, or when the secret is stored again or removed | Kleya asks again before it sends the secret to any Node. Nodes that have it keep it |
+| The copy that a daemon on a Node holds | At most 24 hours after a delivery under an approval, otherwise after `--ttl-hours`, or with `kleya space creds revoke SPACE --node HANDLE` | New programs do not get the secret from Kleya. Programs that have it keep it for as long as they run, and can have stored it |
+| The secret itself | When its issuer ends it, which the operator can ask for there | It works nowhere any more. Nothing else helps if a Node that had it is not trusted |
+
+**Time.** The end is a time of day on the operator's machine, so an approval also ends while the machine sleeps. If the clock shows a time before the approval was given, the approval is not used. A clock that is set back to a later time than that is not noticed, and the approval lasts longer by as much. The copy on a Node does not: if the clock is set back while a command runs, so that the copy would last longer than `SECRET_COPY_HOURS`, nothing is sent (`10`). A delivery that has passed step 3 is completed. If the machine falls asleep in that moment, that can be after it wakes up.
+
+**Storage.** `~/.config/kleya/creds/approvals/<name>.json` is a [`SecretApproval`](cli/specs/canonical-types.schema.json), on macOS too. It holds the fingerprint and two times, and not the value. A file whose end is not 1 to `APPROVAL_HOURS_MAX` hours after its beginning is not valid. `--end` deletes and a new approval replaces a file without reading it further.
+
+**What this protects against.** The approval sets bounds for a program that makes mistakes: one that goes on for days, or names a secret or a machine that the operator did not mean. It does not limit the number of Nodes. A Node cannot use, see or extend an approval, and neither can another user of the machine. It does not stop a program of the same user on the operator's machine that sets out to get a secret, and that includes an agent that runs there. Such a program can write the approval itself, answer the question through a terminal that it opens, or start `kleya` with another environment. On Linux it can read the secret directly. Kleya does not sign the file, because the same program could use the key. And whoever has the secret on a Node can pass it on.
+
 ## Deliveries of stored secrets
 
-`~/.config/kleya/creds/deliveries.jsonl` has one line for each delivery of a stored secret to a Node: the time, the name of the Node that the command used and its immutable host ID, the name of the secret, the variable, the fingerprint, whether it went without a question (`approved`, always `false` in this release), and until when a daemon on the Node keeps a copy, which a delivery to one program does not have. The value is never in the list. What another source supplies ends by itself and is not listed, and neither is a delivery to this machine.
+`~/.config/kleya/creds/deliveries.jsonl` has one line for each delivery of a stored secret to a Node: the time, the name of the Node that the command used and its immutable host ID, the name of the secret, the variable, the fingerprint, whether an approval covered it (`approved`, `false` after a question), and until when a daemon on the Node keeps a copy, which a delivery to one program does not have. The value is never in the list. What another source supplies ends by itself and is not listed, and neither is a delivery to this machine.
 
 - Kleya only adds lines at the end. One write brings the entries of a command, with a line feed before and after them, and they are on the disk before anything is sent. Empty lines mean nothing. If that fails, nothing is sent (`74`). Two commands at once therefore need no lock.
 - A delivery that fails after its entry stays in the list, because the Node may have got the secret.
 - A line that cannot be read, for example after a power failure, stops no delivery and harms no other line. Every command that reads the list names the file and the line, and says that the list is not complete.
 - If the file is of the kind that is not used (see **Storage** above) or has reached `DELIVERIES_BYTES_MAX`, no stored secret is sent (`2`). The message has the command that helps: `mv -n ~/.config/kleya/creds/deliveries.jsonl ~/.config/kleya/creds/deliveries-<time>.jsonl`, with the Unix time filled in. The next delivery begins a new file. Commands that read the list read every `deliveries*.jsonl`, so the old entries still count.
-- Storing or removing a secret, and revoking or terminating a Node keep the list, because it says who may still have a secret.
+- Ending an approval, storing or removing a secret, and revoking or terminating a Node keep the list, because it says who may still have a secret.
 
-`kleya creds status [NAME] [--json]` prints one line for each stored secret with its variable and fingerprint, and then the Nodes that got one, the newest delivery first. Repeated deliveries of the same value in the same variable to the same host ID are one line, with the last delivery and the latest end of a copy. With a name it prints only what concerns that secret, also if it is not stored any more. It reads no value from the Keychain and never asks:
+`kleya creds status [NAME] [--json]` prints one line for each stored secret with its variable, its fingerprint and the end of its approval if one is in force, and then the Nodes that got one, the newest delivery first. Repeated deliveries of the same value in the same variable to the same host ID are one line, with the last delivery and the latest end of a copy. With a name it prints only what concerns that secret, also if it is not stored any more. It reads no value from the Keychain and never asks:
 
 ```text
-secret  agent  CLAUDE_CODE_OAUTH_TOKEN  3f2a91c04b1d7e55  not approved
+secret  agent  CLAUDE_CODE_OAUTH_TOKEN  3f2a91c04b1d7e55  approved until 2026-12-27 06:30 UTC
 secret  npm    NPM_TOKEN                8c11d0e2a97b3f46  not approved
 sent    2026-12-26 18:31 UTC  dev  i-0123456789abcdef0  npm  NODE_AUTH_TOKEN  8c11d0e2a97b3f46  asked  copy until 2026-12-27 18:31 UTC
-sent    2026-12-26 18:20 UTC  dev  i-0123456789abcdef0  agent  CLAUDE_CODE_OAUTH_TOKEN  3f2a91c04b1d7e55  asked  one program
+sent    2026-12-26 18:20 UTC  dev  i-0123456789abcdef0  agent  CLAUDE_CODE_OAUTH_TOKEN  3f2a91c04b1d7e55  approved  one program
 ```
 
-The last column of a delivery to one command is `one program`, also for a job or a shell. The columns are separated by single tabs. `not approved` means that Kleya asks before each delivery, which this release always does. Names of Nodes are [escaped](design-guidelines.md#text-from-other-hosts). `--json` prints a [`CredsStatus`](cli/specs/canonical-types.schema.json) in a `data` envelope. If a file or a line of the list cannot be used, the rest is printed, stderr names it and the exit code is `2`. In JSON, `complete` is `false` if that concerns the list.
+The last column of a delivery to one command is `one program`, also for a job or a shell. The columns are separated by single tabs. `not approved` means that Kleya asks before each delivery. Names of Nodes are [escaped](design-guidelines.md#text-from-other-hosts). `--json` prints a [`CredsStatus`](cli/specs/canonical-types.schema.json) in a `data` envelope. If a file or a line of the list cannot be used, the rest is printed, stderr names it and the exit code is `2`. In JSON, `complete` is `false` if that concerns the list. A secret whose approval cannot be used is `not approved`.
 
 ## Limits and exit codes of stored secrets
 
@@ -175,19 +229,32 @@ The last column of a delivery to one command is `one program`, also for a job or
 | `SECRET_BYTES_MAX` | 8,192 | Characters of one value |
 | `SECRETS_MAX` | 64 | Stored secrets |
 | `PRESETS_MAX` | 16 | Secrets for one command |
-| `SECRET_COPY_HOURS` | 24 | Life of a copy in a daemon without `--ttl-hours` |
+| `SECRET_COPY_HOURS` | 24 | Life of a copy in a daemon without `--ttl-hours`, and the longest under an approval |
 | `SECRET_COPY_HOURS_MAX` | 168 | Longest `--ttl-hours`. The shortest is 1 |
+| `APPROVAL_HOURS` | 12 | Length of an approval without `--hours` |
+| `APPROVAL_HOURS_MAX` | 168 | Longest approval. The shortest is 1 hour |
+| `APPROVAL_PROMPT_SECONDS` | 60 | Wait for the answer to `approve` |
 | `DELIVERIES_BYTES_MAX` | 67,108,864 | Size at which `deliveries.jsonl` takes no more entries |
 | `RUN_CREDENTIALS_SECONDS` | 60 | How long `kleya-noded` waits for the request that names a packet |
 | `RUN_CREDENTIALS_MAX` | 16 | Packets that wait in `kleya-noded` |
 | `RUN_CREDENTIALS_BYTES_MAX` | 32,768 | Serialized packet of a run |
 
+If nobody can be asked, stderr has the reason and the command that helps. It ends with `No program was started`, `Nothing was sent` or `Nothing was launched`, whichever is true, and with what the operator can do:
+
+```text
+npm (8c11d0e2a97b3f46) was not sent to node 'dev-2' (i-0123456789abcdef0): its approval ended at 2026-12-27 06:30 UTC. No program was started. The operator can give a new one at a terminal: kleya creds approve npm
+```
+
+A reason that no approval changes, such as a Node that was enrolled by hand or a long `--ttl-hours`, is named first, and then the message has no `approve` command: the operator repeats the command at a terminal.
+
 | Situation | Exit |
 |---|---|
-| Nobody can be asked, or a question was declined or interrupted, also the hidden one for the value | `10` |
+| Nobody can be asked, and there is no approval, or it has ended, is for another value, does not cover this Node, source or `--ttl-hours`, or the clock was set back | `10` |
+| A question that was declined, interrupted or, for `approve`, not answered in time, also the hidden one for the value; `approve` without a terminal | `10` |
+| `approve` on a Node, for a name that is not stored or that a plugin or binding supplies, or without a name; `--hours` outside its range or with `--end`; a secret that was stored again or removed, or a clock that was set back or passed the end, while the question of `approve` waited | `2` |
 | A name without a source; a name, variable or value that is not allowed; two secrets for one variable or two logins; a grant that has ended; more than a limit allows; `store` on a Node; `kleya launch --preset` without a job and a shell | `2` |
 | A file that is not used, as described under **Storage** and [Deliveries](#deliveries-of-stored-secrets) | `2` |
-| A secret cannot be stored or deleted, or a delivery cannot be recorded or sent; a Node that does not take a packet, or no longer has it when the program is to start | `74` |
+| A secret or an approval cannot be stored or deleted, or a delivery cannot be recorded or sent; a Node that does not take a packet, or no longer has it when the program is to start | `74` |
 | Interrupted after the question, while the command waits for the Node or the program | `130` |
 
 ## Profile and region resolution
@@ -200,7 +267,7 @@ Authentication stays outside Kleya for AWS and all future providers (on 2026-05-
 
 ## Failure surface
 
-Failed auth or provisioning provider calls surface as [Adapter or PluginFailed](07-error-model.md) (status 70), invalid selectors or mismatched identities as `ConfigInvalid` (2), consent that was refused or that nobody could give as `UserAborted` (10), and helper spawn/timeout/I/O failures, helper output over the 128 KiB limit, and an external provider's reply that is not the expected JSON record as `Io` (74).
+Failed auth or provisioning provider calls surface as [Adapter or PluginFailed](07-error-model.md) (status 70), invalid selectors or mismatched identities as `ConfigInvalid` (2), consent that was refused, or that nobody could give and no [approval](#approval-in-advance) replaces, as `UserAborted` (10), and helper spawn/timeout/I/O failures, helper output over the 128 KiB limit, and an external provider's reply that is not the expected JSON record as `Io` (74).
 
 ## Assumptions and open questions
 
@@ -211,6 +278,7 @@ Failed auth or provisioning provider calls surface as [Adapter or PluginFailed](
 **Decisions**
 
 - *Credential ownership.* **Enable native session consumption only, with exceptions.** External tools and SDK chains handle login and refresh while Kleya enforces explicit consent and scoping. The exceptions are the secrets that the operator stores, because subscriptions of coding agents, registries and many other services offer no session that a tool could hand over.
+- *Approval in advance.* **By secret and value, for all Nodes that this machine launched, with an end.** Naming single Nodes would not help, because the Node that replaces a lost one has no name yet. The enrollment `secret` in the binding is what tells a launched Node from any other machine.
 - *Isolate `kleya-auth-aws` from `kleya-node-aws`.* **Link only AWS SSO + STS inside `kleya` while keeping EC2/SSM/IAM/KMS inside `kleya-node-aws`.** Prevents operator CLI installs from pulling in compute provisioning SDKs.
 
 **Open questions**

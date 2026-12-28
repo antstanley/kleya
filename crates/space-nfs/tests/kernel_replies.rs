@@ -18,7 +18,7 @@ mod support;
 use space_core::limits::COLD_READ_TIMEOUT_SECONDS;
 use space_nfs::proto::nfs_proc;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{File, OpenOptions},
     io::Write,
     os::unix::fs::FileExt,
@@ -322,11 +322,18 @@ async fn operations_wait(
         // Linux locks a directory while it creates a file there, so each has its own.
         to_create.push(space.put_dir(&format!("create-{label}-{index}")));
     }
+    // macOS writes the attributes of each new file to a second one. Its calls would wait as well,
+    // one after another, although the test is about one call for each operation.
+    let is_ours: HashSet<u64> = [&to_read, &to_write, &to_create]
+        .into_iter()
+        .flatten()
+        .copied()
+        .collect();
     let arrivals = Arc::new(Arrivals::default());
     let seen = Arc::clone(&arrivals);
     let kinds = [nfs_proc::READ, nfs_proc::WRITE, nfs_proc::CREATE];
     space.play(move |call| {
-        if !kinds.contains(&call.proc_num) {
+        if !kinds.contains(&call.proc_num) || !is_ours.contains(&call.ino) {
             return Action::After(Duration::ZERO);
         }
         match seen.put_off(call.ino, window) {

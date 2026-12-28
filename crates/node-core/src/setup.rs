@@ -139,7 +139,7 @@ pub struct SetupSpec {
     pub delete_enrollment_key: bool,
 }
 
-fn repeats<T: PartialEq>(all: &[T]) -> bool {
+pub(crate) fn repeats<T: PartialEq>(all: &[T]) -> bool {
     all.iter()
         .enumerate()
         .any(|(index, item)| all[..index].contains(item))
@@ -206,6 +206,9 @@ impl SetupSpec {
             SetupDirection::Teardown if makes => {
                 Err(config_invalid("a teardown makes no storage for Spaces"))
             }
+            SetupDirection::Teardown if deletes && !self.space_access.is_empty() => Err(
+                config_invalid("a teardown with space_access removes that access and nothing else"),
+            ),
             _ => match &self.delete_space_bucket {
                 Some(name) if !is_bucket_name(name) => {
                     Err(config_invalid("delete_space_bucket is not a bucket name"))
@@ -268,7 +271,7 @@ pub struct SetupStep {
     pub detail: String,
 }
 
-fn has_chars(text: &str, min: usize, max: usize) -> bool {
+pub(crate) fn has_chars(text: &str, min: usize, max: usize) -> bool {
     (min..=max).contains(&text.chars().count())
 }
 

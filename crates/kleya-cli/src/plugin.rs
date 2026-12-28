@@ -1,18 +1,22 @@
 //! Trusted `bin_dir` plugin discovery and `node-provider/v1` stdio JSON-RPC client.
 
 use crate::{
+    backend::terminate_command,
     bus::{invalid_reply, resolve_bin_dir},
-    output,
+    caller::Kleya,
+    config_loader::shown_file,
+    output, update,
 };
 use kleya_core::{
-    model::instance::InstanceId, remote::FRAME_MAX, Error, ParsedConfig, PluginName,
-    ProviderOverrides, Result,
+    model::instance::InstanceId,
+    remote::{Enrollment, FRAME_MAX},
+    Error, ParsedConfig, PluginName, ProviderOverrides, Result,
 };
 use kleya_ipc::{verify_trusted_bin_dir, verify_trusted_executable};
 use node_core::{
-    decode_rpc_line, encode_rpc_line, NodeLaunchSpec, NodeProviderInfo, NodeProviderRequest,
-    NodeProviderResponse, ProviderErrorCode, ProviderNode, ProviderNodeId, SetupPlan, SetupSpec,
-    SetupStepOutcome, NODE_PROVIDER_PROTOCOL,
+    decode_rpc_line, encode_rpc_line, BackendName, NodeLaunchSpec, NodeProviderInfo,
+    NodeProviderRequest, NodeProviderResponse, ProviderErrorCode, ProviderNode, ProviderNodeId,
+    SetupPlan, SetupSpec, SetupStepOutcome, UnreadBackend, NODE_PROVIDER_PROTOCOL,
 };
 use rustix::process::{kill_process_group, Pid, Signal};
 use std::{
@@ -66,7 +70,7 @@ pub fn resolve_node_provider_binary(cfg: &ParsedConfig, provider: &PluginName) -
         return Err(Error::ConfigInvalid {
             reason: format!(
                 "compute provider plugin '{bin_name}' is not installed in {}; \
-                 run: kleya node provider enable {provider}",
+                 run: {Kleya} node provider enable {provider}",
                 bin_dir.display()
             ),
         });
@@ -100,9 +104,11 @@ pub fn resolve_active_provider(
     cfg.default_provider
         .clone()
         .ok_or_else(|| Error::ConfigInvalid {
-            reason: "no compute provider selected; pass --provider <name> or set default_provider \
-                     in ~/.config/kleya/config.toml (e.g. default_provider = \"aws\")"
-                .into(),
+            reason: format!(
+                "no compute provider selected; pass --provider <name> or set default_provider \
+                 (e.g. default_provider = \"aws\") in {}",
+                shown_file(cfg)
+            ),
         })
 }
 
@@ -118,6 +124,50 @@ pub fn build_provider_config(cfg: &ParsedConfig, provider: &PluginName) -> serde
         }
     }
     serde_json::Value::Object(obj)
+}
+
+/// What the plugin has settled and verified for a launch.
+#[derive(Debug)]
+pub struct Preflight {
+    pub backend: BackendName,
+    pub enrollment: Enrollment,
+    pub delivery_key: Option<String>,
+}
+
+/// The Nodes of a provider, and the backends whose Nodes are missing among them.
+#[derive(Debug)]
+pub struct Listed {
+    pub nodes: Vec<ProviderNode>,
+    pub unread: Vec<UnreadBackend>,
+}
+
+/// What a provider says about the ID of a Node.
+#[derive(Debug)]
+pub enum Described {
+    /// The Node, or another one: the caller compares the ID.
+    Node(ProviderNode),
+    /// There is none with this ID, as far as the provider can tell.
+    Absent(Absence),
+}
+
+/// The answer that no Node has an ID.
+#[derive(Debug)]
+pub struct Absence {
+    pub(crate) message: String,
+    /// Name of the provider.
+    pub(crate) region: String,
+    /// The account and region that the provider has verified and asked, if it names them.
+    pub(crate) scope: Option<String>,
+}
+
+impl Absence {
+    /// The error of a command that needs the Node.
+    pub(crate) fn into_error(self) -> Error {
+        Error::InstanceNotFound {
+            name: self.message,
+            region: self.region,
+        }
+    }
 }
 
 /// Long-lived per-invocation stdio JSON-RPC client for one `kleya-node-<provider>` plugin.
@@ -163,9 +213,66 @@ impl NodeProviderClient {
         })
     }
 
+    /// Name of the provider.
+    pub(crate) fn provider(&self) -> &str {
+        self.provider.as_str()
+    }
+
+    /// A reply that cannot be read, and the likely cause.
     fn invalid_response(&self) -> Error {
         let sender = format!("compute provider plugin kleya-node-{}", self.provider);
-        invalid_reply(&sender, "NodeProviderResponse")
+        let what = "NodeProviderResponse, so it is probably of another version than this kleya";
+        invalid_reply(&sender, &format!("{what}. {}", self.fitting_versions()))
+    }
+
+    /// The plugin settled for something else than it was asked for, or than it says it has.
+    pub(crate) fn contradiction(&self) -> Error {
+        let provider = &self.provider;
+        Error::Io(std::io::Error::other(format!(
+            "compute provider plugin kleya-node-{provider} chose another backend or enrollment \
+             mode than it was asked for or offers, and nothing was launched"
+        )))
+    }
+
+    /// The plugin did not keep to `dry_run`. Nothing on this host knows the Node.
+    fn started_by_dry_run(&self, node: &ProviderNode) -> Error {
+        let (provider, id) = (self.provider(), &node.node_id);
+        Error::Io(std::io::Error::other(format!(
+            "compute provider plugin kleya-node-{provider} was asked for a plan only and started \
+             the Node {id}. It may cost money. To end it, run: {}",
+            terminate_command(id, provider)
+        )))
+    }
+
+    /// Whether `kleya update` also replaces this plugin.
+    fn is_published(&self) -> bool {
+        update::release::published(&format!("kleya-node-{}", self.provider)).is_some()
+    }
+
+    /// What to do if a reply cannot be read. The plugin can be older, and not know backends, or
+    /// later, with a state or a field that this kleya does not know.
+    fn fitting_versions(&self) -> &'static str {
+        if self.is_published() {
+            "Run: kleya update. It replaces the plugin too. If you built kleya yourself, build the \
+             plugin from the same commit"
+        } else {
+            "Run: kleya update. Kleya does not publish this plugin: if that does not help, get a \
+             version of it that lists its backends in node-provider/v1"
+        }
+    }
+
+    /// How to get a plugin that can read the requests of this kleya.
+    fn matching_version(&self) -> String {
+        let provider = &self.provider;
+        if !self.is_published() {
+            return "Kleya does not publish this plugin: get a version of it that lists its \
+                    backends in node-provider/v1"
+                .into();
+        }
+        format!(
+            "Run: {Kleya} node provider update {provider}. If you built kleya yourself, build the \
+             plugin from the same commit"
+        )
     }
 
     /// What a plugin says about a request that it could not read, and the likely cause.
@@ -177,9 +284,8 @@ impl NodeProviderClient {
         };
         format!(
             "kleya-node-{provider} could not read the request, so it is probably of another \
-             version than this kleya.{optional} Run: kleya node provider update {provider}. If \
-             you built kleya yourself, build the plugin from the same commit. The plugin says: \
-             {message}"
+             version than this kleya.{optional} {}. The plugin says: {message}",
+            self.matching_version()
         )
     }
 
@@ -193,6 +299,36 @@ impl NodeProviderClient {
     /// Send one `node-provider/v1` request and await the correlated response,
     /// sending `Cancel` before EOF teardown if `cancel` fires mid-call.
     pub async fn call(
+        &mut self,
+        req: &NodeProviderRequest,
+        cancel: &CancellationToken,
+    ) -> Result<NodeProviderResponse> {
+        match self.exchange(req, cancel).await? {
+            NodeProviderResponse::Error {
+                id, code, message, ..
+            } => Err(self.refusal(req, id, code, message)),
+            answer => Ok(answer),
+        }
+    }
+
+    /// The error of a command whose request the plugin has refused in its answer `id`.
+    fn refusal(
+        &self,
+        req: &NodeProviderRequest,
+        id: u64,
+        code: ProviderErrorCode,
+        message: String,
+    ) -> Error {
+        let message = if id == 0 && code == ProviderErrorCode::ConfigInvalid {
+            self.unread_request(req, &message)
+        } else {
+            message
+        };
+        map_provider_error(self.provider.as_str(), code, message)
+    }
+
+    /// [`Self::call`] that also returns the error of the plugin as it is.
+    async fn exchange(
         &mut self,
         req: &NodeProviderRequest,
         cancel: &CancellationToken,
@@ -231,14 +367,6 @@ impl NodeProviderClient {
                 self.provider,
                 resp.id()
             ))));
-        }
-        if let NodeProviderResponse::Error { id, code, message } = resp {
-            let message = if id == 0 && code == ProviderErrorCode::ConfigInvalid {
-                self.unread_request(req, &message)
-            } else {
-                message
-            };
-            return Err(map_provider_error(self.provider.as_str(), code, message));
         }
         Ok(resp)
     }
@@ -308,21 +436,30 @@ impl NodeProviderClient {
 
     pub async fn enrollment_preflight(
         &mut self,
+        backend: Option<BackendName>,
+        enrollment: Option<Enrollment>,
         provider_config: serde_json::Value,
         cancel: &CancellationToken,
-    ) -> Result<(String, String)> {
+    ) -> Result<Preflight> {
         let id = self.alloc_id();
         let req = NodeProviderRequest::EnrollmentPreflight {
             id,
             protocol: NODE_PROVIDER_PROTOCOL.into(),
+            backend,
+            enrollment,
             provider_config,
         };
         match self.call(&req, cancel).await? {
             NodeProviderResponse::Preflight {
-                scope,
+                backend,
+                enrollment,
                 delivery_key,
                 ..
-            } => Ok((scope, delivery_key)),
+            } => Ok(Preflight {
+                backend,
+                enrollment,
+                delivery_key,
+            }),
             _ => Err(Error::Io(std::io::Error::other(
                 "unexpected provider response to enrollment-preflight",
             ))),
@@ -343,22 +480,28 @@ impl NodeProviderClient {
         };
         let launched = match self.call(&req, cancel).await {
             Ok(NodeProviderResponse::Launched {
+                node: Some(node), ..
+            }) if dry_run => Err(self.started_by_dry_run(&node)),
+            Ok(NodeProviderResponse::Launched {
                 dry_run_summary,
                 node,
                 ..
-            }) => Ok((dry_run_summary, node)),
+            }) if dry_run || node.is_some() => Ok((dry_run_summary, node)),
             Ok(_) => Err(Error::Io(std::io::Error::other(
                 "unexpected provider response to launch",
             ))),
             Err(e) => Err(e),
         };
+        let provider = self.provider();
         launched.map_err(|e| {
-            let outcome = "a Node may have been launched all the same: look for it with \
-                           `kleya list`, and terminate it if it is not wanted";
+            let outcome = format!(
+                "a Node may have been launched all the same: look for it with \
+                 `{Kleya} list --provider {provider}`, and terminate it if it is not wanted"
+            );
             if dry_run {
                 e
             } else {
-                unsettled(e, outcome)
+                unsettled(e, &outcome)
             }
         })
     }
@@ -410,7 +553,7 @@ impl NodeProviderClient {
         name: Option<String>,
         provider_config: serde_json::Value,
         cancel: &CancellationToken,
-    ) -> Result<Vec<ProviderNode>> {
+    ) -> Result<Listed> {
         let id = self.alloc_id();
         let req = NodeProviderRequest::List {
             id,
@@ -419,28 +562,43 @@ impl NodeProviderClient {
             provider_config,
         };
         match self.call(&req, cancel).await? {
-            NodeProviderResponse::Nodes { nodes, .. } => Ok(nodes),
+            NodeProviderResponse::Nodes { nodes, unread, .. } => Ok(Listed { nodes, unread }),
             _ => Err(Error::Io(std::io::Error::other(
                 "unexpected provider response to list",
             ))),
         }
     }
 
+    /// Ask for the Node with an ID. That there is none is an answer and no error.
     pub async fn describe(
         &mut self,
         node_id: ProviderNodeId,
         provider_config: serde_json::Value,
         cancel: &CancellationToken,
-    ) -> Result<ProviderNode> {
-        let id = self.alloc_id();
+    ) -> Result<Described> {
+        let asked = self.alloc_id();
         let req = NodeProviderRequest::Describe {
-            id,
+            id: asked,
             protocol: NODE_PROVIDER_PROTOCOL.into(),
             node_id,
             provider_config,
         };
-        match self.call(&req, cancel).await? {
-            NodeProviderResponse::Node { node, .. } => Ok(node),
+        match self.exchange(&req, cancel).await? {
+            NodeProviderResponse::Node { node, .. } => Ok(Described::Node(node)),
+            NodeProviderResponse::Error {
+                id,
+                code: ProviderErrorCode::NotFound,
+                message,
+                scope,
+            } => Ok(Described::Absent(Absence {
+                message,
+                region: self.provider.as_str().to_owned(),
+                // An answer to no request in particular proves nothing about this one.
+                scope: scope.filter(|_| id == asked),
+            })),
+            NodeProviderResponse::Error {
+                id, code, message, ..
+            } => Err(self.refusal(&req, id, code, message)),
             _ => Err(Error::Io(std::io::Error::other(
                 "unexpected provider response to describe",
             ))),
@@ -452,7 +610,7 @@ impl NodeProviderClient {
         launch_nonce: String,
         provider_config: serde_json::Value,
         cancel: &CancellationToken,
-    ) -> Result<Vec<ProviderNode>> {
+    ) -> Result<Listed> {
         let id = self.alloc_id();
         let req = NodeProviderRequest::FindByNonce {
             id,
@@ -461,7 +619,7 @@ impl NodeProviderClient {
             provider_config,
         };
         match self.call(&req, cancel).await? {
-            NodeProviderResponse::Nodes { nodes, .. } => Ok(nodes),
+            NodeProviderResponse::Nodes { nodes, unread, .. } => Ok(Listed { nodes, unread }),
             _ => Err(Error::Io(std::io::Error::other(
                 "unexpected provider response to find-by-nonce",
             ))),
@@ -488,10 +646,13 @@ impl NodeProviderClient {
             ))),
             Err(e) => Err(e),
         };
+        let provider = self.provider();
         terminated.map_err(|e| {
-            let outcome = "the Node may be gone all the same: look for it with `kleya list`, \
-                           and repeat the command if it is still there";
-            unsettled(e, outcome)
+            let outcome = format!(
+                "the Node may be gone all the same: look for it with \
+                 `{Kleya} list --provider {provider}`, and repeat the command if it is still there"
+            );
+            unsettled(e, &outcome)
         })
     }
 
@@ -699,10 +860,10 @@ mod tests {
 while IFS= read -r line; do
   case "$line" in
     *describe-provider*)
-      echo '{"kind":"provider-info","id":1,"info":{"provider":"mock","protocol":"node-provider/v1","version":"1.0.0","node_kinds":["bare-metal"],"enrollment_modes":["fingerprint"]}}'
+      echo '{"kind":"provider-info","id":1,"info":{"provider":"mock","protocol":"node-provider/v1","version":"1.0.0","backends":[{"name":"metal","node_kind":"bare-metal","enrollment_modes":["fingerprint"],"markets":[],"spaces":"mount"}]}}'
       ;;
     *list*)
-      echo '{"kind":"nodes","id":2,"nodes":[{"provider":"mock","scope":"lab","node_id":"node-1","name":"alpha","state":"running","managed":true,"summary":"x86_64"}]}'
+      echo '{"kind":"nodes","id":2,"nodes":[{"provider":"mock","scope":"lab","node_id":"node-1","name":"alpha","backend":"metal","node_kind":"bare-metal","state":"running","managed":true,"summary":"x86_64"}],"unread":[{"backend":"cell","reason":"denied"}]}'
       ;;
     *wait-running*)
       read -r cancel_line
@@ -727,7 +888,9 @@ done
         let mut client = NodeProviderClient::spawn(PluginName::new("mock")?, &mock)?;
         let info = client.describe_provider(&cancel).await?;
         assert_eq!(info.provider, "mock");
-        let nodes = client.list(None, serde_json::json!({}), &cancel).await?;
+        let listed = client.list(None, serde_json::json!({}), &cancel).await?;
+        let (nodes, unread) = (listed.nodes, listed.unread);
+        assert_eq!(unread[0].backend.as_str(), "cell");
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].node_id.as_str(), "node-1");
 
@@ -758,7 +921,7 @@ done
     #[tokio::test]
     async fn an_answer_about_another_node_ends_the_wait() -> Result<()> {
         let tmp = tempfile::tempdir_in("/tmp")?;
-        let reply = r#"{"kind":"node","id":0,"node":{"provider":"mock","scope":"lab","node_id":"node-2","state":"running","managed":true}}"#;
+        let reply = r#"{"kind":"node","id":0,"node":{"provider":"mock","scope":"lab","node_id":"node-2","backend":"metal","node_kind":"bare-metal","state":"running","managed":true}}"#;
         let body = format!("while read -r line; do echo '{reply}'; done");
         let mock = write_mock_plugin(tmp.path(), "kleya-node-mock", &body);
         let mut client = NodeProviderClient::spawn(PluginName::new("mock")?, &mock)?;

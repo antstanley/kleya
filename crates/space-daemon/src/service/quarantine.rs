@@ -217,7 +217,7 @@ impl AttachedSpace {
             store: Arc::clone(&self.store),
             vfs: Arc::clone(&self.vfs),
             host_endpoint: self.host_endpoint,
-            applier: self.mounted_at().map(|_| applier()),
+            applier: self.repository_at().map(|_| applier()),
         }
     }
 
@@ -399,6 +399,7 @@ impl SpaceDaemon {
         &self,
         request: &RestoreRequest,
     ) -> Result<SpaceIpcResponse> {
+        self.check_not_copied("restoring a quarantine").await?;
         let workspace = &request.workspace;
         let running = self.restores.begin(&request.id, workspace);
         let mounted_at = {

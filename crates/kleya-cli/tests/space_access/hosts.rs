@@ -4,7 +4,9 @@ use super::{revoke, Bench, Machine, Out, Signal, ROTATE};
 use crate::bench::{finish, Member, DAY};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use kleya_cli::bus::LOCAL_REVISION;
-use kleya_core::{Blake3Digest, CapabilityName, IrohEndpointId as CoreEndpoint};
+use kleya_core::{
+    remote::Enrollment, Blake3Digest, CapabilityName, IrohEndpointId as CoreEndpoint,
+};
 use kleya_ipc::{
     capability_socket_path, read_frame, write_frame, BusErrorCode, BusHello, BusRequest,
     BusResponse, CoreErrorCode, CoreFrame, HostBindingState, PrivateUnixListener, StreamClaimToken,
@@ -17,7 +19,7 @@ use space_core::model::{
     SpaceIpcResponse, SpaceName, StorePlaceState, WorkspaceName,
 };
 use space_core::ports::Clock as _;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, fs::Permissions, os::unix::fs::PermissionsExt as _, sync::Arc};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 fn refused() -> SpaceIpcResponse {
@@ -376,6 +378,60 @@ async fn an_interrupt_ends_the_wait_for_files_that_are_copied_in() {
     assert!(out.stderr.contains(says), "{out:?}");
 }
 
+/// An unmount can begin before the first question of a mount, and before its grant arrives.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mount_during_an_unmount_waits_for_the_next_daemon() {
+    let bench = Bench::new().await;
+    // Each daemon has a key of its own.
+    let (old, next) = (bench.member().await, bench.member().await);
+    let machine = &bench.machine;
+    let spaces = CapabilityName::new("spaces").unwrap();
+    let path = capability_socket_path(&machine.path("run"), &spaces, "alpha").unwrap();
+    let listener = PrivateUnixListener::bind(path).unwrap();
+    let stopping = || SpaceIpcResponse::Error {
+        code: SpaceIpcErrorCode::Io,
+        reason: "io: kleya-spaced is stopping; repeat the command".into(),
+    };
+    let (mut asked, mut grants) = (0, Vec::new());
+    let daemon = async {
+        loop {
+            let mut stream = listener.accept().await;
+            let answer = match read_frame(&mut stream).await.unwrap() {
+                SpaceIpcRequest::UseStoreDir { .. } => {
+                    asked += 1;
+                    if asked <= 3 {
+                        stopping()
+                    } else {
+                        ready_place(machine)
+                    }
+                }
+                SpaceIpcRequest::EnrollInfo { .. } if grants.is_empty() => old.enroll_info(),
+                SpaceIpcRequest::EnrollInfo { .. } => next.enroll_info(),
+                SpaceIpcRequest::AttachGrant { grant, .. } => {
+                    grants.push(grant.member);
+                    if grants.len() == 1 {
+                        stopping()
+                    } else {
+                        SpaceIpcResponse::Ok
+                    }
+                }
+                _ => refused(),
+            };
+            write_frame(&mut stream, &answer).await.unwrap();
+        }
+    };
+    let mountpoint = machine.path("mount").display().to_string();
+    let args = ["mount", "alpha", "--mountpoint", &mountpoint];
+    let out = tokio::select! {
+        out = machine.run(&args) => out.exits(0),
+        () = daemon => unreachable!(),
+    };
+    assert_eq!((asked, grants), (4, vec![old.endpoint, next.endpoint]));
+    let waits = "space 'alpha' is being unmounted; waiting";
+    // Once for each step that had to wait.
+    assert_eq!(out.stderr.matches(waits).count(), 2, "{out:?}");
+}
+
 /// The user hears how to store a manifest, unless only `init` with the first keys could.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_mount_without_a_manifest_says_so() {
@@ -401,6 +457,7 @@ async fn a_mount_without_a_manifest_says_so() {
                 store_retained: false,
                 durability: None,
                 hydration: None,
+                host_files: Vec::new(),
                 grant: Some(Box::new(grant.clone())),
                 stuck_mount: None,
                 lost_writes: None,
@@ -436,6 +493,7 @@ async fn a_status_without_a_manifest_does_not_propose_an_init_that_is_refused() 
         store_retained: false,
         durability: None,
         hydration: None,
+        host_files: Vec::new(),
         grant: Some(Box::new(grant)),
         stuck_mount: None,
         lost_writes: None,
@@ -464,6 +522,10 @@ pub struct FakeNode {
     pub started: CoreFrame,
     /// Its answers when it is asked for the status, the last of them again and again.
     pub statuses: Vec<BusResponse>,
+    /// Whether it is no longer ready after its launch has once been told that it is.
+    pub gets_busy: bool,
+    /// Its answers to the first requests that need a daemon which does not end.
+    pub ending: Vec<BusResponse>,
 }
 
 /// What a [`FakeNode`] was asked, in order, and what it was given.
@@ -480,6 +542,8 @@ impl FakeNode {
         Self {
             started: CoreFrame::Ok,
             statuses: vec![status],
+            gets_busy: false,
+            ending: Vec::new(),
         }
     }
 
@@ -489,6 +553,11 @@ impl FakeNode {
         request: SpaceIpcRequest,
         asked: &mut Asked,
     ) -> BusResponse {
+        let is_status = matches!(request, SpaceIpcRequest::Status { .. });
+        if !is_status && !self.ending.is_empty() {
+            asked.requests.push("ending");
+            return self.ending.remove(0);
+        }
         match request {
             SpaceIpcRequest::Status { .. } => {
                 asked.requests.push("status");
@@ -540,9 +609,18 @@ impl FakeNode {
         let node = json!({
             "provider": "mock", "scope": "lab", "node_id": "box-2", "name": "box-2",
             "state": "running", "managed": true,
+            "backend": "metal", "node_kind": "bare-metal",
         });
         let answers = [
-            json!({"kind": "preflight", "id": 0, "scope": "lab", "delivery_key": "key"}),
+            json!({"kind": "provider-info", "id": 0, "info": {
+                "provider": "mock", "protocol": "node-provider/v1", "version": "1",
+                "backends": [{
+                    "name": "metal", "node_kind": "bare-metal", "markets": [],
+                    "enrollment_modes": ["secret"], "spaces": "mount",
+                }],
+            }}),
+            json!({"kind": "preflight", "id": 0, "scope": "lab", "backend": "metal",
+                "enrollment": "secret", "delivery_key": "key"}),
             json!({"kind": "launched", "id": 0, "dry_run_summary": null, "node": node}),
             json!({"kind": "node", "id": 0, "node": node}),
         ];
@@ -555,6 +633,23 @@ impl FakeNode {
         self.serve(machine, member, Some(streams), &args).await
     }
 
+    /// Run `kleya <args>`, for which `box-2` was launched with `member` on it and nobody has
+    /// reached it yet.
+    async fn run_unpaired(self, bench: &Bench, member: &Member, args: &[&str]) -> (Out, Asked) {
+        let machine = &bench.machine;
+        machine.bind("box-2", member, HostBindingState::Paired);
+        let mut binding = machine.bindings().resolve("box-2").unwrap().unwrap();
+        binding.state = HostBindingState::Pending;
+        binding.enrollment = Enrollment::Secret;
+        binding.delivery_key = Some("key".into());
+        (binding.node_endpoint, binding.node_pqc) = (None, None);
+        binding.pairing_key = None;
+        machine.bindings().save(&binding, None).unwrap();
+        let streams = machine.path("run").join(KLEYAD_STREAMS_SOCKET_NAME);
+        let streams = PrivateUnixListener::bind(streams).unwrap();
+        self.serve(machine, member, Some(streams), args).await
+    }
+
     /// Be the local `kleyad` while `kleya <args>` runs. With `streams`, the Node is a new one.
     async fn serve(
         mut self,
@@ -565,6 +660,7 @@ impl FakeNode {
     ) -> (Out, Asked) {
         let listener = PrivateUnixListener::bind(machine.path("run").join(KLEYAD_SOCKET_NAME));
         let (listener, mut asked) = (listener.unwrap(), Asked::default());
+        let mut readiness = NodeFrame::ready();
         let kleyad = async {
             loop {
                 let mut stream = listener.accept().await;
@@ -574,7 +670,10 @@ impl FakeNode {
                         let answer = answer_launch(member, request);
                         write_frame(&mut stream, &answer).await.unwrap();
                         if matches!(answer, BusResponse::StreamReady { .. }) {
-                            say_ready(streams).await;
+                            say_readiness(streams, &readiness).await;
+                            if self.gets_busy {
+                                readiness = NodeFrame::not_ready("it is busy".into(), false);
+                            }
                         }
                         continue;
                     }
@@ -668,7 +767,7 @@ fn answer_launch(member: &Member, request: BusRequest) -> BusResponse {
 }
 
 /// Be the `kleya-noded` that is asked whether its Node is ready.
-async fn say_ready(streams: &PrivateUnixListener) {
+async fn say_readiness(streams: &PrivateUnixListener, answer: &NodeFrame) {
     let mut stream = streams.accept().await;
     let mut token = [0; 32];
     stream.read_exact(&mut token).await.unwrap();
@@ -683,8 +782,7 @@ async fn say_ready(streams: &PrivateUnixListener) {
     assert_eq!(revision, LOCAL_REVISION.as_bytes());
     let asked: NodeFrame = read_frame(&mut stream).await.unwrap();
     assert!(matches!(asked, NodeFrame::Check));
-    let ready = NodeFrame::ready();
-    write_frame(&mut stream, &ready).await.unwrap();
+    write_frame(&mut stream, answer).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -732,4 +830,65 @@ async fn a_node_that_cannot_mount_is_attached_as_before() {
         .run(&bench, &alice, &args)
         .await;
     assert_eq!((out.exits(0).code, asked.grants.len()), (Some(0), 1));
+}
+
+/// A launch that was interrupted early names this command for a Node that is not paired yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_is_paired_before_it_gets_its_first_grant() {
+    let args = [
+        "space", "attach", "alpha", "--node", "box-2", "--ws", "main",
+    ];
+    let bench = Bench::new().await;
+    let alice = bench.member().await;
+    let node = FakeNode::new(not_attached());
+    let (out, asked) = node.run_unpaired(&bench, &alice, &args).await;
+    assert_eq!((out.exits(0).code, asked.grants.len()), (Some(0), 1));
+    // Before, each request paired anew, and nobody compared the endpoint that gets the grant.
+    let binding = bench.machine.bindings().resolve("box-2").unwrap().unwrap();
+    assert_eq!(binding.state, HostBindingState::Paired);
+    let endpoint = binding.node_endpoint.unwrap();
+    assert_eq!(endpoint.as_str(), alice.endpoint.to_hex());
+}
+
+/// The Space comes first. If it fails, all else is left out too, and if not, it is not named.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_names_the_steps_after_the_last_one_that_was_done() {
+    let library = "version = 1\nname = \"team\"\n[mcp.docs]\nurl = \"https://example.com\"\n";
+    for has_space in [false, true] {
+        let bench = Bench::new().await;
+        let alice = bench.member().await;
+        let (team, machine) = (bench.machine.path("team"), bench.machine.path("m.json"));
+        std::fs::create_dir(&team).unwrap();
+        std::fs::write(team.join("library.toml"), library).unwrap();
+        for (path, mode) in [(team.clone(), 0o700), (team.join("library.toml"), 0o600)] {
+            std::fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+        }
+        std::fs::write(&machine, r#"{"version":1}"#).unwrap();
+        let mut node = FakeNode::new(not_attached());
+        node.gets_busy = true;
+        if !has_space {
+            node.started = CoreFrame::Error {
+                code: CoreErrorCode::Io,
+                reason: "no unit".into(),
+            };
+        }
+        let (team, machine) = (team.to_str().unwrap(), machine.to_str().unwrap());
+        let space = ["--space", "alpha", "--ws", "agent-1"];
+        let flags = [&space[..], &["--machine", machine, "--library", team]].concat();
+        let (out, asked) = node.launch(&bench, &alice, &flags).await;
+        let out = out.exits(if has_space { 8 } else { 74 });
+        assert_eq!(asked.grants.len(), usize::from(has_space));
+        let lines = out.stderr.lines();
+        let named: Vec<_> = lines.filter(|line| line.starts_with("  kleya")).collect();
+        // The plugin says `box-2`, but the name that was made up is the one of this host.
+        let name = out.stdout.trim().rsplit_once("name=").unwrap().1;
+        let binding = bench.machine.bindings().resolve(name).unwrap();
+        assert_eq!(binding.unwrap().host_id, "box-2");
+        let expected = [
+            format!("  kleya space attach alpha --node {name} --ws agent-1"),
+            format!("  kleya node configure {name} {machine}"),
+            format!("  kleya library attach {team} --node {name}"),
+        ];
+        assert_eq!(named, expected[usize::from(has_space)..], "{out:?}");
+    }
 }

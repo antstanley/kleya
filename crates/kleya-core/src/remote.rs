@@ -228,6 +228,24 @@ pub enum Enrollment {
     Fingerprint,
 }
 
+/// What a Node runs on, as a provider reports it and a host binding records it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NodeKind {
+    /// AWS EC2 instance.
+    AwsEc2,
+    /// Task on AWS Fargate.
+    AwsFargate,
+    /// AWS Lambda `MicroVM`.
+    AwsMicrovm,
+    /// Bare-metal Linux server.
+    BareMetal,
+    /// macOS workstation or Mac Studio Node.
+    Macos,
+    /// Containerized Linux Node.
+    Container,
+}
+
 /// Public context authenticated by an enrollment adapter.
 pub struct Delivery<'a> {
     /// Provider resource ID, verified independently at each end.

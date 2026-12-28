@@ -5,6 +5,7 @@ pub mod access_search;
 pub mod copy_record;
 pub mod copy_status;
 pub mod durability;
+pub mod host_files;
 pub mod hydration;
 pub mod identifiers;
 pub mod init_state;
@@ -32,6 +33,7 @@ pub use durability::{
     SharedPublicationStatus, UnpublishedArea, WorkspaceDurability, WorkspaceFlushState,
     WorkspaceLeaseState, LOCAL_STORE_RECORD_FILE,
 };
+pub use host_files::{HostFilesConfig, HostFilesPlace, HostFilesStatus, HostFilesTool};
 pub use hydration::{
     CacheStatus, ChunkSourceId, HydrationPolicy, HydrationReader, HydrationRule, HydrationSource,
     HydrationSourceStatus, HydrationStatus, HydrationStrategy, ReaderIdentity, SiteLabel,
@@ -44,7 +46,7 @@ pub use identifiers::{
 pub use init_state::{InitState, LayoutName};
 pub use ipc::{
     validate_store_dir, RestoreState, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse,
-    StoreMoveState, StorePlaceState, StoreVolume,
+    StoreMoveState, StorePlaceState, StoreVolume, DAEMON_STOPPING_REASON,
 };
 pub use lease_mark::LeaseMark;
 pub use mount_support::MountSupport;

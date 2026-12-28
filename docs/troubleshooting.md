@@ -1,10 +1,22 @@
 # Troubleshooting
 
-Practical diagnosis and recovery steps for the most common `kleya`, `kleyad`, `kleya-noded`, `kleya-spaced`, and `kleya-node-aws` issues.
+Search this page for the text of the message that you got: most headings are the messages themselves. The [exit code](cli-reference.md#exit-codes) also tells you what kind of problem it is.
 
-Run any command with `-v` (debug) or `-vv` (trace) — or set `RUST_LOG=debug` — to inspect structured diagnostics on stderr without polluting stdout.
+These come up most often:
 
-## Daemon and Unix socket paths (`SUN_LEN` fallback)
+| What you see | Go to |
+|---|---|
+| A Node does not answer | [Node did not answer](#node--did-not-answer-within-30-s-exit-74) |
+| A launch fails, or the Node is not ready | [Exit `8` and `6`](#bootstrap-readiness-timeout-exit-8-or-launch-wait-timeout-exit-6), [`secret enrollment needs`](#secret-enrollment-needs--exit-2), [no capacity or quota](#no-capacity-exit-71-or-quota-reached-exit-72) |
+| After an update, a Node has another version | [Revision mismatch](#revision-mismatch-between-kleya-and-kleya-noded-exit-74) |
+| `the AWS login has expired` for a Space | [Nothing complete from its bucket](#nothing-complete-from-its-bucket-since-) |
+| A Space cannot be mounted | [Mounting a Space](#mounting-a-space-macos-and-linux) |
+| A Space is not there any more | [A Space is no longer mounted](#a-space-is-no-longer-mounted) |
+| A workspace is read-only, or exit `75` | [Another machine has your workspace](#exit-code-75-leasefenced-recovery) |
+
+For more detail, repeat the command with `-v` or `-vv`. The messages go to stderr.
+
+## `kleyad` and its sockets
 
 ### `local kleyad did not become ready` or unreachable `kleyad.sock` (exit `74`)
 
@@ -13,12 +25,12 @@ Run any command with `-v` (debug) or `-vv` (trace) — or set `RUST_LOG=debug` �
    kleya daemon status
    kleya config show
    ```
-2. Verify `kleyad` exists in `capabilities.bin_dir` (defaults to the canonical parent directory of `kleya`, fallback `~/.local/bin`) and satisfies trusted binary permissions (see below).
-3. Test starting `kleyad` in the foreground to see stderr logs directly:
+2. Look whether `kleyad` is in the same directory as `kleya`, or in the `bin_dir` of the configuration, and whether it passes the [trust checks](#trusted-bin_dir-and-plugin-permission-errors).
+3. Start `kleyad` by hand to see its messages:
    ```bash
    kleyad -v serve
    ```
-4. If an older daemon is stuck after a rebuild or manual swap, stop it cleanly:
+4. If an older `kleyad` still runs, stop it:
    ```bash
    kleya daemon stop
    ```
@@ -67,6 +79,15 @@ The Node has no such program in the directories that the message lists. These ar
 ```bash
 kleya node exec dev -- sudo grep 'kleya: warning' /var/log/cloud-init-output.log
 ```
+
+**`node`, `npm` or `npx`:** A Node that was launched with an earlier release has them only in an interactive `bash`, from nvm. If the first boot of a newer one could not install them, its log has `Node.js was not installed`. In both cases:
+
+```bash
+kleya node update dev
+kleya node exec dev -- sh -c 'curl -fsSL https://mise.run | sh && ~/.local/bin/mise use -g node@24 && ~/.local/bin/mise settings shims.untrusted_config=skip && ~/.local/bin/mise settings node.compile=false'
+```
+
+nvm stays, and its Node.js still comes first in an interactive `bash`. To remove it, delete `~/.nvm` and the lines with `NVM_DIR` in `~/.bashrc`.
 
 ### `the kleyad of this Node does not answer` (exit `74`)
 
@@ -127,9 +148,18 @@ Kleya refuses to execute `kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-*`
 
 `--preset` found no plugin, binding or stored secret of that name. The message has the command that stores it. Nothing was sent, also none of the other secrets of the command.
 
-### `nothing was sent to node ...: ... nobody can be asked` (exit `10`)
+### `... was not sent to node ...` (exit `10`)
 
-A command with `--preset` asks before it sends, so stdin and stderr must be a terminal. Repeat the command yourself. No option answers the question.
+A command with `--preset` asks before it sends, and there was no terminal to ask at: stdin and stderr must both be one. No option answers the question. The message says why no [approval in advance](credentials.md#approving-secrets-in-advance) covered the secret:
+
+| Reason | What helps |
+|---|---|
+| It is not approved, its approval has ended, or is for another value because the secret was stored again | Run the `kleya creds approve` of the message at a terminal |
+| The Node was enrolled by hand, or is this machine | Repeat the command at a terminal. An approval covers only Nodes that this machine launched and that enrolled by themselves |
+| The copy would be kept for more than 24 hours | Use a shorter `--ttl-hours`, or repeat the command at a terminal |
+| It comes from another source, such as `gh` or a plugin | Repeat the command at a terminal |
+| The clock shows a time before the approval was given | Set the clock right, or approve again |
+| The clock was set back while the command ran | Repeat the command |
 
 ### `credentials of this run are gone` (exit `74`)
 
@@ -167,6 +197,8 @@ If the text came from a Node, treat it as a warning sign. `kleyad` and `kleya-no
 
 An `invalid NodeFrame`, `CoreFrame` or `SpaceIpcResponse` (exit `74`) means that the other side broke the protocol. The message names it: update the local binary with `kleya update`, or a Node with [`kleya node update`](nodes.md#updating-revoking-and-terminating-nodes). If a current Node still sends one, do not trust it.
 
+An `invalid NodeProviderResponse` comes from the provider plugin on your own host, such as `kleya-node-aws`. It is probably newer than your `kleya`, which then cannot read all of its answers. Run `kleya update`, which brings both to one version. Until then `kleya list` and `kleya terminate` can fail although the Nodes run.
+
 ## AWS EC2 & KMS enrollment errors
 
 ### `secret enrollment needs …` (exit `2`)
@@ -186,6 +218,37 @@ For `s3-bucket`:
 - `S3 refuses it to account …` means that another account has a bucket of this name, or that you may not read yours. With the rights [for a setup](aws-setup.md#to-set-up), it is the former. Make a bucket of your own and use `--space-access`.
 - `its lifecycle rule … deletes objects by their age` and the like mean that somebody added a rule that would destroy a Space. Remove or disable that rule.
 
+### `still has Nodes of kleya` in a teardown (exit `2`)
+
+The region has a Node that is not terminated, also one that is stopped or shutting down, or a spot request that can start another one. Terminate each with the command from the message, and wait until `kleya list` shows it as `terminated`. For a spot request (`sir-…`), run the `aws ec2 cancel-spot-instance-requests` command from the message with its ID. A persistent request can start another Node after its instance was terminated.
+
+If the message comes during a teardown, somebody launched a Node meanwhile. What was removed is gone, and that Node can lack its role.
+
+### `instances that Kleya did not start` in a teardown (exit `2`)
+
+Somebody gave an instance of their own the instance profile of the Nodes, at its launch or later. A teardown would take its role away, so nothing is removed. (A profile of that name without Kleya's tags is not Kleya's: it stays, and its instances stop nothing.) Ask its owner. If it needs no role, or gets another one, take the profile from it:
+
+```bash
+aws ec2 describe-iam-instance-profile-associations --region <REGION> \
+  --filters Name=instance-id,Values=<ID> \
+  --query 'IamInstanceProfileAssociations[].AssociationId' --output text
+aws ec2 disassociate-iam-instance-profile --region <REGION> --association-id <ASSOCIATION>
+```
+
+If nobody needs the instance, terminate it with `aws ec2 terminate-instances`; `kleya terminate` refuses an instance without Kleya's tag. A stopped instance counts too. If a `sir-…` is named beside it, a persistent spot request of a former Node has started it: cancel that request first.
+
+### `the plan has 1 conflict` in a teardown (exit `2`)
+
+Nothing was removed. The `conflict` line says why:
+
+- `somebody added the policy …`, `somebody attached a managed policy …` and `the instance profile … holds it too`: other people use the role. Ask them, and then run the command from the line.
+- `it holds …, and kleya never empties a bucket`: see [Remove everything](aws-setup.md#remove-everything). Leave `--delete-space-bucket` out to remove the rest.
+- `a newer kleya made it`: run `kleya update`.
+
+### `waiting for security-group …` in a teardown
+
+EC2 refuses to delete a group that something uses. An instance lets go of it some minutes after its end, and the command goes on by itself. If it does not, run the command from the message to see what uses the group. After 30 minutes the teardown ends with exit `6`; run it again later.
+
 ### `another setup works on it, or AWS has not finished an earlier change to it` (exit `2`)
 
 Two setups ran at the same time, or a bucket of that name was deleted a short while ago. S3 can refuse the name for an hour or more. Run the command again later.
@@ -200,7 +263,7 @@ The command is pinned to another account by `--account` or `account_id`. Choose 
 
 ### KMS / IAM preflight failures (exit `2` or `70`)
 
-With `enrollment_key_arn` and `instance_profile_arn` in the configuration, `kleya-node-aws` checks both before a launch:
+These concern only a key and a profile of your own, with `enrollment_key_arn` and `instance_profile_arn` in the configuration. Without them, run `kleya node provider setup aws`. The checks before a launch are:
 - **Account or region mismatch:** The KMS key ARN must match `arn:<partition>:kms:<region>:<account>:key/<id>` for the active STS caller account and target region.
 - **Key spec / usage:** The KMS key must be enabled, `SYMMETRIC_DEFAULT`, and `ENCRYPT_DECRYPT`.
 - **Instance profile:** Must match `arn:<partition>:iam::<account>:instance-profile/...` and attach **exactly one** IAM role.
@@ -224,6 +287,22 @@ If the launch exits `74` instead, the release could not be read. Check that `htt
 
 The provider plugin is of another version than your `kleya`. Nothing was started. Run `kleya node provider update aws`. If you built `kleya` yourself, build `kleya-node-aws` from the same commit.
 
+### The provider plugin `is probably of another version` (exit `74`)
+
+The provider plugin is older or newer than your `kleya`. A launch finds this out before it starts anything. A `kleya` that is older than `kleya-node-aws` can get exit `2` and `this kleya names no backend for the launch` instead. If the message says that a Node may have been launched all the same, follow it. Run `kleya update`, which replaces both. Kleya does not publish plugins of others: get a version of yours that lists its `backends` ([wire contract](nodes.md#wire-contract)).
+
+### `not certain which Node is called` (exit `70`)
+
+The provider denied access to one of its backends, so a Node of the same name can be there. Nothing was done. Take the ID from `kleya list` and use it in place of the name, or get the missing permission. The lines above the message name the backend and the reason.
+
+### `started the Node ... on the backend` or `was asked for a plan only and started the Node` (exit `74`)
+
+The provider plugin did not do what it was asked for, and a Node runs and may cost money. End it with the command from the message, and tell the author of the plugin. `kleya-node-aws` does neither.
+
+### `does not know the backend` (exit `2`)
+
+`--backend`, or `backend` in `[providers.aws]`, names a backend that the plugin does not have. The message lists those that it has, and nothing was started. `kleya-node-aws` has only `ec2`, so you can leave the setting out.
+
 ### No capacity (exit `71`) or quota reached (exit `72`)
 
 Nothing was started in either case. The message names the instance type, market, region and zone, and what AWS said.
@@ -243,9 +322,32 @@ Nothing was started in either case. The message names the instance type, market,
 
 A handle is an ID or an exact name: `dev*`, `Dev` and `dev` are three different names. Take the ID or the name from `kleya list`. On AWS, a Node whose name looks like an instance ID (`i-` and at least 8 hexadecimal digits) is found only by its own ID.
 
+If stderr says `i-... had this name and has ended`, the Node was terminated. AWS still lists it for about an hour, as `Terminating` or `Terminated`, but its name no longer finds it. Its ID does.
+
 Exit `70` can mean that the provider did not say whether the handle is an ID, for example because AWS throttled the request. Nothing was done. Repeat the command. `kleya` does not go on to look for a Node of that name, because that could be the wrong one.
 
-If this host knows the Node but its machine is gone, `kleya terminate` exits `3` and keeps its record. Check that `--region` and `--profile` are those of the launch. The plugin of another provider than AWS may accept the end of a machine that is gone: then `kleya terminate <ID> --yes` removes the record.
+### `kleya terminate` keeps the record of a Node (exit `3`)
+
+The provider does not know the machine, but that does not prove that it is gone. stderr says what is missing:
+
+- **`the record of 'dev' is for ..., and the provider looked in ...`:** Repeat the command with the `--region` and `--profile` of the launch. The Node may still run there.
+- **`was written less than 10 min ago`:** AWS can take minutes to show a new instance. Repeat the command later.
+- **`the provider did not say in which account it looked`:** On AWS, check your login with `aws sts get-caller-identity`. If the message also says `at the endpoint that is configured in place of AWS`, that endpoint knows nothing about the Nodes in your account. Look for `endpoint_url` in the configuration of `kleya` and in your AWS profile, and for `KLEYA_AWS_ENDPOINT_URL` and `AWS_ENDPOINT_URL*` in the environment, and repeat the command without it. With a private endpoint that you cannot do without, the record stays. A plugin that is older than your `kleya` never says where it looked: run `kleya node provider update aws`. The plugin of another provider may not support this.
+- **`was enrolled by hand`:** No provider can end the Node or say that it is gone. If you no longer need it, run `kleya node revoke dev`. That cannot be undone.
+
+A record that names only a region was made without an answer about the account, by an earlier version. `kleya terminate` removes it only while AWS still shows the instance, for about an hour after its end. Otherwise `kleya node revoke` takes the Node out of `kleya list` and `kleya status`.
+
+### `nothing was started, because AWS did not say to which account` (exit `70`)
+
+`kleya launch` needs to know the account, so that the record of the Node says where it is. Run `aws sts get-caller-identity` with the same profile. If your login has expired, log in again. If a policy denies `sts:GetCallerIdentity`, have it allowed.
+
+### `the name 'dev' is taken` (exit `2`)
+
+`kleya launch` starts no second Node with a name that is [in use](cli-reference.md#names-of-nodes). Choose another `--name`.
+
+- **`is taken on this host by i-...`:** If you no longer need that Node, end it with the command from the message. If it is already gone, the same command removes its record. Use the `--region` and `--profile` of its launch.
+- **`is taken on this host by a Node that was enrolled by hand`:** The name stays taken, also after `kleya node revoke`.
+- **`is taken at aws by i-...`:** A Node in this account and region has the name. It can belong to somebody else.
 
 ### `has the form of the ID of a Node` (exit `2`)
 
@@ -260,6 +362,16 @@ If this host knows the Node but its machine is gone, `kleya terminate` exits `3`
 
   Check that the instance has outbound internet/S3 access to download its binaries from `https://dl.kleya.dev`, and that the instance's architecture (`arm64` vs `x86_64`) matches `ami_alias` and `instance_type`. If you name binaries in `[providers.aws.artifacts.*]`, also check that every `sha256` matches its file.
 
+### A launch did not attach the Library (exit `2` or `74`)
+
+Unless nothing was started, the Node runs, so do not launch again.
+
+- **`the Node refused the Library '...'`** (exit `2`): the lines before it name what is in conflict. Rename or remove it on the Node, or change the Library, and then run the commands that `kleya` prints under `To go on`.
+- **`the Node does not have the Library '...'`**: the launch ended before this step. Wait until the Node is ready, and run the commands below that line in their order.
+- **`the Library '...' cannot be used`** (exit `2`): nothing was started. The Library is `default_library` in the file that the error names. Correct one of the two, or launch with `--no-library`.
+- **Another reason, or an interrupt:** run the commands under `To go on`. If the Node has the Library already, `kleya library attach` changes nothing.
+- **`the settings of --machine and the Library '...' exclude each other`** (exit `2`): nothing was started. The document manages a file that the Library writes to, or moves the directory of a harness with a variable such as `CODEX_HOME`. Remove that, or launch with `--no-library`.
+
 ### `Node '...' did not answer within 30 s` (exit `74`)
 
 `kleyad` could not reach the Node. It may still be starting, for example shortly after a reboot, or it is stopped or has no network. `kleya list` shows its state. After 3 seconds the command says `waiting for Node '...' to answer`. Repeat it when the Node runs; only `kleya launch` waits for longer.
@@ -272,14 +384,14 @@ The session ended without the program's exit status. Most often `kleyad` or `kle
 
 ### A Node is missing from `kleya list`
 
-`kleya list` asks the provider about one region of one account. If it does not show a Node that you have paired, it says on stderr `paired, but not in this answer: dev (123456789012/us-west-1)`. Such a Node can still run and cost money. List its region with `kleya --region us-west-1 list`, or its account with the matching `--profile`. If it was ended without `kleya`, forget it with `kleya node revoke dev`.
+`kleya list` asks the provider about one region of one account. If it does not show a Node that you have paired, it says on stderr `paired, but not in this answer: dev (123456789012/us-west-1)`. Such a Node can still run and cost money. List its region with `kleya --region us-west-1 list`, or its account with the matching `--profile`. If it was ended without `kleya`, `kleya terminate dev` with that region and profile [removes its record](cli-reference.md#kleya-terminate). It asks first, and it asks before it ends a Node that still runs.
 
 ### `kleya status` says `did not answer`
 
 The Node may be starting, stopped or gone. The other lines are complete all the same.
 
 - If its provider still lists it, start it or wait. `kleya list --provider aws` shows its state.
-- If it was ended without `kleya`, for example a spot instance that was taken back, forget it with `kleya node revoke dev-3`. That cannot be undone. Until then, `kleya status` exits with `74` or `1`.
+- If it was ended without `kleya`, for example a spot instance that was taken back, remove its record with `kleya terminate dev-3` and the `--region` and `--profile` of its launch. For a Node that you enrolled by hand, use `kleya node revoke dev-3`, which cannot be undone. Until then, `kleya status` exits with `74` or `1`.
 - `does not accept this host` means that the Node is paired with another machine, or no longer with this one. Pair it again with [`kleya node enroll`](cli-reference.md#kleya-node-enroll).
 
 ### LAN / loopback peer dialing
@@ -290,26 +402,30 @@ When testing or running Nodes on a private network without public iroh discovery
 KLEYA_PEER_DIRECT_ADDRS=192.168.1.50:51820 kleya connect my-box
 ```
 
-## Loopback NFSv3 mount tips (macOS & Linux)
+## Mounting a Space (macOS and Linux)
 
 ### Linux (`mount -t nfs`)
 
 - **Missing `mount.nfs`:** Install `nfs-utils` (AL2023/RHEL/Fedora: `sudo dnf install -y nfs-utils`; Debian/Ubuntu: `sudo apt-get install -y nfs-common`).
-- **Non-root passwordless sudo:** When running `kleya-spaced` as a non-root user on Linux, `space-nfs` runs `sudo -n mount -t nfs ...` and `sudo -n umount ...`. If `sudo -n` fails with `a password is required`, grant passwordless `mount`/`umount` for your user or run the mount helper with appropriate privileges. It also runs `sudo -n tee /sys/fs/nfs/<DEVICE>/shutdown` before it removes a mount by force, so that no program keeps waiting for it. Without the right to do that, it tells you if one [still does](#programs-or-sync-hang-after-a-space-was-unmounted-by-force).
+- **Non-root passwordless sudo:** `kleya-spaced` runs `sudo -n mount -t nfs ...` and `sudo -n umount ...`. If this fails with `a password is required`, allow your user to run `mount` and `umount` without a password. It also runs `sudo -n tee /sys/fs/nfs/<DEVICE>/shutdown` before it removes a mount by force, so that no program keeps waiting for it. Without the right to do that, it tells you if one [still does](#programs-or-sync-hang-after-a-space-was-unmounted-by-force).
 - **Unresponsive stale mount after a crash:** If `kleya-spaced` was killed, its mount stays without a server, and programs that use it hang. `kleya space mount` removes that mount and [goes on with your edits](spaces.md#what-stays-on-a-host). If it fails with `an earlier mount of space '<NAME>' is still at ...`, or because a program still answers at the address of its server, run the command that the message names and mount again.
 
 ### macOS (`mount_nfs`)
 
-- macOS ships `/sbin/mount_nfs` and `/sbin/umount` natively (no FUSE or kernel extension needed).
-- Mounts use `locallocks,nobrowse,nosuid,nodev,vers=3` over a Unix socket that only you can open, so Spotlight and Finder do not index or interfere with sparse workspaces.
+- You need not install anything: macOS has what a mount needs.
+- Spotlight does not index a Space, and the Finder does not show it as a disk.
 - If `kleya-spaced` was killed, its mount stays without a server. Close shells and editors inside `~/space/<NAME>` and run `kleya space mount` again, which removes the old mount first and can take 10 seconds longer for that. If it says that an earlier mount is still there, run `umount -f ~/space/<NAME>` and mount again.
-- **Offline cold reads:** Reading an uncached file while offline waits, and fails with an I/O error after 15 seconds. Reconnect to S3 or a peer with the chunk and retry. Right after mounting a large Space, a read can wait for longer, because `kleya-spaced` is still [finding out where the contents are](spaces.md#where-file-contents-come-from).
+- **Reading a file fails with an I/O error after 15 seconds:** This machine does not have the file yet, and reaches neither the bucket nor a host that has it. Restore the connection and repeat it. Right after mounting a large Space, a read can wait for longer, because `kleya-spaced` is still [finding out where the contents are](spaces.md#where-file-contents-come-from).
+
+### `No such file or directory` for a Space (exit `74`)
+
+If `kleya space status <NAME>` prints only `io: No such file or directory (os error 2)`, this machine does not know a Space of that name. Look for `<NAME>.json` in `~/.config/kleya/spaces/`, and check the name.
 
 ### `this machine cannot mount a Space`
 
 `kleya space mount` exits with status 2 and signs no grant if a mount can never succeed on this Linux machine. The message gives the reason:
 
-- **`the host does not allow CAP_SYS_ADMIN`** or **`Operation not permitted`:** you are in a container or a user namespace. Mount the Space on its host instead.
+- **`the host does not allow CAP_SYS_ADMIN`** or **`Operation not permitted`:** you are in a container or a user namespace. Mount the Space on its host instead. There is also a [local copy](spaces.md#a-node-that-cannot-mount-a-local-copy), which is a preview for tests.
 - **`the host does not allow new privileges (NoNewPrivs)`:** `kleya-spaced` was started from a sandbox, in which `sudo` does not work. Start it from an ordinary shell.
 - **`Protocol not supported`:** the kernel has no NFSv3 client. Some distributions have it in a separate package of kernel modules.
 
@@ -358,6 +474,8 @@ The first message ends with the reason that `kleya-spaced` itself has given, for
 
 The second one says `kleya-spaced is already running` if another `kleya-spaced` still has the Space but does not answer. Usually it is about to end after an unmount, and `kleya` has waited for it for five seconds. Repeat the command. If the message stays, look for the process with `pgrep -fl kleya-spaced`.
 
+If the unmount itself is still storing edits, `kleya` waits for up to 30 seconds and then says `the unmount of space '...' that is under way did not end within 30s`. Repeat the command once the unmount has ended.
+
 ### `name each workspace that the node may change with --ws`
 
 `kleya space attach --node` exits `2` without `--ws` and `--shared-write`. Name each workspace, for example `--ws agent-1 --ws agent-2`, or give the Node [full access](spaces.md#what-a-node-may-change) with `--shared-write`. The message names the workspaces that the Node says it holds. Check that list before you use it.
@@ -382,7 +500,7 @@ A program that had a file of the Space open may get `Stale file handle`, or hang
 
 `kleya status` says this about a Space that has not heard from its bucket for five minutes or longer. Until that is over, edits stay on this host, and nothing arrives from other hosts. `kleya space status` can show `state=clean` meanwhile, because there is nothing to store.
 
-- **On your own machine**, the usual cause is a login that has expired. The error is then often no more than `dispatch failure`. With AWS IAM Identity Center, run `aws sso login` with the profile of the Space. `kleya-spaced` tries again by itself within a minute.
+- **On your own machine**, the usual cause is a login that has expired. The line then says `the AWS login has expired` and names the command that renews it, for example `aws sso login --sso-session corp`. `kleya-spaced` tries again by itself within a minute. `there are no AWS credentials` means that nobody has logged in, or that `kleya-spaced` was started without the `AWS_PROFILE` that you use. `the clock of this host is wrong` means that its time is too far from that of the bucket. Set the clock; no login helps.
 - **Otherwise** check the network, and whether the bucket and its access keys still exist.
 - **On a Node**, its network may be gone, or its credentials have expired. Run `kleya space attach <NAME> --node <HANDLE>` again, with the `--ws` or `--shared-write` that it had.
 - **If the error is not about the network or the login**, the bucket may be reached all the same. A host whose access is limited to workspaces is also named here if it cannot apply what another host has contributed. The error says why, for example a lock file that Git has left, or `large objects are still being fetched`, which ends by itself.
@@ -400,9 +518,47 @@ Look at the `shared` line of `kleya space status <SPACE>` on both hosts.
 
 If `last_error` says `snapshot CBOR exceeds limit`, the repository has too many loose objects for one snapshot. Run `git gc` in the Space on the host with the commits.
 
+### `Cannot find module` or `TS2307` in a Space
+
+pnpm and uv keep packages [outside the mount](spaces.md#packages-and-build-files-outside-the-mount) in `kleya space exec`, and the workspace has links to them.
+
+- **After an unmount, a crash or `scratch clean --host-files`** the packages are gone and the links are left. Run `uv sync`. For pnpm delete `node_modules/` and run `pnpm install`: 11.23 to 11.27 and 12.0 to 12.6 otherwise answer `Already up to date` and repair nothing.
+- **A program from `pnpm add -g`** that was installed in `kleya space exec` has lost its packages at the unmount. Install it again outside, or with `--no-host-files`.
+- **A package imports what it does not declare.** Add the dependency with `packageExtensions` in `pnpm-workspace.yaml`.
+- **A bundler, a development server or a container** does not follow the links, or may not read files outside the project. Allow it the directory in `KLEYA_HOST_DIR`, or set `virtualStoreType: project` in `pnpm-workspace.yaml`.
+
+### `ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY`
+
+`node_modules/` was installed into the mount before, and pnpm wants to replace it. Without a terminal it cannot ask. Delete `node_modules/` and repeat the command, or keep it with `--no-host-files`.
+
+### ``Failed to parse: `.../config/uv/uv.toml` ``
+
+The `uv` that runs is older than 0.11.22 and does not know a setting that Kleya has written. `kleya space exec` looks at each `uv` in `PATH`, but not at one that the project has installed or that a version manager chooses. Update it, set `UV_NO_CONFIG=1` for the command, or start it with `--no-host-files`.
+
+### `.venv`: `File exists (os error 17)`
+
+`uv` was started outside `kleya space exec`, and `.venv` is a link to an environment that is gone. Run `uv sync` in `kleya space exec`, or delete `.venv`.
+
+### Cargo hangs, or build files are missing in `target/`
+
+In `kleya space exec`, Cargo from 1.91 on keeps its intermediate files [outside the mount](spaces.md#packages-and-build-files-outside-the-mount). `target/` has only the finished programs.
+
+- **A build that stops at `Compiling` and never ends.** A build script starts Cargo for its own workspace. Both now use one build directory, and each waits for the other. `cargo build -vv` then says `Blocking waiting for file lock on build directory`. Stop the build, and remove `CARGO_BUILD_BUILD_DIR` from the environment of the inner Cargo, for example with `Command::env_remove`. To go on without a change, run the build with `env -u CARGO_BUILD_BUILD_DIR`. `kleya space exec` recognizes most such scripts and [leaves Cargo alone](#pnpm-uv-or-cargo-keeps-its-files-in-the-mount), but not one that was written after the shell was opened, or one that starts Cargo through `make` or a crate that Kleya does not know. On Linux it notices such a build within about 20 seconds and says `a build waits for ever`, except in a session on a Node and with `--no-watch`.
+- **A script or test finds nothing in `target/debug/deps` or `target/debug/build`,** or no program beside its own. Use `CARGO_BIN_EXE_<name>` in tests, and the paths that `cargo build --message-format json` prints in scripts.
+- **A program in `target/` is new after each `cargo build`,** also if nothing was compiled, because it is copied from the other disk. `make` then repeats what depends on it.
+- **`No such file or directory` during a build** follows an unmount or `scratch clean --host-files` that has deleted the files. Build again.
+
+To have everything in `target/` again, set `target-dir = "target"` under `[build]` in `.cargo/config.toml`, or use `--no-host-files`.
+
+### `pnpm`, `uv` or `cargo keeps its files in the mount`
+
+`kleya space exec` could not find out whether you or the project have chosen a place for packages or build files, and so changed nothing for this tool. The rest of the line has the reason: a settings file that cannot be read, a `uv` that is too old, or a `uv` in `PATH` that another host or the project can have put there, such as one in an activated `.venv` of the Space.
+
+**`'build.rs' seems to start another Cargo`,** or `'Cargo.toml' uses 'escargot' in a build script`: Such a build could wait for ever, so Cargo builds in the mount as before, only slower. If the script removes `CARGO_BUILD_BUILD_DIR` from the environment of the Cargo that it starts, for example with `Command::env_remove`, both work outside the mount.
+
 ## Exit code `75` (`LeaseFenced`) recovery
 
-Exit code **`75`** (`Error::LeaseFenced`) means that this host may not write to a Space workspace any more. `kleya space status <SPACE>` says why:
+**Exit code `75` means that another machine has taken over your workspace, or that this one could not reach the bucket for too long.** This host may not write to the workspace any more. Your edits are kept. `kleya space status <SPACE>` says why:
 
 - **`paused`:** The workspace is in `strict` mode and could not check its lease in S3 for **120 seconds**. It is read-only, and your edits stay on this host. Restore the connection to S3. The workspace is writable again within about 20 seconds, without a new attach, unless another host has taken it. Then start the program again that `kleya space exec` has stopped. If this happens often, attach the workspace with `--lease-mode optimistic`.
 - **`fenced`:** Another host has taken over the workspace (`--takeover`). Follow the steps below.
@@ -442,6 +598,34 @@ After a takeover, `kleya-spaced` switches the workspace read-only, stores your v
    Commits that this host has not stored yet go out with the next workspace that it attaches, so attach one and wait for `state=clean` in the `shared` line of `kleya space status <SPACE>`. See [Getting edits back from a quarantine](spaces.md#getting-edits-back-from-a-quarantine) for what happens to each file, to commits, and to quarantines of a host that is gone.
 
 If `restore` exits `74`, its message says what is missing: the restored files are not in the bucket yet, so keep the quarantine until `kleya space ws flush` succeeds; or its commits and artifacts are not all shown, so repeat the command once the named problem is solved; or the content of a file is gone from the bucket. In that case, look for it in `ws/.quarantine/` on the host that made the edits before you delete anything.
+
+### `jj may hide commits`, or files disappeared after a `jj` command
+
+`kleya-spaced` sets `git.abandon-unreachable-commits = false` in each `jj` repository of a Space. Without that, `jj` prints `Abandoned <n> commits that are no longer reachable` when a branch is gone, and removes the files of these commits. If `last_error` in the `shared` line of `kleya space status <SPACE>` says `jj may hide commits in ws/<ws>`, the setting is missing there. The reason follows:
+
+- **`Permission denied` or `Read-only file system`:** `kleya-spaced` cannot write to `~/.config/jj/`, or to `$XDG_CONFIG_HOME/jj/`. Correct the permissions.
+- **`jj is not installed`:** `kleya-spaced` looks on its own `PATH` and in `~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. Install `jj` in one of them. If nobody uses `jj` on this host, you can ignore the line.
+- **`Configuration cannot be parsed`:** correct the file that the message names.
+- **`jj has not answered within 5 seconds`:** the host is busy, or your home directory is slow. If the line stays, run `jj config list --repo` in the workspace to see what `jj` waits for.
+
+If `local_only` has `the settings in <path> cannot be moved to your configuration directory yet`, the cause is the same. These are settings of a `jj` before 0.37, and they stay where they are until `~/.config/jj/` can be written.
+
+It is tried again within a minute. If files disappear although `last_error` names nothing, your shell may have another `XDG_CONFIG_HOME` than `kleya-spaced`, and then `jj` reads other settings. In both cases, run this in the workspace yourself:
+
+```bash
+jj config set --repo git.abandon-unreachable-commits false
+```
+
+**To get hidden commits back**, for example those that an earlier version of Kleya has not protected, set the value as above, and then look for the operation `import git refs` that hid them:
+
+```bash
+jj op log                               # find the ID of the operation
+jj op show <operation>                  # lists the commits as (hidden)
+jj bookmark create rescued -r <commit>  # the last one that you need: those before it come along
+jj rebase -s @ -d rescued               # put your current work on top of it
+```
+
+`jj op restore` brings them back too, but it also takes everything out of the workspace that you have done since.
 
 ### `Ref was in a conflicted state from the last import`
 
@@ -664,6 +848,7 @@ An earlier version of Kleya made a second store, or somebody has copied one. Bot
 - **Its file system is not suitable.** Use APFS on macOS, and ext4 or XFS on Linux.
 - **It is not empty.** `<store_dir>/<NAME>/` has files that are not of this Space. Name another directory.
 - **It is in the place of a local store.** The directory belongs to the store of another Space, which would delete yours with its own. Name one beside it.
+- **It is among the host files of a Space.** Everything in `~/.cache/kleya/workspaces/<ID>/` is deleted when that Space is unmounted. Name another directory.
 - **It has a marker that this host does not know.** Another computer uses the disk for a Space of the same name, or this host has given the store up. Only if you are sure that no other computer uses it, delete `place.json` there and repeat the command.
 
 ### `missing field 'key_id'` when attaching a Space
@@ -713,18 +898,22 @@ The message names the file or entry and the rule. The [Library Guide](library.md
 - **`is writable by its group or by others`:** Git and some archives create such files with a permissive `umask`. Run `chmod -R go-w <directory>`.
 - **`the Library is in the Space that is mounted at …`:** Copy the Library to a directory outside the Space, for example `~/.config/kleya/libraries/<name>`.
 - **`fetches a program without an exact version`:** Name an exact version in `args`, or set `floating = true` for this server.
-- **`antigravity reads only literal headers`:** Give the server a `harnesses` list without `antigravity`.
+- **`omp leaves out the header …, because it is empty`:** Give the header a value, or give the server a `harnesses` list without `omp`.
+- **`antigravity reads only literal headers`:** Give the server a `harnesses` list without `antigravity`. If Antigravity CLI needs it too, add a second server with a `command` and `harnesses = ["antigravity"]`, which gets the credential in `env`.
 
 ## `kleya library attach` or `detach` is refused (exit `2`)
 
 Nothing was changed on that Node. Each `conflict` row names the item and the reason:
 
-- **`exists already and was not written by Kleya`:** You or a harness have a skill or server of this name. Rename or remove it on the Node, or rename it in the Library. `--force` never replaces it.
+- **`exists already and was not written by Kleya`:** You or a harness have a skill or server of this name. Rename or remove it on the Node, or rename it in the Library. `--force` never replaces it. A server in `~/.omp/agent/.mcp.json` counts too, because Kleya's in `mcp.json` would hide it from OMP.
 - **`cannot be parsed or has duplicate keys`:** Repair the file. The harness probably cannot read it either.
+- **`cannot be parsed` for `~/.omp/agent/mcp.json`:** This file must be plain JSON, also if it looks right to you: OMP ignores all of it for a comment or a trailing comma, and part of it for a byte order mark. Remove them.
 - **`has mixed line endings or scattered dotted keys`:** Kleya could not write this TOML file back unchanged. Use one kind of line ending, and put dotted keys of one table next to each other.
-- **`leads through a symlink or is no regular file`:** Replace the link by a real directory or file.
+- **`leads through a symlink or is no regular file`:** Replace the link by a real directory or file. For `~/.omp/agent/.mcp.json`, you can also move its servers to `mcp.json` and remove the link: Kleya cannot see which of them it would hide from OMP.
 - **`exists beside another configuration file of the harness`:** Keep only one of `opencode.json` and `opencode.jsonc`.
 - **`is set by the machine settings of the Node`:** Remove the file or variable from the document of `kleya node configure`.
+
+If the reason is `the index is not valid at column …`, the `kleya-noded` of the Node is older than your `kleya` and does not know a harness of the Library. [Update the Node](nodes.md#updating-revoking-and-terminating-nodes), or write a `harnesses` list without the new names into the Library.
 
 `modified` and `missing` rows are items of Kleya that somebody has changed on the Node. Save what you need, and repeat the command with `--force`.
 
@@ -737,5 +926,5 @@ If a command exits `74` with `the earlier state is not back yet`, or every `kley
 - **`release … does not contain, or lists no digest for: …` (exit `74`):** The release has no archive for a binary installed in `bin_dir`, so nothing was replaced. The named binaries speak one protocol revision with `kleya`, and a partial update would leave them unable to work together. Wait for a complete release or name another with `--version`. If you no longer want the binary, delete it from `bin_dir` and run `kleya update` again.
 - **`Replaced: … Not replaced: …` (exit `74`):** Replacing the binaries stopped part way, for example because a directory is in the place of one. Remove the cause given at the start of the message and run `kleya update` again. It replaces only what is not yet at the new version. `kleya` is replaced last, so `kleya --version` shows the old release until then.
 - **`… cannot be updated: trusted …` (exit `74`):** A binary in `bin_dir`, or the directory itself, fails the [trust checks](#trusted-bin_dir-and-plugin-permission-errors), so it was not run to learn its version, and nothing was replaced. Fix its permissions or delete it.
-- **`kleya-spaced` marked `stage-only`:** Expected behavior whenever Spaces are mounted locally so active NFSv3 mounts are never interrupted. Unmount Spaces and remount to pick up the new binary. If the release notes ask for it, peers cannot fetch from a mounted Space until you do, and read from S3 instead.
-- **Active capabilities during daemon retirement:** If `kleyad` has active capabilities running after `kleya update`, it stays alive until you run `kleya daemon stop` when ready. On a Node, run `sudo systemctl restart kleyad` instead.
+- **`kleya-spaced` is marked `stage-only`:** This is no error. A Space that is mounted goes on with the old `kleya-spaced`, so that your programs are not interrupted. Unmount it and mount it again to use the new one. If the release notes ask for it, peers cannot fetch from a mounted Space until you do, and read from S3 instead.
+- **The old `kleyad` still runs after `kleya update`:** It stays while something uses it, such as a mounted Space. Run `kleya daemon stop` when you are ready. On a Node, run `sudo systemctl restart kleyad` instead.

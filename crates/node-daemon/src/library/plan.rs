@@ -12,13 +12,15 @@ use super::{
 use kleya_core::{Error, Result};
 use node_core::{
     library::{
-        config::{ConfigFile, Edited, Entry, Fields},
-        harness::{config_names, rival_keys, ConfigTable, FileSource, Rendered},
+        config::{is_strict_json, ConfigFile, Edited, Entry, Fields},
+        harness::{config_names, rival_keys, second_file, ConfigTable, FileSource, Rendered},
         limits::{LIBRARY_BUNDLE_BYTES_MAX, LIBRARY_CONFIG_BYTES_MAX},
-        HarnessId, Library, LibraryCause, LibraryServerName,
+        machine::{directories_to, managed, moved},
+        Library, LibraryCause, LibraryServerName,
     },
     RemoteMachine,
 };
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What a change would do.
@@ -164,6 +166,10 @@ fn config_record(
         Ok(depth) => depth,
         Err(cause) => return Ok(Err(cause)),
     };
+    // Only here, so that a comment that somebody adds later stops neither `status` nor `detach`.
+    if table.is_strict_json && !bytes.as_deref().is_none_or(is_strict_json) {
+        return Ok(Err(LibraryCause::Syntax));
+    }
     Ok(Ok(ConfigRecord {
         format: table.format,
         keys: table.keys.iter().map(|key| (*key).to_owned()).collect(),
@@ -181,11 +187,6 @@ pub fn read_config(home: &Tree, path: &str) -> Result<Edited<Option<Vec<u8>>>> {
         Found::Large { .. } => Err(LibraryCause::Size),
         Found::Refused(cause) => Err(cause),
     })
-}
-
-/// Every directory that leads to `path`, without the home directory.
-pub fn directories_to(path: &str) -> impl Iterator<Item = &str> {
-    path.match_indices('/').map(|(at, _)| &path[..at])
 }
 
 fn new_directories(home: &Tree, record: &Record) -> Result<BTreeSet<String>> {
@@ -255,6 +256,41 @@ impl Plan {
         if let Err(cause) = assessed {
             self.items.add(path.to_owned(), Finding::Conflict(cause));
         }
+        if let (Some(to), Some(second)) = (&to, second_file(path)) {
+            self.compare_second(home, second, from.as_ref(), to)?;
+        }
+        Ok(())
+    }
+
+    /// Refuse each new server that would hide one of the user in the file `second`. If Kleya does
+    /// not read that file, but the harness may, nobody knows what would be hidden.
+    fn compare_second(
+        &mut self,
+        home: &Tree,
+        second: &str,
+        from: Option<&ConfigRecord>,
+        to: &ConfigRecord,
+    ) -> Result<()> {
+        let is_new =
+            |name: &&LibraryServerName| from.is_none_or(|from| !from.entries.contains_key(*name));
+        let mut new = to.entries.keys().filter(is_new).peekable();
+        if new.peek().is_none() {
+            return Ok(());
+        }
+        let bytes = match read_config(home, second)? {
+            Ok(bytes) => bytes.unwrap_or_default(),
+            Err(cause) => {
+                self.items.add(second.to_owned(), Finding::Conflict(cause));
+                return Ok(());
+            }
+        };
+        let keys: Vec<&str> = to.keys.iter().map(String::as_str).collect();
+        let hidden = second_servers(&bytes, &keys);
+        for name in new.filter(|name| hidden.contains(name.as_str())) {
+            let item = format!("{second}#{}.{name}", keys.join("."));
+            self.items
+                .add(item, Finding::Conflict(LibraryCause::Exists));
+        }
         Ok(())
     }
 
@@ -319,37 +355,20 @@ impl Plan {
     }
 }
 
-/// Variables of the machine settings that move the files of one of `harnesses`.
-pub fn moved<'a>(
-    harnesses: &'a [HarnessId],
-    machine: &'a RemoteMachine,
-) -> impl Iterator<Item = &'static str> + 'a {
-    let variables = harnesses
-        .iter()
-        .filter_map(|harness| harness.directory_variable());
-    let all = ["HOME"].into_iter().chain(variables);
-    all.filter(|name| machine.env.contains_key(*name))
-}
-
-/// Files of the machine settings that are, or stand in the way of, one of `paths`. Names that
-/// differ only by case are one file on most Macs, and count as one everywhere.
-pub fn managed<'a>(paths: impl Iterator<Item = &'a str>, machine: &RemoteMachine) -> Vec<String> {
-    let mut names: BTreeSet<&str> = BTreeSet::new();
-    for path in paths {
-        names.insert(path);
-        names.extend(config_names(path).unwrap_or_default());
+/// Names of the servers that a harness finds in its second file, which Kleya never changes. The
+/// harness takes duplicate keys and a byte order mark. What is no JSON has no servers.
+fn second_servers(bytes: &[u8], keys: &[&str]) -> BTreeSet<String> {
+    debug_assert!(bytes.len() <= LIBRARY_CONFIG_BYTES_MAX);
+    debug_assert_ne!(keys.len(), 0);
+    let text = String::from_utf8_lossy(bytes);
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let value = serde_json::from_str::<Value>(text).unwrap_or_default();
+    let mut table = Some(&value);
+    for key in keys {
+        table = table.and_then(|table| table.get(key));
     }
-    let ways: BTreeSet<&str> = names.iter().copied().flat_map(directories_to).collect();
-    let managed = machine.files.keys().filter(|file| {
-        // Written as in the document, which can have more than one spelling of a path.
-        let file: Vec<_> = file
-            .split('/')
-            .filter(|part| !matches!(*part, "" | "."))
-            .collect();
-        let file = file.join("/").to_ascii_lowercase();
-        names.contains(file.as_str()) || ways.contains(file.as_str())
-    });
-    managed.cloned().collect()
+    let names = table.and_then(Value::as_object).into_iter();
+    names.flat_map(|table| table.keys().cloned()).collect()
 }
 
 const fn forced(finding: Finding, is_wanted: bool) -> Finding {

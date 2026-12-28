@@ -4,18 +4,15 @@
 //! cancellation of in-flight polls on `cancel` RPC or SIGINT.
 
 use crate::{
-    client::load_sdk_config,
+    backend::{Backend, ComputeBackend, LaunchOutcome, Verified},
     config::AwsProviderConfig,
-    ec2::{AwsEc2Provider, LaunchOutcome},
-    enrollment::{self, SealRequest},
-    identity,
-    setup::{self, Place, Prepared, Setup},
+    setup::{self, Prepared, Stepped},
     AwsPluginError, Result,
 };
 use async_trait::async_trait;
 use kleya_core::remote::Enrollment;
 use node_core::{
-    decode_rpc_line, encode_rpc_line, NodeKind, NodeLaunchSpec, NodeProviderInfo,
+    decode_rpc_line, encode_rpc_line, BackendName, NodeLaunchSpec, NodeProviderInfo,
     NodeProviderRequest, NodeProviderResponse, ProviderErrorCode, ProviderNode, ProviderNodeId,
     SetupPlan, SetupSpec, SetupStepOutcome, SetupStepState, FRAME_MAX, NODE_PROVIDER_PROTOCOL,
 };
@@ -31,7 +28,7 @@ use zeroize::Zeroize as _;
 pub struct EnrollmentSealParams<'a> {
     /// Pinned KMS delivery key ARN.
     pub delivery_key: &'a str,
-    /// Target EC2 instance ID.
+    /// The Node that the secret is for.
     pub host_id: &'a ProviderNodeId,
     /// 64-hex launch nonce.
     pub nonce: &'a str,
@@ -45,17 +42,46 @@ pub struct EnrollmentSealParams<'a> {
     pub provider_config: &'a serde_json::Value,
 }
 
+/// The backend and enrollment mode of a launch, with what was verified for them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settled {
+    /// The backend that the launch will use.
+    pub backend: Backend,
+    /// Its enrollment mode.
+    pub enrollment: Enrollment,
+    /// What the backend found.
+    pub verified: Verified,
+}
+
+impl Settled {
+    fn into_response(self, id: u64) -> Result<NodeProviderResponse> {
+        Ok(NodeProviderResponse::Preflight {
+            id,
+            scope: self.verified.scope,
+            backend: self.backend.wire_name()?,
+            enrollment: self.enrollment,
+            delivery_key: self.verified.delivery_key,
+        })
+    }
+}
+
 /// Trait abstracting `kleya-node-aws` operations for deterministic RPC testing.
 #[async_trait]
 pub trait NodeProviderBackend: Send + Sync + 'static {
     /// Static provider metadata.
-    fn describe_provider(&self) -> NodeProviderInfo;
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a backend has a name that the protocol does not allow.
+    fn describe_provider(&self) -> Result<NodeProviderInfo>;
 
-    /// Verify cloud prerequisites for `--enrollment secret`.
+    /// Settle the backend and enrollment mode of a launch, and verify what both need.
     async fn enrollment_preflight(
         &self,
+        backend: Option<&BackendName>,
+        enrollment: Option<Enrollment>,
         provider_config: &serde_json::Value,
-    ) -> Result<(String, String)>;
+    ) -> Result<Settled>;
 
     /// Launch or dry-run plan a Node.
     async fn launch(
@@ -123,59 +149,39 @@ pub struct AwsBackend {
 }
 
 impl AwsBackend {
-    async fn sdk(cfg: &AwsProviderConfig) -> aws_config::SdkConfig {
-        let endpoint = cfg.effective_endpoint_url();
-        load_sdk_config(&cfg.region, endpoint.as_deref(), cfg.profile.as_deref()).await
+    /// The backend of the Node `id`. Another form of ID is refused before any call.
+    async fn backend_of(
+        id: &ProviderNodeId,
+        provider_config: &serde_json::Value,
+    ) -> Result<Box<dyn ComputeBackend>> {
+        let cfg = AwsProviderConfig::from_value(provider_config)?;
+        Ok(Backend::of_node(id)?.connect(cfg).await)
     }
 
-    /// The EC2 provider for `cfg`. If the account is pinned, nothing but it is asked for before
-    /// it is known to be the right one.
-    async fn build_ec2(cfg: &AwsProviderConfig) -> Result<AwsEc2Provider> {
-        let sdk = Self::sdk(cfg).await;
-        let setup = match identity::resolve(&sdk, cfg.account_id.as_deref()).await {
-            Ok(identity) => {
-                let place = Place::of(&identity, &cfg.region, cfg.profile.as_deref());
-                Some(Setup::new(&sdk, place))
-            }
-            Err(err) if cfg.account_id.is_some() => return Err(err),
-            Err(_) => None,
-        };
-        let scope = setup
-            .as_ref()
-            .map_or_else(|| cfg.region.clone(), |setup| setup.place().scope());
-        Ok(AwsEc2Provider {
-            ec2: aws_sdk_ec2::Client::new(&sdk),
-            ssm: aws_sdk_ssm::Client::new(&sdk),
-            region: cfg.region.clone(),
-            scope,
-            setup,
-        })
+    /// Every backend, for a request that names no Node.
+    async fn every_backend(
+        provider_config: &serde_json::Value,
+    ) -> Result<Vec<Box<dyn ComputeBackend>>> {
+        let cfg = AwsProviderConfig::from_value(provider_config)?;
+        let mut all = Vec::with_capacity(Backend::ALL.len());
+        for backend in Backend::ALL {
+            all.push(backend.connect(cfg.clone()).await);
+        }
+        Ok(all)
     }
 }
 
-/// Fewest hexadecimal digits in the ID of an EC2 instance.
-const ID_DIGITS_MIN: usize = 8;
+/// Fewest characters in the ID of a Node that exists: `i-` and 8 digits on EC2.
+const ID_CHARS_MIN: usize = 10;
 
-/// Whether `text` has the form of the ID of an EC2 instance, whatever its length.
+/// Whether `text` has the form of the ID of a Node on any backend, whatever its length.
 fn has_id_form(text: &str) -> bool {
-    let hex = text.strip_prefix("i-").unwrap_or_default();
-    !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    ProviderNodeId::new(text).is_ok_and(|id| Backend::of_node(&id).is_ok())
 }
 
-/// Whether `text` can be the ID of an instance that exists.
+/// Whether `text` can be the ID of a Node that exists.
 fn can_be_id(text: &str) -> bool {
-    has_id_form(text) && text.len() >= "i-".len() + ID_DIGITS_MIN
-}
-
-/// Refuse a handle that cannot be the ID of a Node, so that `kleya` takes it for a name whatever
-/// AWS would answer.
-fn check_id(id: &ProviderNodeId) -> Result<()> {
-    if has_id_form(id.as_str()) {
-        return Ok(());
-    }
-    Err(AwsPluginError::ConfigInvalid(format!(
-        "'{id}' is not the ID of a Node: that of an EC2 instance is i- and hexadecimal digits"
-    )))
+    has_id_form(text) && text.len() >= ID_CHARS_MIN
 }
 
 /// Refuse a name that has the form of an ID. Who ends the Node with that ID would otherwise end
@@ -189,24 +195,46 @@ fn check_name(name: &str) -> Result<()> {
     )))
 }
 
+/// Refuse a launch by a `kleya` from before backends. It could not read the reply, and neither
+/// `kleya list`, so nobody would know of a Node that costs money.
+fn check_sender(spec: &NodeLaunchSpec) -> Result<()> {
+    if spec.backend.is_some() {
+        return Ok(());
+    }
+    Err(AwsPluginError::ConfigInvalid(
+        "nothing was started: this kleya names no backend for the launch, so it is older than \
+         this kleya-node-aws and could not read which Node was started. Run: kleya update"
+            .into(),
+    ))
+}
+
 #[async_trait]
 impl NodeProviderBackend for AwsBackend {
-    fn describe_provider(&self) -> NodeProviderInfo {
-        NodeProviderInfo {
+    fn describe_provider(&self) -> Result<NodeProviderInfo> {
+        let backends = Backend::ALL.into_iter().map(Backend::info);
+        Ok(NodeProviderInfo {
             provider: "aws".into(),
             protocol: NODE_PROVIDER_PROTOCOL.into(),
             version: env!("CARGO_PKG_VERSION").into(),
-            node_kinds: vec![NodeKind::AwsEc2],
-            enrollment_modes: vec![Enrollment::Secret, Enrollment::Fingerprint],
-        }
+            backends: backends.collect::<Result<_>>()?,
+        })
     }
 
     async fn enrollment_preflight(
         &self,
+        backend: Option<&BackendName>,
+        enrollment: Option<Enrollment>,
         provider_config: &serde_json::Value,
-    ) -> Result<(String, String)> {
+    ) -> Result<Settled> {
         let cfg = AwsProviderConfig::from_value(provider_config)?;
-        enrollment::preflight(&Self::sdk(&cfg).await, &cfg).await
+        let backend = Backend::chosen(backend, &cfg)?;
+        let enrollment = enrollment.unwrap_or(backend.enrollment_modes()[0]);
+        let verified = backend.connect(cfg).await.preflight(enrollment).await?;
+        Ok(Settled {
+            backend,
+            enrollment,
+            verified,
+        })
     }
 
     async fn launch(
@@ -215,9 +243,10 @@ impl NodeProviderBackend for AwsBackend {
         cancel: &CancellationToken,
     ) -> Result<LaunchOutcome> {
         let cfg = AwsProviderConfig::from_value(&spec.provider_config)?;
+        let backend = Backend::chosen(spec.backend.as_ref(), &cfg)?;
         check_name(&spec.name)?;
-        let provider = Self::build_ec2(&cfg).await?;
-        provider.launch(spec, &cfg, cancel).await
+        check_sender(spec)?;
+        backend.connect(cfg).await.launch(spec, cancel).await
     }
 
     async fn wait_running(
@@ -227,9 +256,8 @@ impl NodeProviderBackend for AwsBackend {
         provider_config: &serde_json::Value,
         cancel: &CancellationToken,
     ) -> Result<ProviderNode> {
-        let cfg = AwsProviderConfig::from_value(provider_config)?;
-        let provider = Self::build_ec2(&cfg).await?;
-        provider.wait_running(node_id, timeout, cancel).await
+        let backend = Self::backend_of(node_id, provider_config).await?;
+        backend.wait_running(node_id, timeout, cancel).await
     }
 
     async fn list(
@@ -237,14 +265,17 @@ impl NodeProviderBackend for AwsBackend {
         name: Option<&str>,
         provider_config: &serde_json::Value,
     ) -> Result<Vec<ProviderNode>> {
-        let cfg = AwsProviderConfig::from_value(provider_config)?;
+        let backends = Self::every_backend(provider_config).await?;
         if name.is_some_and(can_be_id) {
             // A `kleya` from before the exact names asks for this if the lookup of an ID failed,
             // and ends the Node that it gets.
             return Ok(Vec::new());
         }
-        let provider = Self::build_ec2(&cfg).await?;
-        provider.list(name).await
+        let mut nodes = Vec::new();
+        for backend in backends {
+            nodes.extend(backend.list(name).await?);
+        }
+        Ok(nodes)
     }
 
     async fn describe(
@@ -252,10 +283,8 @@ impl NodeProviderBackend for AwsBackend {
         node_id: &ProviderNodeId,
         provider_config: &serde_json::Value,
     ) -> Result<ProviderNode> {
-        let cfg = AwsProviderConfig::from_value(provider_config)?;
-        check_id(node_id)?;
-        let provider = Self::build_ec2(&cfg).await?;
-        provider.describe(node_id).await
+        let backend = Self::backend_of(node_id, provider_config).await?;
+        backend.describe(node_id).await
     }
 
     async fn find_by_nonce(
@@ -263,9 +292,11 @@ impl NodeProviderBackend for AwsBackend {
         launch_nonce: &str,
         provider_config: &serde_json::Value,
     ) -> Result<Vec<ProviderNode>> {
-        let cfg = AwsProviderConfig::from_value(provider_config)?;
-        let provider = Self::build_ec2(&cfg).await?;
-        provider.find_by_nonce(launch_nonce).await
+        let mut nodes = Vec::new();
+        for backend in Self::every_backend(provider_config).await? {
+            nodes.extend(backend.find_by_nonce(launch_nonce).await?);
+        }
+        Ok(nodes)
     }
 
     async fn terminate(
@@ -273,28 +304,13 @@ impl NodeProviderBackend for AwsBackend {
         node_id: &ProviderNodeId,
         provider_config: &serde_json::Value,
     ) -> Result<()> {
-        let cfg = AwsProviderConfig::from_value(provider_config)?;
-        let provider = Self::build_ec2(&cfg).await?;
-        provider.terminate(node_id).await
+        let backend = Self::backend_of(node_id, provider_config).await?;
+        backend.terminate(node_id).await
     }
 
     async fn enrollment_seal(&self, params: &EnrollmentSealParams<'_>) -> Result<String> {
-        let cfg = AwsProviderConfig::from_value(params.provider_config)?;
-        let sdk = Self::sdk(&cfg).await;
-        enrollment::seal(
-            &sdk,
-            &SealRequest {
-                region: &cfg.region,
-                account_id: cfg.account_id.as_deref(),
-                delivery_key: params.delivery_key,
-                host_id: params.host_id.as_str(),
-                nonce: params.nonce,
-                controller: params.controller,
-                node_endpoint: params.node_endpoint,
-                secret_b64: params.secret_b64,
-            },
-        )
-        .await
+        let backend = Self::backend_of(params.host_id, params.provider_config).await?;
+        backend.seal(params).await
     }
 
     async fn setup_plan(
@@ -306,7 +322,7 @@ impl NodeProviderBackend for AwsBackend {
         let mut kept = self.prepared.lock().await;
         *kept = None;
         let cfg = AwsProviderConfig::from_value(provider_config)?;
-        let (prepared, plan) = setup::prepare(&Self::sdk(&cfg).await, spec, &cfg).await?;
+        let (prepared, plan) = setup::prepare(&cfg.sdk().await, spec, &cfg).await?;
         *kept = Some(prepared);
         Ok(plan)
     }
@@ -316,8 +332,11 @@ impl NodeProviderBackend for AwsBackend {
         let prepared = kept.as_ref().ok_or_else(|| {
             AwsPluginError::ConfigInvalid("ask for a setup-plan before its steps".into())
         })?;
-        prepared.step(step, cancel).await?;
-        Ok(SetupStepOutcome::new(step, SetupStepState::Done, None))
+        let (state, detail) = match prepared.step(step, cancel).await? {
+            Stepped::Done => (SetupStepState::Done, None),
+            Stepped::Pending(why) => (SetupStepState::Pending, Some(why)),
+        };
+        Ok(SetupStepOutcome::new(step, state, detail))
     }
 }
 
@@ -396,6 +415,7 @@ async fn write_response<W: AsyncWrite + Unpin>(
             id: response.id(),
             code: ProviderErrorCode::Provider,
             message: "response exceeded FRAME_MAX".into(),
+            scope: None,
         };
         encode_rpc_line(&fallback).unwrap_or_else(|_| {
             r#"{"id":0,"kind":"error","code":"provider","message":"encoding error"}"#.into()
@@ -411,6 +431,27 @@ fn error_response(id: u64, err: &AwsPluginError) -> NodeProviderResponse {
         id,
         code: err.code(),
         message: err.sanitized_message(),
+        scope: None,
+    }
+}
+
+/// The answer to `describe` for a Node that could not be shown. No other one says where the plugin
+/// has looked.
+fn not_shown(id: u64, err: &AwsPluginError) -> NodeProviderResponse {
+    NodeProviderResponse::Error {
+        id,
+        code: err.code(),
+        message: err.sanitized_message(),
+        scope: err.verified_absence().map(str::to_owned),
+    }
+}
+
+/// Every backend was read: a failure of one is an error for now.
+const fn nodes_response(id: u64, nodes: Vec<ProviderNode>) -> NodeProviderResponse {
+    NodeProviderResponse::Nodes {
+        id,
+        nodes,
+        unread: Vec::new(),
     }
 }
 
@@ -502,20 +543,20 @@ async fn execute_request(
 ) -> NodeProviderResponse {
     let id = req.id();
     match req {
-        NodeProviderRequest::DescribeProvider { .. } => NodeProviderResponse::ProviderInfo {
-            id,
-            info: backend.describe_provider(),
-        },
-        NodeProviderRequest::EnrollmentPreflight {
-            provider_config, ..
-        } => match backend.enrollment_preflight(&provider_config).await {
-            Ok((scope, delivery_key)) => NodeProviderResponse::Preflight {
-                id,
-                scope,
-                delivery_key,
-            },
+        NodeProviderRequest::DescribeProvider { .. } => match backend.describe_provider() {
+            Ok(info) => NodeProviderResponse::ProviderInfo { id, info },
             Err(err) => error_response(id, &err),
         },
+        NodeProviderRequest::EnrollmentPreflight {
+            backend: name,
+            enrollment,
+            provider_config,
+            ..
+        } => {
+            let settled = backend.enrollment_preflight(name.as_ref(), enrollment, &provider_config);
+            let settled = settled.await.and_then(|settled| settled.into_response(id));
+            settled.unwrap_or_else(|err| error_response(id, &err))
+        }
         NodeProviderRequest::Launch { spec, .. } => {
             execute_launch(backend.as_ref(), id, &spec, &cancel).await
         }
@@ -539,7 +580,7 @@ async fn execute_request(
             provider_config,
             ..
         } => match backend.list(name.as_deref(), &provider_config).await {
-            Ok(nodes) => NodeProviderResponse::Nodes { id, nodes },
+            Ok(nodes) => nodes_response(id, nodes),
             Err(err) => error_response(id, &err),
         },
         NodeProviderRequest::Describe {
@@ -548,14 +589,14 @@ async fn execute_request(
             ..
         } => match backend.describe(&node_id, &provider_config).await {
             Ok(node) => NodeProviderResponse::Node { id, node },
-            Err(err) => error_response(id, &err),
+            Err(err) => not_shown(id, &err),
         },
         NodeProviderRequest::FindByNonce {
             launch_nonce,
             provider_config,
             ..
         } => match backend.find_by_nonce(&launch_nonce, &provider_config).await {
-            Ok(nodes) => NodeProviderResponse::Nodes { id, nodes },
+            Ok(nodes) => nodes_response(id, nodes),
             Err(err) => error_response(id, &err),
         },
         NodeProviderRequest::Terminate {
@@ -658,6 +699,7 @@ async fn write_frame_error<W: AsyncWrite + Unpin>(
             id: 0,
             code: ProviderErrorCode::ConfigInvalid,
             message: message.into(),
+            scope: None,
         },
     )
     .await
@@ -798,6 +840,7 @@ fn parse_and_check_request(
             id: 0,
             code: ProviderErrorCode::ConfigInvalid,
             message: e.to_string(),
+            scope: None,
         })
     })?;
     if let Err(e) = req.validate() {
@@ -805,6 +848,7 @@ fn parse_and_check_request(
             id: req.id(),
             code: ProviderErrorCode::ConfigInvalid,
             message: e.to_string(),
+            scope: None,
         }));
     }
     if req.id() <= *last_id {
@@ -812,6 +856,7 @@ fn parse_and_check_request(
             id: req.id(),
             code: ProviderErrorCode::ConfigInvalid,
             message: "request id must be strictly monotonic".into(),
+            scope: None,
         }));
     }
     *last_id = req.id();
@@ -822,7 +867,7 @@ fn parse_and_check_request(
 #[allow(clippy::too_many_lines)]
 mod tests {
     use super::*;
-    use kleya_core::model::market::MarketKind;
+    use kleya_core::{model::market::MarketKind, remote::NodeKind};
     use node_core::ProviderNodeState;
     use serde_json::json;
     use tokio::io::BufReader;
@@ -838,8 +883,14 @@ mod tests {
                 scope: "123456789012/eu-west-1".into(),
                 node_id: ProviderNodeId::new(id).unwrap(),
                 name: Some("devbox".into()),
+                backend: BackendName::new("ec2").unwrap(),
+                node_kind: NodeKind::AwsEc2,
                 state,
                 managed: true,
+                instance_type: Some("m8g.xlarge".into()),
+                market: Some(MarketKind::Spot),
+                started_at: None,
+                expires_at: None,
                 summary: Some("m8g.xlarge".into()),
             }
         }
@@ -847,21 +898,24 @@ mod tests {
 
     #[async_trait]
     impl NodeProviderBackend for FakeBackend {
-        fn describe_provider(&self) -> NodeProviderInfo {
-            NodeProviderInfo {
-                provider: "aws".into(),
-                protocol: NODE_PROVIDER_PROTOCOL.into(),
-                version: "0.1.0-test".into(),
-                node_kinds: vec![NodeKind::AwsEc2],
-                enrollment_modes: vec![Enrollment::Secret, Enrollment::Fingerprint],
-            }
+        fn describe_provider(&self) -> Result<NodeProviderInfo> {
+            AwsBackend::default().describe_provider()
         }
 
-        async fn enrollment_preflight(&self, _: &serde_json::Value) -> Result<(String, String)> {
-            Ok((
-                "123456789012/eu-west-1".into(),
-                "arn:aws:kms:eu-west-1:123456789012:key/test".into(),
-            ))
+        async fn enrollment_preflight(
+            &self,
+            _: Option<&BackendName>,
+            enrollment: Option<Enrollment>,
+            _: &serde_json::Value,
+        ) -> Result<Settled> {
+            Ok(Settled {
+                backend: Backend::Ec2,
+                enrollment: enrollment.unwrap_or(Enrollment::Secret),
+                verified: Verified {
+                    scope: "123456789012/eu-west-1".into(),
+                    delivery_key: Some("arn:aws:kms:eu-west-1:123456789012:key/test".into()),
+                },
+            })
         }
 
         async fn launch(
@@ -953,6 +1007,8 @@ mod tests {
             NodeProviderRequest::EnrollmentPreflight {
                 id: 2,
                 protocol: NODE_PROVIDER_PROTOCOL.into(),
+                backend: None,
+                enrollment: None,
                 provider_config: json!({}),
             },
             NodeProviderRequest::Launch {
@@ -962,6 +1018,7 @@ mod tests {
                     name: "devbox".into(),
                     launch_nonce: hex64.clone(),
                     controller: hex64.clone(),
+                    backend: None,
                     enrollment: Enrollment::Fingerprint,
                     delivery_key: None,
                     instance_type: None,
@@ -980,6 +1037,7 @@ mod tests {
                     name: "devbox".into(),
                     launch_nonce: hex64.clone(),
                     controller: hex64.clone(),
+                    backend: None,
                     enrollment: Enrollment::Fingerprint,
                     delivery_key: None,
                     instance_type: None,
@@ -1122,6 +1180,32 @@ mod tests {
             &responses[11],
             NodeProviderResponse::SetupStep { id: 12, outcome } if outcome.id == "node-role"
         ));
+    }
+
+    /// `kleya` removes the record of a Node for this scope.
+    #[test]
+    fn only_a_node_that_was_asked_for_by_its_id_is_absent_from_a_scope() {
+        let absent = |scope: Option<&str>| AwsPluginError::NoInstance {
+            instance: "i-0123456789abcdef0".into(),
+            region: "eu-west-1".into(),
+            scope: scope.map(str::to_owned),
+        };
+        let scope_of = |answer: NodeProviderResponse| match answer {
+            NodeProviderResponse::Error { id, scope, .. } => {
+                assert_eq!(id, 7);
+                scope
+            }
+            other => panic!("no error: {other:?}"),
+        };
+        let here = "123456789012/eu-west-1";
+        assert_eq!(
+            scope_of(not_shown(7, &absent(Some(here)))).as_deref(),
+            Some(here)
+        );
+        assert_eq!(scope_of(not_shown(7, &absent(None))), None);
+        assert_eq!(scope_of(error_response(7, &absent(Some(here)))), None);
+        let other = AwsPluginError::NotFound("no such image".into());
+        assert_eq!(scope_of(not_shown(7, &other)), None);
     }
 
     #[tokio::test]

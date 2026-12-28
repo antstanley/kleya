@@ -21,10 +21,10 @@ use aws_smithy_runtime_api::{
 use aws_smithy_types::body::SdkBody;
 use kleya_node_aws::{
     config::AwsProviderConfig,
-    setup::{self, Prepared},
+    setup::{self, Prepared, Stepped},
     AwsPluginError,
 };
-use node_core::{SetupPlan, SetupSpec};
+use node_core::{SetupDirection, SetupPlan, SetupSpec};
 use serde_json::{Map, Value};
 use std::{
     collections::VecDeque,
@@ -34,6 +34,15 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 pub const REGION: &str = "eu-west-1";
+
+/// A teardown with what `change` adds to it.
+pub fn teardown(change: impl FnOnce(&mut SetupSpec)) -> SetupSpec {
+    let mut spec = SetupSpec::setup(None, Vec::new());
+    spec.direction = SetupDirection::Teardown;
+    change(&mut spec);
+    spec.validate().unwrap();
+    spec
+}
 
 /// How far a run may go before the other one has its turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,6 +175,20 @@ impl FakeAws {
         Ok(plan)
     }
 
+    /// Plan a teardown, and carry out every step. A step that AWS refuses for now is asked for
+    /// again, as `kleya` does.
+    pub async fn tear_down(
+        &self,
+        region: &str,
+        change: impl FnOnce(&mut SetupSpec),
+    ) -> Result<SetupPlan, AwsPluginError> {
+        let (prepared, plan) = self.prepare_for(region, &teardown(change)).await?;
+        for step in plan.changes() {
+            while prepared.step(&step.id, &CancellationToken::new()).await? != Stepped::Done {}
+        }
+        Ok(plan)
+    }
+
     /// The answer to a call, once the run has its turn.
     async fn answer(self, call: Call) -> Result<HttpResponse, ConnectorError> {
         self.turns.wait(self.who, is_write(&call.action)).await;
@@ -195,6 +218,7 @@ impl HttpConnector for FakeAws {
 enum Wire {
     Json,
     Query,
+    Ec2,
     Rest,
 }
 
@@ -235,6 +259,11 @@ impl Call {
                 wire,
             };
         }
+        let wire = if request.uri().contains("://ec2.") {
+            Wire::Ec2
+        } else {
+            Wire::Query
+        };
         let form = form_urlencoded::parse(body).into_owned();
         let mut params: Map<_, _> = form.map(|(key, value)| (key, value.into())).collect();
         params.remove("Version");
@@ -244,7 +273,7 @@ impl Call {
             action: action.expect("an action of the query protocol").to_owned(),
             region,
             params: params.into(),
-            wire: Wire::Query,
+            wire,
         }
     }
 
@@ -264,6 +293,10 @@ impl Call {
             (Ok(value), false) => format!(
                 "<{action}Response><{action}Result>{}</{action}Result></{action}Response>",
                 xml(value)
+            ),
+            (Err(code), false) if self.wire == Wire::Ec2 => format!(
+                "<Response><Errors><Error><Code>{code}</Code><Message>refused by the test\
+                 </Message></Error></Errors></Response>"
             ),
             (Err(code), false) => format!(
                 "<ErrorResponse><Error><Type>Sender</Type><Code>{code}</Code>\

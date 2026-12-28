@@ -1,6 +1,6 @@
 # Change: Use a Library on the operator's own machine and in one project
 
-**Status:** Proposed · **Date:** 2026-12-27 · **Owner:** Ant Stanley · **Target:** cli, nodes, architecture
+**Status:** Accepted · **Date:** 2026-12-27 · **Owner:** Ant Stanley · **Target:** cli, nodes, architecture
 
 `kleya library use NAME` will give the harnesses on the operator's own machine the skills, MCP servers and plugins of a Library, and `kleya library use --none` will take them away and bring back what was there before. With `--project`, the same will hold for one project only, so that two projects that are open at once have different sets. Neither will need a Node, a Space, `kleyad` or a cloud account. The code that applies a Library on a Node will move to a crate that `kleya` and `kleya-noded` share, so that both follow the same rules.
 
@@ -786,7 +786,7 @@ Read on 2026-12-27.
 
 **Open questions**
 
-Each has a recommendation, which the blocks above follow.
+The owner accepted every recommendation on 2026-12-28, and the blocks above follow them. The two questions about Grok and Antigravity CLI are checks that are still to be made.
 
 - *Start a server with a secret outside the project?* It protects the secret from a cloned repository. A server that looks for the project in its directory instead of asking the harness then does not find it. **Recommendation:** yes. An option in `library.toml` that names the directory of the project can follow if a real server needs it.
 - *Does Grok ask before it starts the servers of a project, and does it find `.grok/skills/` of a set?* The documentation names a question only for hooks. **Recommendation:** find out with `tools/library-harness-check` in pull request 3, and correct the table.

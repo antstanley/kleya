@@ -17,6 +17,7 @@ use space_core::{
         DurabilityStatus, LocalCopyState, SharedPublicationState, SharedPublicationStatus,
         SpaceIpcResponse, SpaceName, WorkspaceFlushState,
     },
+    store_access::StoreBarrier,
 };
 
 /// The parts of a daemon's `Status` that are looked at.
@@ -217,7 +218,7 @@ impl Judge<'_> {
         if shared.state == SharedPublicationState::Failing {
             let text = format!(
                 "changes of its shared data are not stored{}. kleya tries again by itself{}",
-                because(shared.last_error.as_deref()),
+                self.because(shared.last_error.as_deref()),
                 self.look("status")
             );
             self.problem(ProblemKind::Edits, &text);
@@ -226,7 +227,7 @@ impl Judge<'_> {
 
     /// What only the files of a local copy have.
     fn copy(&mut self, copy: &CopyFacts, has_grant: bool) {
-        let error = because(copy.last_error.as_deref());
+        let error = self.because(copy.last_error.as_deref());
         let look = self.look("status");
         let text = match copy.state {
             LocalCopyState::Failing => format!(
@@ -273,7 +274,7 @@ impl Judge<'_> {
             return;
         }
         let names = list_names(&names, STATUS_WORKSPACES_SHOWN);
-        let error = because(of_state().find_map(|it| it.last_error.as_deref()));
+        let error = self.because(of_state().find_map(|it| it.last_error.as_deref()));
         let look = self.look("status");
         let text = match state {
             WorkspaceFlushState::Failing => {
@@ -335,18 +336,52 @@ impl Judge<'_> {
             }
             return;
         };
-        let help = if self.place.node.is_none() {
-            "Check the network, and renew a login to the store that has expired, for example with \
-             'aws sso login'"
-                .to_owned()
-        } else {
-            format!(
-                "Check the network of the Node. If its credentials for the store have expired, {}",
-                self.renew()
-            )
-        };
-        let text = format!("{what}: {}. {help}", cut(error));
+        let text = format!("{what}: {}{}", self.reason(error), self.help(error));
         self.problem(ProblemKind::Bucket, &text);
+    }
+
+    /// Why the bucket cannot be used. Only the kind of it is taken from a Node, whose text could
+    /// have any command.
+    fn reason(&self, error: &str) -> String {
+        match StoreBarrier::explained_in(error) {
+            Some((barrier, _)) if self.place.node.is_some() && barrier.needs_login() => {
+                barrier.to_string()
+            }
+            Some((_, explained)) => cut(explained),
+            None => cut(error),
+        }
+    }
+
+    /// What to do about an `error` of the bucket, as further sentences.
+    fn help(&self, error: &str) -> String {
+        let is_node = self.place.node.is_some();
+        match StoreBarrier::named_in(error) {
+            Some(barrier) if barrier.needs_login() && is_node => {
+                format!(". To give it new ones, {}", self.renew())
+            }
+            // The reason names the command.
+            Some(barrier) if barrier.needs_login() => String::new(),
+            Some(StoreBarrier::Refused) => {
+                ". Check what its AWS role may do in the bucket".to_owned()
+            }
+            Some(StoreBarrier::WrongClock) => {
+                ". Set it, or have the system set it by the network".to_owned()
+            }
+            Some(_) if is_node => ". Check the network of the Node".to_owned(),
+            Some(_) => ". Check the network".to_owned(),
+            None if is_node => format!(
+                ". Check the network of the Node. If its credentials for the store have expired, {}",
+                self.renew()
+            ),
+            None => ". Check the network, and renew a login to the store that has expired, for \
+                example with 'aws sso login'"
+                .to_owned(),
+        }
+    }
+
+    /// `error`, if there is one, behind a colon.
+    fn because(&self, error: Option<&str>) -> String {
+        error.map_or_else(String::new, |error| format!(": {}", self.reason(error)))
     }
 
     fn lost_writes(&mut self, facts: &SpaceFacts) {
@@ -398,10 +433,6 @@ impl Judge<'_> {
     fn unknown(&mut self, text: &str) {
         self.host.space_unknown(self.space, text);
     }
-}
-
-fn because(error: Option<&str>) -> String {
-    error.map_or_else(String::new, |error| format!(": {}", cut(error)))
 }
 
 #[cfg(test)]
@@ -695,6 +726,35 @@ mod tests {
     }
 
     #[test]
+    fn a_bucket_is_silent_for_the_reason_that_its_daemon_names() {
+        let expired = "the AWS login has expired; run `aws sso login --sso-session corp`";
+        let text = |error: &str, node| {
+            let mut facts = well();
+            let shared = shared(&mut facts);
+            shared.last_applied_at = Some(NOW - 3_720);
+            shared.last_error = Some(format!("storage adapter s3: {error}"));
+            let host = report_at(node, true, facts);
+            assert_eq!(kinds(&host), [ProblemKind::Bucket]);
+            host.problems[0].text.clone()
+        };
+        let here = text(expired, None);
+        assert!(here.ends_with(&format!("(1h 2m): {expired}")), "{here}");
+        let there = text(expired, Some("dev"));
+        assert!(there.contains(": the AWS login has expired. To"), "{there}");
+        assert!(!there.contains("aws sso"), "{there}");
+        for (error, help) in [
+            ("the store cannot be reached: io error", "Check the network"),
+            (
+                "the store refuses access: AccessDenied",
+                "may do in the bucket",
+            ),
+        ] {
+            let text = text(error, None);
+            assert!(text.contains(help) && !text.contains("aws sso"), "{text}");
+        }
+    }
+
+    #[test]
     fn a_silent_bucket_without_a_reason_is_unknown() {
         use SharedPublicationState::{Clean, Pending, Publishing};
         assert_eq!(STATUS_PUBLISHING_SECONDS_MAX, 3_600);
@@ -878,6 +938,7 @@ mod tests {
             copy: None,
             store_dir: None,
             quarantines: None,
+            host_files: Vec::new(),
             manifest_missing: false,
         }
     }

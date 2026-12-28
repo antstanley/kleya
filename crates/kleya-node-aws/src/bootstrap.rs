@@ -448,6 +448,9 @@ mod tests {
     use serde_json::json;
     use std::io::Write as _;
 
+    #[cfg(target_os = "linux")]
+    mod nodejs;
+
     fn sample_pin(name: &str, scheme: &str) -> ArtifactPin {
         ArtifactPin {
             url: format!("{scheme}://releases.kleya.dev/v0.1/{name}"),
@@ -478,6 +481,7 @@ mod tests {
             name: "devbox-1".into(),
             launch_nonce: "b".repeat(64),
             controller: "c".repeat(64),
+            backend: None,
             enrollment,
             delivery_key: (enrollment == Enrollment::Secret)
                 .then(|| "arn:aws:kms:eu-west-1:123456789012:key/1234".into()),
@@ -539,6 +543,7 @@ mod tests {
         )
         .unwrap();
         insta::assert_snapshot!("install_fingerprint_nodes_only", install_only);
+        assert!(!script.contains("nvm"));
         insta::assert_snapshot!("user_setup", user_setup(&script));
     }
 
@@ -550,9 +555,6 @@ mod tests {
     /// Run the steps for the coding harnesses in `home`, as the bootstrap does: from stdin, with
     /// `-e` and `pipefail`. `claude` and `codex` are what `curl` gives for their installers.
     fn install_harnesses(home: &std::path::Path, claude: &str, codex: &str) -> (bool, String) {
-        use std::{os::unix::fs::PermissionsExt as _, process::Stdio};
-        let bin = home.join("stubs");
-        std::fs::create_dir_all(&bin).unwrap();
         let curl = format!(
             "#!/bin/sh\ncase \"$*\" in\n*//claude.ai/*) {claude} ;;\n*//chatgpt.com/*)\n\
              while [ $# -gt 0 ] && [ \"$1\" != -o ]; do shift; done\n\
@@ -565,11 +567,6 @@ mod tests {
         } else {
             "#!/bin/sh\nshift 3\nexec \"$@\"\n"
         };
-        for (name, text) in [("curl", curl.as_str()), ("timeout", timeout)] {
-            std::fs::write(bin.join(name), text).unwrap();
-            let mode = std::fs::Permissions::from_mode(0o755);
-            std::fs::set_permissions(bin.join(name), mode).unwrap();
-        }
         let cfg = sample_cfg("https", false, false);
         let spec = sample_spec(Enrollment::Fingerprint, &["nodes"]);
         let script = render_node_bootstrap(&spec, &cfg).unwrap();
@@ -577,6 +574,21 @@ mod tests {
             .split("# Coding harnesses.")
             .nth(1)
             .unwrap();
+        let stubs = [("curl", curl.as_str()), ("timeout", timeout)];
+        run_steps(home, &stubs, &format!("#{steps}"))
+    }
+
+    /// Run `steps` in `home` from stdin, with `-e` and `pipefail`, and `stubs` first in `PATH`.
+    /// Returns whether they came to their end, and what they wrote to stderr.
+    fn run_steps(home: &std::path::Path, stubs: &[(&str, &str)], steps: &str) -> (bool, String) {
+        use std::{os::unix::fs::PermissionsExt as _, process::Stdio};
+        let bin = home.join("stubs");
+        std::fs::create_dir_all(&bin).unwrap();
+        for (name, text) in stubs {
+            std::fs::write(bin.join(name), text).unwrap();
+            let mode = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(bin.join(name), mode).unwrap();
+        }
         let path = std::env::var("PATH").unwrap();
         // A file and no pipe: the `timeout` of some systems leaves the children of what it kills
         // behind, and the end of a pipe would wait for them.
@@ -589,7 +601,7 @@ mod tests {
             .stderr(std::fs::File::create(&log).unwrap())
             .spawn()
             .unwrap();
-        let input = format!("set -exo pipefail\n#{steps}\ntouch \"$HOME/finished\"\n");
+        let input = format!("set -exo pipefail\n{steps}\ntouch \"$HOME/finished\"\n");
         bash.stdin
             .take()
             .unwrap()

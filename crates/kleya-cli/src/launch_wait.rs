@@ -3,13 +3,14 @@
 use crate::{
     bindings::BindingStore,
     bus::{resolve_runtime_paths, KleyadBus, RemoteAnswer, LOCAL_REVISION},
+    caller::Kleya,
     exit_code::code_for,
     node_session::{mismatch_allowed, open_ready_session, revision_mismatch, NotReady, Refusal},
     output,
 };
 use kleya_core::{
     limits::{CLOUD_INIT_TIMEOUT_SECONDS, LAUNCH_PROGRESS_SECONDS, REMOTE_REASON_CHARS_MAX},
-    Error, ParsedConfig, Result,
+    Error, ParsedConfig, PluginName, Result,
 };
 use kleya_ipc::{CoreFrame, HostBinding, HostBindingState, RemoteCoreOptions};
 use std::{fmt, future::Future, time::Duration};
@@ -182,7 +183,7 @@ impl From<Error> for WaitEnd {
 /// Say why the launch gave up and what can be done, and return the exit code.
 pub(crate) fn explain(
     error: &Error,
-    handle: &str,
+    (handle, provider): (&str, &PluginName),
     can_examine: bool,
     possible_cause: Option<&str>,
 ) -> i32 {
@@ -193,11 +194,13 @@ pub(crate) fn explain(
     }
     if can_examine {
         output::hint(format_args!(
-            "see its log with: kleya node exec {handle} --ignore-readiness -- \
+            "see its log with: {Kleya} node exec {handle} --ignore-readiness -- \
              sudo tail -n 50 /var/log/cloud-init-output.log"
         ));
     }
-    output::hint(format_args!("end it with: kleya terminate {handle}"));
+    output::hint(format_args!(
+        "end it with: {Kleya} terminate {handle} --provider {provider}"
+    ));
     let code = code_for(error);
     assert_ne!(code, 0);
     code
@@ -215,6 +218,7 @@ pub(crate) async fn pair_and_wait(
 ) -> std::result::Result<HostBinding, WaitEnd> {
     assert_eq!(pending.state, HostBindingState::Pending);
     let (binding, revision) = pair(cfg, &pending, &provider_config, progress).await?;
+    // The name is its own since the launch, or `alias` is its ID.
     store.save(&binding, Some(alias))?;
     if revision != LOCAL_REVISION && !mismatch_allowed() {
         return Err(WaitEnd::GaveUp {

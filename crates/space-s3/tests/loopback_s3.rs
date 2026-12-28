@@ -1185,7 +1185,7 @@ async fn a_refused_request_for_an_object_says_the_reason_of_the_store() {
         assert!(matches!(refusal, SpaceError::Storage { .. }), "{refusal}");
         assert_eq!(
             refusal.to_string(),
-            "storage adapter s3: AccessDenied (HTTP status 403)"
+            "storage adapter s3: the store refuses access: AccessDenied (HTTP status 403)"
         );
     }
 }

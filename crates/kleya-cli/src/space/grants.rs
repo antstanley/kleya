@@ -12,7 +12,7 @@ use super::{
     quarantine::Unrestored,
     send_remote_space_ipc, utc, AttachHost, AttachOptions, NodeAnswer, Owner,
 };
-use crate::{bindings::BindingStore, output};
+use crate::{bindings::BindingStore, caller::Kleya, node_session, output};
 use kleya_core::{Error, ParsedConfig, Result};
 use kleya_ipc::HostBinding;
 use space_core::{
@@ -20,16 +20,18 @@ use space_core::{
     crypto::verify_space_grant,
     limits::{GRANT_WORKSPACES_MAX, IPC_VERSION_V1},
     model::{
-        GrantRole, LeaseMode, SiteLabel, SpaceGrant, SpaceIpcRequest, SpaceIpcResponse, SpaceName,
-        WorkspaceDurability, WorkspaceFlushState, WorkspaceName,
+        GrantRole, LeaseMode, SiteLabel, SpaceGrant, SpaceIpcErrorCode, SpaceIpcRequest,
+        SpaceIpcResponse, SpaceName, WorkspaceDurability, WorkspaceFlushState, WorkspaceName,
     },
 };
 use tokio_util::sync::CancellationToken;
 
 /// Workspace of a command that enters a Space on a Node without `--ws`.
-pub(super) const DEFAULT_WORKSPACE: &str = "main";
+pub(crate) const DEFAULT_WORKSPACE: &str = "main";
 /// Workspaces that one message lists. A Node could name any number of them.
 const NAMED_WORKSPACES_MAX: usize = 16;
+/// Why a Node that has never had the Space does not say what it has of it.
+const NOT_ATTACHED: &str = "the Space is not attached there";
 
 /// What a grant allows, and the workspace that is attached with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -198,16 +200,22 @@ pub(super) async fn run_attach(
 ) -> Result<i32> {
     let scope = Scope::from_flags(ws, shared_write)?;
     let binding = BindingStore::open_default()?.resolve_trusted(node)?;
-    let attaching = Attaching::new(cfg, space, node, &binding, cancel)?;
     let Some(scope) = scope else {
+        let attaching = Attaching::new(cfg, space, node, &binding, cancel)?;
         return Err(attaching.refuse_without_scope().await);
     };
-    let found = attaching.ask_status().await?;
-    let mut owner = Owner::open(cfg, space)?;
+    check_can_run_on_node(space)?;
+    // A new Node may never have been reached. Its endpoint has to be known before a grant is signed.
+    let binding = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(Error::UserAborted),
+        binding = Box::pin(node_session::paired(cfg, binding)) => binding?,
+    };
+    let attaching = Attaching::new(cfg, space, node, &binding, cancel)?;
+    let found = attaching.known().await?;
+    let mut owner = Owner::open(cfg, space, cancel).await?;
     let options = options(scope);
-    attaching
-        .replace_grant(&mut owner, &options, found.ok())
-        .await?;
+    attaching.replace_grant(&mut owner, &options, found).await?;
     if let Some(workspace) = options.scope.attached().filter(|_| options.copy) {
         if attaching.asked().follow(workspace).await? == Followed::Interrupted {
             return Ok(INTERRUPTED);
@@ -225,7 +233,7 @@ pub(crate) async fn attach_new_node(
     options: &AttachOptions,
     cancel: &CancellationToken,
 ) -> Result<()> {
-    let mut owner = Owner::open(cfg, space)?;
+    let mut owner = Owner::open(cfg, space, cancel).await?;
     let host = AttachHost::Node(binding);
     attach_space(cfg, &mut owner, host, options, cancel)
         .await
@@ -244,8 +252,8 @@ pub(crate) async fn enter_on_node(
     cancel: &CancellationToken,
 ) -> Result<()> {
     let attaching = Attaching::new(cfg, space, node, binding, cancel)?;
-    let found = attaching.ask_status().await?.ok();
-    let mut owner = Owner::open(cfg, space)?;
+    let found = attaching.known().await?;
+    let mut owner = Owner::open(cfg, space, cancel).await?;
     if let Some(found) = &found {
         if attaching.keep_grant(&mut owner, options, found).await? {
             return Ok(());
@@ -281,6 +289,22 @@ impl<'a> Attaching<'a> {
         }
     }
 
+    /// What the Node has of the Space. If it does not tell, a grant that it has cannot be kept, and
+    /// nobody can say what the new one takes away. So the user hears why.
+    async fn known(&self) -> Result<Option<Found>> {
+        let answer = self.ask_status().await?;
+        if let Err(reason) = answer.as_ref().map(drop) {
+            if reason != NOT_ATTACHED {
+                output::hint(format_args!(
+                    "node '{}' does not say what it has of space '{}', so it gets a new grant: \
+                     {reason}",
+                    self.node, self.space
+                ));
+            }
+        }
+        Ok(answer.ok())
+    }
+
     /// Ask the Node what it has of the Space. The inner error says why it does not tell.
     async fn ask_status(&self) -> Result<std::result::Result<Found, String>> {
         let request = SpaceIpcRequest::Status {
@@ -295,7 +319,7 @@ impl<'a> Attaching<'a> {
             NodeAnswer::Space(answer) => *answer,
             NodeAnswer::Failed { reason, .. } => return Ok(Err(reason)),
             NodeAnswer::NotAttached => {
-                return Ok(Err("the Space is not attached there".to_owned()));
+                return Ok(Err(NOT_ATTACHED.to_owned()));
             }
         };
         let unrestored = Unrestored::of(&answer);
@@ -322,6 +346,11 @@ impl<'a> Attaching<'a> {
                 workspaces: durability.map_or_else(Vec::new, |all| all.workspaces),
                 unrestored,
             }),
+            // Its daemon can run without the Space, for example after an attach that failed.
+            SpaceIpcResponse::Error {
+                code: SpaceIpcErrorCode::NotFound,
+                ..
+            } => Err(NOT_ATTACHED.to_owned()),
             SpaceIpcResponse::Error { reason, .. } => Err(reason),
             _ => Err("the answer cannot be read".to_owned()),
         })
@@ -508,10 +537,10 @@ impl<'a> Attaching<'a> {
             ));
         }
         if !left_out.is_empty() {
-            output::hint(
-                "to let the node go on there, repeat `kleya space attach` with a --ws for each \
-                 workspace that it is to change",
-            );
+            output::hint(format_args!(
+                "to let the node go on there, repeat `{Kleya} space attach` with a --ws for each \
+                 workspace that it is to change"
+            ));
         }
     }
 }

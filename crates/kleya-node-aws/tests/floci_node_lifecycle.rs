@@ -6,13 +6,14 @@
 
 use kleya_core::{model::market::MarketKind, remote::Enrollment};
 use kleya_node_aws::{
+    backend::LaunchOutcome,
     client::load_sdk_config,
     config::{ArchArtifacts, ArtifactPin, AwsProviderConfig, ReleaseArtifacts},
-    ec2::{AwsEc2Provider, LaunchOutcome},
+    ec2::AwsEc2Provider,
     enrollment, identity,
-    setup::{self, Place, Setup},
+    setup::{self, Place, Setup, Stepped},
 };
-use node_core::{NodeLaunchSpec, ProviderNodeState, SetupAction, SetupSpec};
+use node_core::{NodeLaunchSpec, ProviderNodeState, SetupAction, SetupDirection, SetupSpec};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
@@ -77,15 +78,6 @@ async fn floci_node_launch_describe_find_by_nonce_and_terminate() {
     };
     let sdk = load_sdk_config("eu-west-1", Some(&endpoint), None).await;
     let ec2 = aws_sdk_ec2::Client::new(&sdk);
-    let ssm = aws_sdk_ssm::Client::new(&sdk);
-
-    let provider = AwsEc2Provider {
-        ec2: ec2.clone(),
-        ssm,
-        region: "eu-west-1".into(),
-        scope: "000000000000/eu-west-1".into(),
-        setup: None,
-    };
 
     let cfg = AwsProviderConfig {
         region: "eu-west-1".into(),
@@ -100,12 +92,14 @@ async fn floci_node_launch_describe_find_by_nonce_and_terminate() {
         },
         ..AwsProviderConfig::default()
     };
+    let provider = AwsEc2Provider::connect(&sdk, &cfg).await.expect("connect");
 
     let nonce = "1".repeat(64);
     let spec = NodeLaunchSpec {
         name: "floci-node-test".into(),
         launch_nonce: nonce.clone(),
         controller: "2".repeat(64),
+        backend: None,
         enrollment: Enrollment::Fingerprint,
         delivery_key: None,
         instance_type: None,
@@ -173,7 +167,7 @@ async fn floci_node_launch_describe_find_by_nonce_and_terminate() {
         after.is_err()
             || matches!(
                 after.unwrap().state,
-                ProviderNodeState::Stopping | ProviderNodeState::Terminated
+                ProviderNodeState::Terminating | ProviderNodeState::Terminated
             )
     );
 }
@@ -220,11 +214,13 @@ async fn floci_setup_twice_and_launch_with_a_secret() {
         region: region.into(),
         scope,
         setup: Some(Setup::new(&sdk, Place::of(&identity, region, None))),
+        is_aws: false,
     };
     let spec = NodeLaunchSpec {
         name: "floci-setup-test".into(),
         launch_nonce: "3".repeat(64),
         controller: "2".repeat(64),
+        backend: None,
         enrollment: Enrollment::Secret,
         delivery_key: Some(key),
         instance_type: None,
@@ -239,6 +235,11 @@ async fn floci_setup_twice_and_launch_with_a_secret() {
     let LaunchOutcome::Created(node) = launched else {
         panic!("expected live node creation");
     };
+    let mut removal = SetupSpec::setup(None, Vec::new());
+    removal.direction = SetupDirection::Teardown;
+    let refused = setup::prepare(&sdk, &removal, &cfg).await.unwrap_err();
+    let text = refused.to_string();
+    assert!(text.contains(node.node_id.as_str()), "{text}");
     provider.terminate(&node.node_id).await.expect("terminate");
 }
 
@@ -275,4 +276,59 @@ async fn floci_setup_of_a_space_twice() {
     let versioning = versioning.send().await.expect("the bucket is there");
     let status = versioning.status().map(|status| status.as_str().to_owned());
     assert_eq!(status.as_deref(), Some("Enabled"));
+}
+
+#[tokio::test]
+#[ignore = "requires KLEYA_TEST_FLOCI=1 and a running floci endpoint"]
+async fn floci_teardown_and_the_way_back() {
+    let Some(endpoint) = floci_endpoint() else {
+        return;
+    };
+    // Another region than the other tests, which can run at the same time.
+    let region = "us-west-2";
+    let sdk = load_sdk_config(region, Some(&endpoint), None).await;
+    let cfg = AwsProviderConfig {
+        region: region.into(),
+        ..AwsProviderConfig::default()
+    };
+    let cancel = CancellationToken::new();
+    let apply = async |spec: &SetupSpec| {
+        let (prepared, plan) = setup::prepare(&sdk, spec, &cfg).await.expect("plan");
+        assert_eq!(plan.conflicts().count(), 0, "{plan:?}");
+        for step in plan.changes() {
+            let stepped = prepared.step(&step.id, &cancel).await.expect(&step.id);
+            assert_eq!(stepped, Stepped::Done);
+        }
+        plan
+    };
+    let mut wanted = SetupSpec::setup(None, Vec::new());
+    wanted.spaces = vec!["work".into()];
+    let made = apply(&wanted).await;
+    let bucket = made.steps.iter().find(|step| step.id == "space-bucket");
+    let bucket = &bucket.unwrap().name;
+
+    let config = aws_sdk_s3::config::Builder::from(&sdk)
+        .force_path_style(true)
+        .build();
+    let s3 = aws_sdk_s3::Client::from_conf(config);
+    let object = s3.put_object().bucket(bucket).key("work/a");
+    let version = object.send().await.expect("put").version_id;
+    let mut removal = SetupSpec::setup(None, Vec::new());
+    removal.direction = SetupDirection::Teardown;
+    removal.delete_space_bucket = Some(bucket.clone());
+    removal.delete_enrollment_key = true;
+    let (_, full) = setup::prepare(&sdk, &removal, &cfg).await.expect("plan");
+    let conflicts: Vec<_> = full.conflicts().map(|step| step.id.as_str()).collect();
+    assert_eq!(conflicts, ["space-bucket"], "{full:?}");
+    let object = s3.delete_object().bucket(bucket).key("work/a");
+    let object = object.set_version_id(version);
+    object.send().await.expect("delete the version");
+
+    assert_eq!(apply(&removal).await.changes().count(), 6);
+    assert_eq!(apply(&removal).await.changes().count(), 0);
+    let back = apply(&wanted).await;
+    let key = back.steps.iter().find(|step| step.id == "enrollment-key");
+    let key = key.unwrap();
+    assert_eq!(key.action, SetupAction::Update, "the same key: {key:?}");
+    apply(&removal).await;
 }

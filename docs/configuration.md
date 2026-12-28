@@ -1,10 +1,12 @@
 # Configuration Reference
 
-Kleya uses one optional, provider-neutral operator configuration file plus per-Space JSON configs and explicit environment variable overrides.
+You need no configuration file to begin. Write one to set defaults, such as your region in AWS or the size of a Node. Each Space also has [a file of its own](#per-space-configuration-configkleyaspacesnamejson), which `kleya space init` makes, and some settings can come from [environment variables](#environment-variables).
+
+**Keep a copy of `~/.config/kleya/spaces/<name>.key`** of each Space that you made. Nobody can open the Space as its owner without this file. The other files can be made again.
 
 ## Configuration file search order
 
-`kleya` resolves its configuration file in this exact order (no files are merged):
+`kleya` uses the first of these that exists, and only that one:
 
 1. `--config <path>` CLI flag
 2. `KLEYA_CONFIG` environment variable
@@ -14,65 +16,63 @@ Kleya uses one optional, provider-neutral operator configuration file plus per-S
    - `~/.config/kleya/config.yml`
    - `~/.config/kleya/config.json`
    - `~/.config/kleya/config.jsonc`
-4. Built-in defaults (`Config::default()`), if none of the above exists.
+4. The defaults, if there is no file.
 
-Format is detected strictly from the lowercased file extension. Files larger than **256 KiB** (`CONFIG_BYTES_MAX`), non-UTF-8 files, duplicate keys (including in YAML/JSON/JSONC), or unknown top-level fields fail with exit code `2` (`ConfigInvalid`).
+The end of the file name decides the format. Kleya refuses a file that is larger than **256 KiB**, is not UTF-8, names a key twice or has a field that it does not know. The exit code is then `2`.
 
-Inspect your active configuration at any time:
+See which file counts, and what is in it:
 
 ```bash
-kleya config path   # prints resolved path or "<defaults; no file loaded>"
-kleya config show   # prints loaded config + defaults as canonical TOML (before CLI overrides)
+kleya config path   # the file, or "<defaults; no file loaded>"
+kleya config show   # all settings with their defaults, without the options of a command
 ```
 
 ## Full annotated `config.toml`
 
-`kleya-core` strictly validates top-level keys (`default_provider`, `capabilities`, `spaces`, `credentials`, `providers`). Each `[providers.<name>]` table is passed verbatim to `kleya-node-<name>`, which validates its own schema strictly.
+Every line is optional. The lines that begin with `#` are examples that you may not need. A table `[providers.<name>]` belongs to the plugin for that provider, which checks it.
 
 ```toml
-# Optional default compute provider plugin for `kleya launch`, `list`, and `terminate`.
-# Must match ^[a-z][a-z0-9-]{0,31}$ (e.g. "aws", "hetzner", "gcp").
-# Omit when using only bare-metal/macOS Nodes or local Spaces.
+# The provider for `kleya launch`, `list` and `terminate`. "aws" comes with Kleya.
+# Leave it out if you use only Spaces, or only machines of your own.
 default_provider = "aws"
 
+# Optional Library that `kleya launch` attaches unless you give --library or --no-library.
+# A directory in ~/.config/kleya/libraries/. Default: none. Existing Nodes are not changed.
+# default_library = "team"
+
 [capabilities]
-# Default Tier 1 capabilities installed on newly provisioned cloud Nodes.
-# Default: ["nodes"]. Add "spaces" here or pass `--space` to `kleya launch`.
+# What a Node gets when you launch it, and what `kleya cap update` updates on this machine.
+# Default: ["nodes"]. With "spaces", a Node can open a Space later. `kleya launch --space` adds it too.
 enabled = ["nodes", "spaces"]
 
-# Whether missing capability or provider binaries may be auto-downloaded.
-# Default: false (explicitly run `kleya cap enable` / `kleya node provider enable`).
-auto_install = false
+# The directory with the other programs of Kleya, such as `kleyad` and `kleya-node-aws`.
+# Default: the one that `kleya` is in, or else ~/.local/bin.
+# bin_dir = "~/.local/bin"
 
-# Trusted directory holding `kleyad`, `kleya-noded`, `kleya-spaced`,
-# `kleya-node-<provider>`, and `kleya-auth-<name>`.
-# Supports leading `~/`. Default: directory containing the `kleya` binary (fallback `~/.local/bin`).
-bin_dir = "~/.local/bin"
-
-[spaces]
-# Existing directory for the local stores of all Spaces on this host. Each gets <store_dir>/<name>/.
-# Absolute or with a leading `~/`. Default: ~/.config/kleya/spaces.
+# An existing directory on another disk for the local stores of all Spaces on this machine.
+# Each gets a directory of its own there. Default: ~/.config/kleya/spaces.
 # Changing it does not move a store that exists.
-store_dir = "/Volumes/usb/kleya"
+# [spaces]
+# store_dir = "/Volumes/usb/kleya"
 
-[spaces.docs]
 # The same for the Space "docs" alone.
-store_dir = "~/kleya-stores"
+# [spaces.docs]
+# store_dir = "~/kleya-stores"
 
 [credentials]
-# Public, non-secret session credential source bindings (preset -> { provider, selector, identity }).
-# Secrets NEVER go in this file; `kleya config show` prints these bindings.
-aws = { provider = "aws-sso", selector = "dev-readonly", identity = "111122223333/Developer" }
-github = { provider = "gh", selector = "github.com", identity = "alice" }
-gcp = { provider = "gcloud", selector = "alice@example.com", identity = "alice@example.com" }
-agent = { provider = "macos-keychain", selector = "dev-assistant", identity = "alice" }
+# Where the logins for programs come from. Never write a secret here: `kleya config show` prints it.
+# See https://github.com/antstanley/kleya/blob/main/docs/credentials.md
+# aws = { provider = "aws-sso", selector = "dev-readonly", identity = "111122223333/Developer" }
+# github = { provider = "gh", selector = "github.com", identity = "alice" }
+# gcp = { provider = "gcloud", selector = "alice@example.com", identity = "alice@example.com" }
+# agent = { provider = "macos-keychain", selector = "dev-assistant", identity = "alice" }
 
 [providers.aws]
-# Validated strictly by `kleya-node-aws` (unknown fields are rejected).
 region = "eu-west-1"                  # default: "eu-west-1"
 # profile = "sandbox"                 # optional AWS CLI profile; default: SDK default chain
 # account_id = "111122223333"         # optional; every command refuses another account
 # endpoint_url = "http://localhost:4566" # optional custom endpoint (e.g. Floci emulator)
+backend = "ec2"                       # how a Node runs; "ec2" is the only one
 instance_type = "m8g.xlarge"          # default: "m8g.xlarge"
 disk_gib = 100                        # root disk in GiB, 8-16384; default: 100
 market = "spot"                       # "spot" (default) or "on-demand"
@@ -86,7 +86,7 @@ ami_alias = "amazon-linux-2023-arm64" # "amazon-linux-2023-arm64" (default) or "
 # instance_profile_arn = "arn:aws:iam::111122223333:instance-profile/<name>"
 install_ghostty_terminfo = true       # default: true
 install_dev_tools = false             # install AL2023 "Development Tools" group; default: false
-node_major = 24                       # Node.js major version (>= 18); default: 24
+node_major = 24                       # Node.js major version (>= 18), installed with mise; default: 24
 python_version = "3.12"               # Python version installed in bootstrap; default: "3.12"
 
 # Only for a `kleya` that you built yourself. A release finds its Linux binaries without this.
@@ -99,15 +99,17 @@ python_version = "3.12"               # Python version installed in bootstrap; d
 # kleya-spaced = { ... }              # if "spaces" is enabled
 ```
 
+`auto_install` under `[capabilities]` is accepted and has no effect: Kleya installs a program only when you run `enable` or `update`, or name it in the installer.
+
 ### Runtime override precedence
 
 - **Compute provider:** `--provider <name>` → `KLEYA_PROVIDER` → `default_provider` in config.
-- **Region & profile:** `--region` / `KLEYA_REGION` and `--profile` / `KLEYA_PROFILE` override `region` and `profile` inside `[providers.<name>]` before forwarding `provider_config` to `kleya-node-<provider>`. They also count for a command such as `kleya node exec` that has to pair a launched Node first.
+- **Region & profile:** `--region` or `KLEYA_REGION`, and `--profile` or `KLEYA_PROFILE`, count more than `region` and `profile` in `[providers.<name>]`. They also count for a command such as `kleya node exec` that has to pair a launched Node first.
 - **AWS custom endpoint:** `providers.aws.endpoint_url` takes precedence over `KLEYA_AWS_ENDPOINT_URL`.
 
 ## Per-Space configuration (`~/.config/kleya/spaces/<name>.json`)
 
-`kleya space init` creates an owner-only (`0600`) JSON configuration record in `~/.config/kleya/spaces/<name>.json` (overridable via `KLEYA_SPACES_DIR`). Its `space_name` must be `<name>`; commands refuse a copy of the file under another name:
+`kleya space init` makes this file, which only your user can read. Edit it to change a setting, and then mount or attach the Space again. Its `space_name` must be `<name>`: commands refuse a copy of the file under another name.
 
 ```json
 {
@@ -131,21 +133,22 @@ python_version = "3.12"               # Python version installed in bootstrap; d
 
 | Field | Default / Constraints | Description |
 |---|---|---|
-| `space_name` | `^[a-z0-9][a-z0-9-]{0,62}$` (`1..=63` bytes) | Local Space handle |
-| `space_id` | Derived from root key | 64-hex cryptographic Space identity |
+| `space_name` | `^[a-z0-9][a-z0-9-]{0,62}$` (`1..=63` bytes) | Name of the Space on this machine |
+| `space_id` | Derived from root key | ID of the Space, the same on every machine |
 | `bucket` | Required, non-empty | S3-compatible bucket name |
 | `prefix` | `""` | Optional key prefix within the bucket |
 | `endpoint_url` | `null` | Custom S3 endpoint URL (R2, Tigris, MinIO) |
 | `region` | `null` | S3 region name |
-| `key_store` | `"file"` | `"file"` or `"macos-keychain"` (directly supported by `space init`); `"op"` (unlocked via `op read <key_selector>` after manual `KeyEnvelope` import); `"windows-credential-manager"` (reserved in schema) |
-| `key_selector` | `null` | Required when `key_store` is `"op"` (passed to `op read <selector>`) |
-| `cache_max_gib` | `20` (`1..=16384`) | Local NVMe chunk cache LRU budget in GiB |
-| `commit_signing` | `true` | Unattended per-(workspace, epoch) commit signing |
-| `credential_sources` | Copied from `[credentials]` on `init` | Per-Space `SessionSources` overrides merged on top of `[credentials]` during `kleya space creds sync`, and for `--preset` together with `--space` |
+| `key_store` | `"file"` | Where the root key is: `"file"`, `"macos-keychain"`, or `"op"` for 1Password, [with a step by hand](spaces.md#initialize-kleya-space-init). `"windows-credential-manager"` does not work yet |
+| `key_selector` | `null` | Only for `"op"`: what `op read` needs to find the key |
+| `cache_max_gib` | `20` (`1..=16384`) | How much file content this machine keeps, in GiB. See [Chunk cache and disk space](spaces.md#chunk-cache-and-disk-space) |
+| `commit_signing` | `true` | [Sign commits](spaces.md#unattended-hybrid-commit-signing--verify-commit) that are made in `kleya space exec` |
+| `credential_sources` | Copied from `[credentials]` on `init` | Sources of logins for this Space alone. They count more than `[credentials]`, for `kleya space creds sync` and for `--preset` together with `--space` |
 | `author_template` | From the options of `space init` or your Git settings | Optional `{ author_name, author_email }` for [commits](spaces.md#author-of-commits). `{workspace}` in them becomes the name of the workspace |
 | `hydration` | Unset | Optional [rules for the sources](#hydration-rules) that file contents are read from |
+| `host_files` | Unset | `{ "disabled": ["pnpm", "uv", "cargo"] }` names the tools that keep their packages or build files in the mount, and not [on the disk of the host](spaces.md#packages-and-build-files-outside-the-mount). Mount or attach the Space again after a change |
 
-When `key_store` is `"file"`, the root `KeyEnvelope` is stored at `~/.config/kleya/spaces/<name>.key` (mode `0600` in a `0700` directory). `kleya space init` creates the configuration and the key and never replaces them, so edit this file to change a setting. It accepts an existing file only to finish a Space whose `init` was interrupted, and only if the options agree with the file.
+With `"key_store": "file"`, the root key is in `~/.config/kleya/spaces/<name>.key`. `kleya space init` never replaces the configuration or the key. It accepts an existing file only to finish a Space whose `init` was interrupted, and only if the options agree with the file.
 
 ### Hydration rules
 
@@ -194,6 +197,7 @@ New rules take effect on a host the next time you mount or attach the Space ther
 | `~/.config/kleya/session/` | `0700` | `kleya` | Dedicated session issuer pins (`<preset>.pub`, `<preset>.sig`) and WSL bridge files |
 | `~/.config/kleya/creds/` | `0700` | `kleya` | [Stored secrets](credentials.md#stored-secrets) in `secrets/<name>.json` (`0600`), on Linux with the value, and `deliveries.jsonl`, the list of the Nodes that got one. Do not copy `secrets/` or put it in a repository |
 | `~/.config/kleya/run/` (or `$XDG_RUNTIME_DIR/kleya`, `/run/kleya`, or `/tmp/kleya-<uid>`) | `0700` | `kleyad` | `kleyad.sock`, `kleyad-streams.sock`, and `caps/<cap>/<instance>.sock` (`0600`) |
+| `~/.cache/kleya/workspaces/` (or below `$XDG_CACHE_HOME`) | `0700` | `kleya-spaced` | [Packages of pnpm and uv, and build files of Cargo](spaces.md#packages-and-build-files-outside-the-mount) in `kleya space exec`, for each Space and workspace. Not encrypted, and deleted at the unmount |
 | `~/space/<name>` | — | `kleya space mount` | Default local Space mountpoint |
 
 ## Environment variables
@@ -210,6 +214,7 @@ New rules take effect on a host the next time you mount or attach the Space ther
 | `KLEYA_EXPECTED_ACCOUNT` | `--expected-account` *(hidden)* | Unset | Pins verified provider scope across local terminal adapter child spawns |
 | `KLEYA_SPACE` | `space sign-commit --space` | Set by `kleya space exec` | Space for which Git signs a commit |
 | `KLEYA_SPACE_WS` | `space sign-commit --ws` | Set by `kleya space exec` | Workspace for which Git signs a commit |
+| `KLEYA_HOST_DIR` | `space exec --no-host-files` | Set by `kleya space exec` | Directory [outside the mount](spaces.md#packages-and-build-files-outside-the-mount) for packages and build files of the workspace. A project can use it for other files that can be made again. `KLEYA_HOST_VARIABLES` beside it is for `kleya` itself |
 | `KLEYA_RUNTIME_DIR` | — | Auto-resolved | Override `kleyad` Unix socket runtime directory, also for the daemons that `kleya` starts. `kleya-noded` sets it for the programs that it starts. With `/run/kleya`, `kleya` also looks for the local stores of Spaces where the daemons of a Node keep them (`/var/lib/kleya/spaces`) |
 | `KLEYA_BINDINGS_DIR` | — | `~/.config/kleya/bindings` | Override local `HostBinding` trust store directory |
 | `KLEYA_SPACES_DIR` | — | `~/.config/kleya/spaces` | Override per-Space config and key envelope directory |
@@ -234,6 +239,7 @@ New rules take effect on a host the next time you mount or attach the Space ther
 | `HOME` | All binaries | Base directory for config, daemon state, bindings, Spaces, and default mountpoints |
 | `XDG_RUNTIME_DIR` | `kleya`, `kleyad`, `kleya-noded`, `kleya-spaced` | Preferred base for `<run_dir>` (`$XDG_RUNTIME_DIR/kleya`) when absolute, non-symlink, owned by you, and mode `0700` |
 | `XDG_STATE_HOME` | `kleya` | No longer moves the local stores of Spaces; [`store_dir`](spaces.md#put-the-local-store-on-another-disk) does. If an earlier version has left something in `$XDG_STATE_HOME/kleya/spaces`, `kleya` says how to use it |
+| `XDG_CACHE_HOME` | `kleya-spaced` | Base for the [packages and build files outside the mount](spaces.md#packages-and-build-files-outside-the-mount), if absolute. Otherwise `~/.cache` |
 | `XDG_CONFIG_HOME` | `kleya` (`gh` adapter) | Fallback location for GitHub CLI `hosts.yml` (`$XDG_CONFIG_HOME/gh/hosts.yml`) |
 | `GH_CONFIG_DIR` | `kleya` (`gh` adapter) | Explicit GitHub CLI config directory |
 | `SSH_AUTH_SOCK` | `kleya` (`ssh-agent` adapter) | SSH agent socket for `git` session preset |

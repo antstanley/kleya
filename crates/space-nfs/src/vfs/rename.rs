@@ -6,6 +6,7 @@ use super::{
 };
 use crate::{
     proto::{FType3, NfsStat3, WccData},
+    stability::Touched,
     storage::{Room, StoreTx, StoredInode},
 };
 use space_core::artifacts::is_removed;
@@ -17,8 +18,17 @@ type Checked<T> = std::result::Result<T, NfsStat3>;
 /// The object that a rename moves, and what it replaces.
 struct Renamed {
     moved: StoredInode,
-    /// Number of the object that had the new name, and whether it was its last one.
-    overwritten: Option<(u64, bool)>,
+    overwritten: Option<Overwritten>,
+    touched: Touched,
+}
+
+/// The object that had the new name.
+struct Overwritten {
+    ino: u64,
+    /// Whether that was its last name.
+    is_gone: bool,
+    /// Name and number of the files that went with a directory, because no listing has them.
+    hidden: Vec<(String, u64)>,
 }
 
 /// The two directories of a rename. They are the same one if it only changes a name.
@@ -148,7 +158,9 @@ impl SpaceVfs {
             check_not_workspace_root(&to_rel)?;
         }
         let existing = to_entries.get(to_name).copied();
-        let overwritten = self.overwrite(&mut tx, existing, &moved)?;
+        let touched = Self::renames(&tx, &moved, existing, (from_name, to_name));
+        let touched = touched.map_err(|err| change_failed(&err))?;
+        let overwritten = self.overwrite(&mut tx, (existing, &to_rel), &moved)?;
 
         let (from_before, to_before) = (from.clone(), to.clone());
         let mut dirs = Dirs {
@@ -170,7 +182,11 @@ impl SpaceVfs {
             return Ok(done);
         }
         let places = [(dirs.from.ino, from_name), (dirs.to.ino, to_name)];
-        let renamed = Renamed { moved, overwritten };
+        let renamed = Renamed {
+            moved,
+            overwritten,
+            touched,
+        };
         self.finish_rename(tx, places, (&from_rel, &to_rel), &renamed, step)?;
         Ok(done)
     }
@@ -189,14 +205,29 @@ impl SpaceVfs {
         Ok(moved)
     }
 
-    /// Take the name of the object `existing`, if there is one, for `moved`. Returns its number,
-    /// and whether it is gone.
+    /// What a rename touches: the object under both names, and the one that it replaces.
+    fn renames(
+        tx: &StoreTx<'_>,
+        moved: &StoredInode,
+        existing: Option<u64>,
+        (from_name, to_name): (&str, &str),
+    ) -> space_core::Result<Touched> {
+        let replaced = existing.map(|ino| tx.inode(ino)).transpose()?.flatten();
+        let mut touched = Self::touched_as(tx, from_name, moved)?;
+        touched = touched.max(Self::touched_as(tx, to_name, moved)?);
+        if let Some(replaced) = &replaced {
+            touched = touched.max(Self::touched_as(tx, to_name, replaced)?);
+        }
+        Ok(touched)
+    }
+
+    /// Take the name of the object `existing` at `rel_path`, if there is one, for `moved`.
     fn overwrite(
         &self,
         tx: &mut StoreTx<'_>,
-        existing: Option<u64>,
+        (existing, rel_path): (Option<u64>, &str),
         moved: &StoredInode,
-    ) -> Checked<Option<(u64, bool)>> {
+    ) -> Checked<Option<Overwritten>> {
         let failed = |err| change_failed(&err);
         let Some(ino) = existing else {
             return Ok(None);
@@ -208,13 +239,18 @@ impl SpaceVfs {
         if !self.may_give_up(&existing) {
             return Err(NfsStat3::RoFs);
         }
+        let mut hidden = Vec::new();
         match (existing.ftype == FType3::Dir, moved.ftype == FType3::Dir) {
             (true, false) => return Err(NfsStat3::IsDir),
             (false, true) => return Err(NfsStat3::NotDir),
-            (true, true) if !tx.dirents(ino).map_err(failed)?.is_empty() => {
-                return Err(NfsStat3::NotEmpty);
+            (true, true) => {
+                let entries = tx.dirents(ino).map_err(failed)?;
+                let found = Self::hidden_entries(tx, rel_path, entries).map_err(failed)?;
+                hidden = found.ok_or(NfsStat3::NotEmpty)?;
+                let now = self.store.next_monotonic_ns();
+                tx.delete_contents(ino, now).map_err(failed)?;
+                existing.nlink = 0;
             }
-            (true, true) => existing.nlink = 0,
             (false, false) => existing.nlink = existing.nlink.saturating_sub(1),
         }
         let is_gone = existing.nlink == 0;
@@ -224,7 +260,11 @@ impl SpaceVfs {
             tx.put_inode(&existing)
         };
         stored.map_err(failed)?;
-        Ok(Some((ino, is_gone)))
+        Ok(Some(Overwritten {
+            ino,
+            is_gone,
+            hidden,
+        }))
     }
 
     /// Store the rename, and have the places of both objects known.
@@ -241,10 +281,11 @@ impl SpaceVfs {
             .and_then(|()| self.publish_moved(&mut tx, moved, from_rel, to_rel))
             .and_then(|()| self.note_moved_content(&mut tx, moved, from_rel, to_rel))
             .and_then(|()| step.note(&mut tx))
-            .and_then(|()| self.commit_edit(tx, &[from_rel, to_rel]))
+            .and_then(|()| self.commit_edit(tx, &[from_rel, to_rel], renamed.touched))
             .map_err(|err| change_failed(&err))?;
-        if let Some((ino, is_gone)) = renamed.overwritten {
-            self.unlink_parent_ref(ino, to.0, to.1, is_gone);
+        if let Some(overwritten) = &renamed.overwritten {
+            self.forget_hidden(overwritten.ino, &overwritten.hidden);
+            self.unlink_parent_ref(overwritten.ino, to.0, to.1, overwritten.is_gone);
         }
         self.move_parent_ref(moved.ino, from, to);
         Ok(())

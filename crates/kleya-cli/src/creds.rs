@@ -1,6 +1,8 @@
 //! `kleya creds`: secrets that the operator keeps on this machine for programs on Nodes, and the
 //! list of the Nodes that got one.
 
+mod approvals;
+mod approve;
 mod deliveries;
 mod files;
 mod keychain;
@@ -8,6 +10,7 @@ mod status;
 mod store;
 mod value;
 
+pub use approvals::{SecretApproval, Standing};
 pub use deliveries::{Deliveries, SecretDelivery};
 pub use keychain::Keychain;
 pub use store::{SecretInfo, SecretStore};
@@ -18,6 +21,7 @@ pub(crate) use store::tests as store_tests;
 
 use crate::{
     bus::resolve_bin_dir,
+    caller::Kleya,
     clap_args::CredsCommand,
     output, plugin, session,
     space::{configured_spaces, load_space_config},
@@ -45,6 +49,12 @@ pub async fn run(
             run_store(&name, variable.as_deref(), cfg, cancel).await
         }
         CredsCommand::Remove { name } => run_remove(&name),
+        CredsCommand::Approve { names, hours, end } => {
+            if end {
+                return approve::end(&names);
+            }
+            approve::give(&names, hours, cfg, cancel).await
+        }
         CredsCommand::Status { name, json } => status::run(name.as_deref(), json, cfg),
     }
 }
@@ -52,18 +62,18 @@ pub async fn run(
 /// The command that stores `name` again.
 fn store_command(name: &SecretName, variable: &SecretVariable) -> String {
     if name.as_str() == AGENT_PRESET && variable.as_str() == AGENT_VARIABLE_DEFAULT {
-        return format!("kleya creds store {name}");
+        return format!("{Kleya} creds store {name}");
     }
-    format!("kleya creds store {name} --variable {variable}")
+    format!("{Kleya} creds store {name} --variable {variable}")
 }
 
 /// A command that would store `name`, with a variable made of it.
 fn store_example(name: &SecretName) -> String {
     if name.as_str() == AGENT_PRESET {
-        return format!("kleya creds store {name}");
+        return format!("{Kleya} creds store {name}");
     }
     let variable = name.as_str().to_ascii_uppercase().replace('-', "_");
-    format!("kleya creds store {name} --variable {variable}_TOKEN")
+    format!("{Kleya} creds store {name} --variable {variable}_TOKEN")
 }
 
 /// Whether `kleya creds store` takes `name`: `agent`, and every name that is not a preset.
@@ -86,6 +96,22 @@ pub fn missing(name: &SecretName) -> Error {
     ))
 }
 
+/// One line for each secret: name, variable and fingerprint, one below the other.
+pub(crate) fn table<'a>(secrets: impl Iterator<Item = &'a SecretInfo>) -> Vec<String> {
+    let secrets: Vec<_> = secrets.collect();
+    let widest = |of: fn(&SecretInfo) -> usize| secrets.iter().map(|it| of(it)).max().unwrap_or(0);
+    let name_width = widest(|it| it.name.as_str().len());
+    let variable_width = widest(|it| it.variable.as_str().len());
+    let line = |it: &&SecretInfo| {
+        let (name, variable) = (it.name.as_str(), it.variable.as_str());
+        format!(
+            "  {name:name_width$}  {variable:variable_width$}  {}",
+            it.fingerprint
+        )
+    };
+    secrets.iter().map(line).collect()
+}
+
 /// Add deliveries to the list, before anything is sent.
 pub fn record(store: &SecretStore, entries: &[SecretDelivery], now: u64) -> Result<()> {
     deliveries::record(store.root(), entries, now)
@@ -96,15 +122,19 @@ fn can_exist(path: &Path) -> bool {
     path.try_exists().unwrap_or(true)
 }
 
-/// Refuse to store a secret on the disk of a Node, which can go to somebody else.
-fn refuse_on_node() -> Result<()> {
+/// Whether this machine is a Node, whose disk can go to somebody else.
+fn is_node() -> bool {
     // Only looks: to resolve the directory would also make it, which fails where it is missing.
     let chosen = std::env::var_os("KLEYA_RUNTIME_DIR").filter(|dir| !dir.is_empty());
-    let is_node = chosen.map_or_else(
+    chosen.map_or_else(
         || can_exist(&Path::new(SYSTEM_RUNTIME_DIR).join(KLEYAD_SOCKET_NAME)),
         |dir| is_system_runtime_dir(Path::new(&dir)),
-    );
-    if is_node {
+    )
+}
+
+/// Refuse to store a secret on the disk of a Node.
+fn refuse_on_node() -> Result<()> {
+    if is_node() {
         return Err(invalid(
             "this machine is a Node, and a secret would stay on its disk; store it on your own \
              machine, and send it from there with --preset NAME, for one program with kleya node \
@@ -137,7 +167,7 @@ async fn run_store(
     if !can_be_stored(&name) {
         return Err(invalid(format!(
             "{name} has sources of its own and cannot be stored; give a permanent token for it \
-             another name, for example: kleya creds store my-{name} --variable VARIABLE"
+             another name, for example: {Kleya} creds store my-{name} --variable VARIABLE"
         )));
     }
     let variable = variable_for(&name, variable)?;
@@ -145,13 +175,29 @@ async fn run_store(
     refuse_on_node()?;
     let store = SecretStore::open_default()?;
     let value = enter_value(&name, cancel).await?;
-    let info = store.store(&name, variable, value, session::now_unix()?)?;
+    let now = session::now_unix()?;
+    let was_approved = approved_until(&store, &name, now).is_some();
+    let info = store.store(&name, variable, value, now)?;
+    if was_approved {
+        output::hint(format_args!(
+            "the approval of {name} has ended, because it was for the value before. To approve \
+             this one: kleya creds approve {name}"
+        ));
+    }
     output::line(format_args!(
         "stored {name} as {} ({})",
         info.variable, info.fingerprint
     ))?;
     hint_at_other_sources(&name, cfg);
     Ok(0)
+}
+
+/// Until when `name` is approved, if it is at `now`. What cannot be read approves nothing.
+fn approved_until(store: &SecretStore, name: &SecretName, now: u64) -> Option<u64> {
+    let info = store.info(name).ok()??;
+    let approval = store.approval(name).ok()??;
+    let standing = approval.standing(Some(&info.fingerprint), now);
+    (standing == Standing::InForce).then_some(approval.expires)
 }
 
 /// Ask for a value, or read it from stdin. An end of the session of the terminal counts as an
@@ -184,42 +230,46 @@ fn run_remove(name: &str) -> Result<i32> {
     let name = SecretName::new(name)?;
     SecretStore::open_default()?.remove(&name)?;
     output::line(format_args!("{name} is no longer stored on this machine"))?;
-    output::hint(
-        "Nodes that got it can still use it: kleya creds status names them, and only its issuer \
-         can end it",
-    );
+    output::hint(format_args!(
+        "Nodes that got it can still use it: {Kleya} creds status names them, and only its issuer \
+         can end it"
+    ));
     Ok(0)
+}
+
+/// What is used for `name` in place of the stored secret, wherever that is sent to.
+fn other_source(name: &SecretName, cfg: &ParsedConfig) -> Result<Option<String>> {
+    if std::env::var_os("KLEYA_SESSION_PROVIDER").is_some() {
+        return Ok(Some(format!(
+            "KLEYA_SESSION_PROVIDER is used for {name} in place of the stored secret"
+        )));
+    }
+    let bin_dir = resolve_bin_dir(cfg)?;
+    if let Some(path) = plugin::discover_auth_plugin(&bin_dir, name.as_str())? {
+        return Ok(Some(format!(
+            "the plugin '{}' is used for {name} in place of the stored secret",
+            path.display()
+        )));
+    }
+    let is_bound = cfg.credentials.contains_key(name.as_str());
+    Ok(is_bound.then(|| {
+        format!("credentials.{name} of the configuration is used in place of the stored secret")
+    }))
 }
 
 /// Say on stderr if something else is used in place of the stored secret.
 fn hint_at_other_sources(name: &SecretName, cfg: &ParsedConfig) {
-    if std::env::var_os("KLEYA_SESSION_PROVIDER").is_some() {
-        output::hint(format_args!(
-            "KLEYA_SESSION_PROVIDER is used for {name} in place of the stored secret"
-        ));
-        return;
-    }
-    let plugin =
-        resolve_bin_dir(cfg).and_then(|dir| plugin::discover_auth_plugin(&dir, name.as_str()));
-    match plugin {
+    match other_source(name, cfg) {
         Ok(None) => {}
-        Ok(Some(path)) => {
-            output::hint(format_args!(
-                "the plugin '{}' is used for {name} in place of the stored secret",
-                path.display()
-            ));
-            return;
-        }
+        Ok(Some(other)) => return output::hint(other),
         Err(error) => output::hint(format_args!(
             "cannot see whether a plugin is used for {name}: {error}"
         )),
     }
-    if cfg.credentials.contains_key(name.as_str()) {
-        output::hint(format_args!(
-            "credentials.{name} of the configuration is used in place of the stored secret"
-        ));
-        return;
-    }
+    hint_at_sources_of_spaces(name);
+}
+
+fn hint_at_sources_of_spaces(name: &SecretName) {
     for space in configured_spaces().unwrap_or_default() {
         let config = load_space_config(space.as_str());
         if config.is_ok_and(|config| config.credential_sources.contains_key(name.as_str())) {

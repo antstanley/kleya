@@ -100,7 +100,8 @@ impl Settings {
             (
                 "PATH".into(),
                 format!(
-                    "{root}/.local/bin:{root}/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+                    "{root}/.local/bin:{root}/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:\
+                     /sbin:{root}/.local/share/mise/shims"
                 ),
             ),
         ]);
@@ -723,6 +724,86 @@ mod tests {
                 text.ends_with("program 'codex' not found in /none"),
                 "{text}"
             );
+        }
+        Ok(())
+    }
+
+    /// Settings for `home`, whose `PATH` leaves out what the system that runs the test has.
+    fn settings_without_system(home: &Path) -> Result<Settings> {
+        let machine = RemoteMachine::parse(br#"{"version":1}"#)?;
+        let mut settings = Settings::resolve(home, Path::new("/run/kleya"), &machine, None)?;
+        let directories = settings.search_path().split(':');
+        let own: Vec<_> = directories
+            .filter(|directory| Path::new(directory).starts_with(home))
+            .collect();
+        let path = own.join(":");
+        settings.env.insert("PATH".into(), path);
+        Ok(settings)
+    }
+
+    /// Write a script that prints `text` and its arguments.
+    fn write_script(file: &Path, text: &str) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(file.parent().ok_or_else(protocol)?)?;
+        std::fs::write(file, format!("#!/bin/sh\necho {text} \"$@\"\n"))?;
+        std::fs::set_permissions(file, PermissionsExt::from_mode(0o755))?;
+        Ok(())
+    }
+
+    /// What `argv` prints if it is started with pipes, or in a terminal.
+    async fn printed(settings: &Settings, argv: &[&str], terminal: bool) -> Result<String> {
+        let session = Programs::prepare(None, &settings.cwd).begin(&"a".repeat(64), None)?;
+        let argv: Vec<_> = argv.iter().map(|arg| (*arg).to_owned()).collect();
+        let program = session.program(&argv, None)?;
+        if !terminal {
+            let output = spawn_piped(settings, &program, false)?.wait_with_output();
+            return Ok(String::from_utf8_lossy(&output.await?.stdout).into_owned());
+        }
+        let size = TerminalSize { rows: 24, cols: 80 };
+        let mut started = spawn_pty(settings, &program, size)?;
+        let reader = started.master.try_clone_reader().map_err(channel_error)?;
+        let mut line = String::new();
+        // One line, because the end of a terminal is an error on some systems.
+        io::BufReader::new(reader).read_line(&mut line)?;
+        started.child.wait()?;
+        started.group.complete();
+        Ok(line.replace("\r\n", "\n"))
+    }
+
+    #[tokio::test]
+    async fn a_command_of_mise_starts_without_a_shell() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let settings = settings_without_system(home.path())?;
+        let argv = ["npx", "-y", "a@1.2.3"];
+        for terminal in [false, true] {
+            let error = printed(&settings, &argv, terminal).await.err();
+            let reason = error.map_or_default(|e| e.to_string());
+            assert!(reason.contains("'npx' not found in /"), "{reason}");
+        }
+        write_script(&home.path().join(".local/share/mise/shims/npx"), "shim")?;
+        for terminal in [false, true] {
+            let line = printed(&settings, &argv, terminal).await?;
+            assert_eq!(line, "shim -y a@1.2.3\n", "terminal: {terminal}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_command_of_mise_never_replaces_another_program() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let machine = RemoteMachine::parse(br#"{"version":1}"#)?;
+        let run = Path::new("/run/kleya");
+        let settings = Settings::resolve(home.path(), run, &machine, None)?;
+        for name in ["claude", "sh"] {
+            let shim = home.path().join(".local/share/mise/shims").join(name);
+            write_script(&shim, "shim")?;
+        }
+        write_script(&home.path().join(".local/bin/claude"), "installed")?;
+        for terminal in [false, true] {
+            let line = printed(&settings, &["claude"], terminal).await?;
+            assert_eq!(line, "installed\n", "terminal: {terminal}");
+            let line = printed(&settings, &["sh", "-c", "echo system"], terminal).await?;
+            assert_eq!(line, "system\n", "terminal: {terminal}");
         }
         Ok(())
     }

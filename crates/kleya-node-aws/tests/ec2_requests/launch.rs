@@ -4,8 +4,8 @@ use kleya_core::{
     remote::Enrollment,
 };
 use kleya_node_aws::{
+    backend::LaunchOutcome,
     config::{ArchArtifacts, ArtifactPin, AwsProviderConfig, ReleaseArtifacts},
-    ec2::LaunchOutcome,
     AwsPluginError,
 };
 use node_core::{ArtifactTarget, NodeLaunchSpec, ProviderErrorCode, ReleaseArtifact};
@@ -81,6 +81,7 @@ fn spec() -> NodeLaunchSpec {
         name: "devbox".into(),
         launch_nonce: "1".repeat(64),
         controller: "2".repeat(64),
+        backend: None,
         enrollment: Enrollment::Fingerprint,
         delivery_key: None,
         instance_type: None,
@@ -214,6 +215,7 @@ async fn a_dry_run_reads_only_and_shows_the_disk() {
     };
     assert_eq!(fake.calls().len(), 2);
     for part in [
+        "backend=ec2",
         "disk_gib=42",
         "market=spot",
         "zone=eu-west-1b",
@@ -403,4 +405,26 @@ async fn another_wrong_parameter_is_not_tried_again() {
     let refused = launch(&without, &self::spec(), &config()).await;
     assert!(refused.is_err());
     assert_eq!((fake.calls().len(), without.calls().len()), (4, 4));
+}
+
+/// Its record would not say where the Node is, and could never be removed.
+#[tokio::test]
+async fn nothing_is_launched_into_an_account_that_nobody_can_name() {
+    for dry_run in [false, true] {
+        for answer in [Answer::Lost, Answer::Refusal(403, "ExpiredToken")] {
+            let fake = FakeEc2::answering(vec![("GetCallerIdentity", answer)]);
+            let provider = fake.connected().await;
+            let mut spec = spec();
+            spec.dry_run = dry_run;
+            let cancel = CancellationToken::new();
+            let error = provider
+                .launch(&spec, &config(), &cancel)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), ProviderErrorCode::Provider);
+            let text = error.sanitized_message();
+            assert!(text.contains("nothing was started"), "{text}");
+            assert_eq!(fake.calls().len(), 1, "only STS was asked");
+        }
+    }
 }

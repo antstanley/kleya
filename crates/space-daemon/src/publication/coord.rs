@@ -19,7 +19,7 @@ use crate::{
 };
 use space_core::{
     limits::{REPO_FILE_BYTES_MAX, SHARED_REFS_BYTES_MAX, SLICE_CAS_ATTEMPTS_MAX},
-    model::{Blake3Digest, SharedSlice, WorkspaceName},
+    model::{Blake3Digest, InodePayload, SharedSlice, WorkspaceName},
     shared::{
         classify_repo_path, encode_config, encode_refs, merge_config, merge_heads, merge_paths,
         merge_refs, merge_refs_of_limited_writer, read_refs, shareable_config, Ancestry,
@@ -83,6 +83,8 @@ pub(super) struct CoordLocal {
     pub(super) area: BTreeMap<String, SharedEntry>,
     /// Paths of files whose content is not known.
     pub(super) unknown: BTreeSet<String>,
+    /// How snapshots have the content of attribute files of macOS, if one does.
+    attributes: BTreeMap<String, InodePayload>,
     manifests: Manifests,
     /// Number and time of the content of each file.
     inos: BTreeMap<String, (u64, u64)>,
@@ -204,6 +206,7 @@ impl CoordLocal {
             repo,
             area: known,
             unknown,
+            attributes: area.attributes.clone(),
             ..Self::default()
         }
     }
@@ -269,6 +272,7 @@ impl SliceJob {
         let mut entries = stored.entries;
         entries.extend(area.entries.clone());
         let local = CoordLocal {
+            attributes: std::mem::take(&mut area.attributes),
             repo,
             area: entries,
             unknown: BTreeSet::new(),
@@ -288,6 +292,12 @@ impl SliceJob {
         known: &mut Ancestry,
     ) -> Result<RefMerge> {
         let skipped = local.refs.skipped.union(&stored.skipped).cloned().collect();
+        let mut held = local.held.clone();
+        if self.is_copied {
+            // Programs use the repository without the daemon, so every branch counts as in use.
+            let refs = local.refs.refs.keys().chain(stored.refs.keys());
+            held.0.extend(refs.cloned());
+        }
         let mut ancestry = known.clone();
         for _ in 0..ROUNDS_MAX {
             let input = RefMergeInput {
@@ -296,7 +306,7 @@ impl SliceJob {
                 local: &local.refs.refs,
                 stored: &stored.refs,
                 skipped: &skipped,
-                held: &local.held,
+                held: &held,
                 ancestry: &ancestry,
             };
             let mut merge = if self.may_publish() {
@@ -438,7 +448,14 @@ impl SliceJob {
             let mut dirs = path.match_indices('/').map(|(at, _)| &path[..at]);
             dirs.any(|dir| local.unknown.contains(dir))
         };
-        let differ = names.filter(|path| here.get(*path) != there.get(*path) && !is_unknown(path));
+        // They are left out of what this host has, and are still as the others have stored them.
+        let is_attributes = |path: &String| {
+            let known = local.attributes.get(path);
+            let is_known = |payload: &InodePayload| known == Some(payload);
+            matches!(there.get(path), Some(SharedEntry::File { payload, .. }) if is_known(payload))
+        };
+        let differ = names.filter(|path| here.get(*path) != there.get(*path));
+        let differ = differ.filter(|path| !is_unknown(path) && !is_attributes(path));
         // The content of the others was never read, so it is from this host.
         let unpublished: BTreeSet<&String> = differ.chain(&local.unknown).collect();
         let unpublished = unpublished
@@ -495,7 +512,7 @@ impl SliceJob {
             .filter_map(|change| Some((change.name.clone(), change.to.as_ref()?.oid()?)))
             .collect();
         wanted.extend(merge.shown.clone());
-        if !self.is_mounted {
+        if self.tools().is_none() {
             // Nobody can tell, and nobody sees them. They are applied after the next mount.
             return Ok(wanted.into_keys().collect());
         }
@@ -595,7 +612,9 @@ fn apply_refs(
         let mut now = local_refs(change)?.refs;
         let held = held_refs(change, workspaces)?;
         let mut done: Vec<&RefChange> = Vec::new();
-        for item in &merge.changes {
+        // On the disk of a copy, branches belong to the programs.
+        let is_copied = change.is_copied()?;
+        for item in merge.changes.iter().filter(|_| !is_copied) {
             let name = &item.name;
             let is_ready = !incomplete.contains(name)
                 && (is_published || !item.after_publish)
@@ -651,12 +670,13 @@ fn apply_refs(
 }
 
 /// Replace the config, unless somebody has changed it since it was read. It is then merged again
-/// by the next pass. If the file had been lost, it is one of a repository afterwards.
+/// by the next pass. If the file had been lost, it is one of a repository afterwards. On the disk
+/// of a copy, only programs change it.
 fn apply_config(vfs: &SpaceVfs, merge: &ConfigMerge, before: &[u8], after: &[u8]) -> Result<()> {
     let path = format!("{GIT_DIR}/config");
     let changed = vfs.change_shared(|change| {
         let is_same = change.read(&path)?.unwrap_or_default() == before;
-        if !is_same || change.exists(&format!("{path}.lock"))? {
+        if change.is_copied()? || !is_same || change.exists(&format!("{path}.lock"))? {
             return Ok(None);
         }
         let after = ensure_managed_git_config(after);

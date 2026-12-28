@@ -12,6 +12,13 @@ use std::collections::BTreeSet;
 /// Commits whose objects take more room in a listing than a snapshot lists itself.
 const COMMITS: usize = 60;
 
+fn with_many_commits(seed: u8) -> Lab {
+    Lab {
+        limit: MANY_COMMITS_LIMIT,
+        ..Lab::new(seed)
+    }
+}
+
 /// Make `COMMITS` commits in `agent-1`, each with a new file.
 fn commits(name: &str) -> String {
     format!(
@@ -47,7 +54,7 @@ async fn commits_in_parts_reach_other_hosts_before_and_after_git_packs_them() {
     if !can_mount() {
         return;
     }
-    let lab = Lab::new(0xE8);
+    let lab = with_many_commits(0xE8);
     let (a, b, c) = (lab.host().await, lab.host().await, lab.host().await);
     a.attach("agent-1", false).await;
     a.sh(GIT_REPOSITORY).await;
@@ -105,7 +112,7 @@ async fn a_lost_contribution_is_not_taken_for_one_without_branches() {
     if !can_mount() {
         return;
     }
-    let lab = Lab::new(0xEA);
+    let lab = with_many_commits(0xEA);
     let (a, b) = (lab.host().await, lab.host().await);
     a.attach("agent-1", false).await;
     a.sh(GIT_REPOSITORY).await;
@@ -160,7 +167,7 @@ async fn operations_in_parts_move_with_their_workspace() {
     if !can_mount() {
         return;
     }
-    let lab = Lab::new(0xE9);
+    let lab = with_many_commits(0xE9);
     let (a, b) = (lab.host().await, lab.host().await);
     a.attach("agent-1", false).await;
     a.sh(JJ_REPOSITORY).await;

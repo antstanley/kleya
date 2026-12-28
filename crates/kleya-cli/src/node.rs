@@ -2,23 +2,27 @@
 //! over `node-provider/v1` stdio plugins and `kleyad.sock` bridged streams (zero `iroh`).
 
 use crate::{
-    bindings::{can_be_of, read_bounded_file, refuse_revoked, BindingStore},
+    backend,
+    bindings::{can_be_of, read_bounded_file, refuse_other_endpoint, refuse_revoked, BindingStore},
     bus::{
         invalid_reply, is_invalid_reply, read_next_frame_from, resolve_bin_dir,
         resolve_runtime_paths, KleyadBus, LOCAL_REVISION,
     },
+    caller::Kleya,
     cap::map_core_error,
     clap_args::{
         Cli, ConnectArgs, EnrollmentArg, LaunchArgs, LeaseModeArg, ListArgs, Market, NodeCommand,
         NodeKindArg, ProgramSecrets, ProviderCommand, SessionLimit,
     },
     envelope::{print_json_list, ProviderPluginStatus},
-    interrupt::{give_way, told_apart, wait_or_cancel},
+    interrupt::{give_way, refuse_interrupted, told_apart, wait_or_cancel},
+    launch_rest::Step,
     launch_wait::{self, pair_and_wait, Progress, WaitEnd},
+    library::LaunchLibrary,
     memory::{SessionEnd, Unsaid},
     missing_nodes,
     node_control::{of_file, Control},
-    node_revoke,
+    node_names, node_revoke,
     node_secrets::{
         ask_for_launch, deliver, or_say_left_out, secrets_for, secrets_named, LaunchSecrets,
     },
@@ -27,9 +31,10 @@ use crate::{
     output,
     plugin::{
         build_provider_config, discover_node_providers, resolve_active_provider,
-        resolve_node_provider_binary, NodeProviderClient,
+        resolve_node_provider_binary, Described, NodeProviderClient,
     },
     session::{ForRun, Named},
+    setup::{self, Asked},
     space::{self, AttachOptions, Scope},
     update,
 };
@@ -51,8 +56,9 @@ use kleya_ipc::{
 };
 use nix::sys::termios::{self, SetArg, Termios};
 use node_core::{
-    AdapterResult, NodeFrame, NodeLaunchSpec, NodeRequest, Payload, ProviderNode, ProviderNodeId,
-    RemoteArgv, RemoteJob, RemoteMachine, StreamRole, Sum, TerminalAdapter, TerminalSize,
+    is_valid_node_name, AdapterResult, NodeBackendInfo, NodeFrame, NodeLaunchSpec,
+    NodeProviderInfo, NodeRequest, Payload, ProviderNode, ProviderNodeId, RemoteArgv, RemoteJob,
+    RemoteMachine, StreamRole, Sum, TerminalAdapter, TerminalSize,
 };
 use space_core::model::SiteLabel;
 use std::{
@@ -74,8 +80,6 @@ use tokio::{
 };
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
-/// Most Nodes that are named if a name fits several.
-const CHOICES_SHOWN_MAX: usize = 8;
 /// Status of a process that a signal ended, without the number of the signal.
 const SIGNAL_STATUS_BASE: i32 = 128;
 const WAIT_RUNNING_TIMEOUT_SECS: u32 = 600;
@@ -101,7 +105,7 @@ pub fn manual_enroll_nonce(controller: &IrohEndpointId, host_id: &str) -> Blake3
     Blake3Digest::from_bytes(hasher.finalize().as_bytes())
 }
 
-/// Dispatch `kleya node provider [list | enable | disable | update | setup]`.
+/// Dispatch `kleya node provider [list | enable | disable | update | setup | teardown]`.
 pub async fn run_provider(
     action: ProviderCommand,
     cli: &Cli,
@@ -147,7 +151,10 @@ pub async fn run_provider(
             }
             shown.map(|()| 0)
         }
-        ProviderCommand::Setup(args) => crate::setup::run(&args, cli, cfg, cancel).await,
+        ProviderCommand::Setup(args) => setup::run(Asked::setup(&args)?, cli, cfg, cancel).await,
+        ProviderCommand::Teardown(args) => {
+            setup::run(Asked::teardown(&args)?, cli, cfg, cancel).await
+        }
     }
 }
 
@@ -180,16 +187,19 @@ async fn run_provider_list(bin_dir: &Path, json: bool, cancel: &CancellationToke
     let discovered = discover_node_providers(bin_dir)?;
     let mut statuses = Vec::with_capacity(discovered.len());
     for (plugin, path) in discovered {
-        let mut client = NodeProviderClient::spawn(plugin.clone(), &path)?;
-        let info = client.describe_provider(cancel).await?;
-        let _ = client.shutdown().await;
-        statuses.push(ProviderPluginStatus {
-            provider: plugin,
-            binary_path: path.display().to_string(),
-            protocol: info.protocol,
-            version: Some(info.version),
-            enrollment_modes: info.enrollment_modes,
-        });
+        match describe_plugin(&plugin, &path, cancel).await {
+            Ok(info) => statuses.push(ProviderPluginStatus {
+                provider: plugin,
+                binary_path: path.display().to_string(),
+                protocol: info.protocol,
+                version: Some(info.version),
+                enrollment_modes: modes_of(&info.backends),
+                backends: info.backends,
+            }),
+            Err(Error::UserAborted) => return Err(Error::UserAborted),
+            // One plugin that is broken or of another version does not hide the others.
+            Err(err) => output::hint(format_args!("kleya-node-{plugin} is left out: {err}")),
+        }
     }
     if json {
         print_json_list(&statuses)?;
@@ -203,15 +213,39 @@ async fn run_provider_list(bin_dir: &Path, json: bool, cancel: &CancellationToke
                     Enrollment::Fingerprint => "fingerprint",
                 })
                 .collect();
+            let backends: Vec<_> = s.backends.iter().map(|b| b.name.as_str()).collect();
             output::row(&[
                 &s.provider,
                 &s.version.as_deref().unwrap_or("-"),
                 &modes.join(","),
                 &s.binary_path,
+                &backends.join(","),
             ])?;
         }
     }
     Ok(0)
+}
+
+async fn describe_plugin(
+    plugin: &PluginName,
+    path: &Path,
+    cancel: &CancellationToken,
+) -> Result<NodeProviderInfo> {
+    let mut client = NodeProviderClient::spawn(plugin.clone(), path)?;
+    let described = client.describe_provider(cancel).await;
+    let _ = client.shutdown().await;
+    described
+}
+
+/// The enrollment modes of all backends, each once.
+fn modes_of(backends: &[NodeBackendInfo]) -> Vec<Enrollment> {
+    let mut modes = Vec::new();
+    for mode in backends.iter().flat_map(|b| &b.enrollment_modes) {
+        if !modes.contains(mode) {
+            modes.push(*mode);
+        }
+    }
+    modes
 }
 
 /// Dispatch `kleya list [--json]`.
@@ -225,9 +259,15 @@ pub async fn run_list(
     let binary = resolve_node_provider_binary(cfg, &provider)?;
     let pcfg = build_provider_config(cfg, &provider);
     let mut client = NodeProviderClient::spawn(provider.clone(), &binary)?;
-    let nodes = client.list(None, pcfg, cancel).await?;
+    let listed = client.list(None, pcfg, cancel).await?;
     let _ = client.shutdown().await;
-    let missing = missing_nodes::hint(&provider, &nodes);
+    let whole = listed.unread.is_empty();
+    let mut nodes = backend::read_nodes(listed);
+    // A Node of a backend that was not read is not gone, so nothing is said to be missing.
+    let missing = whole
+        .then(|| missing_nodes::hint(&provider, &nodes))
+        .flatten();
+    backend::add_local_names(&mut nodes);
     if args.json {
         print_json_list(&nodes)?;
     } else {
@@ -236,8 +276,12 @@ pub async fn run_list(
                 &n.node_id,
                 &n.name.as_deref().unwrap_or("-"),
                 &format_args!("{:?}", n.state),
+                &n.backend,
+                &n.instance_type.as_deref().unwrap_or("-"),
+                &n.market.map_or("-", market_name),
                 &n.scope,
-                &n.summary.as_deref().unwrap_or("-"),
+                &n.started_at.as_deref().unwrap_or("-"),
+                &n.expires_at.as_deref().unwrap_or("-"),
             ])?;
         }
     }
@@ -247,28 +291,51 @@ pub async fn run_list(
     Ok(0)
 }
 
+const fn market_name(market: MarketKind) -> &'static str {
+    match market {
+        MarketKind::Spot => "spot",
+        MarketKind::OnDemand => "on-demand",
+    }
+}
+
+fn no_program_for_secrets() -> Error {
+    Error::ConfigInvalid {
+        reason: "--preset gives secrets to the job of --remote-job and the shell of --connect; \
+                 this launch starts neither"
+            .into(),
+    }
+}
+
 fn validate_launch_flags(args: &LaunchArgs) -> Result<()> {
+    // `NodeLaunchSpec` says the same, but only after `kleyad`, the provider and the operator were
+    // asked.
+    if args
+        .name
+        .as_deref()
+        .is_some_and(|name| !is_valid_node_name(name))
+    {
+        return Err(Error::ConfigInvalid {
+            reason: "node name must match ^[a-z0-9][a-z0-9-]{0,62}$".into(),
+        });
+    }
     if args.no_wait_bootstrap
         && (args.wait_bootstrap
             || args.connect
             || args.space.is_some()
             || args.machine.is_some()
+            || args.library.is_some()
             || args.remote_job.is_some())
     {
         return Err(Error::ConfigInvalid {
             reason: "--no-wait-bootstrap cannot be combined with --wait-bootstrap, --connect, \
-                     --space, --machine, or --remote-job"
+                     --space, --machine, --library, or --remote-job"
                 .into(),
         });
     }
     if !args.secrets.presets.is_empty() {
         let by_fingerprint = matches!(args.enrollment, Some(EnrollmentArg::Fingerprint));
         if by_fingerprint || !(args.connect || args.remote_job.is_some()) {
-            return Err(Error::ConfigInvalid {
-                reason: "--preset gives secrets to the job of --remote-job and the shell of \
-                         --connect; this launch starts neither"
-                    .into(),
-            });
+            return Err(no_program_for_secrets());
         }
     }
     if args.connect
@@ -283,7 +350,6 @@ fn validate_launch_flags(args: &LaunchArgs) -> Result<()> {
 }
 
 /// Dispatch `kleya launch ...` including optional single-pass `--space` attachment.
-#[allow(clippy::too_many_lines)]
 pub async fn run_launch(
     args: &LaunchArgs,
     cli: &Cli,
@@ -292,6 +358,24 @@ pub async fn run_launch(
 ) -> Result<i32> {
     let started = Instant::now();
     validate_launch_flags(args)?;
+    let library = LaunchLibrary::choose(args, cfg)?;
+    let ended = launch_and_set_up(args, cli, cfg, library.as_ref(), started, cancel).await;
+    if let Some(library) = &library {
+        library.say_if_left_out(args, cfg);
+    }
+    ended
+}
+
+/// Start a Node, and set it up as `args` say.
+#[allow(clippy::too_many_lines)]
+async fn launch_and_set_up(
+    args: &LaunchArgs,
+    cli: &Cli,
+    cfg: &ParsedConfig,
+    library: Option<&LaunchLibrary>,
+    started: Instant,
+    cancel: &CancellationToken,
+) -> Result<i32> {
     let provider = resolve_active_provider(cli.provider.as_deref(), cfg)?;
     let binary = resolve_node_provider_binary(cfg, &provider)?;
     let pcfg = build_provider_config(cfg, &provider);
@@ -299,7 +383,10 @@ pub async fn run_launch(
     let machine_bytes = match &args.machine {
         Some(path) => {
             let data = read_bounded_file(path, FILE_MAX)?;
-            let _ = RemoteMachine::parse(&data)?;
+            let machine = RemoteMachine::parse(&data)?;
+            if let Some(library) = library {
+                library.check_machine(&machine)?;
+            }
             Some(data)
         }
         None => None,
@@ -315,39 +402,62 @@ pub async fn run_launch(
         let _ = Scope::to_enter(args.ws.as_deref(), args.shared_write)?;
     }
 
-    let enrollment = match args.enrollment.unwrap_or(EnrollmentArg::Secret) {
-        EnrollmentArg::Secret => Enrollment::Secret,
-        EnrollmentArg::Fingerprint => Enrollment::Fingerprint,
-    };
     let name = args.name.clone().unwrap_or_else(generate_node_name);
-    // The sources and the consent come before anything that costs money.
+    node_names::refuse_known_here(&name)?;
     let named = secrets_named(&args.secrets.presets, args.space.as_deref(), cfg)?;
     let plan = named.as_ref().map(Named::plan).transpose()?;
-    let consented = match &plan {
-        Some(plan) if !args.dry_run => Some(ask_for_launch(plan, args, &name, cancel).await?),
-        _ => None,
-    };
     let nonce = random_digest()?;
 
     let release_artifacts = update::first_boot::release_artifacts(&provider, &pcfg, LOCAL_REVISION);
     let release_artifacts = wait_or_cancel(&name, cancel, release_artifacts).await?;
 
+    let mut client = NodeProviderClient::spawn(provider.clone(), &binary)?;
+    // Nobody else types a name that is made up.
+    if args.name.is_some() {
+        let free = node_names::refuse_known_at(&mut client, &provider, &name, &pcfg, cancel).await;
+        free.map_err(|e| told_apart(e, &name, cancel))?;
+    }
+    let wanted = backend::Wanted {
+        backend: args.backend.as_ref(),
+        enrollment: args.enrollment.map(|mode| match mode {
+            EnrollmentArg::Secret => Enrollment::Secret,
+            EnrollmentArg::Fingerprint => Enrollment::Fingerprint,
+        }),
+        space: args.space.is_some(),
+    };
+    let settled = backend::settle(&mut client, &wanted, &pcfg, cancel).await;
+    let settled = settled.map_err(|e| told_apart(e, &name, cancel))?;
+    let enabled_capabilities = backend::capabilities(cfg, wanted.space, &settled.backend);
+    let (enrollment, delivery_key) = (settled.enrollment, settled.delivery_key);
+    // The plugin can have chosen this mode, after which a launch only says how to enroll the Node.
+    if plan.is_some() && enrollment == Enrollment::Fingerprint {
+        return Err(no_program_for_secrets());
+    }
+    // Nobody is asked about a launch that is refused, but the consent comes before the costs.
+    let consented = match &plan {
+        Some(plan) if !args.dry_run => {
+            let node = (name.as_str(), enrollment);
+            Some(ask_for_launch(plan, args, node, cancel).await?)
+        }
+        _ => None,
+    };
+    // Nobody knows how long the answer took, and another Node can have got the name meanwhile.
+    if consented.is_some() && args.name.is_some() {
+        node_names::refuse_known_here(&name)?;
+        let free = node_names::refuse_known_at(&mut client, &provider, &name, &pcfg, cancel).await;
+        free.map_err(|e| told_apart(e, &name, cancel))?;
+    }
+
     let waits = enrollment == Enrollment::Secret && !args.no_wait_bootstrap;
     let controller = launch_controller(cfg, args.dry_run, waits);
     let controller = wait_or_cancel(&name, cancel, controller).await?;
-
-    let mut client = NodeProviderClient::spawn(provider.clone(), &binary)?;
-    let delivery_key = if enrollment == Enrollment::Secret {
-        let (_scope, key) = client.enrollment_preflight(pcfg.clone(), cancel).await?;
-        Some(key)
-    } else {
-        None
-    };
 
     let spec = NodeLaunchSpec {
         name: name.clone(),
         launch_nonce: nonce.as_str().to_owned(),
         controller: controller.as_str().to_owned(),
+        // The settled one: the configuration cannot mean another one by now.
+        backend: Some(settled.backend.name.clone()),
         enrollment,
         delivery_key: delivery_key.clone(),
         instance_type: args.instance_type.clone(),
@@ -356,12 +466,13 @@ pub async fn run_launch(
             Market::OnDemand => MarketKind::OnDemand,
         }),
         disk_gib: args.disk,
-        enabled_capabilities: capabilities_of(cfg, args.space.is_some()),
+        enabled_capabilities,
         release_artifacts,
         dry_run: args.dry_run,
         provider_config: pcfg.clone(),
     };
 
+    refuse_interrupted(&name, cancel).await?;
     let (dry_run_summary, node_opt) = client.launch(spec, cancel).await?;
     if let Some(summary) = dry_run_summary {
         let _ = client.shutdown().await;
@@ -380,9 +491,13 @@ pub async fn run_launch(
         launched.provider,
         launched.scope
     ));
+    if let Some(library) = library {
+        // Its ID, until it has a name on this host.
+        library.node_started(launched.node_id.as_str());
+    }
 
     let pending = HostBinding {
-        node_kind: infer_node_kind(&provider),
+        node_kind: launched.node_kind,
         provider: provider.clone(),
         scope: launched.scope.clone(),
         host_id: launched.node_id.as_str().to_owned(),
@@ -397,7 +512,21 @@ pub async fn run_launch(
         revoke_acknowledged: false,
     };
     let store = BindingStore::open_default()?;
-    store.save(&pending, launched.name.as_deref().or(Some(&name)))?;
+    // Another launch on this host can have been faster.
+    let handle = if store.save(&pending, Some(&name))? {
+        name
+    } else {
+        output::hint(format_args!(
+            "the name '{name}' was taken on this host while the Node started: it is known here \
+             only as {}",
+            pending.host_id
+        ));
+        pending.host_id.clone()
+    };
+    if let Some(library) = library {
+        library.node_started(&handle);
+    }
+    backend::check_launched(&launched, &settled.backend.name, provider.as_str())?;
 
     let running = client
         .wait_running(
@@ -411,10 +540,7 @@ pub async fn run_launch(
 
     let started = Started {
         node: &running,
-        handle: running
-            .name
-            .as_deref()
-            .unwrap_or_else(|| running.node_id.as_str()),
+        handle: &handle,
         since: started,
     };
     if enrollment == Enrollment::Fingerprint {
@@ -428,9 +554,11 @@ pub async fn run_launch(
     }
     let setup = Setup {
         machine: machine_bytes.as_deref(),
+        library,
         job: job_bundle.as_ref(),
         secrets: LaunchSecrets {
             args,
+            cfg,
             handle: started.handle,
             consented: consented.as_ref(),
         },
@@ -439,16 +567,6 @@ pub async fn run_launch(
     finish_launch_bootstrap(args, cfg, &store, pending, pcfg, &started, &setup, cancel)
         .await
         .map_err(|e| map_launch_wait_cancel(told_apart(e, &host_id, cancel), &host_id))
-}
-
-/// The capabilities of a new Node: those of the configuration, and `spaces` if it gets a Space.
-fn capabilities_of(cfg: &ParsedConfig, with_space: bool) -> Vec<String> {
-    let configured = cfg.enabled_capabilities.iter();
-    let mut names: Vec<String> = configured.map(|c| c.as_str().to_owned()).collect();
-    if with_space && !names.iter().any(|name| name == "spaces") {
-        names.push("spaces".into());
-    }
-    names
 }
 
 /// The endpoint of this host, whose `kleyad` a launch needs if it `waits` for its Node.
@@ -497,20 +615,24 @@ impl Started<'_> {
             "fingerprint enrollment pending: obtain the Node's fingerprint out-of-band and run:",
         );
         output::hint(format_args!(
-            "  kleya node enroll {} --fingerprint <64-HEX>",
+            "  {Kleya} node enroll {} --fingerprint <64-HEX>",
             self.handle
         ));
         shown
     }
 
     fn say_how_to_connect(&self) -> Result<()> {
-        output::line(format_args!("connect with: kleya connect {}", self.handle))
+        output::line(format_args!(
+            "connect with: {Kleya} connect {}",
+            self.handle
+        ))
     }
 }
 
 /// What a new Node gets when it is ready, apart from a Space.
 struct Setup<'a> {
     machine: Option<&'a [u8]>,
+    library: Option<&'a LaunchLibrary>,
     job: Option<&'a (Vec<u8>, Option<Vec<u8>>)>,
     secrets: LaunchSecrets<'a>,
 }
@@ -527,7 +649,7 @@ async fn finish_launch_bootstrap(
     setup: &Setup<'_>,
     cancel: &CancellationToken,
 ) -> Result<i32> {
-    let host_id = pending.host_id.clone();
+    let (host_id, provider) = (pending.host_id.clone(), pending.provider.clone());
     let mut progress = Progress::node_runs(started.since);
     let handle = started.handle;
     let waited =
@@ -540,8 +662,8 @@ async fn finish_launch_bootstrap(
             can_examine,
             possible_cause,
         }) => {
-            let cause = possible_cause.as_deref();
-            return Ok(launch_wait::explain(&error, handle, can_examine, cause));
+            let (node, cause) = ((handle, &provider), possible_cause.as_deref());
+            return Ok(launch_wait::explain(&error, node, can_examine, cause));
         }
     };
     // The Node is set up whether or not anybody reads this.
@@ -557,8 +679,8 @@ async fn finish_launch_bootstrap(
     Ok(0)
 }
 
-/// Attach the Space, apply the machine settings, run the job and open the shell that `args` ask
-/// for, and return the exit code.
+/// Attach the Space, apply the machine settings, attach the Library, run the job and open the
+/// shell that `args` ask for, and return the exit code.
 async fn set_up_node(
     args: &LaunchArgs,
     cfg: &ParsedConfig,
@@ -576,10 +698,18 @@ async fn set_up_node(
         options.lease_mode = Some(mode);
         space::attach_new_node(cfg, space_name, binding, &options, cancel).await?;
     }
+    if let Some(library) = setup.library {
+        library.reached(Step::Machine);
+    }
     if let Some(bytes) = setup.machine {
         output::hint("applying machine settings");
         let configure = run_node_configure(cfg, binding, bytes);
         wait_or_cancel(host_id, cancel, configure).await?;
+    }
+    if let Some(library) = setup.library {
+        library.reached(Step::Library);
+        let node = (setup.secrets.handle, binding);
+        library.attach(args, cfg, node, cancel).await?;
     }
     if let Some((job_bytes, script_bytes)) = setup.job {
         output::hint("running the job");
@@ -888,6 +1018,7 @@ async fn run_node_enroll(
     let known = store.resolve(handle)?;
     if let Some(existing) = &known {
         refuse_revoked(existing)?;
+        refuse_other_endpoint(handle, existing, target_endpoint.as_ref())?;
     }
     let paths = resolve_runtime_paths()?;
     let mut bus = KleyadBus::connect_or_start(cfg, &paths).await?;
@@ -955,7 +1086,16 @@ async fn run_node_enroll(
             reason: "kleya/core/1 enrollment did not complete into Paired state".into(),
         });
     }
-    store.save(&paired, Some(handle))?;
+    let handle = if store.save_enrolled(&paired, handle)? {
+        handle
+    } else {
+        output::hint(format_args!(
+            "the name '{handle}' was given to another Node on this host meanwhile: this one is \
+             known here only as {}",
+            paired.host_id
+        ));
+        &paired.host_id
+    };
     output::line(format_args!(
         "enrolled node '{}' (host_id={})",
         handle, paired.host_id
@@ -1951,10 +2091,10 @@ async fn resolve_known_binding(
     let binary = resolve_node_provider_binary(cfg, &provider)?;
     let pcfg = build_provider_config(cfg, &provider);
     let mut client = NodeProviderClient::spawn(provider.clone(), &binary)?;
-    let node_id = resolve_provider_node_id(&mut client, handle, &pcfg, cancel).await?;
+    let node = resolve_provider_node(&mut client, handle, &pcfg, cancel).await?;
     let _ = client.shutdown().await;
     let binding = store
-        .of_machine(node_id.as_str())?
+        .of_machine(node.node_id.as_str())?
         .filter(|binding| can_be_of(binding, &provider))
         .ok_or_else(|| Error::InstanceNotFound {
             name: handle.to_owned(),
@@ -1964,23 +2104,26 @@ async fn resolve_known_binding(
     Ok(binding)
 }
 
-pub(crate) async fn resolve_provider_node_id(
+/// The Node that the provider knows by `handle`, which is its ID or its exact name.
+pub(crate) async fn resolve_provider_node(
     client: &mut NodeProviderClient,
     handle: &str,
     pcfg: &serde_json::Value,
     cancel: &CancellationToken,
-) -> Result<ProviderNodeId> {
+) -> Result<ProviderNode> {
     if let Ok(id) = ProviderNodeId::new(handle) {
         match client.describe(id.clone(), pcfg.clone(), cancel).await {
-            Ok(node) if node.node_id == id => return refuse_unmanaged(&node).map(|()| id),
+            Ok(Described::Node(node)) if node.node_id == id => {
+                return refuse_unmanaged(&node).map(|()| node);
+            }
             // It is not the ID of a Node, so it can be a name.
-            Ok(_) | Err(Error::InstanceNotFound { .. } | Error::ConfigInvalid { .. }) => {}
+            Ok(_) | Err(Error::ConfigInvalid { .. }) => {}
             // It can be one. A Node with that text as its name would be the wrong one.
             Err(err) => return Err(err),
         }
     }
     let listed = client.list(Some(handle.to_owned()), pcfg.clone(), cancel);
-    only_named(listed.await?, handle)
+    backend::only_named(listed.await?, handle, client.provider())
 }
 
 /// Refuse a machine that `kleya` did not start. A plugin can show one, and need not refuse to end
@@ -1996,53 +2139,6 @@ pub(crate) fn refuse_unmanaged(node: &ProviderNode) -> Result<()> {
     ))
 }
 
-/// The only Node called `handle`, by what the provider answered to a request for that name.
-///
-/// A plugin can ignore the name or take it for a pattern, so each Node is compared.
-fn only_named(mut nodes: Vec<ProviderNode>, handle: &str) -> Result<ProviderNodeId> {
-    nodes.retain(|node| node.name.as_deref() == Some(handle));
-    match nodes.as_slice() {
-        [one] => refuse_unmanaged(one).map(|()| one.node_id.clone()),
-        [] => Err(Error::InstanceNotFound {
-            name: handle.to_owned(),
-            region: "provider".into(),
-        }),
-        many => {
-            output::hint(choices(many));
-            Err(ambiguous(handle, many))
-        }
-    }
-}
-
-/// The IDs to choose from if several Nodes have the name that was given. The states tell a Node
-/// that has just been ended from one that took its name.
-fn choices(nodes: &[ProviderNode]) -> String {
-    assert!(nodes.len() > 1, "there is something to choose");
-    let shown = nodes.iter().take(CHOICES_SHOWN_MAX);
-    let shown: Vec<_> = shown
-        .map(|node| format!("{} ({:?})", node.node_id, node.state))
-        .collect();
-    let more = nodes.len() - shown.len();
-    let rest = if more == 0 {
-        String::new()
-    } else {
-        format!(" and {more} more in `kleya list`")
-    };
-    format!("name one by its ID: {}{rest}", shown.join(", "))
-}
-
-fn ambiguous(handle: &str, nodes: &[ProviderNode]) -> Error {
-    let ids = nodes.iter().map(|node| node.node_id.as_str());
-    let name = handle.to_owned();
-    match ids.clone().map(InstanceId::new).collect() {
-        Ok(candidates) => Error::AmbiguousHandle { name, candidates },
-        Err(_) => Error::AmbiguousNodeHandle {
-            name,
-            candidates: ids.map(str::to_owned).collect(),
-        },
-    }
-}
-
 fn load_job_bundle(path: &Path) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
     let job_bytes = read_bounded_file(path, FRAME_MAX)?;
     let job = RemoteJob::parse(&job_bytes)?;
@@ -2053,14 +2149,6 @@ fn load_job_bundle(path: &Path) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
         None
     };
     Ok((job_bytes, script_bytes))
-}
-
-fn infer_node_kind(provider: &PluginName) -> NodeKind {
-    match provider.as_str() {
-        "aws" => NodeKind::AwsEc2,
-        "docker" | "podman" => NodeKind::Container,
-        _ => NodeKind::BareMetal,
-    }
 }
 
 fn to_space_lease_mode(mode: LeaseModeArg) -> space_core::model::LeaseMode {
@@ -2291,6 +2379,7 @@ mod tests {
     fn launch_rejects_no_wait_bootstrap_with_conflicting_flags() {
         let mut base = LaunchArgs {
             name: None,
+            backend: None,
             instance_type: None,
             market: None,
             disk: None,
@@ -2300,6 +2389,8 @@ mod tests {
             dry_run: true,
             enrollment: None,
             machine: None,
+            library: None,
+            no_library: false,
             remote_job: None,
             space: None,
             ws: None,
@@ -2331,32 +2422,12 @@ mod tests {
         assert!(validate_launch_flags(&base).is_err());
         base.connect = false;
 
+        base.library = Some("team".into());
+        assert!(validate_launch_flags(&base).is_err());
+        base.library = None;
+
         base.space = Some("demo".into());
         assert!(validate_launch_flags(&base).is_err());
-    }
-
-    #[test]
-    fn at_most_eight_nodes_are_named_to_choose_from() {
-        let node = |n: usize| -> ProviderNode {
-            serde_json::from_value(serde_json::json!({
-                "provider": "mock", "scope": "lab", "node_id": format!("n-{n}"),
-                "state": "running", "managed": true,
-            }))
-            .unwrap()
-        };
-        for (count, end) in [
-            (2, "n-0 (Running), n-1 (Running)"),
-            (CHOICES_SHOWN_MAX - 1, "n-6 (Running)"),
-            (CHOICES_SHOWN_MAX, "n-7 (Running)"),
-            (
-                CHOICES_SHOWN_MAX + 1,
-                "n-7 (Running) and 1 more in `kleya list`",
-            ),
-        ] {
-            let nodes: Vec<_> = (0..count).map(node).collect();
-            let text = choices(&nodes);
-            assert!(text.ends_with(end), "{text}");
-        }
     }
 
     #[test]

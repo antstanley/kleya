@@ -10,6 +10,7 @@ use super::{
 };
 use crate::{
     bus::{BusFailure, KleyadBus, RemoteAnswer, RuntimePaths, LOCAL_REVISION},
+    caller::Kleya,
     space::read_space_reply,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -153,7 +154,7 @@ async fn ask_daemons(
     host: &mut HostStatus,
     awaited: &mut Awaited,
 ) -> Result<()> {
-    let update = format!("run kleya node update {}", shell_word(&paired.name));
+    let update = format!("run {Kleya} node update {}", shell_word(&paired.name));
     let revision = cut(&parked.node_revision);
     let is_other = revision != LOCAL_REVISION;
     host.kleyad_revision = Some(revision.clone());
@@ -189,7 +190,7 @@ async fn ask_daemons(
         host.noded_revision = Some(revision);
     } else {
         let text = format!(
-            "kleya-noded does not run, so that no program can be started. Run kleya cap enable \
+            "kleya-noded does not run, so that no program can be started. Run {Kleya} cap enable \
              nodes --node {}",
             shell_word(&paired.name)
         );
@@ -360,10 +361,7 @@ impl Asker {
     /// What to do if the Node is not there.
     fn about(&self, paired: &Paired) -> String {
         let provider = &paired.binding.provider;
-        about_absent(
-            &paired.name,
-            self.listing.contains(provider).then_some(provider),
-        )
+        about_absent(&paired.name, provider, self.listing.contains(provider))
     }
 }
 

@@ -8,6 +8,7 @@ use crate::{
     },
     clap_args::{CapCommand, DaemonCommand},
     envelope::{print_json_list, CapabilityStatus},
+    interrupt::{told_apart, wait_or_cancel},
     node_update::Payload,
     output, update,
 };
@@ -133,7 +134,8 @@ pub async fn run_cap(
     match action {
         CapCommand::List { node, json } => {
             let items = if let Some(handle) = node.as_deref() {
-                list_remote_capabilities(cfg, handle).await?
+                let listed = list_remote_capabilities(cfg, handle);
+                wait_or_cancel(handle, cancel, listed).await?
             } else {
                 list_local_capabilities(cfg).await?
             };
@@ -166,10 +168,18 @@ pub async fn run_cap(
         } => {
             let cap = CapabilityName::new(capability)?;
             if let Some(handle) = node.as_deref() {
-                disable_remote_capability(cfg, handle, &cap).await?;
+                let disabled = disable_remote_capability(cfg, handle, &cap);
+                let disabled = wait_or_cancel(handle, cancel, disabled).await;
+                if matches!(disabled, Err(Error::NodeWaitCancelled { .. })) {
+                    output::hint(format_args!(
+                        "interrupted; if {handle} has the request, it still disables '{cap}'"
+                    ));
+                }
+                disabled?;
                 output::line(format_args!("disabled capability '{cap}' on {handle}"))?;
             } else {
-                disable_local_capability(&cap, force, cancel).await?;
+                let disabled = disable_local_capability(&cap, force, cancel).await;
+                disabled.map_err(|err| told_apart(err, &format!("capability '{cap}'"), cancel))?;
                 output::line(format_args!("disabled capability '{cap}' locally"))?;
             }
             Ok(0)
@@ -359,9 +369,11 @@ pub(crate) fn binary_matches_node_kind(bytes: &[u8], kind: NodeKind) -> bool {
         return true;
     }
     match kind {
-        NodeKind::AwsEc2 | NodeKind::BareMetal | NodeKind::Container => {
-            bytes.starts_with(b"\x7fELF")
-        }
+        NodeKind::AwsEc2
+        | NodeKind::AwsFargate
+        | NodeKind::AwsMicrovm
+        | NodeKind::BareMetal
+        | NodeKind::Container => bytes.starts_with(b"\x7fELF"),
         NodeKind::Macos => {
             bytes.starts_with(&[0xCF, 0xFA, 0xED, 0xFE])
                 || bytes.starts_with(&[0xFE, 0xED, 0xFA, 0xCF])
@@ -547,6 +559,11 @@ async fn disable_remote_capability(
     }
 }
 
+/// Where something is missing that the `kleyad` of a Node does not know.
+pub(crate) const REMOTE_KLEYAD: &str = "remote-kleyad";
+/// How the error begins with which the `kleyad` of a Node says that it could not do something.
+pub(crate) const REMOTE_FAILURE: &str = "remote kleyad: ";
+
 pub(crate) fn map_core_error(code: CoreErrorCode, reason: &str) -> Error {
     match code {
         CoreErrorCode::Invalid => Error::ConfigInvalid {
@@ -557,9 +574,9 @@ pub(crate) fn map_core_error(code: CoreErrorCode, reason: &str) -> Error {
         },
         CoreErrorCode::NotFound => Error::InstanceNotFound {
             name: reason.to_owned(),
-            region: "remote-kleyad".into(),
+            region: REMOTE_KLEYAD.into(),
         },
-        CoreErrorCode::Io => Error::Io(std::io::Error::other(format!("remote kleyad: {reason}"))),
+        CoreErrorCode::Io => Error::Io(std::io::Error::other(format!("{REMOTE_FAILURE}{reason}"))),
     }
 }
 

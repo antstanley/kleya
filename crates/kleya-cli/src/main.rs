@@ -5,21 +5,27 @@ use tokio_util::sync::CancellationToken;
 
 use kleya_cli::{clap_args, dispatch, exit_code, logging, output, space};
 use kleya_core::{display_text, Error};
+use nix::sys::signal::{SigSet, SigmaskHow, Signal};
 
 fn main() -> ExitCode {
+    let held = HeldInterrupt::new();
     display_text::escape_panics(logging::log_writer);
     let arguments = space::with_shim_command(std::env::args_os().collect());
     let can_hold_secret = can_hold_secret(&arguments);
     let (cli, lacks_yes) = match clap_args::Cli::parse_line(arguments) {
         Ok(parsed) => parsed,
-        Err(answer) => return show_usage(&answer, can_hold_secret),
+        Err(answer) => {
+            // It can wait for a reader, and nothing catches an interrupt.
+            drop(held);
+            return show_usage(&answer, can_hold_secret);
+        }
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build();
     match runtime {
         Ok(runtime) => {
-            let status = runtime.block_on(run(cli, lacks_yes));
+            let status = runtime.block_on(run(cli, lacks_yes, held));
             // A read of stdin or a write to a full pipe cannot be cancelled. Do not wait until
             // somebody presses a key or reads on. A copy of an artifact has had time to end.
             runtime.shutdown_background();
@@ -60,12 +66,12 @@ fn show_usage(answer: &clap::Error, can_hold_secret: bool) -> ExitCode {
     ExitCode::from(u8::try_from(status).unwrap_or(1))
 }
 
-async fn run(cli: clap_args::Cli, lacks_yes: bool) -> ExitCode {
+async fn run(cli: clap_args::Cli, lacks_yes: bool, held: HeldInterrupt) -> ExitCode {
     logging::init(
         cli.verbose,
         matches!(cli.log_format, clap_args::LogFormat::Json),
     );
-    let cancel = cancelled_by_interrupt();
+    let cancel = cancelled_by_interrupt(held);
     match dispatch::run(cli, cancel.clone()).await {
         Ok(status) => ExitCode::from(u8::try_from(status).unwrap_or(1)),
         Err(e) => {
@@ -85,16 +91,41 @@ fn what_failed(error: &Error, could_agree: bool) -> String {
     }
 }
 
-/// Token that SIGINT cancels from now on.
+/// Keeps SIGINT waiting while this process starts, until its handler is there.
+///
+/// Before that, an interrupt would end the process by the signal and not with a status. The time
+/// until then is longer on some systems, and for a long command line. Only this thread runs so
+/// far, and it has to drop this before it starts another thread or program, which would inherit it.
+struct HeldInterrupt(Option<SigSet>);
+
+impl HeldInterrupt {
+    fn new() -> Self {
+        let mut held = SigSet::empty();
+        held.add(Signal::SIGINT);
+        Self(held.thread_swap_mask(SigmaskHow::SIG_BLOCK).ok())
+    }
+}
+
+impl Drop for HeldInterrupt {
+    /// A SIGINT that has come meanwhile arrives before this returns.
+    fn drop(&mut self) {
+        if let Some(before) = self.0.take() {
+            let _ = before.thread_set_mask();
+        }
+    }
+}
+
+/// Token that SIGINT cancels from now on, also one that was `held` until now.
 ///
 /// The signal is caught before this returns. A question can be on the terminal before any task
 /// has run, and an interrupt would then kill the process.
-fn cancelled_by_interrupt() -> CancellationToken {
+fn cancelled_by_interrupt(held: HeldInterrupt) -> CancellationToken {
     let cancel = CancellationToken::new();
     let interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt());
     let Ok(mut interrupt) = interrupt else {
         return cancel;
     };
+    drop(held);
     let cancel_for_signal = cancel.clone();
     tokio::spawn(async move {
         if interrupt.recv().await.is_some() {
@@ -108,7 +139,7 @@ fn cancelled_by_interrupt() -> CancellationToken {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nix::sys::signal::{raise, Signal};
+    use nix::sys::signal::raise;
 
     #[test]
     fn only_a_command_that_has_yes_names_it() {
@@ -144,10 +175,23 @@ mod tests {
 
     #[tokio::test]
     async fn an_interrupt_cancels_before_any_task_has_run() {
-        let cancel = cancelled_by_interrupt();
+        let cancel = cancelled_by_interrupt(HeldInterrupt::new());
         raise(Signal::SIGINT).unwrap();
         let limit = std::time::Duration::from_secs(10);
         let cancelled = tokio::time::timeout(limit, cancel.cancelled()).await;
         assert!(cancelled.is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_interrupt_before_there_is_a_handler_waits_for_it() {
+        let held = HeldInterrupt::new();
+        // This would end the process.
+        raise(Signal::SIGINT).unwrap();
+        let cancel = cancelled_by_interrupt(held);
+        let limit = std::time::Duration::from_secs(10);
+        let cancelled = tokio::time::timeout(limit, cancel.cancelled()).await;
+        assert!(cancelled.is_ok());
+        let mask = SigSet::thread_get_mask().unwrap();
+        assert!(!mask.contains(Signal::SIGINT), "programs would inherit it");
     }
 }

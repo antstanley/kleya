@@ -6,6 +6,7 @@ use super::{
     reader::{RepoReader, Tips},
     tools::RepoTools,
 };
+use crate::attribute_files::AttributeFiles;
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use space_core::{
     limits::REPO_FILE_BYTES_MAX,
@@ -155,17 +156,21 @@ pub(crate) fn find(view: &StoreView, path: &str) -> Result<Option<StoredInode>> 
     view.named_inode(ino).map(Some)
 }
 
-/// Every regular file below the directory `path` of `repo/`, by its path there.
-pub(crate) fn files_below(view: &StoreView, path: &str) -> Result<RepoFiles> {
-    let files = files_at(view, &format!("repo/{path}"))?;
+/// Every regular file below the directory `path` of `repo/`, by its path there, without the
+/// attribute files of macOS.
+pub(crate) fn files_below(small: &SmallFiles<'_>, path: &str) -> Result<RepoFiles> {
+    let files = files_at(small, &format!("repo/{path}"))?;
     let files = files.into_iter();
     Ok(files
         .map(|(path, inode)| (path.trim_start_matches("repo/").to_owned(), inode))
         .collect())
 }
 
-/// Every regular file below the directory `path` of the Space.
-pub(crate) fn files_at(view: &StoreView, path: &str) -> Result<RepoFiles> {
+/// Every regular file below the directory `path` of the Space, without the attribute files of
+/// macOS.
+pub(crate) fn files_at(small: &SmallFiles<'_>, path: &str) -> Result<RepoFiles> {
+    let view = small.view;
+    let attribute_files = AttributeFiles::new(small.vfs, view);
     let mut files = RepoFiles::new();
     let root = find(view, path)?;
     let mut open: Vec<(u64, String)> = Vec::new();
@@ -174,10 +179,13 @@ pub(crate) fn files_at(view: &StoreView, path: &str) -> Result<RepoFiles> {
             .map(|root| (root.ino, path.to_owned())),
     );
     while let Some((dir, path)) = open.pop() {
-        for (name, ino) in view.dirents(dir)? {
+        let entries = view.dirents(dir)?;
+        attribute_files.prefetch(&entries)?;
+        for (name, ino) in entries {
             let path = format!("{path}/{name}");
             let inode = view.named_inode(ino)?;
             match inode.ftype {
+                _ if attribute_files.has(&name, &inode)? => {}
                 FType3::Dir => open.push((ino, path)),
                 FType3::Reg => {
                     files.insert(path, inode);
@@ -209,13 +217,20 @@ fn left_in_worktree(path: &str) -> Option<String> {
     .then(|| format!("worktrees/{workspace}/{first}"))
 }
 
+/// Whether the directory `name` in `ws/` is a workspace of `jj` that uses a repository elsewhere,
+/// as those of the Space do. One with a repository of its own knows nothing of their operations.
+fn shares_jj(view: &StoreView, name: &str) -> Result<bool> {
+    let repo = find(view, &format!("ws/{name}/.jj/repo"))?;
+    Ok(repo.is_some_and(|repo| repo.ftype != FType3::Dir))
+}
+
 /// The first workspace on this host that is one of `jj`.
 fn other_jj_workspace(view: &StoreView) -> Result<Option<WorkspaceName>> {
     let Some(dir) = find(view, "ws")? else {
         return Ok(None);
     };
     for name in view.dirents(dir.ino)?.into_keys() {
-        let is_jj = find(view, &format!("ws/{name}/.jj"))?.is_some();
+        let is_jj = shares_jj(view, &name)?;
         if let Some(workspace) = WorkspaceName::new(name).ok().filter(|_| is_jj) {
             return Ok(Some(workspace));
         }
@@ -249,7 +264,7 @@ impl Repository {
         let small = SmallFiles { vfs, view };
         let mut found = Self::default();
         let (mut packed, mut loose) = (None, Vec::new());
-        for (path, inode) in files_below(view, ".git")? {
+        for (path, inode) in files_below(&small, ".git")? {
             found.names.push(path.clone());
             let in_git = path.strip_prefix(".git/").unwrap_or(&path);
             let kind = classify_repo_path(&path);
@@ -329,7 +344,7 @@ impl Repository {
         };
         let mut named = BTreeSet::new();
         let dir = format!(".git/worktrees/{workspace}");
-        for (path, inode) in files_below(small.view, &dir)? {
+        for (path, inode) in files_below(small, &dir)? {
             let is_state = matches!(classify_repo_path(&path), RepoPath::Worktree { .. });
             if !is_state || path.strip_prefix(&dir) == Some("/index") {
                 continue;
@@ -344,7 +359,7 @@ impl Repository {
     }
 
     fn read_jj(&mut self, small: &SmallFiles<'_>) -> Result<()> {
-        for (path, inode) in files_below(small.view, JJ_REPO)? {
+        for (path, inode) in files_below(small, JJ_REPO)? {
             match classify_repo_path(&path) {
                 RepoPath::JjOperationHead(id) => {
                     self.heads.insert(id);
@@ -363,7 +378,7 @@ impl Repository {
 
     fn read_checkout(&mut self, small: &SmallFiles<'_>, workspace: &WorkspaceName) -> Result<()> {
         let dir = format!("ws/{workspace}/.jj");
-        if find(small.view, &dir)?.is_some() {
+        if shares_jj(small.view, workspace.as_str())? {
             let checkout = find(small.view, &format!("{dir}/working_copy/checkout"))?;
             let content = checkout.map(|inode| small.read("checkout", &inode));
             let content = content.transpose()?;

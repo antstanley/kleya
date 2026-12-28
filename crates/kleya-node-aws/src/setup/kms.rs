@@ -1,7 +1,8 @@
 //! The key that seals enrollment secrets, and its alias.
 
 use super::{
-    plan::{check_owner, ownership_tags, Key, KeyReading, KeyState, Tags, KEY_ALIAS},
+    plan::{check_owner, ownership_tags, Key, KeyReading, KeyState, NotOwn, Tags, KEY_ALIAS},
+    removal::Keys,
     Acted, Place,
 };
 use crate::{
@@ -147,11 +148,11 @@ async fn complete(kms: &Client, place: &Place, key: &mut Key) -> Result<()> {
     Ok(())
 }
 
-/// Look for a key with kleya's tags, which a setup left without its alias.
+/// Every key of the account whose tags `wanted` takes, and how many have tags that cannot be read.
 ///
-/// Takes the oldest that is enabled, or else the oldest. A key that cannot be read is not
-/// kleya's: whoever may set up can read the keys that a setup makes.
-async fn search(kms: &Client, place: &Place) -> Result<KeyReading> {
+/// A key that cannot be read is not kleya's: whoever may set up can read the keys that a setup
+/// makes.
+async fn list(kms: &Client, wanted: impl Fn(&Tags) -> bool) -> Result<(Vec<Dated>, usize)> {
     let (mut found, mut unreadable) = (Vec::<Dated>::new(), 0);
     let mut seen = 0;
     let mut pages = kms.list_keys().into_paginator().send();
@@ -173,7 +174,7 @@ async fn search(kms: &Client, place: &Place) -> Result<KeyReading> {
                 Err(err) if has_code(err.as_ref(), NOT_FOUND) => continue,
                 Err(err) => return Err(tags_unread(id, err)),
             };
-            if check_owner(&tags, &place.region).is_err() {
+            if !wanted(&tags) {
                 continue;
             }
             if let Some((created, key)) = describe(kms, id).await? {
@@ -181,6 +182,15 @@ async fn search(kms: &Client, place: &Place) -> Result<KeyReading> {
             }
         }
     }
+    Ok((found, unreadable))
+}
+
+/// Look for a key with kleya's tags, which a setup left without its alias.
+///
+/// Takes the oldest that is enabled, or else the oldest.
+async fn search(kms: &Client, place: &Place) -> Result<KeyReading> {
+    let own = |tags: &Tags| check_owner(tags, &place.region).is_ok();
+    let (mut found, unreadable) = list(kms, own).await?;
     found.retain(|(_, key)| key.seals && !matches!(key.state, KeyState::Other(_)));
     let oldest = found.into_iter().min_by(|(a_time, a), (b_time, b)| {
         let enabled = |key: &Key| key.state == KeyState::Enabled;
@@ -193,6 +203,47 @@ async fn search(kms: &Client, place: &Place) -> Result<KeyReading> {
     };
     complete(kms, place, &mut key).await?;
     Ok(KeyReading::Unaliased(key))
+}
+
+/// Read the keys that a teardown removes or names: those with kleya's tags, and the one that the
+/// alias names. With `only`, no other than that one is read.
+pub async fn read_all(kms: &Client, place: &Place, only: Option<&str>) -> Result<Keys> {
+    let aliased = describe(kms, KEY_ALIAS).await?;
+    let (mut found, unreadable) = if let Some(id) = only {
+        let key = describe(kms, id).await?;
+        (Vec::from_iter(key), 0)
+    } else {
+        let own = |tags: &Tags| {
+            matches!(
+                check_owner(tags, &place.region),
+                Ok(()) | Err(NotOwn::Newer)
+            )
+        };
+        list(kms, own).await?
+    };
+    let name = aliased.as_ref().map(|(_, key)| key.id.clone());
+    if let Some((created, key)) = aliased.filter(|_| only.is_none()) {
+        if found.iter().all(|(_, other)| other.id != key.id) {
+            found.push((created, key));
+        }
+    }
+    found.sort_by(|(a_time, a), (b_time, b)| {
+        let by_age = a_time.total_cmp(b_time);
+        by_age.then_with(|| a.id.cmp(&b.id))
+    });
+    let mut all = Vec::new();
+    for (_, mut key) in found {
+        if key.tags.is_empty() {
+            let tags = read_tags(kms, &key.id).await;
+            key.tags = tags.map_err(|err| tags_unread(&key.id, err))?;
+        }
+        all.push(key);
+    }
+    Ok(Keys {
+        aliased: name,
+        all,
+        unreadable,
+    })
 }
 
 /// Make the key with its tags, and give it the alias.
@@ -357,4 +408,34 @@ pub async fn repair(kms: &Client, reading: &KeyReading, patience: Patience<'_>) 
         return Ok(Acted::LookAgain);
     }
     Ok(Acted::Done)
+}
+
+/// Schedule the deletion of `key`, which is kleya's, and delete the alias if that names it.
+pub async fn delete(kms: &Client, place: &Place, key: &Key, aliased: bool) -> Result<Acted> {
+    assert!(
+        check_owner(&key.tags, &place.region).is_ok(),
+        "others keep their keys"
+    );
+    let id = key.id.as_str();
+    if key.state != KeyState::PendingDeletion {
+        let request = kms.schedule_key_deletion().key_id(id);
+        let request = request.pending_window_in_days(KMS_DELETION_WINDOW_DAYS);
+        match request.send().await {
+            Ok(_) => {}
+            Err(err) if has_code(&err, NOT_FOUND) => {}
+            // Another operator has scheduled it first, or works on it.
+            Err(err) if has_code(&err, "KMSInvalidStateException") => return Ok(Acted::LookAgain),
+            Err(err) => return Err(AwsPluginError::sdk(err)),
+        }
+    }
+    if !aliased {
+        return Ok(Acted::Done);
+    }
+    match kms.delete_alias().alias_name(KEY_ALIAS).send().await {
+        Ok(_) => Ok(Acted::Done),
+        Err(err) if has_code(&err, NOT_FOUND) => Ok(Acted::Done),
+        Err(err) => Err(AwsPluginError::sdk(err).leaving(format!(
+            "the KMS key {id} waits for its deletion, but {KEY_ALIAS} still names it"
+        ))),
+    }
 }

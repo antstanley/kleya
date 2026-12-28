@@ -56,6 +56,7 @@ fn unmounted(store_retained: bool, durability: Option<DurabilityStatus>) -> Spac
         durability,
         stuck_mount: None,
         lost_writes: None,
+        host_files_left: None,
     }
 }
 
@@ -90,12 +91,14 @@ impl Lab {
       echo "{{\"kind\":\"error\",\"id\":$id,\"code\":\"not-found\",\"message\":\"none\"}}" ;;
     *'"kind":"describe"'*)
       node='"provider":"mock","scope":"lab","node_id":"{UPDATED_NODE}","name":"web"'
+      node="$node,\"backend\":\"metal\",\"node_kind\":\"bare-metal\""
       node="{{$node,\"state\":\"running\",\"managed\":true}}"
       echo "{{\"kind\":\"node\",\"id\":$id,\"node\":$node}}" ;;
     *'"kind":"list"'*)
       node='"provider":"mock","scope":"lab","node_id":"{UPDATED_NODE}","name":"web"'
+      node="$node,\"backend\":\"metal\",\"node_kind\":\"bare-metal\""
       node="{{$node,\"state\":\"running\",\"managed\":true}}"
-      echo "{{\"kind\":\"nodes\",\"id\":$id,\"nodes\":[$node]}}" ;;
+      echo "{{\"kind\":\"nodes\",\"id\":$id,\"nodes\":[$node],\"unread\":[]}}" ;;
     *) echo "{{\"kind\":\"ok\",\"id\":$id}}" ;;
   esac
 done"#
@@ -277,7 +280,10 @@ async fn only_y_or_yes_terminates_a_node_whose_space_refuses_to_unmount() {
         assert!(screen.contains(&question), "{screen}");
         assert!(screen.contains("(60 s, then no)"), "{screen}");
         if terminated {
-            assert_eq!((code, stdout.as_str()), (0, "terminated box-1\n"));
+            assert_eq!(
+                (code, stdout.as_str()),
+                (0, "terminated: id=box-1 name=web\n")
+            );
             lab.assert_terminated(true);
             assert_eq!(lab.asked()[1..], [("docs".into(), true)]);
         } else {
@@ -348,7 +354,7 @@ async fn text_typed_during_the_lookup_does_not_answer_the_first_question() {
     run.enter("y\n");
     let (code, stdout, screen) = run.end().await;
     let told = (code, stdout.as_str());
-    assert_eq!(told, (0, "terminated box-1\n"), "{screen}");
+    assert_eq!(told, (0, "terminated: id=box-1 name=web\n"), "{screen}");
     lab.assert_terminated(true);
 }
 
@@ -380,7 +386,7 @@ async fn a_name_that_only_the_provider_knows_does_not_skip_the_spaces() {
     lab.assert_terminated(false);
     let run = output(lab.terminate_handle("web", &["--yes"])).await;
     assert_eq!(run.status.code(), Some(0), "{run:?}");
-    assert_eq!(run.stdout, b"terminated box-1\n");
+    assert_eq!(run.stdout, b"terminated: id=box-1 name=web\n");
     lab.assert_terminated(true);
 }
 
@@ -476,7 +482,7 @@ async fn discard_unflushed_replaces_only_the_second_question() {
     let run = output(lab.terminate(&["--yes", "--discard-unflushed"])).await;
     let said = String::from_utf8(run.stderr).unwrap();
     assert_eq!(run.status.code(), Some(0), "{said}");
-    assert_eq!(run.stdout, b"terminated box-1\n");
+    assert_eq!(run.stdout, b"terminated: id=box-1 name=web\n");
     assert!(
         said.contains("space 'docs': the mountpoint is busy"),
         "{said}"
@@ -573,7 +579,7 @@ async fn repeating_the_command_after_the_space_has_unmounted_terminates_the_node
     lab.assert_terminated(false);
     let second = output(lab.terminate(&["--yes"])).await;
     assert_eq!(second.status.code(), Some(0), "{second:?}");
-    assert_eq!(second.stdout, b"terminated box-1\n");
+    assert_eq!(second.stdout, b"terminated: id=box-1 name=web\n");
     lab.assert_terminated(true);
 }
 
@@ -766,6 +772,7 @@ async fn writes_that_were_lost_when_a_grant_ended_are_named() {
         durability: Some(DurabilityStatus::default()),
         stuck_mount: None,
         lost_writes: Some("not all was stored when the grant ended".into()),
+        host_files_left: None,
     };
     let lab = Lab::new(&[("docs", &[Reply::Space(Box::new(answer))])]);
     let run = output(lab.terminate(&["--yes"])).await;
@@ -824,7 +831,7 @@ async fn a_node_that_is_gone_is_said_to_have_had_stored_secrets() {
     fs::set_permissions(&list, fs::Permissions::from_mode(0o600)).unwrap();
     let run = output(lab.terminate(&["--yes"])).await;
     assert_eq!(run.status.code(), Some(0), "{run:?}");
-    assert_eq!(run.stdout, b"terminated box-1\n");
+    assert_eq!(run.stdout, b"terminated: id=box-1 name=web\n");
     let said = String::from_utf8(run.stderr).unwrap();
     let expected = "node 'box-1' had got stored secrets, and each works until its issuer ends it: \
                     npm (NPM_TOKEN, 0000000000000000). If a program there can have passed them \

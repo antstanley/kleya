@@ -54,11 +54,13 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 - [Let agents on a Node go on without the caller](changes/2026-12-26-node_agent_jobs.md)
 - [See the state of all Nodes at once](changes/2026-12-26-node_health.md)
 - [Serve OMP and Kiro from a Library, and complete Antigravity](changes/2026-12-27-library_harnesses.md)
-- [One name, one Node, and an end for the record of a machine that is gone](changes/2026-12-27-node_names.md)
 - [Use a Library on the operator's own machine and in one project](changes/2026-12-27-library_use.md)
+- [Make `jj` safe and complete in a Space](changes/2026-12-27-jj_first_class.md)
 
 ### Merged
 
+- [New Nodes get Node.js from mise](changes/merged/2026-12-28-node_mise.md)
+- [One name, one Node, and an end for the record of a machine that is gone](changes/merged/2026-12-27-node_names.md)
 - [Choose where the local store of a Space lies, and move it](changes/merged/2026-12-26-local_store_location.md)
 - [`kleya space init` never makes a second Space in a prefix](changes/merged/2026-12-26-space_init_prefix.md)
 - [`kleya space init` never replaces a Space](changes/merged/2026-12-26-space_init_keeps_keys.md)

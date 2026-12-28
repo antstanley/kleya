@@ -29,6 +29,7 @@
 pub mod access;
 mod announcements;
 pub mod attestations;
+mod attribute_files;
 pub mod bus;
 mod claims;
 mod complete;
@@ -38,6 +39,7 @@ pub mod discovery;
 mod flush_pace;
 mod gc;
 mod git_lock;
+mod host_files;
 pub mod hydrate;
 pub mod ipc;
 mod keep;

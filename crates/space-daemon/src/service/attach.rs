@@ -10,7 +10,7 @@ use crate::{
     access::{in_time, AccessSource, Followed},
     claims::ClaimSource,
     contributions::{
-        apply::{correct_config, create_repository},
+        apply::{correct_config, create_repository, renew_exclude},
         Unrestored,
     },
     lease_marks::LeaseMarksFile,
@@ -31,7 +31,7 @@ use space_core::{
     limits::CLAIM_TIMEOUT_SECONDS,
     model::{
         IrohEndpointId, LeaseMode, ReaderIdentity, SpaceConfig, SpaceGrant, SpaceIpcResponse,
-        SpaceName, StoreCopyWindow, VcsMode, WorkspaceName,
+        SpaceName, StoreCopyWindow, VcsMode, WorkspaceName, DAEMON_STOPPING_REASON,
     },
     ports::{Moment, ObjectStore},
     record_time::StoreTime,
@@ -580,6 +580,8 @@ impl SpaceDaemon {
             }
             SpaceState::Detached => self.attach_store(access, place).await?,
         };
+        // Programs may have written to the old ones after the last deletion.
+        self.host_files.give_up(attached.config.space_id, None);
         state.space = SpaceState::Attached(Box::new(attached));
         Ok(())
     }
@@ -760,6 +762,9 @@ impl SpaceDaemon {
         create_repository(&attached.vfs)?;
         if let Err(error) = correct_config(&attached.vfs) {
             warn!(%error, "the managed settings in repo/.git/config were not checked");
+        }
+        if let Err(error) = renew_exclude(&attached.vfs) {
+            warn!(%error, "repo/.git/info/exclude was not brought up to date");
         }
         let request = MountRequest {
             space: &attached.config.space_name,
@@ -1028,6 +1033,8 @@ impl AttachedSpace {
             self.vfs.stop_carrying(workspace, &carry, None);
             self.fenced
                 .extend(fence.map(|fence| (workspace.clone(), fence)));
+        } else {
+            self.give_up_host_files(workspace);
         }
         self.sync_watch();
         shown
@@ -1043,9 +1050,7 @@ async fn withdraw_presence(access: &Access) {
 }
 
 pub(super) fn daemon_is_stopping() -> SpaceError {
-    SpaceError::Io(io::Error::other(
-        "kleya-spaced is stopping; repeat the command",
-    ))
+    SpaceError::Io(io::Error::other(DAEMON_STOPPING_REASON))
 }
 
 fn other_space() -> SpaceError {
@@ -1090,6 +1095,7 @@ impl SpaceDaemon {
     ) -> AttachedSpace {
         vfs.set_ignore(ignore.clone());
         AttachedSpace {
+            host_files: Arc::clone(&self.host_files),
             config: access.config,
             presence_key_id: access.grant.key_id,
             presence_updated_at: Some(access.presence_updated_at),

@@ -1,6 +1,6 @@
 [package]
 name = "node-core"
-version = "0.1.0-rc.8"
+version = "0.1.0-rc.9"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -20,6 +20,7 @@ jsonc-parser = { workspace = true, features = ["cst"] }
 toml_edit = { workspace = true }
 base64 = { workspace = true }
 rustix = { version = "1", features = ["fs"] }
+time = { version = "0.3", default-features = false, features = ["parsing", "std"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }

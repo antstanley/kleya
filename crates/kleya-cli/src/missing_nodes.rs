@@ -14,7 +14,7 @@ pub(crate) fn hint(provider: &PluginName, listed: &[ProviderNode]) -> Option<Str
         tracing::debug!(%error, "cannot compare the list with the paired Nodes");
         Vec::new()
     });
-    describe(&missing)
+    describe(provider, &missing)
 }
 
 /// The names and scopes of the missing Nodes, in the order of the store, which sorts by host ID.
@@ -36,7 +36,7 @@ fn missing(provider: &PluginName, listed: &[ProviderNode]) -> Result<Vec<String>
     Ok(missing)
 }
 
-fn describe(missing: &[String]) -> Option<String> {
+fn describe(provider: &PluginName, missing: &[String]) -> Option<String> {
     if missing.is_empty() {
         return None;
     }
@@ -47,7 +47,9 @@ fn describe(missing: &[String]) -> Option<String> {
     };
     Some(format!(
         "paired, but not in this answer: {}{others}. They are in another region or account, or \
-         were ended without kleya. 'kleya node revoke NAME' forgets one that is gone",
+         were ended without kleya. 'kleya terminate NAME --provider {provider}' with the --region \
+         and --profile of its launch removes the record of one that is gone, and asks before it \
+         ends one that is not",
         named.join(", ")
     ))
 }

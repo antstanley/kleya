@@ -18,12 +18,14 @@ use super::{contributed::SharedChange, validate_entry_name, SpaceVfs, WriteKind}
 use crate::{
     limits::{PATH_DEPTH_MAX, TAKEN_BATCH_BYTES, TAKEN_BATCH_FILES},
     proto::FType3,
-    storage::{DiskTree, OnDisk, Room, StoreTx, StoredInode},
+    stability::Touched,
+    storage::{Contributed, DiskTree, OnDisk, Room, StoreTx, StoredInode},
 };
 use content::Held;
 use space_core::{
     limits::MODE_MASK,
     local_copy::{DiskKind, DiskTime, Noted, Part, TreeRules, TreeState},
+    shared::{classify_repo_path, RepoPath},
     slices::SpaceIgnore,
     Result, SpaceError,
 };
@@ -189,6 +191,16 @@ const fn file_type(kind: DiskKind) -> Option<FType3> {
     }
 }
 
+/// Whether a path in the Space is that of an object or a pack of Git. Its name says what is in
+/// it.
+fn is_object(full: &str) -> bool {
+    let path = full.strip_prefix("repo/").map(classify_repo_path);
+    matches!(
+        path,
+        Some(RepoPath::GitObject(_) | RepoPath::GitPack { .. })
+    )
+}
+
 /// Fail unless `noted` can be the state of what was read.
 fn check_noted(file: &DiskFile<'_>) -> Result<()> {
     if file.noted.state.kind != file.is.kind() {
@@ -282,23 +294,70 @@ impl Taking<'_, '_> {
             return Err(invalid(path, "was never on the disk"));
         }
         if inode.ftype == FType3::Dir {
+            if self.waits_for_the_disk(change, path)? {
+                // Git deletes a directory as soon as it is empty. The daemon writes what is in it
+                // to the disk, and so this directory.
+                let inode = StoredInode {
+                    on_disk: None,
+                    ..inode
+                };
+                return change.change.tx.put_inode(&inode);
+            }
             self.check_empty(change, path)?;
         }
+        let is_edit = !change.is_attribute_file(&full)?;
         change.remove(&full)?;
-        self.done.edited.push(path.to_owned());
+        if is_edit {
+            self.done.edited.push(path.to_owned());
+        }
         Ok(())
     }
 
+    /// Whether the directory at `path` has only what the daemon still has to write to the disk:
+    /// its refs, and objects from elsewhere that were not there yet.
+    fn waits_for_the_disk(&self, change: &SharedChange<'_>, path: &str) -> Result<bool> {
+        let rules = rules(self.tree, self.ignore);
+        let full = format!("{}/{path}", self.tree.path());
+        let names = change.names(&full)?;
+        for name in &names {
+            let waits = match rules.part(&format!("{path}/{name}")) {
+                Part::Daemon => true,
+                Part::Object => {
+                    let on_disk = change.known(&format!("{full}/{name}"))?.on_disk;
+                    on_disk.is_none_or(|it| it.placement != self.placement)
+                }
+                Part::File | Part::GitState | Part::Skipped | Part::Foreign(_) => false,
+            };
+            if !waits {
+                return Ok(false);
+            }
+        }
+        Ok(!names.is_empty())
+    }
+
     /// Fail if the directory at `path` still has something. What passes skip, such as ignored
-    /// files of an earlier mount, goes with it.
+    /// files of an earlier mount, goes with it, and so do attribute files of macOS that were not
+    /// written to the disk because Git would have found them.
     fn check_empty(&self, change: &SharedChange<'_>, path: &str) -> Result<()> {
         let rules = rules(self.tree, self.ignore);
-        for name in change.names(&format!("{}/{path}", self.tree.path()))? {
-            if rules.part(&format!("{path}/{name}")) != Part::Skipped {
+        let dir = format!("{}/{path}", self.tree.path());
+        for name in change.names(&dir)? {
+            let is_skipped = rules.part(&format!("{path}/{name}")) == Part::Skipped;
+            if !is_skipped && !self.is_only_in_store(change, &dir, &name)? {
                 return Err(invalid(path, "is not empty in the store"));
             }
         }
         Ok(())
+    }
+
+    /// Whether the file `name` in the directory `dir` was kept from the disk as an attribute file.
+    fn is_only_in_store(&self, change: &SharedChange<'_>, dir: &str, name: &str) -> Result<bool> {
+        let full = format!("{dir}/{name}");
+        if !SpaceVfs::hides_attribute_files(dir) || !change.is_attribute_file(&full)? {
+            return Ok(false);
+        }
+        let on_disk = change.inode(&full)?.and_then(|inode| inode.on_disk);
+        Ok(on_disk.is_none_or(|on_disk| on_disk.placement != self.placement))
     }
 
     fn store(&mut self, change: &mut SharedChange<'_>, file: &DiskFile<'_>) -> Result<()> {
@@ -332,8 +391,11 @@ impl Taking<'_, '_> {
         if !dir.is_some_and(|dir| dir.ftype == FType3::Dir) {
             return Err(invalid(&file.path, "has no directory in the store"));
         }
+        let had_attributes = change.is_attribute_file(&full)? || !change.exists(&full)?;
         self.create(change, &full, file)?;
-        self.done.edited.push(file.path.clone());
+        if !had_attributes || !change.is_attribute_file(&full)? {
+            self.done.edited.push(file.path.clone());
+        }
         Ok(())
     }
 
@@ -368,7 +430,12 @@ impl Taking<'_, '_> {
                 inode.mtime_ns = mtime_ns;
             }
             inode.ctime_ns = change.change.now.max(inode.ctime_ns.saturating_add(1));
-            self.done.edited.push(file.path.clone());
+            // Git renews the time of an object that it finds there, and the daemon gives one that
+            // it brings the time of that moment. Neither is work that somebody has to store, and
+            // neither are extended attributes.
+            if !is_object(full) && !change.is_attribute_file(full)? {
+                self.done.edited.push(file.path.clone());
+            }
         }
         change.change.tx.put_inode(&inode)
     }
@@ -378,6 +445,8 @@ impl Taking<'_, '_> {
         let state = &file.noted.state;
         let ftype = file_type(state.kind).ok_or_else(|| invalid(&file.path, "has no content"))?;
         let is_dir = ftype == FType3::Dir;
+        // The daemon has given Git a pack of another host, and Git has written it to the disk.
+        let is_foreign_pack = self.vfs.is_foreign_pack(full);
         change.insert(full, is_dir, |change, place| {
             let mut inode = match &file.is {
                 OnDiskAs::File(content) => match &content.held {
@@ -403,6 +472,9 @@ impl Taking<'_, '_> {
             }
             inode.mode = state.mode & MODE_MASK;
             inode.ctime_ns = change.now;
+            if is_foreign_pack {
+                inode.contributed = Some(Contributed::Unneeded);
+            }
             if !is_dir {
                 inode.mtime_ns = nanos(state.mtime);
             }
@@ -496,7 +568,7 @@ impl SpaceVfs {
             }
             let tree = taken.tree.path();
             let edited = done.edited.iter().map(|path| format!("{tree}/{path}"));
-            self.commit_edit(tx, &edited.collect::<Vec<_>>())
+            self.commit_edit(tx, &edited.collect::<Vec<_>>(), Touched::Other)
         };
         let done = self.change_in((room, count), work, commit)?;
         Ok(done.unwrap_or_default())

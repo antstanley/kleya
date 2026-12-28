@@ -3,6 +3,7 @@ use crate::{
     crash::{steps_taken, CRASH_AT_VAR},
     flights::{ChunkHydrator, ColdReadPolicy, FetchIntent, OfflineChunkHydrator},
     limits::{STORE_BACKLOG_CHANGES_MAX, STORE_BACKLOG_EXTENTS_MAX, TAKEN_MEMORY_BYTES_MAX},
+    proto::{CreateHow3, SAttr3},
     storage::{
         disk::power::{Dice, Recording},
         EditLedger, EncryptedLocalStore,
@@ -511,6 +512,139 @@ fn a_name_goes_only_if_the_disk_had_it() {
     );
 }
 
+/// A mount hides attribute files from Git, so those that are only in the store are not on the disk
+/// either. Whatever else is in a directory keeps it.
+#[tokio::test]
+async fn only_attribute_files_that_git_must_not_see_go_with_their_directory() {
+    const ATTRIBUTES: &[u8] = &[0, 5, 0x16, 7, 0, 2, 0, 0];
+    // The directory, the content of `._x` in it, whether it is on the disk, and whether it goes.
+    let cases = [
+        ("clone/.git/refs", ATTRIBUTES, false, true),
+        ("clone/.git/refs", ATTRIBUTES, true, false),
+        ("clone/.git/refs", b"mine", false, false),
+        ("clone/refs", ATTRIBUTES, false, false),
+    ];
+    for case @ (path, data, is_on_disk, goes) in cases {
+        let (_dir, vfs) = placed();
+        let dirs = ["clone", "clone/.git", path];
+        store(&vfs, main(), dirs.map(dir)).unwrap();
+        let name = format!("{path}/._x");
+        if is_on_disk {
+            put(&vfs, &name, data, 2);
+        } else {
+            let parent = vfs.lookup_rel_path(&format!("ws/main/{path}"));
+            let how = CreateHow3::Unchecked(SAttr3::default());
+            let made = vfs.create(parent.unwrap().unwrap(), "._x", how).await;
+            vfs.write(made.unwrap().ino, 0, data).await.unwrap();
+        }
+        let removed = remove(&vfs, main(), &[path]);
+        assert_eq!(removed.is_ok(), goes, "{case:?}: {removed:?}");
+        assert!(goes || is_invalid(removed), "{case:?}");
+        let left = inode(&vfs, &format!("ws/main/{name}"));
+        assert_eq!(left.is_none(), goes, "{case:?}");
+    }
+}
+
+/// Git deletes `refs/remotes` with the last ref in it. That is no order to delete the refs that the
+/// daemon has put into the store since.
+#[test]
+fn a_directory_that_has_only_refs_of_the_daemon_stays() {
+    let (_dir, vfs) = placed();
+    let repository = DiskTree::Repository;
+    let dirs = || [".git", ".git/refs", ".git/refs/remotes"].map(dir);
+    store(&vfs, repository.clone(), dirs()).unwrap();
+    let put = |name: &str| {
+        let path = format!("repo/.git/refs/remotes/{name}");
+        let change = |change: &mut SharedChange<'_>| {
+            change.put(&path, Staged::local(0o644, b"1".to_vec()))?;
+            Ok(Some(()))
+        };
+        vfs.change_shared(change).unwrap();
+    };
+    put("space/a/main");
+    put("space-shared/main");
+    let remove = || remove(&vfs, repository.clone(), &[".git/refs/remotes"]);
+    remove().unwrap();
+    let there = inode(&vfs, "repo/.git/refs/remotes").unwrap();
+    // It is not on the disk any more, so no pass misses it there.
+    assert_eq!(there.on_disk, None);
+    assert!(inode(&vfs, "repo/.git/refs/remotes/space/a/main").is_some());
+    assert!(is_invalid(remove()));
+
+    // With something else in it, the store and the disk differ.
+    store(&vfs, repository.clone(), dirs()).unwrap();
+    put("origin/main");
+    assert!(is_invalid(remove()));
+}
+
+/// `git gc` deletes a directory of objects once it has packed them. One from elsewhere can be in the
+/// store by then that is not on the disk yet.
+#[test]
+fn a_directory_stays_for_the_object_that_was_not_on_the_disk_yet() {
+    let (_dir, vfs) = placed();
+    let repository = DiskTree::Repository;
+    let ab = ".git/objects/ab";
+    let object = |end: &str| format!("{ab}/{}", end.repeat(38));
+    let dirs = || [".git", ".git/objects", ab].map(dir);
+    store(&vfs, repository.clone(), dirs()).unwrap();
+    let packed = file(&vfs, &repository, &object("1"), b"packed", 1);
+    store(&vfs, repository.clone(), [packed]).unwrap();
+    let waiting = format!("repo/{}", object("2"));
+    vfs.change_shared(|change| {
+        change.put(&waiting, Staged::local(0o444, b"waits".to_vec()))?;
+        Ok(Some(()))
+    })
+    .unwrap();
+    // The packed one was on the disk and is not deleted there.
+    assert!(is_invalid(remove(&vfs, repository.clone(), &[ab])));
+    let packed = object("1");
+    let removed = remove(&vfs, repository.clone(), &[&packed, ab]).unwrap();
+    assert_eq!(removed.edited, [packed]);
+    let there = inode(&vfs, &format!("repo/{ab}")).unwrap();
+    assert_eq!(there.on_disk, None);
+    assert!(inode(&vfs, &waiting).is_some());
+    let missing = vfs.objects_not_on_disk().unwrap();
+    let missing: Vec<_> = missing.iter().map(|file| file.path.as_str()).collect();
+    assert_eq!(missing, [ab, &object("2")]);
+}
+
+#[test]
+fn a_pack_that_git_got_from_the_daemon_is_that_of_another_host() {
+    let (_dir, vfs) = placed();
+    let repository = DiskTree::Repository;
+    let dirs = [".git", ".git/objects", ".git/objects/pack"].map(dir);
+    store(&vfs, repository.clone(), dirs).unwrap();
+    let (theirs, own) = ("1".repeat(40), "2".repeat(40));
+    vfs.expect_pack(&theirs);
+    for (id, expected) in [(theirs, Some(Contributed::Unneeded)), (own, None)] {
+        let path = format!(".git/objects/pack/pack-{id}.pack");
+        let pack = file(&vfs, &repository, &path, b"pack", 1);
+        store(&vfs, repository.clone(), [pack]).unwrap();
+        let stored = inode(&vfs, &format!("repo/{path}")).unwrap();
+        assert_eq!(stored.contributed, expected);
+    }
+}
+
+/// Git renews the time of an object that it would have written again.
+#[test]
+fn another_time_of_an_object_is_no_edit() {
+    let (_dir, vfs) = placed();
+    let repository = DiskTree::Repository;
+    let dirs = [".git", ".git/objects", ".git/objects/11", ".git/refs"].map(dir);
+    store(&vfs, repository.clone(), dirs).unwrap();
+    let object = format!(".git/objects/11/{}", "1".repeat(38));
+    for (path, is_edit) in [(object.as_str(), false), (".git/refs/x", true)] {
+        let again = |time| file(&vfs, &repository, path, b"content", time);
+        let first = store(&vfs, repository.clone(), [again(1)]).unwrap();
+        assert_eq!(first.edited, [path]);
+        let edited = store(&vfs, repository.clone(), [again(2)]).unwrap().edited;
+        assert_eq!(!edited.is_empty(), is_edit, "{path}");
+        let stored = inode(&vfs, &format!("repo/{path}")).unwrap();
+        assert_eq!(stored.mtime_ns, 2_000_000_005);
+        assert_eq!(stored.on_disk.unwrap().noted.state.mtime.seconds, 2);
+    }
+}
+
 #[test]
 fn a_directory_and_a_file_are_exchanged_in_one_transaction() {
     let (_dir, vfs) = placed();
@@ -573,6 +707,24 @@ fn the_state_of_git_does_not_fail_for_a_foreign_worktree() {
     assert_eq!(done.edited, [".git/refs/heads/a"]);
     let areas = vfs.store.edits().unwrap().unpublished();
     assert_eq!(areas, [UnpublishedArea::Repo].into());
+}
+
+/// On the mount only macOS can put a file there. One on the disk is no reason to take nothing over.
+#[test]
+fn the_state_of_git_does_not_fail_for_a_file_beside_the_worktrees() {
+    let (_dir, vfs) = placed();
+    let repo = || DiskTree::Repository;
+    let beside = [".git/worktrees/._mine", ".git/worktrees/._main"];
+    let files = [
+        dir(".git"),
+        dir(".git/worktrees"),
+        file(&vfs, &repo(), beside[0], b"mine", 1),
+        file(&vfs, &repo(), beside[1], &[0, 5, 0x16, 7], 1),
+        file(&vfs, &repo(), ".git/HEAD", b"ref: y\n", 1),
+    ];
+    let done = store(&vfs, repo(), files).unwrap();
+    assert_eq!(done.left_out, beside);
+    assert_eq!(done.edited, [".git/HEAD"]);
 }
 
 #[test]
@@ -1087,14 +1239,6 @@ fn a_crash_leaves_no_file_that_only_seems_to_be_stored() {
     });
 }
 
-/// Record what happens to the files of a store that are on the disk by now.
-fn record(dir: &Path) -> Recording {
-    let extents = std::fs::read_dir(dir.join("upper")).unwrap();
-    let mut files: Vec<_> = extents.map(|file| file.unwrap().path()).collect();
-    files.push(dir.join("meta.redb"));
-    Recording::start(dir, &files)
-}
-
 /// A disk that loses power keeps any part of what was not synced. The store is then as one of the
 /// transactions has left it, with notes that fit the content, and the pass can be repeated.
 #[test]
@@ -1104,7 +1248,7 @@ fn a_power_failure_after_any_transaction_leaves_whole_transactions() {
     // A new database has another name until it is complete.
     let vfs = open(dir.path());
     vfs.store.sync().unwrap();
-    let recording = record(dir.path());
+    let recording = Recording::of_store(dir.path());
     let mut states = vec![whole(&vfs)];
     let mut moments = vec![recording.moment()];
     let mut promises = vec![(recording.moment(), 0)];

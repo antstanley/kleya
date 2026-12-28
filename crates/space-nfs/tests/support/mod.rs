@@ -21,6 +21,7 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 
+pub mod calls;
 pub mod claims;
 pub mod gate;
 pub mod kernel;

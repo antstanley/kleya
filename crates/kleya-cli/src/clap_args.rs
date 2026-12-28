@@ -6,7 +6,7 @@ use clap::{
     ArgMatches, Args, CommandFactory as _, FromArgMatches as _, Parser, Subcommand, ValueEnum,
 };
 use kleya_core::{remote::MemorySize, Error};
-use node_core::NODE_DISK_GIB_MAX;
+use node_core::{BackendName, NODE_DISK_GIB_MAX};
 use space_core::model::{
     IrohEndpointId, LeaseMark, NamedRootMark, QuarantineName, RemovedMember, SiteLabel,
 };
@@ -200,6 +200,22 @@ pub enum CredsCommand {
         /// Name of the secret
         name: String,
     },
+    /// Send stored secrets without a question to Nodes that this machine launches, for some hours
+    ///
+    /// Asks at the terminal, and no option answers that. Covers the Nodes that this machine has
+    /// launched already too, but none that was enrolled by hand. Any program that runs as you on
+    /// this machine can use the approval.
+    Approve {
+        /// Names of the stored secrets
+        #[arg(required_unless_present = "end")]
+        names: Vec<String>,
+        /// Hours until Kleya asks again, 1 to 168 [default: 12]
+        #[arg(long, value_name = "HOURS")]
+        hours: Option<u64>,
+        /// End the approvals of these secrets, or all without a name. Nodes keep what they got
+        #[arg(long, conflicts_with = "hours")]
+        end: bool,
+    },
     /// List the stored secrets and the Nodes that got one, without any value
     Status {
         /// Only this secret, also if it is not stored any more
@@ -321,6 +337,10 @@ pub struct LaunchArgs {
     /// Set the Node name instead of generating one
     #[arg(long)]
     pub name: Option<String>,
+    /// Way of the provider to run the Node, as `kleya node provider list` names it [default: set
+    /// by the provider, ec2 on AWS]
+    #[arg(long, value_name = "NAME", value_parser = BackendName::from_str)]
+    pub backend: Option<BackendName>,
     /// Override the compute instance type for this launch
     #[arg(long)]
     pub instance_type: Option<String>,
@@ -346,12 +366,20 @@ pub struct LaunchArgs {
     /// Print the provider launch plan without provisioning
     #[arg(long)]
     pub dry_run: bool,
-    /// Enrollment ceremony: workload secret (default) or out-of-band fingerprint
+    /// Enrollment ceremony: workload secret or out-of-band fingerprint [default: set by the
+    /// backend, secret on AWS]
     #[arg(long, value_enum)]
     pub enrollment: Option<EnrollmentArg>,
     /// Apply persistent machine settings from a JSON document
     #[arg(long)]
     pub machine: Option<PathBuf>,
+    /// Attach this Library: a name below ~/.config/kleya/libraries, or a path that contains a '/'
+    /// [default: default_library in the configuration]
+    #[arg(long, value_name = "LIBRARY", conflicts_with = "no_library")]
+    pub library: Option<String>,
+    /// Attach no Library, whatever the configuration has as default_library
+    #[arg(long)]
+    pub no_library: bool,
     /// Run a local job document after machine configuration
     #[arg(long)]
     pub remote_job: Option<PathBuf>,
@@ -655,6 +683,10 @@ pub enum ProviderCommand {
     },
     /// Create what Nodes need in your cloud account, after showing the plan and asking
     Setup(SetupArgs),
+    /// Remove what a setup created, after showing the plan and asking
+    ///
+    /// The bucket for Spaces and the enrollment key stay unless their options name them.
+    Teardown(TeardownArgs),
 }
 
 #[derive(Args, Debug)]
@@ -674,6 +706,36 @@ pub struct SetupArgs {
     /// Give every Node access to a prefix of a bucket that exists already (repeat for several)
     #[arg(long, value_name = "BUCKET/PREFIX")]
     pub space_access: Vec<String>,
+    /// Refuse to work in any other cloud account than this one
+    #[arg(long, value_name = "ID")]
+    pub account: Option<String>,
+    /// Print the plan and change nothing
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Apply the plan without asking. Needs --account, or account_id in the configuration
+    #[arg(long)]
+    pub yes: bool,
+    /// Print a versioned JSON envelope with the plan and the outcome of each step
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Options of `kleya node provider teardown`.
+#[derive(Args, Debug)]
+#[allow(clippy::struct_excessive_bools)] // Each is a flag of its own.
+pub struct TeardownArgs {
+    /// Provider plugin name (e.g. aws)
+    pub provider: String,
+    /// Take only this access to a Space from every Node, also while Nodes run, and remove nothing
+    /// else (repeat for several)
+    #[arg(long, value_name = "BUCKET/PREFIX")]
+    pub space_access: Vec<String>,
+    /// Also delete the bucket for Spaces, which must be empty
+    #[arg(long, value_name = "NAME", conflicts_with = "space_access")]
+    pub delete_space_bucket: Option<String>,
+    /// Also schedule the deletion of the enrollment key
+    #[arg(long, conflicts_with = "space_access")]
+    pub delete_enrollment_key: bool,
     /// Refuse to work in any other cloud account than this one
     #[arg(long, value_name = "ID")]
     pub account: Option<String>,
@@ -726,19 +788,59 @@ pub struct SpaceInitArgs {
     /// Default commit author email
     #[arg(long)]
     pub author_email: Option<String>,
-    /// The file of the global `--config`, for the commands that messages print.
-    #[arg(skip)]
-    pub config_file: Option<String>,
 }
 
 impl SpaceCommand {
-    /// Tell a command that prints other commands which `--config` the user gave.
+    /// The Space that the command is about, if a daemon of this host could know it.
     #[must_use]
-    pub fn with_config_file(mut self, config_file: Option<String>) -> Self {
-        if let Self::Init(args) = &mut self {
-            args.config_file = config_file;
+    pub fn space(&self) -> Option<&str> {
+        match self {
+            Self::Init(_) | Self::SignCommit(_) => None,
+            Self::Mount { name, .. }
+            | Self::Unmount { name, .. }
+            | Self::Status { name, .. }
+            | Self::Attach { name, .. }
+            | Self::VerifyCommit { name, .. }
+            | Self::Exec { name, .. }
+            | Self::Gc { name, .. }
+            | Self::Recover { name, .. }
+            | Self::Members { name, .. }
+            | Self::Revoke { name, .. }
+            | Self::RotateKeys { name, .. }
+            | Self::Store {
+                action: SpaceStoreCommand::Move { name, .. },
+            } => Some(name),
+            Self::Ws { action } => match action {
+                SpaceWsCommand::Attach { name, .. }
+                | SpaceWsCommand::Flush { name, .. }
+                | SpaceWsCommand::Release { name, .. }
+                | SpaceWsCommand::List { name, .. } => Some(name),
+            },
+            Self::Quarantine { action } => match action {
+                SpaceQuarantineCommand::List { name, .. }
+                | SpaceQuarantineCommand::Restore { name, .. }
+                | SpaceQuarantineCommand::Delete { name, .. } => Some(name),
+            },
+            Self::Scratch { action } => match action {
+                SpaceScratchCommand::Path { name } | SpaceScratchCommand::Clean { name, .. } => {
+                    Some(name)
+                }
+            },
+            Self::Artifact { action } => match action {
+                SpaceArtifactCommand::Publish { name, .. }
+                | SpaceArtifactCommand::List { name, .. }
+                | SpaceArtifactCommand::Get { name, .. } => Some(name),
+            },
+            Self::Creds { action } => match action {
+                SpaceCredsCommand::Sync(args) => Some(&args.name),
+                SpaceCredsCommand::Revoke { name, .. } => Some(name),
+            },
+            Self::Daemon { action } => match action {
+                SpaceDaemonCommand::Status { name } | SpaceDaemonCommand::Stop { name, .. } => {
+                    Some(name)
+                }
+            },
         }
-        self
     }
 }
 
@@ -905,6 +1007,9 @@ pub enum SpaceCommand {
         /// Keep this variable of the caller, also if the Space has one of that name; repeatable
         #[arg(long = "own-variable", value_name = "VARIABLE", hide = true)]
         own_variables: Vec<String>,
+        /// Keep packages and build files in the mount, as pnpm, uv and Cargo do without Kleya
+        #[arg(long)]
+        no_host_files: bool,
         /// Executable and literal arguments [default: your login shell]
         #[arg(last = true)]
         argv: Vec<String>,
@@ -1149,6 +1254,9 @@ pub enum SpaceScratchCommand {
     Clean {
         /// Space handle
         name: String,
+        /// Delete what tools keep outside the mount instead, for every workspace on this host
+        #[arg(long)]
+        host_files: bool,
     },
 }
 

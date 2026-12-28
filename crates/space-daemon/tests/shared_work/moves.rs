@@ -360,7 +360,7 @@ async fn bookmarks_are_shown_if_another_workspace_is_the_one_of_jj() {
 /// Let programs of this process find Git, but no `jj`. `None` if the system itself has one.
 ///
 /// Nextest runs each test in a process of its own.
-fn hide_jj(dir: &Path) -> Option<OsString> {
+pub(super) fn hide_jj(dir: &Path) -> Option<OsString> {
     let system = "/usr/bin:/bin:/usr/sbin:/sbin";
     let has = |dir: &Path, program: &str| dir.join(program).is_file();
     if std::env::split_paths(system).any(|dir| has(&dir, "jj")) {

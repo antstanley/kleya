@@ -8,6 +8,7 @@
 
 use super::{
     durable::{error_text, put_carry},
+    jj_setting::JJ_CONFIG,
     state::{AttachedSpace, DaemonState},
     turns::HasKeys,
     ActiveLease, OwnRecord, SpaceDaemon,
@@ -265,6 +266,7 @@ impl SpaceDaemon {
     ) -> Result<Blake3Digest> {
         self.lock_attached().await?.active_lease(workspace)?;
         let _flushing = self.flushes.begin(workspace);
+        self.keep_unreachable_commits(false).await;
         self.publish_before_flush().await;
         let (keys, stop) = self.flushes.keys().await;
         let began = Instant::now();
@@ -507,7 +509,11 @@ impl SpaceDaemon {
     fn linked_job(&self, job: &FlushJob, unrestored: Option<Unrestored>) -> LinkedJob {
         let in_use = Arc::clone(&self.contributions.in_use);
         let until = Instant::now() + CONTRIBUTION_TOOL_TIMEOUT;
-        let tools = |at| RepoTools::new(at, CONTRIBUTION_TOOL_TIMEOUT, in_use).until(until);
+        let tools = |at| {
+            RepoTools::new(at, CONTRIBUTION_TOOL_TIMEOUT, in_use)
+                .with_jj_config(self.scratch_dir(JJ_CONFIG))
+                .until(until)
+        };
         LinkedJob {
             tools: job.files_at.clone().map(tools),
             reader: Arc::clone(&self.repo_reader),

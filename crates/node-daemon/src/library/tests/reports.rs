@@ -2,6 +2,7 @@
 
 use super::super::record::{FileRecord, Source};
 use super::*;
+use crate::process::Settings;
 use node_core::library::harness::{FileSource, RenderedFile};
 use std::rc::Rc;
 
@@ -77,6 +78,36 @@ fn a_dry_run_does_not_miss_programs_that_the_library_brings() {
     let missing = plan.unwrap().missing_commands;
     assert_eq!(missing.len(), 1);
     assert_eq!(missing[0].as_str(), "absent");
+}
+
+#[test]
+fn a_command_of_mise_is_missing_until_its_shim_has_a_target() {
+    let mut node = Node::new();
+    let shims = ".local/share/mise/shims";
+    let servers = json!({ "issues": { "command": "npx", "args": ["-y", "a@1.2.3"] } });
+    let library = library("team", &[], servers);
+    let is_missing = |node: &Node| {
+        let home = PathBuf::from(node.home("").to_str().unwrap().trim_end_matches('/'));
+        let run_dir = Path::new("/run/kleya");
+        let settings = Settings::resolve(&home, run_dir, &node.machine, None).unwrap();
+        // The system that runs the test can have an `npx` of its own.
+        let directories = settings.search_path().split(':');
+        let own: Vec<_> = directories
+            .filter(|directory| Path::new(directory).starts_with(&home))
+            .collect();
+        !commands::missing(&library, Path::new("/"), &own.join(":")).is_empty()
+    };
+    assert!(is_missing(&node));
+    fs::create_dir_all(node.home(shims)).unwrap();
+    symlink(node.home("mise"), node.home(shims).join("npx")).unwrap();
+    assert!(is_missing(&node), "the target of the shim is gone");
+    node.write("mise", "#!/bin/sh\n");
+    fs::set_permissions(node.home("mise"), Permissions::from_mode(0o755)).unwrap();
+    assert!(!is_missing(&node));
+    // A `PATH` of the user replaces all of it.
+    let path = node.home("bin").to_str().unwrap().to_owned();
+    node.machine.env.insert("PATH".into(), path);
+    assert!(is_missing(&node));
 }
 
 #[test]

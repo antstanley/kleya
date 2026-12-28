@@ -1,14 +1,12 @@
 # Changelog
 
-## Unreleased
+## v0.1.0-rc.9
 
-**A Node that refuses a command says so at once.** If a program could not start on a Node, for example because the `cwd` of its machine settings was gone, `kleya` waited 30 seconds and then reported a stream that did not open. It now ends at once with the reason of the Node. The same holds for `node apply`, `node configure` and `node copy`: a copy that fails half way on the Node now gives the reason of the Node and not a broken stream. If the connection to the Node ends while a program runs, the message says that instead of `early eof`, and the output that has arrived by then is still shown.
+This release brings the [Library](docs/library.md): skills and MCP servers for all your coding agents, written down once. It also prepares your AWS account with one command, gives programs on Nodes your stored secrets, and makes installs and builds in a Space faster.
 
-**`kleya terminate NAME` ends only a Node with exactly that name.** On AWS, `*` and `?` stood for any characters, so `kleya terminate 'dev*'` ended the Node `devbox`. Every command that takes a Node now wants its ID or its exact name. An ID that cannot be looked up, for example because AWS throttles, ends the command and is no longer taken for a name. The question of `kleya terminate` shows [the ID and the name](docs/cli-reference.md#kleya-terminate) of the Node, and the command refuses a Node that this host knows from another provider, and a machine that Kleya does not manage. `kleya launch` on AWS refuses a `--name` that looks like the ID of an instance. Update `kleya` and `kleya-node-aws` with `kleya update`; each is safer than before also beside an older version of the other.
+### Before you update
 
-**You can choose the disk for the local store of a Space.** Set `store_dir` under `[spaces]`, or `[spaces.<name>]` for one Space, in `config.toml`. Kleya records where a store is, so a changed line or a disk that is not connected stops a mount with a message instead of beginning an empty store. If the Space is mounted and you only renew its grant, a changed line is a warning. `kleya space mount` says where it makes a new store, and `kleya space status` shows the place. `kleya space store move <name>` moves a store that exists, with every edit in it, to the place that the configuration names. It deletes the old store only after it has compared the copy. See [Put the local store on another disk](docs/spaces.md#put-the-local-store-on-another-disk).
-
-**Breaking change.** `XDG_STATE_HOME` no longer moves the local store of a Space. `store_dir` under `[spaces]` in `config.toml` does. If you have set the variable for `kleya`, also in a shell function or alias:
+**Read this first if you have set `XDG_STATE_HOME`.** The variable no longer moves the local store of a Space. `store_dir` in `config.toml` does. If you have set it for `kleya`, also in a shell function or alias:
 
 1. Before the update, run `kleya space unmount <name> --offline` for each Space, with the variable set as usual.
 2. After the update and **before the first mount**, add these lines to `~/.config/kleya/config.toml`, with the value of the variable in place of `/Volumes/usb/state`:
@@ -18,43 +16,111 @@
    store_dir = "/Volumes/usb/state/kleya/spaces"
    ```
 
-3. Run `kleya space mount <name>`. It goes on with the store where it is, and `kleya` no longer needs the variable. To move the store elsewhere, change the line and run `kleya space store move <name>`.
+3. Run `kleya space mount <name>`. It goes on with the store where it is.
 
-If you mount without the line, and `kleya` sees the variable, it stops and shows the line. If it does not see the variable, it makes a new store and prints where. Your old store is not touched. To use it, unmount the Space without `--offline`, add the line, and mount again. Edits in it that were not in the bucket are then in quarantine, because the first mount has taken their workspace over. The mount names them, and `kleya space quarantine restore` brings them back.
+If you mount without the line, and `kleya` sees the variable, it stops and shows the line. If it does not see the variable, it makes a new store and prints where. Your old store is not touched. To use it, unmount the Space without `--offline`, add the line, and mount again. Edits in it that were not in the bucket are then in quarantine, and [`kleya space quarantine restore`](docs/spaces.md#getting-edits-back-from-a-quarantine) brings them back.
 
-**A mount right after an unmount works.** `kleya space mount` failed with `did not start within 5s` if the `kleya-spaced` of the unmounted Space had not quite ended. It now waits for that one. If `kleya-spaced` cannot start, the command says why at once.
+**Then update in this order:**
 
-**Ctrl-C ends `kleya space mount`, `unmount`, `daemon stop`, `ws attach`, `ws release` and `kleya cap disable spaces` while they wait.** They ignored it until `kleya-spaced` had answered. They now exit with status 130 and say what `kleya-spaced` still completes.
+1. Run `kleya update` on your own machine. It replaces all programs of Kleya there. If you install them by hand, replace `kleya` before `kleya-spaced`, and `kleya` together with `kleya-node-aws`. Versions that do not fit together fail with exit `74`, or refuse a launch.
+2. Update **all hosts of a Space together**, and unmount the Space and mount it again on each. Each host protects only itself from the faults that this release corrects.
+3. Run `kleya node update <name>` for each Node. If it has Spaces, also run `kleya cap update spaces --node <name>`, and then close and attach each Space there. From a Mac to a Node with Linux, `cap update` is refused: launch the Node again. [Update Kleya](docs/getting-started.md#6-update-kleya) shows the commands. Neither command replaces `kleya` on the Node, so launch a Node again if you want to use `--preset` together with `--space` on it.
 
-**Edits in quarantine are named.** If edits of a host are in `ws/.quarantine/` and not restored, `kleya space mount`, `ws attach`, `attach --node`, `node harness --space` and `status` now say so on stderr, with the commands that [bring them back](docs/spaces.md#getting-edits-back-from-a-quarantine). `status --json` has them as `quarantines`. Only `unmount` mentioned a quarantine until now.
+### Breaking changes
 
-**A restore of a quarantine is faster, and says how far it is.** `kleya space quarantine restore` read every file from the bucket, also on the host that had them all in `ws/.quarantine/`. It now reads them from the disk there. Other hosts ask for more at once. Progress is on stderr.
+- **Your own KMS key and IAM profile move to the configuration.** `KLEYA_AWS_ENROLLMENT_KEY_ARN` and `KLEYA_AWS_ENROLLMENT_PROFILE_ARN` have no effect any more. Set `enrollment_key_arn` and `instance_profile_arn` in [`[providers.aws]`](docs/aws-setup.md#without-setup) to the same values, or run `kleya node provider setup aws`. Otherwise `kleya launch` exits `2`.
+- **Remove `[providers.aws.artifacts]` from your configuration.** A Node now gets the programs of the release of your `kleya` by itself. An old table still wins, and a Node with programs of another version is refused. See [Binaries on first boot](docs/nodes.md#binaries-on-first-boot).
+- **Packages and build files of a Space are no longer encrypted.** For programs in `kleya space exec`, pnpm, uv and Cargo keep them on the disk of the host, and Kleya deletes them at the unmount. The next install deletes a `node_modules/` or `.venv` that is in the mount, and `target/*/deps` and `target/*/build` are no longer there. `kleya space exec --no-host-files` or `host_files` keeps everything in the mount. Read [what you should know](docs/spaces.md#packages-and-build-files-outside-the-mount) first.
+- **`kleya launch` refuses a name that is taken**, with exit `2`. Before, the name moved to the new Node without a word. `kleya node enroll` refuses a handle that is paired with another machine. See [Names of Nodes](docs/cli-reference.md#names-of-nodes).
+- **A command takes only the ID or the exact name of a Node.** On AWS, `kleya terminate 'dev*'` ended the Node `devbox`. `*` and `?` now stand for themselves. On AWS, `--name` cannot look like the ID of an instance, such as `i-0abc`.
+- **Finder tags and other extended attributes of macOS stay on the Mac.** They no longer move with a workspace or through `shared/`, and unmounting the Space deletes them. Those that are already stored disappear from the other hosts. See [Extended attributes on macOS](docs/spaces.md#extended-attributes-on-macos).
+- **`kleya space init` never replaces a Space**, and needs `kleya-spaced` on your machine. It refuses a name that this machine has and a prefix that is in use. If it does not finish, [run the same command again](docs/troubleshooting.md#init-did-not-finish-exit-74-or-2).
 
-**`kleya status` shows at a glance how your machine and all paired Nodes are.** It asks them at the same time, needs no cloud login and changes nothing. Problems come first, each with what helps: access to a Space that ends within two hours, edits that are not stored, a bucket that a Space no longer reaches, a daemon of another build, and a disk or memory of your own machine that is nearly full. It exits with `0` if all is well, `1` for a problem and `74` if something could not be asked. See [See how all Nodes are](docs/nodes.md#see-how-all-nodes-are).
+**For scripts:**
 
-**`last_applied` of a host that is limited to workspaces no longer hides a failure.** `kleya space status` showed the later of two times there: when the host last had the shared data, and when it last had what others contribute. It now shows the earlier one.
+- New Nodes have no `nvm`. A job or script that calls it fails there. Use `mise use -g node@22` to choose another version of Node.js.
+- `kleya terminate` prints `terminated: id=<id> name=<name>`, or `gone: id=<id> name=<name>`, in place of `terminated <id>`. Also with `--yes`, it first asks the provider about the Node, and fails if there is no answer.
+- `kleya launch` prints `ready: id=<id> name=<name>` as soon as the Node is ready, or `running: …` if it does not wait. The line `connect with: …` repeats the `--config`, `--profile` and `--region` that you gave.
+- `kleya list` has more columns: backend, size, market, start and end. Use `--json` for a stable form. An instance that shuts down is `Terminating`, and no longer `Stopping`.
+- Ctrl-C ends more commands with `130`, among them `kleya space mount` and the question of `kleya space recover`, which exited `10`. `kleya space attach` and `kleya space creds` keep `10`.
+- New [exit codes](docs/cli-reference.md#exit-codes): `71` for no room at the provider, `72` for a quota, and `77` for a program that failed because memory ran out.
+- If you have written a provider plugin: `node-provider/v1` now wants a list of backends, and `kleya launch` starts nothing with a plugin that has none. See the [wire contract](docs/nodes.md#wire-contract).
 
-`kleya space mount` now says at once, with exit status 2, if a Linux machine [can never mount a Space](docs/troubleshooting.md#this-machine-cannot-mount-a-space), for example in a container, and signs no grant.
+### New: Library
 
-**One command makes what EC2 Nodes need in an AWS account.** `kleya node provider setup aws` makes the KMS key, the IAM role and the instance profile with which a new Node pairs by itself. It shows a plan and asks first. See [AWS Setup](docs/aws-setup.md). With `account_id` in `[providers.aws]`, every command refuses to work in another account.
+- **One definition of skills, MCP servers and plugins for all your coding agents.** `kleya library check` checks it, `attach` puts it on your Nodes, and `status` shows what is out of date. It works for Claude Code, Codex, OpenCode, Grok Build, Antigravity CLI, Kiro CLI and OMP, and leaves your own settings alone. See the [Library Guide](docs/library.md).
+- **Attach it at launch** with `kleya launch --library team`, or for every launch with `default_library`. It is checked before anything starts. See [Attach it at launch](docs/library.md#attach-it-at-launch).
 
-**Breaking change.** `KLEYA_AWS_ENROLLMENT_KEY_ARN` and `KLEYA_AWS_ENROLLMENT_PROFILE_ARN` have no effect any more. To go on using the key and instance profile that you made yourself, set `enrollment_key_arn` and `instance_profile_arn` in `[providers.aws]` to the same values. Without them, `kleya launch` looks for those of a setup, and exits `2` if there are none.
+### New: Nodes
 
-**`--region` and `--profile` count for every command.** `kleya node exec` and other commands that had to pair a launched Node first asked the provider without them, so the pairing used the wrong profile or failed. `kleya cap … --node` and `kleya space … --node` did not even use the table of the provider in `config.toml`.
+- **`kleya status` shows how your machine and all Nodes are.** Problems come first, each with what helps. It needs no cloud login. See [See how all Nodes are](docs/nodes.md#see-how-all-nodes-are).
+- **A launch says what it waits for**, and ends at once with the reason if the first boot fails (exit `8`). `--ignore-readiness` lets you look at such a Node. See [A Node that is not ready](docs/nodes.md#a-node-that-is-not-ready).
+- **Choose the size of the disk** with `--disk`, or `disk_gib` in the configuration. The default is now 100 GiB. Before, the disk was as large as the AMI, which is usually much smaller, so the disk of a new Node now costs more. See [Disk size](docs/nodes.md#disk-size).
+- **A session that needs too much memory no longer takes the others down.** On newly launched Nodes each session has a limit, and `--memory` sets another. [Older Nodes](docs/nodes.md#nodes-that-you-set-up-or-launched-earlier) need two systemd files for it. See [Memory](docs/nodes.md#memory).
+- **`kleya terminate` finishes a Node that is gone**, for example a spot instance that AWS took back. It removes the record on your machine, and the name is free again. See [`kleya terminate`](docs/cli-reference.md#kleya-terminate).
+- **New Nodes have Codex** beside Claude Code. If a program is missing on a Node, the error names it and where Kleya looked.
+- **`node`, `npm` and `npx` work on new Nodes in every program**, also in `kleya node exec`, `kleya node harness` and for the MCP servers of a Library. New Nodes get Node.js from [mise](https://mise.jdx.dev), and a repository can choose its own version. If Node.js cannot be installed, the Node becomes ready without it. For a Node that you already have, [run two commands](docs/troubleshooting.md#program--not-found-in--exit-74). See [Programs on a Node](docs/nodes.md#interactive-exec-harness-and-connect).
+- **`kleya` works on a Node.** Programs there find the daemons by themselves, so `kleya node exec dev -- kleya cap list` shows what runs on `dev`.
+- **`kleya launch --backend` chooses how a provider runs a Node.** AWS has one backend so far, `ec2`, so nothing changes for you yet.
 
-Reading a small file over a slow connection no longer takes seconds while other files of its directory are fetched ahead. When a source turned out to be slow, `kleya-spaced` asked it for fewer chunks at once, and a read then had to wait until several of the requests that were already running had ended.
+### New: AWS
 
-**Update `kleya` before `kleya-spaced`.** A `kleya` from an earlier release cannot read what a newer `kleya-spaced` says about its host, and fails with exit status 74 when it mounts or attaches a Space there or shows its status. It also refuses a configuration that has `[spaces]`, so add that after the update.
+- **One command prepares your account.** `kleya node provider setup aws` makes the KMS key and the IAM role with which a Node pairs. With `--space` it also makes a bucket for Spaces. It shows a plan and asks first. See [AWS Setup](docs/aws-setup.md).
+- **`kleya node provider teardown aws` removes it again.** It refuses while Nodes are left, keeps the key and the bucket unless you name them, and prints the command that brings everything back. See [Remove everything](docs/aws-setup.md#remove-everything).
+- **Pin the account** with `account_id` in `[providers.aws]`. Every command then refuses to work in another one. See [Pin the account](docs/aws-setup.md#pin-the-account).
+- **`kleya launch` starts nothing if AWS does not say which account your login belongs to**, and exits `70`. See [Troubleshooting](docs/troubleshooting.md#nothing-was-started-because-aws-did-not-say-to-which-account-exit-70).
+- **Kleya tags the disk, the network interface and the spot request** of a Node too, and not only the instance.
 
-**`--preset NAME` gives one program on a Node a secret that you keep on your own machine**, for example `kleya node harness dev --pty --preset agent -- claude`. `kleya node exec`, `terminal` and `apply`, `kleya connect` and `kleya launch` have it too. `kleya creds store` keeps the secret, `kleya` asks before it sends it, and `kleya creds status` lists the Nodes that got it. See [Secrets for one program](docs/credentials.md#secrets-for-one-program), also for what a Node can do with it. With `--space`, a Node that an earlier release launched refuses it and has to be launched again.
+### New: credentials
 
-**`--memory SIZE` limits the memory of one session on a Node**, for example `kleya node exec dev --memory 8GiB -- cargo build`. `kleya connect`, `kleya node harness` and `kleya node apply` have it too, and `memory` in the machine settings sets it for every other session. A Node that cannot limit memory refuses both with exit status 2 and starts nothing. [Nodes launched earlier](docs/nodes.md#nodes-that-you-set-up-or-launched-earlier) need two systemd files for it.
+- **Store a secret once on your own machine, and give it to a program on a Node**, for example `kleya node harness dev --pty --preset agent -- claude`. `kleya creds store` keeps it, and Kleya asks before it sends it. `kleya creds status` lists the Nodes that got it. See [Stored secrets](docs/credentials.md#stored-secrets).
+- **Approve secrets in advance** with `kleya creds approve agent`, for 12 hours or up to 168. A script or an agent can then replace a Node while you are away. See [Approving secrets in advance](docs/credentials.md#approving-secrets-in-advance), also for what this does not protect against.
 
-**`kleya space artifact list` leaves out the files in which macOS keeps extended attributes.** They are named `._<name>`, and macOS makes them by itself. A file of your own with such a name is still listed.
+### New: Spaces
 
-`kleya space attach --node` right after an unmount on that Node no longer ends with exit status 74, because `kleyad` forwarded it to the `kleya-spaced` that was ending. A `kleyad` that hangs no longer keeps an unmounted `kleya-spaced` running, which blocked the next mount.
+- **`pnpm install` and `uv sync` take seconds in a Space, and `cargo build` is faster.** You need pnpm 11.23, uv 0.11.25 or Cargo 1.91, or a later version. See [Packages and build files outside the mount](docs/spaces.md#packages-and-build-files-outside-the-mount), and the breaking change above.
+- **A checkout of many files is faster.** Git writes 16 files at a time. On a Mac, `git worktree add` of 703 files took 7.9 instead of 22.5 seconds. See [Workspaces](docs/spaces.md#workspaces-jj-workspaces--git-worktrees).
+- **Choose the disk for the local store of a Space** with `store_dir`, and move a store with `kleya space store move`. See [Put the local store on another disk](docs/spaces.md#put-the-local-store-on-another-disk).
+- **Commits have your name.** `kleya space init` takes the author from your Git settings, or from `--author-name` and `--author-email`. See [Author of commits](docs/spaces.md#author-of-commits).
+- **Git signs commits in `kleya space exec` without another program.** You no longer need a `kleya-space-sign-commit` on your `PATH`.
+- **`kleya node harness --space` starts the agent in its workspace**, with the credentials and the author of the Space. So does `kleya launch --space --connect`. See [Programs in a workspace](docs/spaces.md#programs-in-a-workspace).
+- **Edits in quarantine are named** when you mount or attach a Space, with the commands that [bring them back](docs/spaces.md#getting-edits-back-from-a-quarantine). A restore is faster and says how far it is.
+- **Preview: a Space on a Linux machine that cannot mount**, such as a container. `--copy` keeps a workspace as ordinary files that are not encrypted. It is for tests: `jj` and `shared/` do not work there yet. See [A Node that cannot mount](docs/spaces.md#a-node-that-cannot-mount-a-local-copy).
 
-If a Node never connects and its programs have `s3://` addresses in your configuration, `kleya launch` says that the role of the Node may not be allowed to read them. A command that was declined or interrupted names `--yes` only if it has that option.
+### Fixed: Spaces
+
+- **Files no longer disappear from a workspace when you use `jj`.** `jj` hid commits and removed their files when a branch was gone, for example because another host had deleted it. Commits of deleted branches now stay visible until you run `jj abandon`. See [Using `jj` in a Space](docs/spaces.md#using-jj-in-a-space), and [how to get back what was hidden before](docs/troubleshooting.md#jj-may-hide-commits-or-files-disappeared-after-a-jj-command).
+- `kleya space ws flush` and `ws release` work after `jj config set --repo`, and for a `jj` repository of its own in a workspace.
+- A file that you put into a directory of `shared/` or `artifacts/` is kept in a conflict copy if another host replaces that directory with a file at the same moment.
+- The files `._<name>` that macOS makes on a mount no longer count as work that is not stored, and `cp -R` into a Space no longer fails with `unable to copy extended attributes`. `kleya space artifact list` leaves them out.
+- **An AWS login that has expired is named**, with the command that helps, in place of `dispatch failure`. `kleya-spaced` goes on by itself after the login. See [Troubleshooting](docs/troubleshooting.md#nothing-complete-from-its-bucket-since-).
+- A mount or an attach right after an unmount works. It waits for the unmount for up to 30 seconds.
+- Ctrl-C ends every wait of `kleya space` and of `kleya cap` at once.
+- `kleya node harness --space` keeps the access that a Node has, right after an attach too.
+- `kleya space mount` says at once if a Linux machine [can never mount a Space](docs/troubleshooting.md#this-machine-cannot-mount-a-space).
+- `last_applied` in `kleya space status` no longer hides a failure on a host that is limited to workspaces.
+- Reading a small file over a slow connection no longer takes seconds while other files are fetched ahead.
+- Git no longer shows a `.venv` that is a link.
+
+### Fixed: Nodes
+
+- A new Node on Amazon Linux 2023 becomes ready after its first boot. Before, it could say for ever that it was not.
+- A Node that refuses a command says so at once, with its reason. Before, `kleya` waited 30 seconds. A copy that fails half way says why, too.
+- If the connection to a Node ends while a program runs, the message says that in place of `early eof`.
+- A terminated Node gives up its name at once, although AWS lists it for about an hour.
+- `--region` and `--profile` count for every command, also for one that has to pair a Node first.
+- Commands that `kleya` proposes repeat the `--config`, `--profile` and `--region` that you gave.
+- Requests to one Node no longer wait for another Node that does not answer.
+- If the versions of `kleya` and a Node differ, the error names both.
+- A launch that cannot read programs at `s3://` addresses says that the role of the Node may lack the right.
+
+### Known limits
+
+- **Update all hosts of a Space together.** An earlier version on one host can still lose files with `jj`, and stores the attribute files of macOS.
+- **A bookmark or tag that was pushed with `jj` may not follow a workspace to another host.** Its files stay.
+- **Kiro CLI has not been checked with a login.** Checked is only what Kleya writes for it. See [What is not checked yet](docs/library.md#what-is-not-checked-yet).
+- **A Library cannot give a credential to an MCP server yet.** The server is installed and starts without it. See [Credentials](docs/library.md#credentials).
+- **You cannot change which folders of a workspace stay on the host.** A file `.spaceignore` has no effect. See [the list](docs/spaces.md#spaceignore-and-local-scratch).
 
 ## v0.1.0-rc.8
 

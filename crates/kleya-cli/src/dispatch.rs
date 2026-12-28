@@ -19,6 +19,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    caller,
     clap_args::{Cli, Cmd, ConfigCmd, SpaceCommand},
     config_loader, output,
 };
@@ -49,6 +50,13 @@ pub async fn run(cli: Cli, cancel: CancellationToken) -> Result<i32> {
     }
 
     let cfg = config_for(&cli)?;
+    let makes_space = matches!(
+        cli.command,
+        Cmd::Space {
+            action: SpaceCommand::Init(_)
+        }
+    );
+    caller::remember(&cfg, !makes_space);
 
     if let Cmd::Config {
         action: ConfigCmd::Show,
@@ -92,9 +100,7 @@ pub async fn run(cli: Cli, cancel: CancellationToken) -> Result<i32> {
             };
             Box::pin(crate::node::run_node(action, &cli_ctx, &cfg, &cancel)).await
         }
-        Cmd::Space { action } => {
-            crate::space::run_space(action.with_config_file(cli.config), &cfg, &cancel).await
-        }
+        Cmd::Space { action } => crate::space::run_space(action, &cfg, &cancel).await,
         Cmd::Creds { action } => crate::creds::run(action, &cfg, &cancel).await,
         Cmd::Library { ref action } => crate::library::run(action, &cli, &cfg, &cancel).await,
         Cmd::Config { .. } | Cmd::Completions(_) => Ok(0),

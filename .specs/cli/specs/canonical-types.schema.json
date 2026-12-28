@@ -27,7 +27,7 @@
     "ProviderPluginStatus": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["provider", "binary_path", "protocol", "enrollment_modes"],
+      "required": ["provider", "binary_path", "protocol", "enrollment_modes", "backends"],
       "properties": {
         "provider": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/PluginName" },
         "binary_path": { "type": "string", "minLength": 1 },
@@ -36,7 +36,14 @@
         "enrollment_modes": {
           "type": "array",
           "minItems": 1,
-          "items": { "enum": ["secret", "fingerprint"] }
+          "description": "Those of all backends.",
+          "items": { "$ref": "https://kleya.dev/schemas/nodes-canonical-types.schema.json#/$defs/EnrollmentMode" }
+        },
+        "backends": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": { "$ref": "https://kleya.dev/schemas/nodes-canonical-types.schema.json#/$defs/NodeBackendInfo" }
         }
       }
     },
@@ -143,12 +150,12 @@
       }
     },
     "SetupReport": {
-      "description": "The data of kleya node provider setup --json. One outcome for each step that changes something.",
+      "description": "The data of kleya node provider setup and teardown --json. One outcome for each step that changes something.",
       "type": "object",
       "additionalProperties": false,
       "required": ["direction", "dry_run", "result", "plan", "outcomes"],
       "properties": {
-        "direction": { "const": "setup" },
+        "direction": { "enum": ["setup", "teardown"] },
         "dry_run": { "type": "boolean" },
         "result": { "enum": ["planned", "done", "conflict", "declined", "failed", "cancelled"] },
         "plan": { "$ref": "https://kleya.dev/schemas/nodes-canonical-types.schema.json#/$defs/SetupPlan" },
@@ -194,6 +201,18 @@
         }
       },
       "description": "File below creds/secrets/. All times are Unix seconds. value is absent on macOS, where the Keychain has it."
+    },
+    "SecretApproval": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "fingerprint", "given", "expires"],
+      "properties": {
+        "version": { "const": "1" },
+        "fingerprint": { "$ref": "#/$defs/SecretFingerprint" },
+        "given": { "type": "integer", "minimum": 0 },
+        "expires": { "type": "integer", "minimum": 0 }
+      },
+      "description": "File below creds/approvals/, Unix seconds. Not valid unless expires is 1 to 168 hours after given."
     },
     "SecretDelivery": {
       "type": "object",

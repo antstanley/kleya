@@ -38,6 +38,14 @@ const CACHE_OPTIONS: &str = "acregmin=1,acregmax=3,acdirmin=1,acdirmax=3";
 const MACOS_MISSING_NAMES: &str = "nonegnamecache";
 const LINUX_MISSING_NAMES: &str = "lookupcache=positive";
 
+/// Let macOS ask the server whether a file for extended attributes exists.
+///
+/// By default its listings bring the handles of all files along. While it has such a listing of a
+/// whole directory, it takes each `._<name>` that is not in it for missing, even when it is about
+/// to create that file. Setting the first attribute of a file then fails with `EPERM`, and
+/// opening its attributes with `ENOENT`, without any call to the server.
+const MACOS_LISTINGS: &str = "nordirplus";
+
 /// What to mount, and where.
 #[derive(Debug, Clone, Copy)]
 pub struct MountRequest<'a> {
@@ -71,7 +79,7 @@ pub fn macos_mount_args(socket: &Path, request: MountRequest<'_>) -> Result<Vec<
     };
     let options = format!(
         "vers=3,proto=ticotsord,port={path},mountport={path},locallocks,nobrowse,nosuid,nodev,\
-         {CACHE_OPTIONS},{MACOS_MISSING_NAMES}"
+         {CACHE_OPTIONS},{MACOS_MISSING_NAMES},{MACOS_LISTINGS}"
     );
     assert!(!options.contains(char::is_whitespace) || path.contains(char::is_whitespace));
     Ok(vec![
@@ -481,7 +489,7 @@ mod tests {
                 "-o",
                 "vers=3,proto=ticotsord,port=/tmp/run/nfs/alpha.sock,\
                  mountport=/tmp/run/nfs/alpha.sock,locallocks,nobrowse,nosuid,nodev,\
-                 acregmin=1,acregmax=3,acdirmin=1,acdirmax=3,nonegnamecache",
+                 acregmin=1,acregmax=3,acdirmin=1,acdirmax=3,nonegnamecache,nordirplus",
                 &format!(":{export}"),
                 "/tmp/mnt/alpha",
             ]

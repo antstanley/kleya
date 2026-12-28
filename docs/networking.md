@@ -1,74 +1,82 @@
 # Networking & Encryption
 
-Kleya replaces SSH, bastion hosts, inbound firewall rules, and overlay VPNs with outbound-only `iroh` QUIC tunnels layered with post-quantum cryptography across every trust boundary — host identity, pairing, peer-to-peer Spaces traffic, S3 object storage, local disk caches, session grants, and binary updates. Even if an observer records every packet on the wire or lists every object in your S3 bucket today, no classical or future quantum attacker can recover plaintext code, credentials, or topology.
+This page describes how Kleya connects machines and what it encrypts, for readers who want to check the design or debug a connection. You do not need it to use Kleya.
+
+In short:
+
+- **No open ports.** Every machine only connects outwards. Two machines behind routers find each other through a relay, and then talk directly if the network allows it.
+- **Nobody in between can read the traffic.** A relay passes on encrypted packets and has no keys. The storage provider of a Space sees only encrypted objects.
+- **Made for the future.** An attacker can record traffic today and try to decrypt it with a quantum computer later. Kleya therefore adds methods that are made to withstand one ("post-quantum") to the classical ones.
 
 ## 1. Transport layer (`iroh` 1.7 QUIC)
 
-Every workstation and remote Node runs a single `kleyad` process backed by `crates/kleya-net` — the **only** crate in the entire workspace that depends on `iroh`. All capabilities (`kleya-noded`, `kleya-spaced`, and custom `kleya-<cap>d` daemons) attach locally through `kleyad.sock` and `kleyad-streams.sock` and share that single UDP socket and NAT mapping, while `kleyad` maintains three separate QUIC connections (`kleya/core/1`, `kleya/node/1`, and `kleya/space/1`) over direct UDP hole-punching or an encrypted `iroh` relay so bulk Space transfers never starve interactive Node PTYs or Core heartbeats.
+Every machine runs one `kleyad`, which makes all connections with [iroh](https://www.iroh.computer/). Programs such as `kleya-noded` and `kleya-spaced` give it their data through local sockets, so all of them share one UDP port.
+
+Between two machines there are up to three separate connections: `kleya/core/1` for pairing and control, `kleya/node/1` for programs, and `kleya/space/1` for Spaces. Such a name is an ALPN, the name of a protocol that the two sides agree on when they connect.
 
 ![Transport layer diagram showing a workstation kleyad on the left and a remote Node kleyad on the right, each binding a single iroh 1.7 Endpoint on one UDP socket backed by local kleyad.sock and kleyad-streams.sock Unix sockets. Between the two endpoints, three separate bidirectional QUIC connections carry traffic over direct UDP hole-punching or an encrypted iroh relay with an independent 136 MiB receive window per ALPN: kleya/core/1 in orange for pairing and control, kleya/node/1 in blue for interactive PTYs and exec, and kleya/space/1 in green for bulk Space chunk sync.](assets/networking-transport.svg)
 
 ### NAT traversal, relays, and zero-SSH posture
 
-- **Outbound-only connectivity:** `kleyad` binds one `iroh` 1.7 `Endpoint` using `presets::N0` (relay-only discovery). Hosts behind residential NAT, CGNAT, corporate firewalls, or zero-ingress cloud VPCs establish outbound connections automatically — upgrading to direct UDP hole-punched paths whenever peers can reach each other directly, and falling back transparently to encrypted `iroh` relays otherwise.
-- **Zero-knowledge relays:** Relays forward only opaque QUIC ciphertext (TLS 1.3) plus Kleya's inner post-quantum envelopes. Relays never possess host keys, pairing keys, or Space subkeys.
-- **Direct hints to skip discovery latency:** When dialing peers in a Space (`BusRequest::DialPeer`), `kleya-spaced` passes the peer's encrypted-in-S3 `relay_url` and `direct_addrs` hints into `iroh::EndpointAddr` so connections avoid pkarr lookup delays.
-- **Zero inbound attack surface on cloud Nodes:** `kleya-node-aws` attaches an egress-only `kleya-service` security group (zero inbound rules, unrestricted outbound IPv4), masks `ssh.service`, `sshd.service`, and their sockets at first boot, verifies TCP port 22 has zero listeners via `/usr/local/libexec/kleya-check-ssh`, and never creates EC2 SSH key pairs.
+- **Only outbound connections.** `kleyad` opens one `iroh` 1.7 endpoint with the settings of `presets::N0`. It works behind home routers, carrier NAT, company firewalls and in cloud networks that let nothing in. Two machines first meet through a relay and move to a direct path if there is one. Otherwise they stay on the relay.
+- **Relays cannot read anything.** They pass on packets that are encrypted with TLS 1.3. They have no keys of hosts, pairings or Spaces.
+- **Known addresses save time.** The members of a Space store their relay and addresses in the bucket, encrypted. `kleya-spaced` uses them to connect without looking the other machine up first.
+- **No way in on Nodes in AWS.** The security group `kleya-service` lets no connection in, and lets everything out over IPv4. At the first start, `ssh.service`, `sshd.service` and their sockets are switched off, and `/usr/local/libexec/kleya-check-ssh` checks that nothing listens on TCP port 22. Kleya never makes an EC2 key pair.
 
 ### Per-ALPN isolation and QUIC flow-control tuning
 
-Rather than multiplexing unrelated workloads inside a single QUIC connection, `kleya-net` maintains a **separate QUIC connection per `(peer, alpn)` pair** over the host's single UDP binding. Bulk `kleya/space/1` packlet transfers therefore cannot exhaust connection flow-control windows needed by interactive `kleya/node/1` PTYs or `kleya/core/1` heartbeats.
+Each pair of machine and ALPN has its own QUIC connection. A large transfer for a Space therefore cannot slow down what you type in a terminal, or the signals that keep a connection alive.
 
 | Parameter | Value | Purpose |
 |---|---|---|
-| `STREAM_RECEIVE_WINDOW` | `64 MiB` (`67_108_864` B) | Sustains high-BDP single-stream throughput (file copy, `.spack` chunk hydration). |
-| `CONNECTION_RECEIVE_WINDOW` | `136 MiB` (`142_606_336` B) | `2 × 64 MiB + 8 MiB` headroom so concurrent control + data streams do not stall. |
-| `SEND_WINDOW` | `128 MiB` (`134_217_728` B) | Bounds in-flight unacknowledged data per QUIC connection. |
-| `CLOSE_DRAIN_TIMEOUT` | `3 s` | Maximum drain time on endpoint shutdown or stale session teardown. |
-| Heartbeat / silence | `10 s` / `30 s` | Detects half-open paths cleanly across network transitions. |
-| Parked controller sessions | Up to `16` (`3 s` `Park`/`Parked` probe) | Reuses authenticated sessions across rapid CLI calls; idle workstation `kleyad` exits after 15 minutes when no capability is registered. |
+| `STREAM_RECEIVE_WINDOW` | `64 MiB` (`67_108_864` B) | Data that one stream can have under way. Keeps large transfers fast over long distances. |
+| `CONNECTION_RECEIVE_WINDOW` | `136 MiB` (`142_606_336` B) | The same for all streams of a connection: `2 × 64 MiB + 8 MiB`, so that control messages still get through. |
+| `SEND_WINDOW` | `128 MiB` (`134_217_728` B) | Data that is sent and not yet confirmed, for each connection. |
+| `CLOSE_DRAIN_TIMEOUT` | `3 s` | Longest wait for the last data when a connection closes. |
+| Heartbeat / silence | `10 s` / `30 s` | A sign of life is sent every 10 seconds. After 30 seconds without one, the connection counts as lost. |
+| Parked controller sessions | Up to `16` (`3 s` `Park`/`Parked` probe) | Connections that are kept for the next command, so that it starts at once. |
 
-Commands to different Nodes run side by side: a Node that is switched off holds up only the commands to itself. `kleyad` opens sessions with at most **32** Nodes at the same time, and further commands wait until one of these answers or its time is over. Commands to the same Node, and enrollments, follow one another.
+Commands to different Nodes run side by side. A Node that is switched off holds up only its own commands. `kleyad` connects to at most **32** Nodes at the same time. Further commands wait until one of these answers or its time is over. Commands to the same Node, and pairings, connect one after the other.
 
 ### Inbound DoS defense, pre-auth limits, and held-dial fairness
 
-Because `kleyad` accepts unsolicited QUIC dials over the internet before authentication completes, `kleya-net` bounds what any unauthenticated peer or source can make `kleyad` hold:
+Anybody who knows the ID of a machine can try to connect to it. `kleyad` therefore limits what a machine can use up before it has proved who it is:
 
-- **Pre-authentication receive caps:** Every incoming connection starts restricted to a **64 KiB** connection receive window, **1 bidirectional** stream, and **0 unidirectional** streams (QUIC datagrams disabled). `kleyad` raises a connection to the full authenticated limits (`136 MiB` receive window, `100` bidirectional + `100` unidirectional streams) only once the peer authenticates — after `kleya/core/1` completes, on controller admission for `paired-controller-only`, or when a `capability-e2e` daemon sends `SessionAuthenticated`.
-- **Bounded, source-fair queues:** Each unauthenticated incoming connection occupies one slot in a bounded queue — **256** QUIC handshakes in progress (`6 s`), **256** held `kleya/core/1` connections (`6 s`), or **64** `capability-e2e` connections awaiting `SessionAuthenticated` (`20 s`, with the opening stream and `route_key` required within `5 s`). Sources are classified by relay-vouched `EndpointId`, direct IPv4 address **after QUIC Retry validation**, or direct IPv6 `/48` prefix **after QUIC Retry validation**. When full, `kleyad` evicts the oldest entry from the source holding the most slots so a single flooder cannot starve legitimate peers.
-- **Failed-dial throttling & greeting pacing:** After **1,024** unauthenticated or failed incoming dials from one source within 60 seconds, `kleyad` ignores further dials from that source until the 60-second window expires. Simultaneous pre-auth greetings are capped at **64** (`10 s` `HELLO_TIMEOUT`, 256 burst then 1 per 16 ms), prioritizing paired relayed dials. Unregistered ALPNs are rejected during the QUIC handshake before any stream opens, and on launched Linux Nodes `kleyad.service` sets `MemoryMax=50%` as a kernel safety floor.
+- **Little data at first.** A new incoming connection can send **64 KiB** and open **1 bidirectional** and **0 unidirectional** streams. QUIC datagrams are off. The full limits (`136 MiB`, `100` + `100` streams) apply once the other side is known: after `kleya/core/1` is complete, when `kleyad` lets the controller in to a `paired-controller-only` capability, or when a `capability-e2e` capability sends `SessionAuthenticated`.
+- **Queues of limited length.** Connections that are not authenticated yet wait in one of three queues: **256** QUIC handshakes (`6 s`), **256** connections for `kleya/core/1` (`6 s`), and **64** `capability-e2e` connections (`20 s`, of which `5 s` for the first stream and its `route_key`). If a queue is full, the source with the most places in it loses its oldest one, so one attacker cannot push everybody else out. A source is an `EndpointId` that a relay has confirmed, an IPv4 address, or an IPv6 `/48` network. Addresses count only after a QUIC Retry has shown that they are real.
+- **Repeated failures are ignored.** After **1,024** failed connections from one source within 60 seconds, `kleyad` ignores that source until the 60 seconds are over. It answers at most **64** new connections at a time (each for up to `10 s`), 256 at once and then one every 16 ms, and paired machines on a relay come first. A connection for an unknown ALPN is refused in the QUIC handshake. On launched Nodes, `kleyad.service` can use at most half of the memory (`MemoryMax=50%`).
 
 ---
 
 ## 2. Cryptographic primitives & hybrid post-quantum design
 
-Kleya layers **NIST-standardized post-quantum primitives** (`ML-DSA-65` and `ML-KEM-768` via `aws-lc-rs`) with classical primitives (`Ed25519`, `X25519`, `ChaCha20-Poly1305`) and **`BLAKE3`** everywhere for hashing, keyed MACs, domain-separated KDFs, and XOF key expansion. Core and Spaces protocols eliminate `SHA-256`, `HMAC-SHA256`, and `HKDF-SHA256` completely.
+Kleya uses two post-quantum methods that NIST has standardized, `ML-DSA-65` for signatures and `ML-KEM-768` for key exchange, together with the classical `Ed25519`, `X25519` and `ChaCha20-Poly1305`. **`BLAKE3`** does all hashing and derives all keys. The protocols of the core and of Spaces do not use SHA-256.
 
 | Primitive | Standard / library | Sizes | Used for |
 |---|---|---|---|
 | **Ed25519** | RFC 8032 (`iroh` / `aws-lc-rs`) | 32 B seed/pub, 64 B sig | `iroh::EndpointId` transport identity; classical half of all hybrid signatures. |
 | **ML-DSA-65** | FIPS 204 (`aws-lc-rs`) | 32 B seed, 1,952 B pub, 3,309 B sig | Post-quantum host identity, Space root & member signatures, commit attestations, `kleya-session-v2` issuer attestations. |
 | **ML-KEM-768** | FIPS 203 (`aws-lc-rs`) | 1,184 B encaps key, 1,088 B ciphertext, 32 B shared secret | Ephemeral PQ key exchange on `kleya/core/1`, `kleya/space/1`, and `SpaceGrant` subkey wrapping. |
-| **ChaCha20-Poly1305** | RFC 8439 (`aws-lc-rs`) | 32 B key, 12 B nonce, 16 B tag | AEAD encryption of `kleya/space/1` control & data streams, S3 objects (`.sealed`, `.snap`, `.spack`), and local NVMe cache/database extents. |
-| **BLAKE3** | `blake3` (hash, `keyed_hash`, `derive_key`, XOF) | 32 B digests/keys, arbitrary XOF | Composite fingerprints, handshake key schedules, Space domain KDFs, S3 key anonymization, file & release integrity. |
-| **TLS 1.3 `X25519MLKEM768`** | RFC 8446 + hybrid PQ group (`aws-lc-rs`) | Ephemeral per HTTPS connection | Release downloads and binary updates (`kleya update`, `kleya cap enable`, `kleya node provider enable`). |
+| **ChaCha20-Poly1305** | RFC 8439 (`aws-lc-rs`) | 32 B key, 12 B nonce, 16 B tag | Encryption of `kleya/space/1` streams, of the objects in the bucket (`.sealed`, `.snap`, `.spack`), and of the local store of a Space. |
+| **BLAKE3** | `blake3` (hash, `keyed_hash`, `derive_key`, XOF) | 32 B digests and keys, XOF of any length | Fingerprints, keys derived in handshakes and for Spaces, names of objects in the bucket, and checks of files and releases. |
+| **TLS 1.3 `X25519MLKEM768`** | RFC 8446 + hybrid PQ group (`aws-lc-rs`) | New for each HTTPS connection | Downloads by `kleya update`, `kleya cap enable` and `kleya node provider enable`. |
 
-All secret key material is wrapped in `Zeroizing` memory and wiped on drop.
+Secret keys are wiped from memory when they are no longer needed (`Zeroizing`).
 
 ---
 
 ## 3. Durable host identity & composite fingerprint
 
-Every machine running `kleyad` persists two durable private seeds in its state directory (`~/.config/kleya/daemon/` on workstations, `/var/lib/kleya/` on `--system-node` hosts):
+Every machine has two private keys. `kleyad` makes them when it first starts, and keeps them in `~/.config/kleya/daemon/`, or in `/var/lib/kleya/` with `--system-node`:
 
-- `identity` — 32-byte `Ed25519` seed defining the host's 64-hex `iroh::EndpointId`.
-- `pqc_identity` — 32-byte FIPS 204 `ML-DSA-65` seed reconstructed via `PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &seed)` into its 1,952-byte public key.
+- `identity`: a 32-byte `Ed25519` seed. Its public key is the `EndpointId` of the machine, 64 hex digits long.
+- `pqc_identity`: a 32-byte `ML-DSA-65` seed (FIPS 204) with a public key of 1,952 bytes.
 
-`kleyad` enforces mode `0600`, single hard link, non-symlink path, and matching owner UID on every load, and **refuses silent key rotation** once keys exist.
+Each time `kleyad` reads these files, it checks that they have the mode `0600`, belong to the right user, and are neither symlinks nor hard links. It never replaces a key that exists.
 
 ### Composite host fingerprint
 
-For out-of-band human verification (`kleya daemon fingerprint` / `kleyad fingerprint --system-node`), Kleya binds **both** public keys into a single 64-character lowercase hex digest:
+A person can compare one value to check both keys (`kleya daemon fingerprint`, or `kleyad fingerprint --system-node` on a Node):
 
 ```text
 fingerprint = BLAKE3::derive_key(
@@ -78,19 +86,19 @@ fingerprint = BLAKE3::derive_key(
 )
 ```
 
-Verifying this single 64-hex string during `--enrollment fingerprint` pins both the host's `Ed25519` transport key and its `ML-DSA-65` post-quantum identity simultaneously.
+If you pair with `--enrollment fingerprint` and check these 64 hex digits, you have checked both the key for the connection and the post-quantum key.
 
 ---
 
 ## 4. Post-quantum enrollment & reconnect (`kleya/core/1`)
 
-Before `kleyad` will route any `paired-controller-only` capability (such as `kleya/node/1`) or execute remote Core commands, controller and Node complete a six-step mutually authenticated post-quantum handshake over `kleya/core/1`. The controller dials the Node, receives `Hello`, generates an ephemeral `ML-KEM-768` keypair and 32-byte challenge (plus a KMS-sealed secret envelope in `secret` mode), verifies the Node's `ML-DSA-65`-signed and `BLAKE3-XOF`-authenticated `Proof` before persisting `HostBinding`, and finishes with a keyed `Commit` that the Node validates and acknowledges with `Paired`.
+A machine and a Node prove to each other who they are over `kleya/core/1`. This happens at the first pairing and again for each new connection, before `kleyad` lets any command for the Node through. The machine that controls the Node is the *controller*. The controller saves the pairing after it has checked the proof of the Node, and the Node saves it after it has checked the answer of the controller.
 
-![Six-step sequence diagram of the post-quantum enrollment handshake on kleya/core/1 between Controller kleyad and Node kleyad: step 1, controller dials QUIC ALPN kleya/core/1; step 2, Node sends revision and Hello with host_id, nonce, and boot; controller generates an ephemeral ML-KEM-768 keypair and 32-byte challenge (sealing a 32-byte secret via its kleya-node provider plugin in secret mode); step 3, controller sends Challenge; Node decrypts the secret via its kleya-enroll helper if in secret mode, encapsulates ML-KEM-768, signs the 4,403-byte transcript with ML-DSA-65, and derives pairing_key, node_proof_key, and ack_key via BLAKE3-XOF; step 4, Node returns Proof; controller verifies signature, fingerprint or secret, and tag, then atomically persists HostBinding; step 5, controller sends Commit with keyed_hash(ack_key, transcript); step 6, Node verifies the tag, persists HostBinding, and confirms Paired.](assets/networking-enrollment.svg)
+![Six-step sequence diagram of the post-quantum enrollment handshake on kleya/core/1 between Controller kleyad and Node kleyad: step 1, controller dials QUIC ALPN kleya/core/1; step 2, Node sends revision and Hello with host_id, nonce, and boot; controller generates an ephemeral ML-KEM-768 keypair and 32-byte challenge (sealing a 32-byte secret via its kleya-node provider plugin in secret mode); step 3, controller sends Challenge; Node decrypts the secret via its kleya-enroll helper if in secret mode, encapsulates ML-KEM-768, signs the 4,439-byte transcript with ML-DSA-65, and derives pairing_key, node_proof_key, and ack_key via BLAKE3-XOF; step 4, Node returns Proof; controller verifies signature, fingerprint or secret, and tag, then atomically persists HostBinding; step 5, controller sends Commit with keyed_hash(ack_key, transcript); step 6, Node verifies the tag, persists HostBinding, and confirms Paired.](assets/networking-enrollment.svg)
 
-### Canonical 4,403-byte transcript
+### Canonical 4,439-byte transcript
 
-Both sides construct an exact **4,403-byte** length-prefixed transcript (each of the 8 fields preceded by a 4-byte big-endian byte length):
+Both sides put the same nine values into one *transcript* of exactly **4,439 bytes**. Each value has its length in front, as a 4-byte big-endian number. If anybody changes one of the messages, the two transcripts differ and the pairing fails:
 
 ```text
 transcript = len_prefixed(
@@ -101,45 +109,46 @@ transcript = len_prefixed(
   challenge,               // 32 B fresh controller challenge
   kem_pub,                 // 1,184 B fresh ML-KEM-768 encapsulation key
   kem_ct,                  // 1,088 B fresh ML-KEM-768 ciphertext
-  mldsa65_pub              // 1,952 B Node durable ML-DSA-65 public key
+  mldsa65_pub,             // 1,952 B Node durable ML-DSA-65 public key
+  channel_binding          // 32 B exported from the TLS session of this QUIC connection
 )
 ```
 
-The Node signs `transcript` with its durable `ML-DSA-65` key (`3,309`-byte signature), and both sides derive `(pairing_key, node_proof_key, controller_ack_key)` via `BLAKE3-XOF` using the context matching the handshake mode:
+The last value binds the pairing to this one connection, so an attacker cannot pass the messages on through a connection of their own. The Node signs the transcript with its `ML-DSA-65` key (`3,309` bytes). Both sides then derive `(pairing_key, node_proof_key, controller_ack_key)` with `BLAKE3-XOF`. The context string depends on the kind of pairing:
 
 | Mode | `BLAKE3-XOF` context string | Key material input | When used |
 |---|---|---|---|
-| **Automatic secret** (`--enrollment secret`) | `"kleya 2026-12-21 core-secret xof v1"` | `0x01 \|\| secret_32b \|\| mlkem768_ss \|\| blake3(transcript)` | First-boot cloud VM pairing. Controller seals `secret_32b` via `kleya-node-aws` (`kms:Encrypt` bound to `purpose=kleya/enroll/1`, `instance`, `nonce`, `controller`, `node_endpoint`); Node opens it once via `kleya-enroll-aws` (IMDSv2 + `kms:Decrypt`). |
+| **Automatic secret** (`--enrollment secret`) | `"kleya 2026-12-21 core-secret xof v1"` | `0x01 \|\| secret_32b \|\| mlkem768_ss \|\| blake3(transcript)` | First-boot cloud VM pairing. Controller seals `secret_32b` via `kleya-node-aws` (`kms:Encrypt` bound to `purpose=kleya/enroll/1`, `instance`, `nonce`, `controller`, and `service`, the endpoint ID of the Node); Node opens it once via `kleya-enroll-aws` (IMDSv2 + `kms:Decrypt`). |
 | **Manual fingerprint** (`--enrollment fingerprint`) | `"kleya 2026-12-21 core-manual xof v1"` | `0x00 \|\| mlkem768_ss \|\| blake3(transcript)` | Bare-metal, macOS, container, or zero-IAM cloud pairing. Controller checks all 64 hex digits of the operator-supplied composite BLAKE3 fingerprint in constant time. |
 | **Paired reconnect** | `"kleya 2026-12-21 core-rekey xof v1"` | `0x01 \|\| pairing_key \|\| mlkem768_ss \|\| blake3(transcript)` | Every subsequent connection after pairing. Generates fresh ephemeral `ML-KEM-768` forward secrecy and verifies `node_pqc`, fresh `ML-DSA-65` signature, and mutual tags without calling any enrollment helper. |
 
 ### Deadlines, lost-commit recovery, and revocation
 
-- **One-active-challenge window:** Each Node enforces a single active challenge with a **60-second** monotonic `HANDSHAKE_WINDOW` deadline (10-second `HELLO_TIMEOUT` for initial greeting).
-- **Lost-commit recovery:** If the network drops after the controller persists `HostBinding` but before `CoreFrame::Commit` reaches the Node, the controller accepts a `mode = "pending"` proof under `core-manual xof v1` **only** when both `node_endpoint` and `node_pqc` match its pinned record, then commits a rotated `pairing_key`.
-- **Local-first revocation:** `kleya node revoke HANDLE` takes effect locally first — closing every open session with that Node and persisting `state = "revoked"` so `kleyad` refuses the Node on every capability ALPN (including `capability-e2e`), even across restarts. `kleya` then sends `CoreFrame::Revoke` so the Node drops its own binding; if the Node is offline or does not acknowledge, `kleya` exits `76` while local revocation remains in force and the notice can be repeated later.
+- **Time limits.** A Node works on one pairing at a time, for at most **60 seconds** (`HANDSHAKE_WINDOW`). The first greeting has to arrive within 10 seconds (`HELLO_TIMEOUT`).
+- **If the last message is lost.** The controller may have saved the pairing before its final message reached the Node. It then accepts a proof with `mode = "pending"` from the Node, but **only** if both keys of the Node are the ones it has saved. After that, both sides agree on a new `pairing_key`.
+- **Ending the trust.** `kleya node revoke HANDLE` works on your own machine first. It closes every connection with the Node and refuses it from then on for everything, also after a restart. Then it tells the Node, which deletes its side of the pairing. If the Node does not answer, `kleya` exits `76`. The Node is still refused, and you can run the command again later to tell it.
 
 ---
 
 ## 5. ALPN routing, `route_key` multiplexing, and the local stream bridge
 
-Once `kleyad` accepts a QUIC connection, routing depends on the capability's registered `CapabilityDescriptor` (updated atomically with the endpoint's accepted ALPNs so dials to a newly listed capability are never refused):
+`kleyad` decides by the ALPN where a connection goes:
 
-1. **`kleya/core/1`** is handled internally by `kleyad` (enrollment, capability listing, binary installation, and opaque `CapabilityControl` forwarding), recording each authenticated session's peer role (`controller` vs `node`).
-2. **`paired-controller-only` capabilities** (such as `kleya/node/1` → `kleya-noded`): `kleyad` admits an incoming peer only while it holds the `controller` role on an active, PQ-authenticated `kleya/core/1` session for a `paired` `HostBinding` (blocking both unauthenticated peers and Nodes that this host controls).
-3. **`capability-e2e` capabilities** (such as `kleya/space/1` → `kleya-spaced`): `kleyad` allows `N:N` dialing via `BusRequest::DialPeer`, refuses revoked Nodes before the capability's own handshake runs, and delivers a **32-byte TLS 1.3 channel binding** extracted via RFC 5705 exporter `EXPORTER-kleya-cap-v1` inside `BusResponse::SessionOpened`. Once the capability completes its inner handshake, it sends `SessionAuthenticated` to raise the connection's pre-auth receive limits.
+1. **`kleya/core/1`** stays in `kleyad`: pairing, listing and installing capabilities, and passing on control messages. `kleyad` remembers for each connection whether the other side is the controller or the Node.
+2. **`paired-controller-only` capabilities**, such as `kleya/node/1` for `kleya-noded`: `kleyad` lets in only the paired controller of this machine, and only while its `kleya/core/1` connection is open. A Node cannot use this to control the machine that controls it.
+3. **`capability-e2e` capabilities**, such as `kleya/space/1` for `kleya-spaced`: any machine can connect, except for a revoked Node. The capability authenticates the other side itself. For that, `kleyad` gives it a **32-byte channel binding**, a value that only the two ends of this TLS 1.3 connection know (RFC 5705 exporter, `EXPORTER-kleya-cap-v1`). When the capability is satisfied, it sends `SessionAuthenticated`, and `kleyad` raises the limits.
 
 ### Hiding instance identity with encrypted `route_key` routing
 
-Multiple mounted Spaces coexist on a single host under the same ALPN (`kleya/space/1`). Putting a Space name or `SpaceId` in the plaintext TLS ALPN header would leak which hosts share a Space to network observers and relays. Instead:
+One machine can have several Spaces open, all under the ALPN `kleya/space/1`. The ALPN is not encrypted. If it named the Space, a relay or anybody on the network could see which machines share one. Instead:
 
-- Each `kleya-spaced` registers `route_key = blake3::derive_key("kleya/space-route/1", space_id.as_bytes())`.
-- When dialing, `kleyad` writes that 32-byte `route_key` as the first 32 bytes inside the **encrypted QUIC 1-RTT stream**.
-- The receiving `kleyad` reads the 32-byte prefix inside the encrypted stream and dispatches the session to the matching `kleya-spaced` registrant without exposing instance metadata on the wire or parsing capability payloads.
+- Each `kleya-spaced` registers a `route_key`: `blake3::derive_key("kleya/space-route/1", space_id)`, where `space_id` is the ID of the Space as text of 64 hex digits.
+- The machine that connects sends these 32 bytes first, inside the **encrypted** stream.
+- `kleyad` on the other side reads them and passes the connection to the `kleya-spaced` with the same `route_key`.
 
 ### Safe-Rust local stream bridge (`kleyad-streams.sock`)
 
-Rather than passing raw file descriptors over `SCM_RIGHTS` (which would violate the workspace's `unsafe_code = "forbid"` invariant), `kleyad` issues a single-use 32-byte random `StreamClaimToken` (10-second TTL) over `kleyad.sock`. The capability daemon connects to `0600` `kleyad-streams.sock`, verifies same-UID peer credentials (`SO_PEERCRED` / `LOCAL_PEERCRED`), sends the 32 raw token bytes, receives `0x00`, and immediately streams raw bytes 1:1 with the remote QUIC stream over 256 KiB buffers.
+A capability gets the data of a stream through the socket `kleyad-streams.sock`, not through a file descriptor from `kleyad`, because Kleya has no `unsafe` code. `kleyad` first sends it a token of 32 random bytes, which works once and for 10 seconds. The capability connects to the socket, sends the token, and gets `0x00` back. From then on it reads and writes the stream directly. Only programs of the same user can open the socket. See [the exact steps](capabilities.md#5-accepting-sessions-and-claiming-quic-streams-on-kleyad-streamssock).
 
 ---
 
@@ -147,13 +156,13 @@ Rather than passing raw file descriptors over `SCM_RIGHTS` (which would violate 
 
 ### Spaces inner post-quantum peer tunnel (`kleya/space/1`)
 
-Because `kleyad` must remain zero-knowledge with respect to Space keys, `kleya-spaced` runs a full end-to-end post-quantum + symmetric tunnel **inside** the QUIC streams bridged by `kleyad`:
+`kleyad` must not know the keys of a Space. So two `kleya-spaced` encrypt their traffic a second time, inside the connection that `kleyad` makes for them:
 
-1. **Grant minting (root key stays on workstation):** `kleya` CLI unlocks the root `KeyEnvelope` (`ML-DSA-65 + Ed25519` root signing seeds + 32-byte Space Master Key) strictly on the operator machine, signs a time-bounded `SpaceGrant` (default 24 h, max 720 h), encapsulates the derived domain subkeys (`AttachSubkeys`) under `kleya-spaced`'s ephemeral `ML-KEM-768` public key, delivers them via `CoreFrame::CapabilityControl`, and zeroizes the root key immediately.
-2. **Mutual PQ handshake inside `kleya/space/1`:**
-   - Dialer sends `(revision, nonce_a, mlkem768_encaps_key_a, SpaceGrant_a)`.
-   - Listener verifies both halves (`ML-DSA-65` and `Ed25519`) of `SpaceGrant_a` against `SpaceId`, checks `SpaceGrant_a.member == peer` and `now < expires_at`, encapsulates `(mlkem768_ct_b, ss_pq) = ML_KEM_768.encapsulate(mlkem768_encaps_key_a)`, and replies `(revision, nonce_b, mlkem768_ct_b, SpaceGrant_b)`.
-   - Both sides hash `("kleya/space/1", space_id, revision_a, revision_b, nonce_a, nonce_b, mlkem768_encaps_key_a, mlkem768_ct_b, SpaceGrant_a, SpaceGrant_b, channel_binding)` into `transcript` and expand 128 bytes via keyed `BLAKE3-XOF`:
+1. **Access for a limited time.** The root key of a Space stays on your own machine. There, `kleya` opens it, signs a `SpaceGrant` (24 hours by default, 720 at most), and derives the keys that the member needs. It encrypts them for the `kleya-spaced` of that member with `ML-KEM-768`, sends them, and wipes the root key from memory.
+2. **Handshake between two members.** Both need the same generation of the keys of the Space, which `key_id` names. If they have different ones, they stop:
+   - The side that connects sends `(revision, nonce_a, mlkem768_encaps_key_a, SpaceGrant_a, key_id_a)`.
+   - The other side verifies both halves (`ML-DSA-65` and `Ed25519`) of `SpaceGrant_a` against `SpaceId`, checks `SpaceGrant_a.member == peer` and `now < expires_at`, encapsulates `(mlkem768_ct_b, ss_pq) = ML_KEM_768.encapsulate(mlkem768_encaps_key_a)`, and replies `(revision, nonce_b, mlkem768_ct_b, SpaceGrant_b, key_id_b)`.
+   - Both sides hash `("kleya/space/1", space_id, revision_a, revision_b, nonce_a, nonce_b, mlkem768_encaps_key_a, mlkem768_ct_b, SpaceGrant_a, SpaceGrant_b, channel_binding, key_id_a, key_id_b)` into `transcript` and expand 128 bytes via keyed `BLAKE3-XOF`:
      ```text
      (k_a2b_aead, k_b2a_aead, k_confirm_a, k_confirm_b) =
        BLAKE3::new_keyed(k_wire_psk)
@@ -162,40 +171,46 @@ Because `kleyad` must remain zero-knowledge with respect to Space keys, `kleya-s
          .finalize_xof(128)
      ```
    - Both peers verify `blake3::keyed_hash(k_confirm_*, transcript)` **and** a domain-separated `HybridSignature` (`ML-DSA-65 + Ed25519`) from each peer's `member_public_key` over `transcript`.
-3. **Triple-layer confidentiality:** Plaintext Space frames stay confidential if **any one** of `ML-KEM-768` (`ss_pq`), outer QUIC TLS 1.3 (`X25519`), or `k_wire_psk` remains unbroken — and `kleyad` sees only AEAD ciphertext on `kleyad-streams.sock`.
-4. **Encrypted framing:**
+3. **Three layers.** The contents of a Space stay secret as long as **any one** of these holds: `ML-KEM-768` (`ss_pq`), the TLS 1.3 of the connection, or the shared key of the Space (`k_wire_psk`). `kleyad` sees only encrypted data.
+4. **Messages and streams:**
    - Control messages (`AnnounceSnapshot`, `AnnounceOpHeads`, `AnnounceCredentials`, `RevokeCredentials`, max 64 KiB CBOR) are sealed with `ChaCha20-Poly1305` under `k_a2b_aead` / `k_b2a_aead` using 12-byte counter nonces.
-   - Unidirectional bulk chunk/snapshot streams (`0x01 FETCH_CHUNKS`, `0x02 CHUNK_DATA`, `0x03 FETCH_SNAPSHOT`) derive per-stream keys via `blake3::keyed_hash(k_*_aead, stream_id_le)` with sequential 12-byte big-endian frame counter nonces and a **trailing authenticated zero-length EOF frame** so truncated transfers fail closed.
+   - Unidirectional bulk chunk/snapshot streams (`0x01 FETCH_CHUNKS`, `0x02 CHUNK_DATA`, `0x03 FETCH_SNAPSHOT`) derive per-stream keys via `blake3::keyed_hash(k_*_aead, stream_id_le)` with sequential 12-byte big-endian frame counter nonces and an **empty frame at the end**, so that a transfer that was cut off is noticed.
 
 ### Spaces at-rest encryption (S3 & local NVMe)
 
-From the 256-bit Space Master Key, `space-core` derives four disjoint domain roots via `blake3::derive_key` with static compile-time context strings:
+A Space has a master key of 256 bits. Four keys for different purposes are derived from it, each with `blake3::derive_key` and a fixed context string. `k_obj_root` and `k_wire_psk` also depend on the current generation of the keys, so they change when you [change the keys](spaces.md#changing-the-keys). `k_name` and `k_local_root` stay the same:
 
 | Derived root | Context string | Purpose |
 |---|---|---|
 | `k_obj_root` | `"kleya-space 2026-12 v1 s3-object-prf"` | Derives per-object `ChaCha20-Poly1305` keys (`k_obj = keyed_hash(k_obj_root, object_salt_32b)`) for every S3 record, `.snap`, `.spack`, and `SealedCredentials` packet. |
-| `k_name` | `"kleya-space 2026-12 v1 s3-name-mac"` | Maps workspace names, `EndpointId`s, `jj` op IDs, commit certs, and quarantine keys to opaque 64-hex tokens (`leases/ws-<mac>.sealed`, `peers/<mac>.sealed`) so S3 bucket listings leak zero project structure or topology. |
-| `k_local_root` | `"kleya-space 2026-12 v1 local-disk-prf"` | Combined with the random salt in the local store's `store.json` to derive memory-only `k_local` encrypting local `redb` values, cached NVMe chunks, and 64 KiB local workspace/scratch upper extents. Stopping `kleya-spaced` leaves all local state unreadable on disk. |
+| `k_name` | `"kleya-space 2026-12 v1 s3-name-mac"` | Maps workspace names, `EndpointId`s, `jj` op IDs, commit certs, and quarantine keys to opaque 64-hex tokens (`leases/ws-<mac>.sealed`, `peers/<mac>.sealed`) so that a list of the bucket shows no names. |
+| `k_local_root` | `"kleya-space 2026-12 v1 local-disk-prf"` | Combined with the random salt in the local store's `store.json` to derive memory-only `k_local` encrypting local `redb` values, cached NVMe chunks, and 64 KiB local workspace/scratch upper extents. The key is only in memory, so the files cannot be read without the keys of the Space. |
 | `k_wire_psk` | `"kleya-space 2026-12 v1 wire-psk"` | Symmetric pre-shared key mixed into the `kleya/space/1` `BLAKE3-XOF` tunnel schedule. |
 
-Inside `.spack` chunk bundles (4–16 MiB), a 40-byte framing prefix (`b"SPK\x01" || u32_be(header_len) || object_salt_32b`) precedes an AEAD-sealed zstd `PackletHeader` (nonce `0`) and independently AEAD-sealed zstd chunk frames (nonce `i + 1`). That lets any host hydrate a single 64 KiB FastCDC chunk via one S3 HTTP `Range` request, decrypt it independently, and verify `blake3(plaintext)` against the expected Merkle digest. Removing a member (`kleya space revoke`) or rotating keys (`kleya space rotate-keys`) rotates Space encryption keys for subsequent uploads while revoking the member's access record (see [Spaces Guide — Removing a member](spaces.md#removing-a-member)). On local hosts, loopback NFSv3 mounts restrict access strictly to the owner UID using a random per-mount `<token>` and, on macOS, an owner-only Unix domain socket (`proto=ticotsord`).
+Files are cut into pieces (chunks), and many of them are stored together in one `.spack` object of about 8 MiB, at most 16 MiB. It starts with 56 bytes that are not encrypted: a magic number (`b"SPK\x01"`), the length of the header, a salt of 32 bytes, and the `key_id` of 16 bytes. Then come the encrypted header (nonce `0`) and the chunks, each compressed with zstd and encrypted on its own (nonce `i + 1`). A machine can therefore fetch a single chunk with one HTTP `Range` request, decrypt it, and compare it with its expected BLAKE3 digest.
+
+Removing a member (`kleya space revoke`) or changing the keys (`kleya space rotate-keys`) gives the Space new keys for everything that is stored from then on. See [Removing a member](spaces.md#removing-a-member) for what a removed member can still read.
+
+A Space is open as a folder through an NFS server that only this machine can reach. Only you can use it: each mount has a random token in its path, and on macOS the server listens on a Unix socket that belongs to you (`proto=ticotsord`).
 
 ### Nodes data plane (`kleya/node/1`)
 
-- Runs over a dedicated QUIC connection authenticated via `paired-controller-only` (`kleya/core/1`).
-- Enforces build-revision checks on the bidirectional control stream and defends mutating operations against replay with a **4,096-entry** op-ID ring recorded on first data-stream arrival.
-- Splits data traffic onto role-tagged unidirectional streams (roles `1`–`8`: `INPUT`, `OUTPUT`, `STDERR`, `MACHINE`, `JOB`, `SCRIPT`, `FETCH`, `STORE`).
-- Pipe-mode `exec`/`harness` and `copy` streams apply zstd compression (max 8 MiB decoder window; disable with `KLEYA_NO_COMPRESSION=1`). PTY sessions are uncompressed for lowest keystroke latency.
-- `kleya node copy` verifies exact byte length and full-file `BLAKE3` digest before `fsync` + atomic rename (and verifies kept prefix `BLAKE3` before streaming the remainder on `--resume`).
+- **One connection of its own**, which `kleyad` gives only to the paired controller.
+- **The same version on both sides.** The first message carries the build revision, and a different one ends the session.
+- **Nothing runs twice.** Each operation has an ID. The Node remembers the last **4,096** and refuses one that it has seen, so a recorded message cannot be played again.
+- **A stream for each kind of data.** The first byte of a one-way stream says what it carries (roles `1`–`9`): `INPUT`, `OUTPUT`, `STDERR`, `MACHINE`, `JOB`, `SCRIPT`, `FETCH`, `STORE` and `LIBRARY`.
+- **Compression.** `node exec` and `node harness` without `--pty`, and `node copy`, compress with zstd (window of at most 8 MiB). `KLEYA_NO_COMPRESSION=1` turns that off. A terminal is never compressed, so that typing stays fast.
+- **Copied files are checked.** `kleya node copy` compares the length and the BLAKE3 digest of the whole file before it puts it in place. With `--resume` it first checks the part that is already there.
 
 ### Session grants and release updates
 
-- **Dedicated session store items (`kleya-session-v2`):** Items stored in macOS Keychain, Windows Credential Manager, 1Password, or Azure Key Vault require a detached **3,373-byte** hybrid signature (`3,309`-byte `ML-DSA-65` + `64`-byte `Ed25519`) verified against a pinned **1,984-byte** issuer public key in `~/.config/kleya/session/<preset>.pub` over the canonical compact JSON tuple `["kleya-session-v2", preset, provider, selector, grant]`.
-- **Release & binary updates:** `install.sh` fetches exclusively from `https://dl.kleya.dev` verifying `blake3.sum` and Sigstore `cosign` bundles against `.github/workflows/release.yml@refs/tags/<version>`. `kleya update`, `kleya cap enable`, and `kleya node provider enable` fetch release archives from GitHub Releases (`https://api.github.com` or `KLEYA_UPDATE_API_URL`) enforcing **TLS 1.3 minimum with `X25519MLKEM768` preferred first** on `aws-lc-rs`, verifying exact size and `BLAKE3` digest against `blake3.sum` with **zero SHA-256 fallback**.
-- **Remote `kleyad` self-update (`CoreFrame::InstallCore`):** Accepted only inside a completed, mutually authenticated `kleya/core/1` session with the Node's controller. Streams up to 256 MiB on a unidirectional stream, checks `BLAKE3` digest and runs `kleyad revision`, preserves `kleyad.previous`, writes `kleyad.pending`, atomically swaps and `exec`s in place, and rolls back automatically (via probation or `kleyad-restore` / `kleyad-unconfirmed`) if no paired handshake confirms the new binary within **2.5 minutes** (`120 s` probation + `30 s` startup grace; `kleya node update` waits up to 4 minutes).
+- **Credentials from a password store (`kleya-session-v2`).** An entry in macOS Keychain, Windows Credential Manager, 1Password or Azure Key Vault needs a separate signature of **3,373 bytes** (`3,309` for `ML-DSA-65` and `64` for `Ed25519`). It has to fit the public key of **1,984 bytes** in `~/.config/kleya/session/<preset>.pub`. What is signed is the compact JSON `["kleya-session-v2", preset, provider, selector, grant]`.
+- **Installing.** `install.sh` downloads only from `https://dl.kleya.dev`. It checks `blake3.sum`, and with `cosign` also the signatures of `.github/workflows/release.yml@refs/tags/<version>`.
+- **Updating.** `kleya update`, `kleya cap enable` and `kleya node provider enable` download from GitHub Releases (`https://api.github.com`, or `KLEYA_UPDATE_API_URL`). They need **TLS 1.3**, prefer the key exchange `X25519MLKEM768`, and compare size and BLAKE3 digest with `blake3.sum`. A file without a BLAKE3 digest is refused.
+- **Updating `kleyad` on a Node (`CoreFrame::InstallCore`).** Only the paired controller can do this. The Node takes a file of at most 256 MiB, checks its BLAKE3 digest and runs `kleyad revision`. It keeps the old program as `kleyad.previous`, and then restarts into the new one. If the controller does not reach the new `kleyad` within **2.5 minutes** (`120 s`, and `30 s` for the start), the old one comes back. `kleya node update` waits up to 4 minutes.
 
 ## Related guides
 
-- [Architecture](architecture.md) — process boundaries and workspace crate isolation
-- [Capabilities & Plugins](capabilities.md) — full `kleya-ipc` `v1` bus and stream-claim specification
+- [Architecture](architecture.md): which programs there are, and how they are kept apart
+- [Capabilities & Plugins](capabilities.md): the exact messages between `kleyad` and a capability
 - [Nodes Guide](nodes.md) · [Spaces Guide](spaces.md) · [Credentials Guide](credentials.md)

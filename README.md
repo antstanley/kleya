@@ -1,147 +1,160 @@
 # kleya
 
-Kleya is a modular, post-quantum-secured platform for launching and controlling remote development **Nodes** and mounting encrypted, S3-backed distributed **Spaces** — built for both humans and coding agents.
+Kleya gives you and your coding agents remote machines to work on, without SSH, open ports or a VPN. It has three parts, and you use only those that you need:
 
-All peer networking runs over outbound **iroh** QUIC tunnels managed by a single headless Core daemon (`kleyad`). SSH stays disabled on cloud Nodes, zero inbound ports are opened, and cloud compute provisioning and session authentication live in isolated, pluggable binaries.
+- **[Nodes](docs/nodes.md)** are remote machines. Start one in AWS when you need it, or connect a Linux or Mac machine that you have. Then run commands, coding agents and builds on it from your own machine.
+- **[Spaces](docs/spaces.md)** are encrypted folders that several machines share. You open the same repository on your laptop and on every Node. The files are stored in your own S3 bucket.
+- **[Library](docs/library.md)** is one list of the skills, MCP servers and plugins that your coding agents should have. Kleya sets them up on your Nodes for Claude Code, Codex, OpenCode, Grok Build, Antigravity CLI, Kiro CLI and OMP.
 
-> **Status:** `v0.1.0-rc.8` prerelease. Unix only (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`). Intel Macs and native Windows are out of scope (a signed WSL bridge is provided for Windows Credential Manager session grants).
+All connections between your machines are encrypted, also against a future quantum computer. [Networking & Encryption](docs/networking.md) says how.
 
-## Architecture at a glance
-
-![System architecture diagram showing an operator workstation running kleya CLI, kleyad Core, optional kleya-spaced with a local loopback NFSv3 mount, and short-lived Tier 2 plugins connecting over three outbound iroh QUIC tunnels (kleya/core/1, kleya/node/1, and kleya/space/1) to a remote Node running kleyad, kleya-noded, optional kleya-spaced, and boot-once kleya-enroll-aws, backed by Cloud APIs and encrypted S3 storage.](docs/assets/architecture.svg)
-
-Kleya splits responsibilities cleanly across six focused binaries:
-
-| Binary | Role |
-|---|---|
-| **`kleya`** | Unified human & agent CLI. Talks to local `kleyad` and capability daemons over owner-only `0600` Unix sockets, unlocks operator keyrings, and spawns short-lived Tier 2 plugins. Links zero `iroh`, EC2/SSM/IAM/KMS, S3, or NFS crates. |
-| **`kleyad`** | Minimal, zero-cloud-SDK Core daemon. Owns the host's durable `Ed25519` + `ML-DSA-65` identity, single `iroh` QUIC endpoint, post-quantum `kleya/core/1` enrollment (`ML-KEM-768` + `BLAKE3-XOF`), and ALPN capability bus (`kleyad.sock` + `kleyad-streams.sock`). |
-| **`kleya-noded`** | Tier 1 **Nodes** capability daemon (`kleya/node/1`). Runs on remote Linux, bare-metal, macOS, or container Nodes to serve `RemoteMachine` configuration, `RemoteJob` execution, interactive PTY/pipe `exec` & `harness`, external terminals, and resumable BLAKE3 file copy. |
-| **`kleya-spaced`** | Tier 1 **Spaces** capability daemon (`kleya/space/1`). Mounts encrypted, sparse S3-backed workspaces over loopback NFSv3 (zero FUSE), manages `jj` workspaces and `git` worktrees, coordinates exclusive leases, and signs commits unattended with hybrid PQ attestations. |
-| **`kleya-node-aws`** | Tier 2 compute provider plugin (`node-provider/v1` stdio JSON-RPC). Provisions Amazon Linux 2023 EC2 Nodes with encrypted root EBS, zero-ingress `kleya-service` security groups, `IMDSv2` required, and optional KMS secret enrollment. |
-| **`kleya-enroll-aws`** | Tier 2 workload enrollment helper (`enroll-provider/v1` one-shot stdio JSON). Runs on AWS EC2 `--enrollment secret` Nodes to decrypt the one-time enrollment secret via `IMDSv2` + KMS `Decrypt`. |
-
-Operator session auth for AWS IAM Identity Center (`aws-sso`) and STS `GetCallerIdentity` verification is linked into `kleya` via `kleya-auth-aws`, alongside built-in adapters (`gh`, `credsd`, `gcloud`, `az`, `op`, `ssh-agent`, macOS Keychain, Windows Credential Manager) and custom `kleya-auth-<name>` plugins.
-
-See [Architecture](docs/architecture.md) for the complete trust-boundary and cryptographic model.
+> **Status:** `v0.1.0-rc.9`, a prerelease. Kleya runs on Linux (`x86_64` and `aarch64`) and on Macs with Apple Silicon. It does not run on Intel Macs, or on Windows without WSL.
 
 ## Install
 
 ### Shell installer (recommended)
 
-Install verified `kleya` and `kleyad` binaries directly from [`https://dl.kleya.dev`](https://dl.kleya.dev):
+The installer checks what it downloads with [`b3sum`](https://github.com/BLAKE3-team/BLAKE3) or [`cosign`](https://github.com/sigstore/cosign), so install one of them first. Both are better: only `cosign` proves who made the release.
 
 ```bash
-# Latest stable release
-curl -fsSL https://dl.kleya.dev/install.sh | bash
+brew install b3sum cosign      # or: cargo install b3sum --locked
 
-# Latest prerelease (or include optional companions: spaces, nodes, aws, enroll-aws, all)
+# Install the latest prerelease, with everything for Spaces and AWS
 curl -fsSL https://dl.kleya.dev/install.sh | bash -s -- --pre --with spaces,aws
 ```
 
-Installs into `~/.local/bin` (or `/usr/local/bin` as root; override with `--bin-dir`). `install.sh` contacts **only** `https://dl.kleya.dev`, requires `b3sum` and/or `cosign` (no SHA-256 fallback), verifies BLAKE3 digests against `blake3.sum` and Sigstore signatures when `cosign` is installed, and enforces glibc >= 2.34 on Linux (Amazon Linux 2023 floor).
+This puts `kleya` and the programs that it needs into `~/.local/bin`, or into `/usr/local/bin` if you are root. Choose another directory with `--bin-dir`. Only prereleases exist so far. Once there is a stable release, leave out `--pre` to get it.
+
+On Linux you need glibc 2.34 or later, which Amazon Linux 2023 has.
+
+[Getting Started](docs/getting-started.md#2-install-kleya-and-kleyad) lists all options, and says how to check the installer itself before you run it.
 
 ### Manual download
 
-Download signed archives and manifests from `https://dl.kleya.dev/releases/v<version>/` (also mirrored on [GitHub Releases](https://github.com/antstanley/kleya/releases)):
+Get the archives from `https://dl.kleya.dev/releases/v<version>/` or from [GitHub Releases](https://github.com/antstanley/kleya/releases). They exist for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin`.
 
-- `x86_64-unknown-linux-gnu`
-- `aarch64-unknown-linux-gnu`
-- `aarch64-apple-darwin`
+Each program has an archive of its own, `<package>-<target>.tar.xz`:
 
-Each binary has its own archive, `<package>-<target>.tar.xz`:
+| Program | Package | What it does |
+|---|---|---|
+| `kleya` | `kleya-cli` | The command that you use |
+| `kleyad` | `kleya-daemon` | Runs in the background on every machine and connects them |
+| `kleya-noded` | `node-daemon` | Runs on a Node, and starts your programs there |
+| `kleya-spaced` | `space-daemon` | Runs wherever a Space is open |
+| `kleya-node-aws` | `kleya-node-aws` | Lets `kleya` start Nodes in AWS |
+| `kleya-enroll-aws` | `kleya-enroll-aws` | Helps a new AWS Node to pair with your machine |
 
-| Binary | Package |
-|---|---|
-| `kleya` | `kleya-cli` |
-| `kleyad` | `kleya-daemon` |
-| `kleya-noded` | `node-daemon` |
-| `kleya-spaced` | `space-daemon` |
-| `kleya-node-aws` | `kleya-node-aws` |
-| `kleya-enroll-aws` | `kleya-enroll-aws` |
+Releases up to `v0.1.0-rc.7` contain `kleya` alone. With those, build the other programs from source.
 
-Releases up to `v0.1.0-rc.7` contain `kleya` alone. With those, build the other binaries from source.
-
-Every release publishes `blake3.sum`, `SHA256SUMS` (with which EC2 Nodes check their binaries on first boot), and keyless Sigstore `.sigstore.bundle` signatures for every artifact. `kleya update`, `kleya cap enable`, and `kleya node provider enable` verify every downloaded archive against `blake3.sum` over TLS 1.3 (`X25519MLKEM768` preferred). See the full [Getting Started](docs/getting-started.md#2-install-kleya-and-kleyad) guide (or [`https://kleya.dev`](https://kleya.dev)) for manual `b3sum` + `cosign` verification instructions.
-
-[`kleya update`](docs/getting-started.md#6-update-kleya) replaces `kleya` and every other one of these binaries in `bin_dir`. It does not cover `kleya-auth-*` or other third-party plugins, and it refuses a release that lacks a binary you have installed.
+Every file of a release has a BLAKE3 digest in `blake3.sum` and a Sigstore signature in `<file>.sigstore.bundle`. See [how to check them](docs/getting-started.md#manual-download--verification-blake3--sigstore).
 
 ### From source
+
+You need Rust `1.100.1`, which `rust-toolchain.toml` selects.
 
 ```bash
 git clone https://github.com/antstanley/kleya.git
 cd kleya
 cargo install --path crates/kleya-cli --locked
 cargo install --path crates/kleya-daemon --locked
-# Optional local capabilities and compute provider plugins:
+# Only if you use Spaces, or Nodes in AWS:
 cargo install --path crates/space-daemon --locked
 cargo install --path crates/kleya-node-aws --locked
 ```
 
-Requires Rust `1.100.1` (pinned in `rust-toolchain.toml`).
+A Node in AWS downloads its programs from a release. With a `kleya` that you built yourself, [tell it where to find programs of the same commit](docs/nodes.md#binaries-on-first-boot).
+
+### Update
+
+[`kleya update`](docs/getting-started.md#6-update-kleya) replaces `kleya` and all the other programs in the table that you have installed.
 
 ## Quickstart
 
+This starts a Node in AWS. You need an AWS account and a login that the AWS tools can use, for example after `aws sso login`. To use a machine that you have already, see [Connect your own machine](docs/getting-started.md#option-b-enroll-a-bare-metal-linux-macos-or-container-node).
+
 ```bash
-# 1. Enable the Spaces capability and AWS compute provider plugin
-kleya cap enable spaces
+# 1. Once: get the AWS plugin, and make the key and the role that new Nodes need.
+#    The key costs about 1 US dollar a month. The command shows a plan and asks first
 kleya node provider enable aws
+kleya --region eu-west-1 node provider setup aws
 
-# 2. Preview and launch an EC2 Node (after configuring ~/.config/kleya/config.toml)
-kleya launch --name dev --dry-run
-kleya launch --name dev --wait-bootstrap
+# 2. Look at the plan, then start a Node. It costs money until you end it
+kleya --provider aws --region eu-west-1 launch --name dev --dry-run
+kleya --provider aws --region eu-west-1 launch --name dev
 
-# 3. Run commands, coding harnesses, file transfers, or an interactive shell
+# 3. Use it: run a command, start a coding agent, fetch a file, open a shell
 kleya node exec dev -- git --version
 kleya node harness dev --pty -- claude
 kleya node copy dev :build/out.tar.zst .
 kleya connect dev
 
-# 4. Initialize and mount an encrypted Space locally, or attach & mount it on a Node
-kleya space init work --bucket my-kleya-spaces --region eu-west-1
-kleya space mount work --ws main
-kleya space attach work --node dev --mountpoint /home/ec2-user/space/work --ws agent-1
+# 4. See how your Nodes and Spaces are
+kleya status
 
-# 5. Clean up when done (releases reachable Space leases before terminating)
-kleya terminate dev
+# 5. End the Node
+kleya --provider aws --region eu-west-1 terminate dev
 ```
 
-For full setup instructions (including zero-setup `--enrollment fingerprint` and bare-metal/macOS Nodes), follow [Getting Started](docs/getting-started.md).
+To leave out `--provider` and `--region`, write them into [the configuration](docs/getting-started.md#option-a-launch-an-aws-ec2-node).
+
+**Share a repository.** Make a Space, open it here, and start a Node that opens it too. This needs an [S3 bucket](docs/aws-setup.md#storage-for-spaces) that both can use:
+
+```bash
+kleya cap enable spaces
+kleya space init work --bucket my-kleya-spaces --region eu-west-1
+kleya space mount work --ws main
+kleya --provider aws --region eu-west-1 launch --name worker --space work --ws agent-1
+```
+
+**Give your agents the same tools.** Write a [Library](docs/library.md#quick-start) once, check it, and put it on a Node that runs:
+
+```bash
+kleya library check team
+kleya library attach team --node dev
+```
+
+[Getting Started](docs/getting-started.md) explains each step.
+
+## How it fits together
+
+![System architecture diagram showing an operator workstation running kleya CLI, kleyad Core, optional kleya-spaced with a local loopback NFSv3 mount, and short-lived Tier 2 plugins connecting over three outbound iroh QUIC tunnels (kleya/core/1, kleya/node/1, and kleya/space/1) to a remote Node running kleyad, kleya-noded, optional kleya-spaced, and boot-once kleya-enroll-aws, backed by Cloud APIs and encrypted S3 storage.](docs/assets/architecture.svg)
+
+`kleyad` runs on your machine and on every Node, and makes the connections between them. Both sides only connect outwards, so no port has to be open. The other programs do one job each, and only `kleya-node-aws` uses your rights to start machines in AWS. See [Architecture](docs/architecture.md).
 
 ## Documentation
 
-Browse the online documentation at [`https://kleya.dev`](https://kleya.dev) or read the guides directly in this repository:
+Read the guides at [`https://kleya.dev`](https://kleya.dev) or here:
 
 | Guide | What it covers |
 |---|---|
-| [Getting Started](docs/getting-started.md) | Installing binaries, enabling capabilities & compute providers, launching your first AWS or bare-metal Node, creating & mounting your first Space, and updating |
-| [Architecture](docs/architecture.md) | Core (`kleyad`), Tier 1 capability bus (`AF_UNIX`), Tier 2 stdio JSON-RPC plugins, and post-quantum security (`Ed25519` + `ML-DSA-65`, `ML-KEM-768`, `BLAKE3`, `ChaCha20-Poly1305`) |
-| [Configuration](docs/configuration.md) | Config search order (TOML/YAML/JSON/JSONC), annotated `config.toml` & `[providers.aws]`, per-Space JSON config, and complete environment variable reference |
-| [Nodes Guide](docs/nodes.md) | AWS EC2 provisioning, IAM/KMS secret vs. fingerprint enrollment, bare-metal/macOS/container Nodes, `RemoteMachine`, `RemoteJob`, PTY/pipe `exec` & `harness`, `TerminalAdapter`, resumable `copy`, and writing `kleya-node-<provider>` plugins |
-| [Library Guide](docs/library.md) | One definition of skills, MCP servers and plugins for coding harnesses, and how to put it on Nodes |
-| [Spaces Guide](docs/spaces.md) | S3/R2/Tigris/MinIO setup, loopback NFSv3 `init` & `mount`, `jj` workspaces & `git` worktrees, `.spaceignore` & local scratch, `/artifacts` & `/shared`, attaching to Nodes, commit signing & `verify-commit`, Space credentials, offline writes, epoch fencing (`75`), and quarantine recovery |
-| [Credentials Guide](docs/credentials.md) | Session presets (`aws`, `github`, `agent`, `gcp`, `azure`, `cloudflare`, `git`), stored secrets (`kleya creds`), built-in providers, detached `kleya-session-v2` `mldsa65-ed25519` issuer pins, WSL bridge, and custom `kleya-auth-<name>` plugins |
-| [CLI Reference](docs/cli-reference.md) | Authoritative reference for every `kleya` subcommand, flag, default, `--json` envelope, exit code (`0`–`130`), and daemon/helper binary entrypoint |
-| [Troubleshooting](docs/troubleshooting.md) | Daemon & socket paths (`SUN_LEN` `/tmp/kleya-<uid>/` fallback), `bin_dir` trust checks, KMS enrollment errors, loopback NFSv3 mounts (macOS & Linux), and exit code `75` `LeaseFenced` recovery |
-| [Docs Index](docs/README.md) | Full guide index including live AWS checks |
+| [Getting Started](docs/getting-started.md) | Install Kleya, start or connect your first Node, make your first Space and Library, and update |
+| [Nodes Guide](docs/nodes.md) | Nodes in AWS and your own machines, running programs and jobs, copying files, memory limits, updating and ending Nodes |
+| [Spaces Guide](docs/spaces.md) | Making and opening a Space, working in it with several agents, commits, working offline, and getting edits back |
+| [Library Guide](docs/library.md) | Skills, MCP servers and plugins for coding agents, and how to put them on Nodes |
+| [AWS Setup](docs/aws-setup.md) | What Kleya makes in your AWS account, the permissions it needs, and how to remove it |
+| [Credentials Guide](docs/credentials.md) | Giving programs on a Node a login or a secret |
+| [Configuration](docs/configuration.md) | The configuration file, the files that Kleya keeps, and environment variables |
+| [CLI Reference](docs/cli-reference.md) | Every command, option, default and exit code |
+| [Troubleshooting](docs/troubleshooting.md) | Error messages, and what to do about them |
+| [Architecture](docs/architecture.md) | The programs that Kleya consists of, and how they are kept apart |
+| [Capabilities & Plugins](docs/capabilities.md) | Adding and removing parts of Kleya, and writing your own |
+| [Networking & Encryption](docs/networking.md) | How machines find each other, and what is encrypted how |
 
 ## Agent skill (optional)
 
-If you drive `kleya` from a coding agent (Claude Code, Cursor, OpenCode, Codex), install the companion `using-kleya` skill so the agent uses `kleya` workflows natively instead of raw cloud CLIs:
+A coding agent can use `kleya` for you. Install the `using-kleya` skill, which teaches it the commands:
 
 ```bash
-curl -fsSL https://dl.kleya.dev/install-skill.sh | sh
-# Or track the latest prerelease explicitly:
 curl -fsSL https://dl.kleya.dev/install-skill.sh | sh -s -- --pre
 ```
 
-The installer downloads from `https://dl.kleya.dev`, verifies the archive's BLAKE3 digest when `b3sum` is installed, and detects `~/.claude/`, `~/.cursor/`, `~/.config/opencode/`, `~/.agents/`, and `~/.codex/`. Pass `--target=claude,opencode` or `--target=all` after `sh -s --` to override, and `--version=<tag>` to select a specific release. Restart your agent after installing.
+The script installs the skill for the agents that it finds in your home directory: Claude Code (`~/.claude/`), Cursor (`~/.cursor/`), OpenCode (`~/.config/opencode/`), Codex (`~/.codex/`), and `~/.agents/`, which several agents read. To choose them yourself, add `--target=claude,opencode` or `--target=all`. `--version=<tag>` in place of `--pre` selects a release. If `b3sum` is installed, the script checks the BLAKE3 digest of the download. Restart your agent afterwards.
 
-## Design specifications & contributing
+## Contributing
 
-- **Canonical specifications:** [`.specs/`](.specs/README.md) holds the formal repo-wide and per-package contracts (`core`, `cli`, `nodes`, `spaces`) and JSON Schemas.
-- **Contributing:** See [CONTRIBUTING.md](CONTRIBUTING.md) for the workspace layout, tooling, Tiger-style conventions, CI pipeline, and release process.
-- **Agent onboarding:** See [ONBOARDING.md](ONBOARDING.md) for fresh contributor-agent sessions.
+- [CONTRIBUTING.md](CONTRIBUTING.md) has the layout of the repository, the tools, the coding rules and the release process.
+- [ONBOARDING.md](ONBOARDING.md) is a short introduction for coding agents that work on Kleya itself.
+- [`.specs/`](.specs/README.md) has the specifications.
 
 ## License
 

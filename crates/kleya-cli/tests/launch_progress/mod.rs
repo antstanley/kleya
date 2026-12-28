@@ -10,8 +10,8 @@ use kleya_cli::{bindings::BindingStore, bus::LOCAL_REVISION};
 use kleya_core::{Blake3Digest, IrohEndpointId, PluginName};
 use kleya_ipc::{
     read_frame, write_frame, BusErrorCode, BusHello, BusRequest, BusResponse, CoreFrame,
-    HostBindingState, PrivateUnixListener, StreamClaimToken, StreamDirection, KLEYAD_SOCKET_NAME,
-    KLEYAD_STREAMS_SOCKET_NAME,
+    HostBinding, HostBindingState, PrivateUnixListener, StreamClaimToken, StreamDirection,
+    KLEYAD_SOCKET_NAME, KLEYAD_STREAMS_SOCKET_NAME,
 };
 use node_core::{NodeFrame, NodeRequest};
 use serde_json::json;
@@ -28,6 +28,7 @@ use tokio::{
     net::UnixStream,
 };
 
+mod library;
 // Not on macOS, where a secret would go to the Keychain of whoever runs the tests.
 #[cfg(not(target_os = "macos"))]
 mod secrets;
@@ -58,6 +59,12 @@ struct Script {
     /// What the control socket of `kleya-noded` was asked, and what it says to that.
     control: Vec<serde_json::Value>,
     control_says: fn(&serde_json::Value) -> Option<serde_json::Value>,
+    /// Whether machine settings are applied. Otherwise the stream is closed.
+    configures: bool,
+    /// What the Node says to a Library with this digest. `None` if it says nothing.
+    library_says: Option<fn(&Blake3Digest) -> NodeFrame>,
+    /// Everything that came on streams of its own.
+    received: Vec<Vec<u8>>,
 }
 
 impl Script {
@@ -72,6 +79,9 @@ impl Script {
             requests: Vec::new(),
             control: Vec::new(),
             control_says: |_| panic!("nobody has secrets to send"),
+            configures: false,
+            library_says: Some(|_| panic!("nobody has a Library to attach")),
+            received: Vec::new(),
         }
     }
 
@@ -199,20 +209,49 @@ async fn answer_check(mut stream: UnixStream, script: &Mutex<Script>, stdout: &P
         ..
     }) = read_frame(&mut stream).await
     {
-        let is_job = matches!(request, NodeRequest::Apply { .. });
+        let answer = answer_start(&request, script).await;
         let runs = matches!(request, NodeRequest::Run { .. } | NodeRequest::Shell { .. });
         {
             let mut script = script.lock().unwrap();
             script.started.push(ignore_readiness);
             script.requests.push(request);
         }
-        if is_job {
-            let _ = write_frame(&mut stream, &NodeFrame::finished(0)).await;
+        match answer {
+            Answer::Frame(frame) => drop(write_frame(&mut stream, &frame).await),
+            Answer::Close => {}
+            Answer::Silence => drop(stream.read_u8().await),
         }
         if runs {
             // A program goes on until `kleya` ends the session.
             let _ = tokio::io::copy(&mut stream, &mut tokio::io::sink()).await;
         }
+    }
+}
+
+enum Answer {
+    Frame(NodeFrame),
+    Close,
+    Silence,
+}
+
+/// What this Node says to `request`, once it has the whole Library that belongs to it.
+async fn answer_start(request: &NodeRequest, script: &Mutex<Script>) -> Answer {
+    match request {
+        NodeRequest::Apply { .. } => Answer::Frame(NodeFrame::finished(0)),
+        NodeRequest::Configure { .. } if script.lock().unwrap().configures => {
+            Answer::Frame(NodeFrame::finished(0))
+        }
+        NodeRequest::LibraryAttach { bundle, .. } => {
+            let is_whole = |bytes: &Vec<u8>| {
+                Blake3Digest::from_bytes(blake3::hash(bytes).as_bytes()) == bundle.blake3
+            };
+            while !script.lock().unwrap().received.iter().any(is_whole) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let says = script.lock().unwrap().library_says;
+            says.map_or(Answer::Silence, |says| Answer::Frame(says(&bundle.blake3)))
+        }
+        _ => Answer::Close,
     }
 }
 
@@ -240,17 +279,23 @@ async fn answer_client(
         } else {
             script.lock().unwrap().answer(request)
         };
-        write_frame(&mut stream, &answer).await.unwrap();
+        // `kleya` can end while it still has a request open, for example if its Node refuses it.
+        if write_frame(&mut stream, &answer).await.is_err() {
+            break;
+        }
         let BusResponse::StreamReady { direction, .. } = answer else {
             continue;
         };
         let mut claimed = streams.accept().await;
         if direction == StreamDirection::Uni {
-            // Accept what follows a `Start`, and drop it.
+            let script = Arc::clone(&script);
             checks.spawn(async move {
                 let _ = claimed.read_exact(&mut [0; 32]).await;
                 let _ = claimed.write_all(&[0]).await;
-                let _ = tokio::io::copy(&mut claimed, &mut tokio::io::sink()).await;
+                let mut bytes = Vec::new();
+                if claimed.read_to_end(&mut bytes).await.is_ok() {
+                    script.lock().unwrap().received.push(bytes);
+                }
             });
             continue;
         }
@@ -280,25 +325,35 @@ async fn launch(script: Script, flags: &[&str]) -> Launched {
     launch_with(script, flags, &[]).await
 }
 
-/// Let the compute provider launch the Node `new`, and leave a file `called` when it is started.
-fn provide_new_node(host: &Host, with_preflight: bool) {
+/// Let the compute provider launch the Node `new`, and leave a file `called` when it is started, and
+/// `launched` when it is to launch something.
+/// The shell command `meanwhile` runs before a launch is answered.
+fn provide_new_node(host: &Host, meanwhile: &str) {
     let node = json!({
         "provider": "mock", "scope": "lab", "node_id": "new-1", "name": "new",
-        "state": "running", "managed": true,
+        "state": "running", "managed": true, "backend": "metal", "node_kind": "bare-metal",
     });
-    let preflight = json!({"kind": "preflight", "id": 0, "scope": "lab", "delivery_key": "key"});
-    let launched = json!({"kind": "launched", "id": 0, "dry_run_summary": null, "node": node});
-    let running = json!({"kind": "node", "id": 0, "node": node});
-    let mut answers = vec![launched, running];
-    if with_preflight {
-        answers.insert(0, preflight);
-    }
-    let answers = answers.iter().map(|a| format!("read -r _; echo '{a}'\n"));
-    let called = host.tmp.path().join("called");
+    // Once there is a file `taken`, somebody else has launched a Node with that name.
+    let mut other = node.clone();
+    other["node_id"] = "other-1".into();
+    let taken = json!({"kind": "nodes", "id": 0, "nodes": [other], "unread": []});
+    let [info, secret] = super::settling("secret");
+    let [_, fingerprint] = super::settling("fingerprint");
     let script = format!(
-        ": > '{}'\n{}",
-        called.display(),
-        answers.collect::<String>()
+        r#"cd '{}'; : > called
+while read -r line; do case "$line" in
+*'"kind":"list"'*) [ ! -e taken ] || {{ echo '{taken}'; continue; }}; echo '{}' ;;
+*'"kind":"describe-provider"'*) echo '{info}' ;;
+*'"kind":"enrollment-preflight"'*'"enrollment":"fingerprint"'*) echo '{fingerprint}' ;;
+*'"kind":"enrollment-preflight"'*) echo '{secret}' ;;
+*'"kind":"launch"'*) : > launched; {meanwhile}
+echo '{}' ;;
+*) echo '{}' ;;
+esac; done"#,
+        host.tmp.path().display(),
+        json!({"kind": "nodes", "id": 0, "nodes": [], "unread": []}),
+        json!({"kind": "launched", "id": 0, "dry_run_summary": null, "node": node}),
+        json!({"kind": "node", "id": 0, "node": node}),
     );
     write_exec(&host.bin_dir.join("kleya-node-mock"), &script);
 }
@@ -328,7 +383,12 @@ fn serve(
 
 async fn launch_with(script: Script, flags: &[&str], env: &[(&str, &str)]) -> Launched {
     let host = Host::new();
-    provide_new_node(&host, !flags.contains(&"fingerprint"));
+    provide_new_node(&host, "");
+    launch_on(&host, script, &[&["--name", "new"], flags].concat(), env).await
+}
+
+/// Run `kleya launch <flags>` on `host`, whose compute provider has a Node to give.
+async fn launch_on(host: &Host, script: Script, flags: &[&str], env: &[(&str, &str)]) -> Launched {
     let script = Arc::new(Mutex::new(script));
     let stdout = host.tmp.path().join("stdout");
     let args = [&["--provider", "mock", "launch"], flags].concat();
@@ -336,20 +396,20 @@ async fn launch_with(script: Script, flags: &[&str], env: &[(&str, &str)]) -> La
     command.envs(env.iter().copied());
     command.stdout(fs::File::create(&stdout).unwrap());
     command.stderr(Stdio::piped());
-    let kleyad = serve(&host, Arc::clone(&script), stdout.clone());
+    let kleyad = serve(host, Arc::clone(&script), stdout.clone());
     let child = tokio::process::Command::from(command).spawn().unwrap();
     let done = tokio::select! {
         done = tokio::time::timeout(SOON, child.wait_with_output()) => done.unwrap().unwrap(),
         () = kleyad => unreachable!(),
     };
     let store = BindingStore::open_at(host.tmp.path().join("bindings")).unwrap();
-    let binding = store.resolve("new").unwrap();
+    let binding = store.read_by_id("new-1").unwrap();
     let started = script.lock().unwrap().started.clone();
-    let stderr = String::from_utf8(done.stderr).unwrap();
+    let stderr = crate::own_config::without_config(&String::from_utf8(done.stderr).unwrap());
     assert_safe(&stderr);
     Launched {
         code: done.status.code(),
-        stdout: fs::read_to_string(&stdout).unwrap(),
+        stdout: crate::own_config::without_config(&fs::read_to_string(&stdout).unwrap()),
         stderr,
         state: binding.map(|binding| binding.state),
         started,
@@ -421,7 +481,7 @@ async fn a_failed_bootstrap_ends_a_launch_at_once_with_what_can_be_done() {
         [
             "see its log with: kleya node exec new --ignore-readiness -- \
              sudo tail -n 50 /var/log/cloud-init-output.log",
-            "end it with: kleya terminate new",
+            "end it with: kleya terminate new --provider mock",
         ]
     );
 }
@@ -463,7 +523,10 @@ async fn a_launch_ends_at_once_if_its_node_has_another_version() {
         }
         assert!(!run.stderr.contains("see its log"), "{}", run.stderr);
         let last = run.stderr.lines().last();
-        assert_eq!(last, Some("end it with: kleya terminate new"));
+        assert_eq!(
+            last,
+            Some("end it with: kleya terminate new --provider mock")
+        );
     }
 }
 
@@ -477,6 +540,52 @@ async fn a_ready_node_is_reported_although_its_setup_fails() {
     assert_eq!(run.code, Some(74), "{}", run.stderr);
     assert_eq!(run.stdout, READY);
     assert_eq!(stages(&run.stderr)[3], "applying machine settings");
+}
+
+/// Let another launch on `host` give the name `new` to its Node, whose record is returned, while
+/// the compute provider starts the next one.
+fn lose_the_name(host: &Host) -> HostBinding {
+    // The host comes with a paired Node, which becomes that of the other launch.
+    let store = BindingStore::open_at(host.tmp.path().join("bindings")).unwrap();
+    let mut other = store.resolve(UPDATED_NODE).unwrap().unwrap();
+    other.host_id = "new-0".into();
+    let theirs = BindingStore::open_at(host.tmp.path().join("theirs")).unwrap();
+    assert!(theirs.save(&other, Some("new")).unwrap());
+    provide_new_node(host, "cp theirs/*.json bindings/");
+    other
+}
+
+/// Another launch on this host has asked for the same name, and its Node was there first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_that_is_taken_while_the_node_starts_stays_with_the_other_node() {
+    let host = Host::new();
+    let other = lose_the_name(&host);
+    let script = Script::new([NodeFrame::ready()]);
+    let run = launch_on(&host, script, &["--name", "new"], &[]).await;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let by_id = "ready: id=new-1 name=new-1\nconnect with: kleya connect new-1\n";
+    assert_eq!(run.stdout, by_id);
+    let told = "the name 'new' was taken on this host while the Node started: it is known here \
+                only as new-1";
+    assert_eq!(stages(&run.stderr)[1], told);
+    assert_eq!(run.state, Some(HostBindingState::Paired));
+    let store = BindingStore::open_at(host.tmp.path().join("bindings")).unwrap();
+    assert_eq!(store.resolve("new").unwrap(), Some(other));
+}
+
+/// The operator types the name that they have given.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_is_known_by_the_name_that_was_asked_for() {
+    let host = Host::new();
+    provide_new_node(&host, "");
+    let script = Script::new([NodeFrame::ready()]);
+    let run = launch_on(&host, script, &["--name", "mine"], &[]).await;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let mine = "ready: id=new-1 name=mine\nconnect with: kleya connect mine\n";
+    assert_eq!(run.stdout, mine);
+    let store = BindingStore::open_at(host.tmp.path().join("bindings")).unwrap();
+    assert!(store.resolve("mine").unwrap().is_some());
+    assert_eq!(store.resolve("new").unwrap(), None);
 }
 
 const ALLOWED: [(&str, &str); 1] = [("KLEYA_ALLOW_REVISION_MISMATCH", "1")];
@@ -568,7 +677,7 @@ async fn exec_unready(flags: &[&str]) -> (Option<i32>, String, Vec<bool>) {
     tokio::time::timeout(SOON, ended).await.unwrap();
     let done = child.wait_with_output().await.unwrap();
     let started = script.lock().unwrap().started.clone();
-    let stderr = String::from_utf8(done.stderr).unwrap();
+    let stderr = crate::own_config::without_config(&String::from_utf8(done.stderr).unwrap());
     (done.status.code(), stderr, started)
 }
 
@@ -649,13 +758,13 @@ fn list_with(lost: usize, flags: &[&str]) -> (String, String) {
     save("new".into(), HostBindingState::Pending, None);
     let node = json!({
         "provider": "mock", "scope": "1234/east", "node_id": "here-1", "name": "here",
-        "state": "running", "managed": true,
+        "state": "running", "managed": true, "backend": "metal", "node_kind": "bare-metal",
     });
-    host.provider(&json!({"kind": "nodes", "id": 0, "nodes": [node]}).to_string());
+    host.provider(&json!({"kind": "nodes", "id": 0, "nodes": [node], "unread": []}).to_string());
     let args = [&["--provider", "mock", "list"], flags].concat();
     let out = host.command(&args).output().unwrap();
     assert_eq!(out.status.code(), Some(0), "{out:?}");
-    let text = |bytes| String::from_utf8(bytes).unwrap();
+    let text = |bytes| crate::own_config::without_config(&String::from_utf8(bytes).unwrap());
     (text(out.stdout), text(out.stderr))
 }
 
@@ -680,7 +789,9 @@ fn a_list_names_paired_nodes_that_the_provider_does_not_show() {
         assert_eq!(list, complete);
         let expected = format!(
             "paired, but not in this answer: {}{others}. They are in another region or account, \
-             or were ended without kleya. 'kleya node revoke NAME' forgets one that is gone\n",
+             or were ended without kleya. 'kleya terminate NAME --provider mock' with the \
+             --region and --profile of its launch removes the record of one that is gone, and asks before it ends one \
+             that is not\n",
             names(shown)
         );
         assert_eq!(hint, expected);
@@ -696,7 +807,7 @@ fn a_list_names_paired_nodes_that_the_provider_does_not_show() {
 #[test]
 fn a_store_that_cannot_be_read_does_not_break_a_list() {
     let host = Host::new();
-    host.provider(&json!({"kind": "nodes", "id": 0, "nodes": []}).to_string());
+    host.provider(&json!({"kind": "nodes", "id": 0, "nodes": [], "unread": []}).to_string());
     let bindings = host.tmp.path().join("bindings");
     fs::remove_dir_all(&bindings).unwrap();
     fs::write(&bindings, "a file").unwrap();
@@ -723,7 +834,7 @@ async fn list_after(delay: u64, answer: BusResponse) -> (Option<i32>, String, Du
     let child = tokio::process::Command::from(command).spawn().unwrap();
     let done = child.wait_with_output().await.unwrap();
     kleyad.await.unwrap();
-    let stderr = String::from_utf8(done.stderr).unwrap();
+    let stderr = crate::own_config::without_config(&String::from_utf8(done.stderr).unwrap());
     (done.status.code(), stderr, started.elapsed())
 }
 

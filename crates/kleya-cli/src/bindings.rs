@@ -1,6 +1,9 @@
 //! Owner-only local `HostBinding` trust store (`~/.config/kleya/bindings/`).
 
-use kleya_core::{remote::FRAME_MAX, Error, PluginName, Result};
+use kleya_core::{
+    limits::NODE_RECORD_SETTLE_SECONDS, remote::FRAME_MAX, Error, IrohEndpointId, PluginName,
+    Result,
+};
 use kleya_ipc::{ensure_private_dir, validate_host_id, HostBinding, HostBindingState};
 use nix::libc::{O_NOCTTY, O_NOFOLLOW, O_NONBLOCK};
 use std::{
@@ -9,6 +12,7 @@ use std::{
     io::{ErrorKind, Read as _, Write as _},
     os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
+    time::{Duration, SystemTime},
 };
 use zeroize::Zeroizing;
 
@@ -22,7 +26,21 @@ const MANUAL_PROVIDER: &str = "manual";
 /// Whether an ID of `provider` can mean the Node of `binding`. An ID is unique only at its own
 /// provider, and a Node that was enrolled by hand names none.
 pub(crate) fn can_be_of(binding: &HostBinding, provider: &PluginName) -> bool {
-    binding.provider == *provider || binding.provider.as_str() == MANUAL_PROVIDER
+    binding.provider == *provider || is_manual(&binding.provider)
+}
+
+/// Whether `provider` stands for Nodes that were enrolled by hand, which none is known to have.
+pub(crate) fn is_manual(provider: &PluginName) -> bool {
+    provider.as_str() == MANUAL_PROVIDER
+}
+
+/// Whether a record that was written at `written` was old enough at `asked_at` for a provider that
+/// did not know the Node then to be right. A time in the future is no age.
+pub(crate) fn is_settled(written: SystemTime, asked_at: SystemTime) -> bool {
+    let settled = Duration::from_secs(NODE_RECORD_SETTLE_SECONDS);
+    asked_at
+        .duration_since(written)
+        .is_ok_and(|age| age >= settled)
 }
 
 /// Refuse a binding that this host has revoked.
@@ -33,6 +51,23 @@ pub(crate) fn refuse_revoked(binding: &HostBinding) -> Result<()> {
         });
     }
     Ok(())
+}
+
+/// Refuse to enroll the machine behind `asked` as `handle` if `known`, which has that handle, is
+/// paired with another one.
+pub(crate) fn refuse_other_endpoint(
+    handle: &str,
+    known: &HostBinding,
+    asked: Option<&IrohEndpointId>,
+) -> Result<()> {
+    match (asked, &known.node_endpoint) {
+        (Some(asked), Some(paired)) if asked != paired => Err(Error::ConfigInvalid {
+            reason: format!(
+                "'{handle}' is paired with another endpoint on this host. Choose another handle"
+            ),
+        }),
+        _ => Ok(()),
+    }
 }
 
 /// Private local store for [`HostBinding`] records and handle aliases.
@@ -119,17 +154,62 @@ impl BindingStore {
     /// Persist a validated [`HostBinding`] atomically with `0600` permissions,
     /// optionally recording a human-friendly alias handle. A `revoked` binding is never replaced
     /// with another state under the same `nonce`.
-    pub fn save(&self, binding: &HostBinding, alias: Option<&str>) -> Result<()> {
+    ///
+    /// Returns `false` if the binding is stored without `alias`, because that means another Node
+    /// of this host. A name does not move as long as the record of its Node is there.
+    pub fn save(&self, binding: &HostBinding, alias: Option<&str>) -> Result<bool> {
         let _lock = self.lock()?;
-        self.write(binding)?;
-        if let Some(name) = alias {
-            if !name.is_empty() && name != binding.host_id {
-                let mut aliases = self.load_aliases()?;
-                aliases.insert(name.to_owned(), binding.host_id.clone());
-                self.save_aliases(&aliases)?;
-            }
+        self.write_named(binding, alias)
+    }
+
+    /// [`Self::save`] for a Node that was just enrolled as `handle`, which another command can
+    /// have given to another Node since it was looked up.
+    ///
+    /// Then nothing is stored if the record would take the place or the name of that Node. The
+    /// record of a launched Node is stored without the name, and this returns `false`.
+    pub(crate) fn save_enrolled(&self, paired: &HostBinding, handle: &str) -> Result<bool> {
+        assert_eq!(paired.state, HostBindingState::Paired);
+        let _lock = self.lock()?;
+        let id = &paired.host_id;
+        if let Some(known) = self.read_by_id(id)? {
+            refuse_other_endpoint(handle, &known, paired.node_endpoint.as_ref())?;
         }
-        Ok(())
+        let known = self.host_ids()?;
+        let owner = self.load_aliases()?.remove(handle);
+        let is_named = owner.is_some_and(|owner| owner != *id && known.contains(&owner));
+        // An ID comes before a name, so that this record would hide the other Node.
+        if handle == id && is_named {
+            return Err(Error::ConfigInvalid {
+                reason: format!(
+                    "'{handle}' became the name of another Node on this host meanwhile. Choose \
+                     another handle"
+                ),
+            });
+        }
+        self.write_named(paired, Some(handle))
+    }
+
+    /// Write `binding`, and give it the name `alias` unless that means another Node. The caller
+    /// holds the lock.
+    fn write_named(&self, binding: &HostBinding, alias: Option<&str>) -> Result<bool> {
+        self.write(binding)?;
+        let id = &binding.host_id;
+        let Some(name) = alias.filter(|name| !name.is_empty() && name != id) else {
+            return Ok(true);
+        };
+        let mut aliases = self.load_aliases()?;
+        // Also a record that cannot be read keeps its name.
+        let known = self.host_ids()?;
+        let owner = aliases.get(name).filter(|owner| *owner != id);
+        if known
+            .iter()
+            .any(|known| known == name || Some(known) == owner)
+        {
+            return Ok(false);
+        }
+        aliases.insert(name.to_owned(), id.clone());
+        self.save_aliases(&aliases)?;
+        Ok(true)
     }
 
     /// The first name that was given to the Node `host_id`, if any.
@@ -234,6 +314,15 @@ impl BindingStore {
         Ok(None)
     }
 
+    /// The name that [`Self::name_of`] gives, if the Node is one of `provider`.
+    pub fn name_at(&self, provider: &str, host_id: &str) -> Result<Option<String>> {
+        let known = self.of_machine(host_id)?;
+        if known.is_none_or(|binding| binding.provider.as_str() != provider) {
+            return Ok(None);
+        }
+        self.name_of(host_id)
+    }
+
     /// Load the [`HostBinding`] of the machine that a provider knows by `id`, and never that of
     /// another one that has this text as its name on this host.
     pub(crate) fn of_machine(&self, id: &str) -> Result<Option<HostBinding>> {
@@ -263,13 +352,45 @@ impl BindingStore {
     /// Remove a [`HostBinding`] and any aliases pointing to it.
     pub fn remove(&self, host_id: &str) -> Result<bool> {
         let _lock = self.lock()?;
+        self.forget(host_id)
+    }
+
+    /// Remove `record` and its names, unless it has changed since it was read or was not
+    /// [settled](is_settled) at `asked_at`. Returns whether it is removed.
+    pub(crate) fn remove_settled(
+        &self,
+        record: &HostBinding,
+        asked_at: SystemTime,
+    ) -> Result<bool> {
+        let _lock = self.lock()?;
+        let id = &record.host_id;
+        let is_same = self.of_machine(id)?.as_ref() == Some(record);
+        let written = self.written_at(id)?;
+        if !is_same || !written.is_some_and(|written| is_settled(written, asked_at)) {
+            return Ok(false);
+        }
+        self.forget(id)
+    }
+
+    /// When the record of `host_id` was written last, if there is one.
+    pub(crate) fn written_at(&self, host_id: &str) -> Result<Option<SystemTime>> {
+        match fs::symlink_metadata(self.binding_path(host_id)?) {
+            Ok(found) => Ok(Some(found.modified()?)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Remove the record of `host_id` and its names. The caller holds the lock.
+    fn forget(&self, host_id: &str) -> Result<bool> {
+        // Names that cannot be read are found before anything is removed.
+        let mut aliases = self.load_aliases()?;
         // By the names as they are written: a file system that ignores case, as on macOS, would
         // also remove `dev.json` for `DEV`.
         let existed = self.host_ids()?.iter().any(|known| known == host_id);
         if existed {
             fs::remove_file(self.binding_path(host_id)?)?;
         }
-        let mut aliases = self.load_aliases()?;
         let before = aliases.len();
         aliases.retain(|_, v| v != host_id);
         if aliases.len() != before {
@@ -455,6 +576,23 @@ mod tests {
     }
 
     #[test]
+    fn a_name_belongs_to_the_provider_of_the_binding() -> Result<()> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let store = BindingStore::open_at(tmp.path().join("bindings"))?;
+        let binding = paired("box-1", 'b')?;
+        store.save(&binding, None)?;
+        assert_eq!(store.name_at("manual", "box-1")?, None);
+        store.save(&binding, Some("zoo"))?;
+        store.save(&binding, Some("attic"))?;
+        assert_eq!(store.name_at("manual", "box-1")?.as_deref(), Some("attic"));
+        assert_eq!(store.name_at("aws", "box-1")?, None);
+        for unknown in ["box-2", "", "../aliases", "a/b"] {
+            assert_eq!(store.name_at("manual", unknown)?, None, "{unknown}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn save_never_restores_a_revoked_nonce() -> Result<()> {
         let tmp = tempfile::tempdir_in("/tmp")?;
         let store = BindingStore::open_at(tmp.path().join("bindings"))?;
@@ -506,6 +644,139 @@ mod tests {
         fs::write(dir.join("broken.json"), b"{")?;
         assert!(store.revoke_machine(&paired("other", 'e')?).is_err());
         assert_eq!(state("other")?, Some(HostBindingState::Revoked));
+        Ok(())
+    }
+
+    /// It was read, and then somebody paired the Node or launched another one.
+    #[test]
+    fn a_record_that_has_changed_or_is_new_is_not_removed() -> Result<()> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let dir = tmp.path().join("bindings");
+        let store = BindingStore::open_at(dir.clone())?;
+        let record = paired("one", 'b')?;
+        let asked_at = SystemTime::now();
+        let write = |record: &HostBinding, age: u64| -> Result<()> {
+            store.save(record, Some("dev"))?;
+            let file = File::options().write(true).open(dir.join("one.json"))?;
+            Ok(file.set_modified(asked_at - Duration::from_secs(age))?)
+        };
+        let mut other = record.clone();
+        other.nonce = Blake3Digest::new("2".repeat(64))?;
+        for (stored, age) in [(&other, 3_600), (&record, NODE_RECORD_SETTLE_SECONDS - 1)] {
+            write(stored, age)?;
+            let before = fs::read(dir.join("one.json"))?;
+            assert!(!store.remove_settled(&record, asked_at)?);
+            assert_eq!(fs::read(dir.join("one.json"))?, before);
+            assert!(store.resolve("dev")?.is_some());
+        }
+        write(&record, NODE_RECORD_SETTLE_SECONDS)?;
+        assert!(store.remove_settled(&record, asked_at)?);
+        assert!(store.resolve("dev")?.is_none() && store.resolve("one")?.is_none());
+        // Another command was faster.
+        assert!(!store.remove_settled(&record, asked_at)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_name_does_not_move_while_the_record_of_its_node_is_there() -> Result<()> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let dir = tmp.path().join("bindings");
+        let store = BindingStore::open_at(dir.clone())?;
+        let (one, two) = (paired("one", 'b')?, paired("two", 'c')?);
+        assert!(store.save(&one, Some("dev"))?);
+        // A second time is the same, and `one` is its name anyway.
+        assert!(store.save(&one, Some("dev"))? && store.save(&one, Some("one"))?);
+        for taken in ["dev", "one"] {
+            assert!(!store.save(&two, Some(taken))?, "{taken}");
+            assert_eq!(store.resolve(taken)?.as_ref(), Some(&one));
+        }
+        assert_eq!(store.resolve("two")?.as_ref(), Some(&two));
+        assert_eq!(store.name_of("two")?, None);
+        // Another case is another name, also where files ignore it.
+        assert!(store.save(&two, Some("Dev"))? && store.save(&two, Some("ONE"))?);
+
+        fs::write(dir.join("one.json"), b"{")?;
+        assert!(!store.save(&two, Some("dev"))?, "it may still run");
+        // By hand, which leaves the name.
+        fs::remove_file(dir.join("one.json"))?;
+        assert!(store.save(&two, Some("dev"))?);
+        assert_eq!(store.resolve("dev")?, Some(two));
+        Ok(())
+    }
+
+    #[test]
+    fn of_two_launches_at_one_time_one_gets_the_name() -> Result<()> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let dir = tmp.path().join("bindings");
+        let writers: Vec<_> = (0..8)
+            .map(|n| {
+                let (dir, id) = (dir.clone(), format!("n-{n}"));
+                std::thread::spawn(move || {
+                    let store = BindingStore::open_at(dir)?;
+                    store.save(&paired(&id, 'b')?, Some("dev"))
+                })
+            })
+            .collect();
+        let mut named = Vec::new();
+        for (n, writer) in writers.into_iter().enumerate() {
+            let Ok(saved) = writer.join() else {
+                return Err(std::io::Error::other("a writer panicked").into());
+            };
+            if saved? {
+                named.push(format!("n-{n}"));
+            }
+        }
+        let store = BindingStore::open_at(dir)?;
+        assert_eq!(store.list()?.len(), 8, "no record is lost");
+        let owner = store.resolve("dev")?.map(|record| record.host_id);
+        assert_eq!(named, owner.into_iter().collect::<Vec<_>>());
+        Ok(())
+    }
+
+    /// Each has looked before the other one was there.
+    #[test]
+    fn of_two_enrollments_with_one_handle_the_first_stays() -> Result<()> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let store = BindingStore::open_at(tmp.path().join("bindings"))?;
+        let (first, second) = (paired("mac", 'b')?, paired("mac", 'c')?);
+        assert!(store.save_enrolled(&first, "mac")?);
+        let refused = store.save_enrolled(&second, "mac");
+        assert!(matches!(refused, Err(Error::ConfigInvalid { .. })));
+        assert_eq!(store.resolve("mac")?.as_ref(), Some(&first));
+        // The same Node can be enrolled again.
+        assert!(store.save_enrolled(&first, "mac")?);
+
+        // A launch was faster.
+        let launched = paired("n-1", 'd')?;
+        assert!(store.save(&launched, Some("dev"))?);
+        let refused = store.save_enrolled(&paired("dev", 'e')?, "dev");
+        assert!(matches!(refused, Err(Error::ConfigInvalid { .. })));
+        assert_eq!(store.resolve("dev")?.as_ref(), Some(&launched));
+        assert_eq!(store.read_by_id("dev")?, None);
+
+        // The record of a machine that costs money is kept in any case.
+        let other = paired("n-2", 'f')?;
+        assert!(!store.save_enrolled(&other, "dev")?);
+        assert_eq!(store.resolve("n-2")?, Some(other));
+        assert_eq!(store.resolve("dev")?, Some(launched));
+
+        // Somebody has deleted the file of the Node that had the name.
+        fs::remove_file(tmp.path().join("bindings/n-1.json"))?;
+        let third = paired("dev", 'e')?;
+        assert!(store.save_enrolled(&third, "dev")?);
+        assert_eq!(store.resolve("dev")?, Some(third));
+        Ok(())
+    }
+
+    #[test]
+    fn names_that_cannot_be_read_keep_the_record() -> Result<()> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let dir = tmp.path().join("bindings");
+        let store = BindingStore::open_at(dir.clone())?;
+        store.save(&paired("one", 'b')?, None)?;
+        fs::write(dir.join(ALIASES_FILE), b"{")?;
+        assert!(store.remove("one").is_err());
+        assert!(store.read_by_id("one")?.is_some());
         Ok(())
     }
 

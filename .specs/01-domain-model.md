@@ -62,7 +62,7 @@ Space identifiers (`SpaceName`, `WorkspaceName`, `SpaceId`), cryptographic grant
 
 ## Relationships
 
-Provider lookup through the selected `kleya-node-<provider>` plugin (`node-provider/v1`) remains authoritative for cloud Node selection. A private local `HostBinding` indexed by provider, scope, and immutable host ID (see [`core/specs/01-identity-and-enrollment.md`](core/specs/01-identity-and-enrollment.md)) supplies post-quantum trust state only. Bare-metal, macOS, and container Nodes enroll directly into `HostBinding` via `--fingerprint` without a cloud compute provider plugin.
+Provider lookup through the selected `kleya-node-<provider>` plugin (`node-provider/v1`) remains authoritative for cloud Node selection. A private local `HostBinding` indexed by provider, scope, and immutable host ID (see [`core/specs/01-identity-and-enrollment.md`](core/specs/01-identity-and-enrollment.md)) supplies post-quantum trust state only. On one host, a name belongs to at most one `HostBinding` and never moves to another while that exists (see [Names of Nodes](06-launch-and-connect.md#names-of-nodes)). Bare-metal, macOS, and container Nodes enroll directly into `HostBinding` via `--fingerprint` without a cloud compute provider plugin.
 
 ---
 
@@ -71,7 +71,7 @@ Provider lookup through the selected `kleya-node-<provider>` plugin (`node-provi
 Mapped by each compute provider plugin (`ProviderNodeState` in [`nodes/specs/canonical-types.schema.json`](nodes/specs/canonical-types.schema.json)):
 
 ```text
-   pending ── Launch ──▶ running ── Terminate ──▶ stopping ──▶ terminated
+   pending ── Launch ──▶ running ── Terminate ──▶ terminating ──▶ terminated
                             │
                             ├── stopping ──▶ stopped
                             │

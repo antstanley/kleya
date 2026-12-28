@@ -1,19 +1,22 @@
 //! `kleya space status`: what a Space has on this host, also without a running daemon.
 
 use super::{
+    ask_local_space,
     grants::describe_access,
-    load_space_config,
+    host_files, load_space_config,
     local_copy::{self, left_copy},
     map_space_ipc_error,
     owner::access_copy_path,
     place::{both_places, Setting},
     quarantine::Unrestored,
-    send_local_space_ipc, spaces_config_dir,
+    silence::Silence,
+    spaces_config_dir,
     unmount::hint_each,
     utc,
 };
 use crate::{
     bus::{is_invalid_reply, resolve_runtime_paths},
+    caller::Kleya,
     envelope::print_json_data,
     output,
 };
@@ -28,6 +31,7 @@ use space_core::{
     },
 };
 use std::io;
+use tokio_util::sync::CancellationToken;
 
 /// What `store.json` says of a local store on this host. `None` means that there is no store.
 /// Fails if its place is missing.
@@ -69,24 +73,27 @@ impl Places {
         format!("{shown} configured_store_dir={}", self.configured)
     }
 
-    fn hint_move(&self, cfg: &ParsedConfig, space: &SpaceName) -> Result<()> {
+    fn hint_move(&self, space: &SpaceName) {
         if !self.agree() {
-            let command = Setting::of(cfg, space)?.command(&format!("store move {space}"));
             output::hint(format_args!(
                 "the local store of space '{space}' is not where the configuration says; \
-                 `{command}` moves it there once the Space is unmounted"
+                 `{Kleya} space store move {space}` moves it there once the Space is unmounted"
             ));
         }
-        Ok(())
     }
 }
 
 /// Dispatch `kleya space status NAME [--json]`.
-pub(super) async fn run_status(cfg: &ParsedConfig, space: &SpaceName, json: bool) -> Result<i32> {
+pub(super) async fn run_status(
+    cfg: &ParsedConfig,
+    space: &SpaceName,
+    json: bool,
+    cancel: &CancellationToken,
+) -> Result<i32> {
     let request = SpaceIpcRequest::Status {
         ipc_version: IPC_VERSION_V1,
     };
-    match send_local_space_ipc(space.as_str(), &request).await {
+    match ask_local_space(space, &request, cancel).await {
         Ok(SpaceIpcResponse::Error { code, reason }) => {
             Err(map_space_ipc_error(code, space.as_str(), None, reason))
         }
@@ -101,9 +108,10 @@ pub(super) async fn run_status(cfg: &ParsedConfig, space: &SpaceName, json: bool
             if let Some(unrestored) = unrestored {
                 unrestored.hint(space, None);
             }
-            places.hint_move(cfg, space).map(|()| 0)
+            places.hint_move(space);
+            Ok(0)
         }
-        Err(err) if is_invalid_reply(&err) => Err(err),
+        Err(err) if is_invalid_reply(&err) || matches!(err, Error::UserAborted) => Err(err),
         Err(err) => {
             let kept = KeptHere {
                 store: retained_store(space)?,
@@ -112,7 +120,8 @@ pub(super) async fn run_status(cfg: &ParsedConfig, space: &SpaceName, json: bool
             let space_id = kept.space_id().ok_or(err)?;
             let places = Places::find(cfg, space, None)?;
             print_kept(space, space_id, &kept, &places, json)?;
-            places.hint_move(cfg, space).map(|()| 0)
+            places.hint_move(space);
+            Ok(0)
         }
     }
 }
@@ -226,6 +235,7 @@ fn print_status(
         copy,
         store_dir: _,
         quarantines,
+        host_files: outside,
         manifest_missing,
     } = status
     else {
@@ -260,6 +270,7 @@ fn print_status(
             "lost_writes": lost_writes,
             "copy": copy,
             "quarantines": quarantines,
+            "host_files": outside,
             "manifest_missing": manifest_missing,
         }))?;
         return Ok(());
@@ -278,6 +289,7 @@ fn print_status(
     if let Some(grant) = grant {
         output::line(grant_line(&grant))?;
     }
+    let silent = durability.as_ref().and_then(Silence::of);
     for line in copy.iter().flat_map(|copy| local_copy::lines(copy)) {
         output::line(line)?;
     }
@@ -287,7 +299,13 @@ fn print_status(
     if let Some(hydration) = hydration {
         print_hydration(&hydration)?;
     }
+    for status in &outside {
+        output::line(host_files::line(status))?;
+    }
     hint_each([stuck_mount, lost_writes]);
+    if let Some(silent) = silent {
+        silent.hint();
+    }
     Ok(())
 }
 
@@ -423,11 +441,11 @@ pub(super) struct Mounted {
 /// mounted it.
 ///
 /// That the daemon does not answer is no reason to fail, because the Space is mounted.
-pub(super) async fn after_mount(space: &SpaceName) -> Mounted {
+pub(super) async fn after_mount(space: &SpaceName, cancel: &CancellationToken) -> Mounted {
     let request = SpaceIpcRequest::Status {
         ipc_version: IPC_VERSION_V1,
     };
-    let answer = send_local_space_ipc(space.as_str(), &request).await;
+    let answer = ask_local_space(space, &request, cancel).await;
     let unrestored = answer.as_ref().ok().and_then(Unrestored::of);
     let Ok(SpaceIpcResponse::Status {
         stuck_mount,
@@ -451,11 +469,11 @@ pub(super) async fn after_mount(space: &SpaceName) -> Mounted {
 }
 
 /// Say which edits of this host are in quarantine, to somebody who has attached a workspace.
-pub(super) async fn after_attach(space: &SpaceName) {
+pub(super) async fn after_attach(space: &SpaceName, cancel: &CancellationToken) {
     let request = SpaceIpcRequest::Status {
         ipc_version: IPC_VERSION_V1,
     };
-    let answer = send_local_space_ipc(space.as_str(), &request).await;
+    let answer = ask_local_space(space, &request, cancel).await;
     let unrestored = answer.ok().as_ref().and_then(Unrestored::of);
     if let Some(unrestored) = unrestored {
         unrestored.hint(space, None);
@@ -464,14 +482,18 @@ pub(super) async fn after_attach(space: &SpaceName) {
 
 /// Say which parts of the repository do not travel with a released workspace. That the daemon does
 /// not answer any more is no reason to fail, because the release is done.
-pub(super) async fn warn_of_local_commits(space: &SpaceName, workspace: &WorkspaceName) {
+pub(super) async fn warn_of_local_commits(
+    space: &SpaceName,
+    workspace: &WorkspaceName,
+    cancel: &CancellationToken,
+) {
     let request = SpaceIpcRequest::Status {
         ipc_version: IPC_VERSION_V1,
     };
     let Ok(SpaceIpcResponse::Status {
         durability: Some(durability),
         ..
-    }) = send_local_space_ipc(space.as_str(), &request).await
+    }) = ask_local_space(space, &request, cancel).await
     else {
         return;
     };

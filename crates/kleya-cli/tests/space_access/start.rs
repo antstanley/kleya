@@ -145,7 +145,7 @@ async fn an_interrupt_ends_the_wait_for_the_old_daemon() {
     let machine = &site.bench.machine;
     let out = machine.stop(&["mount", "alpha"], Signal::INT, started);
     let out = out.await;
-    assert_eq!(out.code, Some(10), "{out:?}");
+    assert_eq!(out.code, Some(130), "{out:?}");
     assert!(begun.elapsed() < Duration::from_secs(4), "{out:?}");
     assert!(programs.serving.lock().unwrap().is_none());
 }
