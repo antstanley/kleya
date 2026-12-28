@@ -4,6 +4,7 @@ A session over the Agent Client Protocol (ACP) starts the servers and lists the 
 question is asked, so most points need no model. See README.md.
 """
 
+import contextlib
 import json
 import os
 import pathlib
@@ -23,7 +24,8 @@ QUIET_SECONDS = 10
 MODEL_SECONDS = 180
 SETTINGS = ".kiro/settings/mcp.json"
 PERMISSIONS = ".kiro/settings/permissions.yaml"
-RULE = 'rules:\n  - capability: mcp\n    match: ["check-stdio/*"]\n    effect: allow\n'
+TOOL_RULE = 'rules:\n  - capability: mcp\n    match: ["check-stdio/*"]\n    effect: allow\n'
+SKILL_RULE = 'rules:\n  - capability: skill\n    match: ["*-skill"]\n    effect: allow\n'
 # The user's file with a comment and a trailing comma.
 COMMENTS = '{\n   // mine\n   "mcpServers": {},\n}\n'
 # Real configuration that no run may change, below the home directory.
@@ -304,47 +306,87 @@ def custom_agents(run):
     return points
 
 
-def model_points(run):
-    """Four questions to a model: a skill, and one tool without and with each approval."""
-    points = {}
-    tool = server.tool_name("check-stdio")
-    ask = f"Call the tool {tool} once and answer only with the word that it gives. " \
-          "Use no other tool."
-    calls = lambda: sum(r["server"] == "check-stdio, call" for r in run.records())  # noqa: E731
+class Chat:
+    """Questions to a model in runs without a terminal."""
 
-    def chat(question, *options):
+    def __init__(self, run):
+        self.run = run
+
+    def ask(self, question, *options):
+        """How often the tool of `check-stdio` ran, and the output."""
+        def calls():
+            return sum(r["server"] == "check-stdio, call" for r in self.run.records())
+
         before = calls()
-        text = run.call(
-            "chat", f"--{engine(run)}", "--no-interactive", "--require-mcp-startup",
-            "--model", run.model, *options, question, timeout=MODEL_SECONDS,
+        question += " If a call is denied, stop at once and say so."
+        text = self.run.call(
+            "chat", f"--{engine(self.run)}", "--no-interactive", "--require-mcp-startup",
+            "--model", self.run.model, *options, question, timeout=MODEL_SECONDS,
         )
-        run.questions += 1
-        run.credits += sum(float(c) for c in re.findall(r"Credits: ([0-9.]+)", text))
+        self.run.questions += 1
+        # Only V3 shows them.
+        self.run.credits += sum(float(c) for c in re.findall(r"Credits: ([0-9.]+)", text))
         return calls() - before, text
 
-    def allowed(*options):
-        called, text = chat(ask, *options)
-        return "ok" if called and server.WORD in text.lower() else "not seen"
+    def skills(self, *options):
+        """Which skills the model has read, and whether a call was denied."""
+        words = self.run.words
+        _, text = self.ask(f"Load the skills {' and '.join(words)}, and answer only with "
+                           "the word that each names.", *options)
+        return [name for name, word in words.items() if word in text.lower()], "[denied]" in text
 
-    def denied():
-        called, text = chat(ask)
-        if called:
-            return "FAIL the tool ran"
-        tried = "[denied]" in text and tool in text
-        return "ok" if tried else "not seen: a call that was denied"
+    def tool(self, *options):
+        """Whether the tool ran and its answer arrived, and whether the call was denied."""
+        tool = server.tool_name("check-stdio")
+        called, text = self.ask(f"Call the tool {tool} once and answer only with the word that "
+                                "it gives. Use no other tool.", *options)
+        return bool(called and server.WORD in text.lower()), "[denied]" in text and tool in text
 
-    question = f"Load the skills {' and '.join(run.words)}. Answer with the word that each names."
-    _, text = chat(question)
-    lacking = [name for name, word in run.words.items() if word not in text.lower()]
-    run.skills = run.skills or [name for name in run.words if name not in lacking]
-    points["a model uses the skills"] = f"not seen: {', '.join(lacking)}" if lacking else "ok"
-    points["tool without an approval"] = denied()
-    points["tool with --trust-tools=@check-stdio"] = allowed("--trust-tools=@check-stdio")
-    file = run.home / PERMISSIONS
-    file.write_text(RULE)
+
+@contextlib.contextmanager
+def user_file(run, path, text):
+    """A file of the user, only for this block."""
+    file = run.home / path
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text(text)
     try:
-        # V2 does not read this file.
-        points["tool with permissions.yaml"] = allowed() if engine(run) == "v3" else denied()
+        yield
     finally:
         file.unlink()
+
+
+def refused(result):
+    """The outcome of a call that must be denied. A model that did not try it proves nothing."""
+    done, denied = result
+    if done:
+        return "FAIL it ran"
+    return "ok" if denied else "not seen: a call that was denied"
+
+
+def model_points(run):
+    """Five questions to a model: skills and a tool, without and with an approval."""
+    chat = Chat(run)
+    points = {"skills without an approval": refused(chat.skills())}
+    if engine(run) == "v3":
+        with user_file(run, PERMISSIONS, SKILL_RULE):
+            read, _ = chat.skills()
+    else:
+        # V2 reads the file of a skill with its tool `read`, which this agent may use only there.
+        places = {"read": {"allowedPaths": [f"{run.home}/.kiro/skills"]}}
+        agent = {"name": "check-skills", "description": "check", "prompt": "Answer briefly.",
+                 "tools": ["read"], "toolsSettings": places}
+        with user_file(run, ".kiro/agents/check-skills.json", json.dumps(agent)):
+            read, _ = chat.skills("--agent", "check-skills")
+    run.skills = run.skills or read
+    lacking = run.words.keys() - read
+    points["skills with an approval"] = f"not seen: {sorted(lacking)}" if lacking else "ok"
+    points["tool without an approval"] = refused(chat.tool())
+    done, _ = chat.tool("--trust-tools=@check-stdio")
+    points["tool with --trust-tools=@check-stdio"] = "ok" if done else "not seen"
+    with user_file(run, PERMISSIONS, TOOL_RULE):
+        result = chat.tool()
+    if engine(run) == "v3":
+        points["tool with permissions.yaml"] = "ok" if result[0] else "not seen"
+    else:
+        points["V2 ignores permissions.yaml"] = refused(result)
     return points

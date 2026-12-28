@@ -224,6 +224,8 @@ class Run:
             write(self.home / self.settings, self.before)
         self.program = options.attach
         self.attach(self.home, self.state, "library")
+        # A later Library of the run has contents of its own beside these.
+        self.contents = next(self.state.glob("library/*/plugins/check"), None)
         path = [str(pathlib.Path(self.binary).parent), options.path, "/usr/bin", "/bin"]
         self.env = {
             "HOME": str(self.home),
@@ -455,7 +457,6 @@ def verify(run, skills):
         wrong = [r for r in found if any(r[key] != value for key, value in expected.items())]
         return f"FAIL {json.dumps(wrong[0])}" if wrong else "ok"
 
-    contents = next(run.state.glob("library/*/plugins/check"), None)
     data = run.state / "library/data/check"
     results = {
         "stdio, hostile value": outcome("check-stdio", {
@@ -464,9 +465,9 @@ def verify(run, skills):
             "env": {"CHECK_TOKEN": SECRET, **LITERALS},
         }),
         "stdio of a plugin": outcome("check-plugin", {
-            "args": [f"{contents}/x", f"{data}/y"],
-            "cwd": str(contents),
-            "env": {"CHECK_TOKEN": SECRET, "PLUGIN_ROOT": str(contents), "PLUGIN_DATA": str(data)},
+            "args": [f"{run.contents}/x", f"{data}/y"],
+            "cwd": str(run.contents),
+            "env": {"CHECK_TOKEN": SECRET, "PLUGIN_ROOT": str(run.contents), "PLUGIN_DATA": str(data)},
         }),
         "http, literal headers": outcome("/literal", {"headers": LITERAL_HEADERS}),
     }
