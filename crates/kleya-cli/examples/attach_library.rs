@@ -4,9 +4,9 @@
 //! [<LIBRARY>]`. Without a Library, the attached one is removed.
 
 use kleya_core::{Error, Result};
-use node_core::{library::LibraryOutcome, RemoteMachine};
-use node_daemon::library::{LibraryStore, Options};
-use std::{io, path::Path};
+use library_store::{HomeLock, LibraryStore, Locking, Options};
+use node_core::library::{limits::LIBRARY_LOCK_WAIT_SECONDS, machine::Managed, LibraryOutcome};
+use std::{io, path::Path, time::Duration};
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -19,11 +19,21 @@ fn main() -> Result<()> {
             })
         }
     };
-    let store = LibraryStore::open(Path::new(home), Path::new(state))?;
+    let home = Path::new(home);
+    let wait = Duration::from_secs(LIBRARY_LOCK_WAIT_SECONDS);
+    let locking = HomeLock::wait(home, wait)?;
+    if matches!(locking, Locking::Taken) {
+        return Err(Error::Io(io::Error::other("the home directory is locked")));
+    }
+    let store = LibraryStore::open(home, Path::new(state))?;
     let report = if let Some(library) = library {
         let (library, _) = kleya_cli::library::load(library)?;
-        let machine = RemoteMachine::parse(br#"{"version":1}"#)?;
-        store.attach(&library, Options::default(), &machine, "/usr/bin:/bin")?
+        store.attach(
+            &library,
+            Options::default(),
+            &Managed::default(),
+            "/usr/bin:/bin",
+        )?
     } else {
         store.detach(Options::default())?
     };
