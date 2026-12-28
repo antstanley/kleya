@@ -1,6 +1,6 @@
 # Change: Check with a logged-in Kiro CLI that it understands a Library
 
-**Status:** Proposed · **Date:** 2026-12-28 · **Owner:** Kleya maintainers · **Target:** Repo-wide (testing), with the adapter for `kiro` in nodes
+**Status:** Merged · **Merged:** 2026-12-28 · **Date:** 2026-12-28 · **Owner:** Kleya maintainers · **Target:** Repo-wide (testing), with the adapter for `kiro` in nodes
 
 `tools/library-harness-check` will run Kiro CLI with the login that `kiro-cli login` left on a machine, on macOS and Linux, and with both of its engines. It will show which statements about Kiro in `docs/library.md` are true. What turns out to be wrong is corrected in the adapter or in the documentation with the same change.
 
@@ -8,7 +8,7 @@
 
 ## Motivation
 
-Kleya writes skills and MCP servers for Kiro CLI, and nobody has seen Kiro use them. The adapter follows the documentation and the contents of the package. Without a login, Kiro does not even list its servers, so [Serve OMP and Kiro from a Library](2026-12-27-library_harnesses.md) left six questions open, and `docs/library.md` lists all of Kiro as not checked.
+Kleya writes skills and MCP servers for Kiro CLI, and nobody has seen Kiro use them. The adapter follows the documentation and the contents of the package. Without a login, Kiro does not even list its servers, so [Serve OMP and Kiro from a Library](../2026-12-27-library_harnesses.md) left six questions open, and `docs/library.md` lists all of Kiro as not checked.
 
 The tool can use only an API key, which Kiro gives to paid plans. It gives each run a `HOME` of its own, where a login with `kiro-cli login` does not count, and it finds leftover processes through `/proc`, which macOS does not have.
 
@@ -18,9 +18,9 @@ The tool can use only an API key, which Kiro gives to paid plans. It gives each 
 
 | Canonical page | Nature of change |
 |---|---|
-| [`08-testing.md`](../08-testing.md) | Add a section on the check with real harnesses: its logins, what it may touch, what counts as passed |
+| [`08-testing.md`](../../08-testing.md) | Add a section on the check with real harnesses: its logins, what it may touch, what counts as passed |
 
-`nodes/specs/06-library.md` does not exist yet. Statements about Kiro that the check corrects go into the blocks for that page in [Serve OMP and Kiro from a Library](2026-12-27-library_harnesses.md), which are not merged. User documentation changes with the result: [`docs/library.md`](../../docs/library.md) and the [README of the tool](../../tools/library-harness-check/README.md).
+`nodes/specs/06-library.md` does not exist yet. Statements about Kiro that the check corrects go into the blocks for that page in [Serve OMP and Kiro from a Library](../2026-12-27-library_harnesses.md), which are not merged. User documentation changes with the result: [`docs/library.md`](../../../docs/library.md) and the [README of the tool](../../../tools/library-harness-check/README.md).
 
 ---
 
@@ -32,7 +32,7 @@ A new section before "Snapshot tests":
 
 > ## Checks with real harnesses
 >
-> [`tools/library-harness-check`](../tools/library-harness-check/README.md) attaches a Library to a home directory of its own, starts real harnesses and compares what two recording MCP servers got with what the Library defines. A person runs it after a change to an adapter. CI does not, because it would have to download the harnesses and log in.
+> [`tools/library-harness-check`](../../../tools/library-harness-check/README.md) attaches a Library to a home directory of its own, starts real harnesses and compares what two recording MCP servers got with what the Library defines. A person runs it after a change to an adapter. CI does not, because it would have to download the harnesses and log in.
 >
 > Kiro CLI shows nothing without a login. The check can use one in two ways:
 >
@@ -45,7 +45,7 @@ A new section before "Snapshot tests":
 >
 > - The check reads, copies and moves no file of the login. Kiro finds it by itself.
 > - Kleya's files go only below the directory of the run. The check compares `~/.kiro/settings`, `~/.kiro/skills` and `~/.agents/skills` before and after by their digests, and a difference is a failure.
-> - It never passes `--trust-all-tools`. The only tools that a run approves are those of the servers of the check.
+> - It never passes `--trust-all-tools`. A run approves only the tools of the servers of the check and reading its skills.
 > - It ends only processes that carry the mark of the run in their environment. `HOME` is no such mark here, because every process of the user has the same.
 >
 > A point is `ok`, `FAIL`, `not seen` or `not checked`. The first is a pass and the last is none: it names what is missing. A point about a refusal is `ok` only if the harness tried the call.
@@ -69,16 +69,43 @@ Each is checked with `--v3` and with `--v2`. "Free" means without a question to 
 | 7 | An `mcp.json` with comments and a trailing comma is read | The user's file has both before the attach | As 2 | Free |
 | 8 | Skills in `~/.kiro/skills` are found | The commands and context of the session, or an answer | Each skill is named, or the answer has the word in its text | Free, or with 10 |
 | 9 | Whether `~/.agents/skills` is read | Names of the skills that the user has there, in the same session | V3 names them. V2 is only observed | Free |
-| 10 | A model uses a skill | `chat --no-interactive`, a question for a word that is only in the text of the skill | The word is in the answer | 1 call |
+| 10 | A model uses a skill once that is approved, and is denied before | `chat --no-interactive`, a question for a word that is only in the text of the skill | Denied, then the word is in the answer | 2 calls |
 | 11 | A tool of a server is denied without an approval | `chat --no-interactive`, a request to call it | Kiro tried and denied it, and the server got no call | 1 call |
 | 12 | `--trust-tools=@server` allows it | The same with the option | The server got the call | 1 call |
-| 13 | `permissions.yaml` allows it with V3 | The same with the file, without the option | V3: the server got the call. V2 is only observed | 1 call |
+| 13 | `permissions.yaml` allows it with V3, and V2 does not read the file | The same with the file, without the option | V3: the server got the call. V2: denied | 1 call |
 | 14 | A running session takes up a changed `mcp.json`, and a new server gets the environment that the session has | Attach a second Library while the session of 2 runs | The new server is started, with the credential that the session has and without another one | Free, or 1 call if only a turn triggers it |
-| 15 | A custom agent gets the servers only with `"includeMcpJson": true` | Two agents, one session each | One starts the servers, the other none | Free |
+| 15 | What a custom agent gets with and without `"includeMcpJson": true` | Three agents, one session each | As in the results below | Free |
 | 16 | The first start with only Kleya's files works | A directory without any setting of the user | As 2 | Free |
 | 17 | The settings of the user are the same after a detach | Compare the file | Every byte | Free |
 
-A full run needs about 4 calls for each engine, with the cheapest model that calls tools.
+A full run needs 5 calls for each engine, with the cheapest model that calls tools.
+
+### Results
+
+On 2026-12-28 with Kiro CLI 3.14.0 on macOS 27, arm64, with the login of `kiro-cli login`. "Wrong" means that `docs/library.md` said something else before.
+
+| # | V3 | V2 |
+|---|---|---|
+| 1 | Proven | Proven. The command is the same for both |
+| 2, 3, 4 | Proven, also for a value with `${HOME}` in a header. A credential that begins with `()` does not arrive | Proven, also for both of these values |
+| 5 | Proven | Proven |
+| 6 | Both hosts work. The advice to write `localhost` was wrong | The same |
+| 7 | Read, also with a byte order mark | **The whole file is ignored** for a comment, a trailing comma or a byte order mark, and a run says nothing |
+| 8 | Proven. Of two skills with one name, the one in `.kiro/skills` is loaded, seen with a workspace | Proven |
+| 9 | Read | Not read |
+| 10 | Proven. The approval is a rule with `capability: skill`. The guide did not say that one is needed | Proven. The approval is `toolsSettings.read.allowedPaths` of an agent |
+| 11 | Proven. The run exits `0` | The same |
+| 12 | Proven | Proven, but not with a custom agent: there `allowedTools` in its file is needed |
+| 13 | Proven | Not read, as documented |
+| 14 | Proven, without a question in between | The same |
+| 15 | With `includeMcpJson`, or with `"tools": ["*"]` even if it is `false`. "Only" was wrong | Only with `includeMcpJson`, and `tools` must name the server |
+| 15, skills | An agent knows them without `resources`. The guide was wrong, and so is Kiro's page on skills. Its [agent reference](https://kiro.dev/docs/custom-agents/configuration-reference.md) is right | The same, unless `chat.disableInheritingDefaultResources` is set |
+| 16 | Proven. The first screen in a terminal is the same as without Kleya's files | Proven for a session over ACP |
+| 17 | Proven | Proven |
+
+One thing nobody had asked: of several tools with one name, V2 offers only one, from a server that differs from run to run. V3 offers all of them.
+
+The adapter needed no change. Its comments and the guide did.
 
 ### Isolation
 
@@ -91,14 +118,14 @@ Kiro documents [`KIRO_HOME`](https://kiro.dev/docs/configuration.md) for a separ
 - `tools/library-harness-check/check.py` — `--stored-login`, the mark for processes, `ps` in place of `/proc` on macOS, the scope of `mcp list`.
 - `tools/library-harness-check/kiro.py` — the sessions over ACP and the points that only Kiro has.
 - `tools/library-harness-check/server.py` — answer and record `tools/call`.
-- [`crates/node-core/src/library/harness/kiro.rs`](../../crates/node-core/src/library/harness/kiro.rs) — only if a statement is wrong.
+- [`crates/node-core/src/library/harness/kiro.rs`](../../../crates/node-core/src/library/harness/kiro.rs) — only if a statement is wrong.
 
 ---
 
 ## Merge plan
 
 1. Add the section to `08-testing.md` and set its date.
-2. Write the results into this document and into [Serve OMP and Kiro from a Library](2026-12-27-library_harnesses.md): the table of results, the blocks that are wrong, and the open questions that are answered.
+2. Write the results into this document and into [Serve OMP and Kiro from a Library](../2026-12-27-library_harnesses.md): the table of results, the blocks that are wrong, and the open questions that are answered.
 3. Correct `docs/library.md` and the README of the tool.
 4. Set this document to `Merged` with the date, move it to `.specs/changes/merged/`, correct its links, and move its entry in `.specs/README.md`.
 
@@ -117,4 +144,6 @@ Kiro documents [`KIRO_HOME`](https://kiro.dev/docs/configuration.md) for a separ
 
 **Open questions**
 
-(None at this stage.)
+- Does the same hold on Linux, and with an API key? Nobody has run it there with a login. *Recommendation:* run the check on a Node when a key is at hand.
+- Does `--trust-tools=@server` work in V3 with a custom agent? It was tried only without one.
+- Does `~` in `allowedPaths` mean the home directory for V2? Kiro documents it. The check used an absolute path, because the real `~/.kiro` is not to be touched.
