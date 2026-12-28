@@ -225,21 +225,22 @@ At the end of the section:
 >
 > `kleya space exec` sets `JJ_CONFIG` to a list of paths, of which a later one wins:
 >
-> 1. If the caller has no `JJ_CONFIG`: `/etc/jj/config.toml` and `/etc/jj/conf.d`, as far as they exist, because `jj` reads them only while `JJ_CONFIG` is not set. Then the paths that `jj config path --user` prints.
-> 2. If the caller has one: its paths, unchanged.
-> 3. A directory in the [runtime directory](../../core/specs/03-capability-bus-ipc.md) that only `kleya` writes (mode `0500`), with one file.
+> 1. If the caller has no `JJ_CONFIG`: `/etc/jj/config.toml` and `/etc/jj/conf.d`, as far as they exist, because `jj` reads them only while `JJ_CONFIG` is not set. `jj` older than 0.43.0 never reads them, and does not get them. Then the paths that `jj config path --user` prints.
+> 2. If the caller has one: its paths, unchanged. Only those that an outer `kleya space exec` has added are left out.
+> 3. The directory `jj/<space>/<ws>/revset` in the [runtime directory](../../core/specs/03-capability-bus-ipc.md), which only `kleya` writes (mode `0500`), with the file `kleya.toml`.
 >
 > | Setting in the file | Value |
 > |---|---|
 > | `signing.behavior`, `signing.backend` | `"drop"`, `"ssh"` |
-> | `signing.key`, `signing.backends.ssh.program`, `signing.backends.ssh.allowed-signers` | As for Git above |
-> | `revsets.git-sign-on-push` | `"~signed() & mine()"`. For `jj` older than 0.48.0, which does not know it, `git.sign-on-push = true` instead |
+> | `signing.key`, `signing.backends.ssh.program`, `signing.backends.ssh.allowed-signers` | As for Git above, the key without `key::` |
+> | `revsets.git-sign-on-push` | `"~signed() & mine()"`. For `jj` older than 0.47.1, which does not know it, `git.sign-on-push = true` instead, in the directory `switch` in place of `revset` |
 > | `git.abandon-unreachable-commits` | `false`, the [managed setting](#jujutsu-jj-workspace-mechanics), for a repository that the daemon has not seen yet |
 >
-> The signing settings replace those of the user, as they do for Git, because the user's own key is not on a Node. All others stay. `jj config set --user` goes on to write to the user's file. If that does not exist yet, it fails with the path of the directory of `kleya` in its message, and the user has to create the file first. Without `jj` on the `PATH`, or without `commit_signing`, `JJ_CONFIG` stays as it was.
+> The signing settings replace those of the user, as they do for Git, because the user's own key is not on a Node. All others stay. `jj config set --user` goes on to write to the user's file. If that does not exist yet, it fails with the path of the directory of `kleya` in its message, and the user has to create the file first.
 >
+> - **Without signing**, `JJ_CONFIG` stays as it was: without `jj` on the `PATH` of `exec`, or without `commit_signing`. The same holds if `jj` is older than 0.39.0, reports a mistake in the user's settings or does not answer within `EXEC_JJ_TIMEOUT_SECONDS`, or if the file cannot be written. `exec` then says on stderr why `jj` does not sign, and starts the program.
 > - **If the daemon cannot sign**, `jj git push` fails with its message, exits `255` and pushes nothing. All other commands work, because they need no signature.
-> - **A push without a signature** is possible: outside `kleya space exec`, and with `git push`, because Git signs no commit that exists. `jj` also leaves commits of other authors unsigned. A remote that wants signatures has to demand them itself.
+> - **A push without a signature** is possible: outside `kleya space exec`, and with `git push`, because Git signs no commit that exists. `jj` also leaves commits of other authors unsigned, and those that it takes for immutable. A remote that wants signatures has to demand them itself.
 
 ### `.specs/spaces/specs/02-namespace-and-vcs.md` → Decisions (Add)
 
@@ -400,7 +401,7 @@ J3 and J4 depend on nothing and can start at once. The attribute files of macOS 
 
 The names that a snapshot has do not change, so hosts of both versions read each other's contributions (found by reading).
 
-**J3.** `git_signing_env` in [`service.rs`](../../crates/space-daemon/src/service.rs) gives the settings. `kleya` writes the file and builds the list, because only it runs with the environment of the user. `jj config path --user` prints one path for each line, and with `JJ_CONFIG=""` it exits `1`; treat that as an empty list. A directory is used and not a file, because `jj config set --user` writes to the first file of the list that it can use, and was seen to write into a file of mode `0400`.
+**J3.** `git_signing_env` in [`service.rs`](../../crates/space-daemon/src/service.rs) gives the settings. `kleya` writes the file and builds the list, because only it runs with the environment of the user. `jj config path --user` prints one path for each line. It is only asked without a `JJ_CONFIG`. It then fails only if `jj` cannot read the settings of the user, and no other command of `jj` works either: say so, and leave `JJ_CONFIG` alone. The settings need no new field in `exec-env`, since `kleya` reads them from the `GIT_CONFIG_*` variables there. An older daemon therefore works too. A directory is used and not a file, because `jj config set --user` writes to the first file of the list that it can use, and was seen to write into a file of mode `0400`. Two versions of `jj` can run in one workspace at the same time, so each form of the file has a directory of its own. `jj` 0.39.0 makes no repository beside a Git worktree, so its test has none. With two files in the list, it asks on a terminal which one `jj config set --user` is to write, and proposes that of the user.
 
 **J4.** Line 40 of [`setup_devbox.sh.j2`](../../crates/kleya-bootstrap-assets/assets/setup_devbox.sh.j2) becomes `jj-cli@<version>`, and `cargo install jj-cli` in [`ci.yml`](../../.github/workflows/ci.yml) gets `--version`. The macOS jobs go on with `brew install jj`, which cannot install an older version, and so show early what a new one breaks.
 

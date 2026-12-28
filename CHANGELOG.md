@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **`jj` signs your commits in `kleya space exec`**, with the key of the workspace, when you push them. Until then they are unsigned. A commit gets a new ID when it is signed, and `jj sign` signs work that is never pushed. Your own settings of `jj` stay, except those for signing. See [Signing with `jj`](docs/spaces.md#signing-with-jj).
+- **`kleya space verify-commit` says that a commit is not signed.** Before, it said `instance not found: name=not found: 'gpgsig header'`. It now exits `2` for such a commit, and no longer `3`.
+
 ## v0.1.0-rc.9
 
 This release brings the [Library](docs/library.md): skills and MCP servers for all your coding agents, written down once. It also prepares your AWS account with one command, gives programs on Nodes your stored secrets, and makes installs and builds in a Space faster.

@@ -81,7 +81,7 @@ async fn signs_at_the_push(path: Option<&Path>) {
         assert!(lines(&checked)[0].starts_with("verified=true "));
     }
     let refused = verify(&host, "other").await;
-    assert_ne!(refused.code, Some(0));
+    assert_eq!(refused.code, Some(2), "{refused:?}");
     assert!(refused.stderr.contains("is not signed"), "{refused:?}");
     host.end().await;
 }

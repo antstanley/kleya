@@ -158,7 +158,7 @@ pub(super) async fn set(
 
 fn not_signed(why: &dyn Display) {
     output::hint(format_args!(
-        "`jj` does not sign commits in this command: {why}"
+        "jj does not sign commits in this command: {why}"
     ));
 }
 
