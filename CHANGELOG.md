@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.1.0-rc.10
+
+### Fixed: Spaces
+
+- **New hosts of a Space get all branches again.** Once a Space had many commits, `kleya` could list a Git pack in a way that hosts which joined later did not find it. They showed no branches at all, and every host said `clean`. Your data was in the bucket all the time. This heals by itself: a new host finds such a pack, and after the update a host with access to the whole Space lists it again for older ones. Unmount the Space and mount it again after the update.
+- **A host publishes what the shared data lacks.** If the host has commits that a shared branch needs and that are not in the bucket, it stores them, and says `unpublished=repo/` until that is done.
+- **`kleya space status` says `state=incomplete`** in place of `clean` if commits of shared branches are missing on this host, and what to do. `last_applied` stays at the time when everything was there, and `kleya status` reports a problem after five minutes. See [Troubleshooting](docs/troubleshooting.md#commits-of--are-missing-here-and-in-the-shared-data).
+- A copy of a diverged branch whose commits are missing no longer keeps other branches from moving.
+
 ## v0.1.0-rc.9
 
 This release brings the [Library](docs/library.md): skills and MCP servers for all your coding agents, written down once. It also prepares your AWS account with one command, gives programs on Nodes your stored secrets, and makes installs and builds in a Space faster.

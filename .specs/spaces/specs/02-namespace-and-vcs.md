@@ -71,7 +71,7 @@ Attributes such as Finder tags therefore do not move with a workspace. Git and `
 
 | Path under `repo/` | Published | Merge rule |
 |---|---|---|
-| `.git/objects/`: loose objects, and `pack/pack-*` `.pack`, `.idx` and `.rev` files | Yes | Union; a pack without its index, or the reverse, is left out |
+| `.git/objects/`: loose objects, and `pack/pack-*` `.pack`, `.idx` and `.rev` files | Yes | Union; a pack without its index, or the reverse, is left out. All snapshots of the root [count together](03-sparse-storage-and-s3.md#shared-slice-publication) |
 | `.git/refs/`, `.git/packed-refs`, `.git/HEAD` | Yes, as one effective ref set | Per ref, [below](#shared-slices); the stored value of a symbolic ref wins |
 | `.git/config`: `remote.<name>.url`, `pushurl` and `fetch`, `branch.<name>.remote` and `merge` | Yes, except URLs that contain credentials or that Git hands to another program | Per key; the stored value wins a conflict |
 | `.git/worktrees/<ws>/`, except `*.lock` and `config.worktree` | In the workspace's `worktree_tree`; each host writes `gitdir` and `commondir` itself | Single writer |

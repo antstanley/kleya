@@ -507,12 +507,25 @@ A program that had a file of the Space open may get `Stale file handle`, or hang
 
 If the line begins with `unknown` and says that no reason is known, the machine has probably just woken up. Run `kleya status` again after a minute.
 
+### `commits of '...' are missing here and in the shared data`
+
+`kleya space status` says this with `state=incomplete`, and `kleya status` says `it cannot show all shared branches`. A branch or tag is there, but some of its commits are not in the bucket. This host shows the other branches, and none that lacks commits. Your files are not affected.
+
+A host with access to the whole Space that still has these commits publishes them by itself:
+
+1. Update `kleya` on that host, usually your own machine, and unmount the Space and mount it again there. `kleya space status` shows `unpublished=repo/` and `pending` or `publishing` until it is done.
+2. Wait a minute. The other hosts then show the branches by themselves.
+
+Versions up to `v0.1.0-rc.9` could cause this. When the list of shared files became large, they could list a Git pack in a way that hosts which joined later did not find it, and the host that had it said `clean`. If you cannot update that host now, update this one: it finds such a pack by itself.
+
+If it stays after ten minutes, no mounted host has the commits. Mount the Space on each host that has worked in it.
+
 ### Commits of another host do not appear
 
 Look at the `shared` line of `kleya space status <SPACE>` on both hosts.
 
 - **On the host with the commits**, `state=pending` means that they are not stored yet, and `failing` that they could not be. `last_error` says why. If the host is limited to workspaces and holds none, attach one: its commits are stored with it. `local_only=jj: …` means that `jj` is missing where `kleya-spaced` runs or older than 0.39.0, so other hosts do not see its bookmarks, and `local_only=repository: …` that the repository has a format that cannot be shared. `local_only=artifacts/<file>` means that the file was written directly to its path: rename it, for example with `mv`, to publish it.
-- **On the other host**, `last_error` names a contribution that could not be shown, for example because an object is damaged or Git holds a lock on the ref. It is tried again by itself, at the latest after ten minutes. `large objects are still being fetched` is no failure: files larger than 10 MiB arrive after the other commits.
+- **On the other host**, `state=incomplete` means that commits [are missing in the bucket](#commits-of--are-missing-here-and-in-the-shared-data). `last_error` names a contribution that could not be shown, for example because an object is damaged or Git holds a lock on the ref. It is tried again by itself, at the latest after ten minutes. `large objects are still being fetched` is no failure: files larger than 10 MiB arrive after the other commits.
 
 - **If the branch did not move although the commits are there**, it is checked out on that host. Its new value is at `space-shared/<branch>`. A branch that both hosts had changed is at `space-diverged/<branch>-<host>`. See [Branches that all hosts share](spaces.md#branches-that-all-hosts-share).
 
