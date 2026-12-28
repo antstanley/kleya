@@ -213,6 +213,16 @@ async fn without_a_jj_that_can_be_asked_the_variable_stays() {
         assert_eq!((made.code, made.stdout.as_str()), (Some(0), printed));
         assert!(!made.stderr.contains("jj"), "{made:?}");
     }
+    // One that is there and cannot be run is no missing one.
+    let bin = host.home.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    fs::write(bin.join("jj"), "").unwrap();
+    let mut command = host.exec_with(&["--no-host-files"], show);
+    command.env("PATH", &bin);
+    let made = ended(command).await;
+    assert_eq!(lines(&made), ["unset"]);
+    assert!(made.stderr.contains("Permission denied"), "{made:?}");
+
     // A user who has broken the settings is told, and the program starts all the same.
     let asked = host.exec(PATHS).await;
     let user = Path::new(lines(&asked)[0]);

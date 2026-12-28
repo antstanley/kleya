@@ -111,7 +111,7 @@ impl Signing {
             quoted(&self.program),
         );
         if let Some(signers) = &self.allowed_signers {
-            file += &format!("allowed-signers = {}\n", quoted(signers));
+            file.extend(["allowed-signers = ", &quoted(signers), "\n"]);
         }
         file += "\n[git]\nabandon-unreachable-commits = false\n";
         file += match at_push {
@@ -137,11 +137,7 @@ pub(super) async fn set(
     let set = std::env::var(JJ_CONFIG).ok();
     let (callers, is_nested) = callers_paths(set.as_deref(), &dir);
     if is_nested {
-        // It can be of another Space, and is not to stay if this one does not sign.
-        match callers.as_deref().map(std::env::join_paths) {
-            Some(Ok(callers)) => program.env(JJ_CONFIG, callers),
-            _ => program.env_remove(JJ_CONFIG),
-        };
+        take_back(program, callers.as_deref());
     }
     let Some(signing) = Signing::of(of_space) else {
         return;
@@ -156,14 +152,23 @@ pub(super) async fn set(
     }
 }
 
+/// Leave `program` only the paths of the caller. That of an outer `exec` can be of another Space,
+/// and is not to stay if this one does not sign.
+fn take_back(program: &mut Command, callers: Option<&[PathBuf]>) {
+    match callers.map(std::env::join_paths) {
+        Some(Ok(callers)) => program.env(JJ_CONFIG, callers),
+        _ => program.env_remove(JJ_CONFIG),
+    };
+}
+
 fn not_signed(why: &dyn Display) {
     output::hint(format_args!(
         "jj does not sign commits in this command: {why}"
     ));
 }
 
-/// The paths in the `JJ_CONFIG` of the caller without those of an outer `exec` in `dir`, and whether
-/// it had such ones. `None` if the caller has chosen no paths.
+/// The paths in the `JJ_CONFIG` of the caller without those of an outer `exec` in `dir`, and
+/// whether it had such ones. `None` if the caller has chosen no paths.
 fn callers_paths(set: Option<&str>, dir: &Path) -> (Option<Vec<PathBuf>>, bool) {
     let Some(set) = set else {
         return (None, false);

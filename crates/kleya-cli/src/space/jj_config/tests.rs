@@ -1,6 +1,7 @@
 use super::*;
 use std::{ffi::OsStr, sync::Arc};
 
+const NO_PATHS: [PathBuf; 0] = [];
 const KEY: &str = "ssh-ed25519 AAAA";
 
 fn signing() -> Signing {
@@ -112,22 +113,37 @@ fn the_paths_of_the_caller_stay_and_those_of_an_outer_exec_go() {
 }
 
 #[test]
+fn nothing_of_an_outer_exec_stays_if_the_inner_one_does_not_sign() {
+    let given = |callers: Option<&[PathBuf]>| {
+        let mut program = Command::new("true");
+        take_back(&mut program, callers);
+        let mut variables = program.as_std().get_envs();
+        let (name, value) = variables.next().unwrap();
+        assert_eq!((name, variables.count()), (OsStr::new(JJ_CONFIG), 0));
+        value.map(OsStr::to_owned)
+    };
+    assert_eq!(given(None), None);
+    let callers = ["/a", "own.toml"].map(PathBuf::from);
+    assert_eq!(given(Some(&callers)), Some("/a:own.toml".into()));
+}
+
+#[test]
 fn settings_of_the_system_are_added_for_a_jj_that_reads_them() {
     let dir = tempfile::tempdir().unwrap();
     let system = |version| system_paths(version, dir.path());
-    assert_eq!(system((0, 48, 0)), [""; 0].map(PathBuf::from));
+    assert_eq!(system((0, 48, 0)), NO_PATHS);
     let conf_d = dir.path().join("conf.d");
     fs::create_dir(&conf_d).unwrap();
-    assert_eq!(system((0, 48, 0)), [conf_d.clone()]);
+    assert_eq!(system((0, 48, 0)), std::slice::from_ref(&conf_d));
     let config = dir.path().join("config.toml");
     fs::write(&config, "").unwrap();
     assert_eq!(system((0, 43, 0)), [config, conf_d]);
-    assert!(system((0, 42, 9)).is_empty());
+    assert_eq!(system((0, 42, 9)), NO_PATHS);
 }
 
 #[test]
 fn each_line_that_jj_prints_is_a_path() {
-    assert!(printed_paths(b"").is_empty());
+    assert_eq!(printed_paths(b""), NO_PATHS);
     let paths = printed_paths(b"/a b/config.toml\n/x\xff\n");
     assert_eq!(paths[0], Path::new("/a b/config.toml"));
     assert_eq!(paths[1].as_os_str(), OsString::from_vec(b"/x\xff".to_vec()));
