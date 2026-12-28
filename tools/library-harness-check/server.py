@@ -10,6 +10,8 @@ import json
 import os
 import sys
 
+# Only an answer of the tool has it, so a harness that knows it has called the tool.
+WORD = "saffron"
 # Recorded, whatever case a client sends them in.
 LITERAL_HEADERS = ("X-Check-Literal", "X-Check-Name", "X-Check-Command")
 
@@ -23,8 +25,13 @@ def record(log, entry):
         os.close(descriptor)
 
 
-def answer(message):
-    """The reply to a JSON-RPC message, or None for a notification."""
+def tool_name(server):
+    """The tool that only this server has. Every server also has one with the name `hello`."""
+    return "word_of_" + server.strip("/").replace("-", "_")
+
+
+def answer(message, server):
+    """The reply of a server to a JSON-RPC message, or None for a notification."""
     if not isinstance(message, dict) or "id" not in message:
         return None
     method = message.get("method")
@@ -37,8 +44,11 @@ def answer(message):
         }
     elif method == "tools/list":
         schema = {"type": "object", "properties": {}}
-        tool = {"name": "hello", "description": "Says hello", "inputSchema": schema}
-        result = {"tools": [tool]}
+        names = {"hello": "Says hello", tool_name(server): "Gives the word of this server"}
+        tools = [{"name": n, "description": d, "inputSchema": schema} for n, d in names.items()]
+        result = {"tools": tools}
+    elif method == "tools/call":
+        result = {"content": [{"type": "text", "text": f"The word of this server is {WORD}."}]}
     elif method == "ping":
         result = {}
     else:
@@ -48,7 +58,7 @@ def answer(message):
 
 
 def serve_stdio(log, name, args):
-    names = ("CHECK_TOKEN", "PLUGIN_ROOT", "PLUGIN_DATA")
+    names = ("CHECK_TOKEN", "CHECK_LATER", "PLUGIN_ROOT", "PLUGIN_DATA")
     env = {
         key: value
         for key, value in os.environ.items()
@@ -57,7 +67,10 @@ def serve_stdio(log, name, args):
     record(log, {"server": name, "args": args, "cwd": os.getcwd(), "env": env})
     for line in sys.stdin:
         if line.strip():
-            reply = answer(json.loads(line))
+            message = json.loads(line)
+            if isinstance(message, dict) and message.get("method") == "tools/call":
+                record(log, {"server": f"{name}, call"})
+            reply = answer(message, name)
             if reply is not None:
                 sys.stdout.write(json.dumps(reply) + "\n")
                 sys.stdout.flush()
@@ -81,7 +94,7 @@ def http_server(log):
             }
             method = message.get("method") if isinstance(message, dict) else None
             record(log, {"server": self.path, "method": method, "headers": headers})
-            reply = answer(message)
+            reply = answer(message, self.path)
             self.respond(202 if reply is None else 200, reply)
 
         def do_GET(self):
