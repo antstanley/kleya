@@ -2,6 +2,7 @@
 
 use super::{
     bases::{is_creating, read, read_slice, update_alone, Adopted, StoredBases, ADOPTED},
+    listed::{KnownPart, Listed},
     paths::stage,
 };
 use crate::{
@@ -125,6 +126,9 @@ pub struct StoredSlice {
     pub parts: Vec<Blake3Digest>,
     /// Digests of the chunks of all of these.
     pub chunks: ChunkSet,
+    /// Packs whose files are in several of these snapshots. An earlier version wrote such parts,
+    /// and finds the packs only once one snapshot lists all of their files.
+    pub(super) divided: Arc<Listing>,
 }
 
 impl StoredSlice {
@@ -147,8 +151,8 @@ impl StoredSlice {
 pub struct SliceCache {
     /// `None` until it has been read.
     pub(super) stored: Option<StoredSlice>,
-    /// Chunks of each part.
-    pub(super) parts: BTreeMap<Blake3Digest, ChunkSet>,
+    /// What each part has.
+    pub(super) parts: BTreeMap<Blake3Digest, KnownPart>,
     /// Chunks that this host has uploaded for a root that it could not confirm. They may be gone,
     /// so the next root names them only after they were uploaded again.
     suspects: BTreeSet<Blake3Digest>,
@@ -246,7 +250,7 @@ const BATCH_FILES: usize = 256;
 
 /// Put the files below `repo/` that `listing` names into the repository, and note of those that
 /// are there that the slice holds them.
-fn adopt_files(vfs: &SpaceVfs, listing: &Listing) -> Result<()> {
+pub(super) fn adopt_files(vfs: &SpaceVfs, listing: &Listing) -> Result<()> {
     // Git finds a pack by its index, so that comes last.
     let is_index = |path: &str| {
         let kind = classify_repo_path(path);
@@ -437,60 +441,87 @@ impl SliceJob {
         };
         let named = root.snapshot();
         let bundle = self.fetch(&named).await?;
-        let (mut listing, bundle) = self.read_listing(slice, bundle).await?;
+        let (mut listing, halves, bundle) = self.read_listing(slice, bundle).await?;
         let mut chunks = listing.chunks()?;
+        let named_parts = named.parts(&bundle.header);
         let mut parts = Vec::new();
-        for part in named.parts(&bundle.header) {
-            let digest = *part.digest();
-            let known = cache.parts.get(&digest);
-            if let Some(known) = known.filter(|it| it.is_disjoint(&cache.suspects)) {
-                chunks.extend(known.iter());
-                parts.push(digest);
-                continue;
-            }
-            let bundle = self.fetch(&part).await?;
-            let (part, _) = self.read_listing(slice, bundle).await?;
-            let known = Arc::new(part.chunks()?);
-            chunks.extend(known.iter());
-            if known.is_disjoint(&cache.suspects) {
-                self.adopt(slice, part, (digest, true)).await?;
-                parts.push(digest);
-            } else {
+        for part in &named_parts {
+            let (part, again) = self.load_part(slice, part, cache).await?;
+            match again {
+                None => parts.push(part),
                 // The next root lists these files again, and so stores what they need.
-                let (whole, part) = (Arc::make_mut(&mut listing), Listing::clone(&part));
-                whole.repo.extend(part.repo);
-                whole.manifests.extend(part.manifests);
+                Some(part) => {
+                    let whole = Arc::make_mut(&mut listing);
+                    whole.repo.extend(part.repo.clone());
+                    whole.manifests.extend(part.manifests.clone());
+                }
             }
-            cache.parts.insert(digest, known);
         }
+        let known = named_parts.iter().map(NamedSnapshot::digest);
+        let known = known.filter_map(|part| cache.parts.get(part));
+        chunks.extend(known.clone().flat_map(|part| part.chunks.iter()));
+        let listed = Listed::new(Arc::clone(&listing), &halves, known);
+        let divided = Arc::clone(&listed.divided);
+        chunks.append(&mut divided.chunks()?);
+        cache.parts.retain(|part, _| parts.contains(part));
         // Files that are stored again must not count as shared until then.
         if !cache.is_in_doubt() {
-            let listing = Arc::clone(&listing);
-            self.adopt(slice, listing, (*named.digest(), false)).await?;
+            let own = Arc::clone(&listing);
+            self.adopt(slice, own, (*named.digest(), false)).await?;
+            if slice == SharedSlice::UnionCas {
+                self.adopt_divided(Arc::clone(&divided)).await?;
+                self.renounce_unlisted(listed).await?;
+            }
         }
-        cache.parts.retain(|part, _| parts.contains(part));
         chunks.retain(|chunk| !cache.suspects.contains(chunk));
         cache.stored = Some(StoredSlice {
             root: Some(root.clone()),
             listing,
             parts,
             chunks: Arc::new(chunks),
+            divided,
         });
         Ok(())
     }
 
+    /// Have the files of a part here, and remember in `cache` what it lists. Returns its digest,
+    /// and what it lists if this host has to store some of that again.
+    async fn load_part(
+        &self,
+        slice: SharedSlice,
+        part: &NamedSnapshot,
+        cache: &mut SliceCache,
+    ) -> Result<(Blake3Digest, Option<Arc<Listing>>)> {
+        let digest = *part.digest();
+        let known = cache.parts.get(&digest);
+        if known.is_some_and(|part| part.chunks.is_disjoint(&cache.suspects)) {
+            return Ok((digest, None));
+        }
+        let bundle = self.fetch(part).await?;
+        let (listing, halves, _) = self.read_listing(slice, bundle).await?;
+        let known = KnownPart::of(&listing, halves)?;
+        let is_whole = known.chunks.is_disjoint(&cache.suspects);
+        cache.parts.insert(digest, known);
+        if !is_whole {
+            return Ok((digest, Some(listing)));
+        }
+        self.adopt(slice, listing, (digest, true)).await?;
+        Ok((digest, None))
+    }
+
+    /// What `bundle` lists, apart from the packs that it has only half of, and those.
     async fn read_listing(
         &self,
         slice: SharedSlice,
         bundle: SnapshotBundle,
-    ) -> Result<(Arc<Listing>, SnapshotBundle)> {
+    ) -> Result<(Arc<Listing>, Listing, SnapshotBundle)> {
         let guard = Arc::clone(&self.guard);
         let read = tokio::task::spawn_blocking(move || {
             let _guard = guard;
             bundle.validate_merkle()?;
             let mut listing = Listing::read(slice, &bundle)?;
-            listing.retain_whole_packs();
-            Ok((Arc::new(listing), bundle))
+            let halves = listing.take_half_packs();
+            Ok((Arc::new(listing), halves, bundle))
         });
         read.await.map_err(std::io::Error::other)?
     }
@@ -669,7 +700,8 @@ impl SliceJob {
             SharedSlice::Coord => (Vec::new(), BTreeMap::new()),
         };
         for part in &stored.parts {
-            chunks.extend(cache.parts.get(part).into_iter().flat_map(|it| it.iter()));
+            let known = cache.parts.get(part).into_iter();
+            chunks.extend(known.flat_map(|it| it.chunks.iter()));
         }
         let listing = Arc::new(listing);
         let listed = (parts.clone(), false);
@@ -707,6 +739,7 @@ impl SliceJob {
             listing,
             parts,
             chunks: Arc::new(chunks),
+            divided: Arc::default(),
         });
         let noted = self.blocking(move |vfs| {
             update_alone(vfs, T::NAME, |bases: &mut SliceBases<T>| {
@@ -719,21 +752,21 @@ impl SliceJob {
     }
 
     /// Move the files below `repo/` into parts if there are too many for the listing. Returns all
-    /// parts, and the chunks of the new ones.
+    /// parts, and what the new ones have.
     async fn split(
         &self,
         listing: &mut Listing,
         stored: &StoredSlice,
         at: (u64, &Place),
         progress: &mut Progress,
-    ) -> Result<(Vec<Blake3Digest>, BTreeMap<Blake3Digest, ChunkSet>)> {
+    ) -> Result<(Vec<Blake3Digest>, BTreeMap<Blake3Digest, KnownPart>)> {
         let slice = SharedSlice::UnionCas;
         let mut new = BTreeMap::new();
         for part in listing.take_parts()? {
-            let chunks = Arc::new(part.chunks()?);
+            let known = KnownPart::of(&part, Listing::default())?;
             let listed = (Vec::new(), true);
             let digest = self.store_listing(slice, Arc::new(part), listed, at, progress);
-            new.insert(digest.await?, chunks);
+            new.insert(digest.await?, known);
         }
         let mut parts: BTreeSet<Blake3Digest> = stored.parts.iter().copied().collect();
         parts.extend(new.keys());

@@ -155,33 +155,57 @@ impl Listing {
 
     /// Take the files below `repo/` out, as listings of `LISTING_PART_BYTES` each at most, if all
     /// of them together have reached that size.
+    ///
+    /// The files of one pack are never divided: whoever reads one part alone would find half a
+    /// pack in it. A pack whose files are larger together has a part of its own.
     pub fn take_parts(&mut self) -> Result<Vec<Self>> {
         if self.repo_bytes()? < LISTING_PART_BYTES {
             return Ok(Vec::new());
         }
+        let count = self.repo.len();
         let (mut parts, mut size) = (vec![Self::default()], 0_usize);
-        for (path, entry) in std::mem::take(&mut self.repo) {
-            let manifest = match manifest_of(&entry) {
-                Some(digest) => Some((digest, self.manifest(&digest)?.clone())),
-                None => None,
-            };
-            let more = entry_bytes(&path, &entry)?
-                + match &manifest {
-                    Some((_, chunks)) => canonical_cbor(chunks)?.len(),
-                    None => 0,
-                };
+        for unit in self.take_units()? {
+            let more = unit.repo_bytes()?;
             if size > 0 && size + more > LISTING_PART_BYTES {
                 parts.push(Self::default());
                 size = 0;
             }
             size += more;
             if let Some(part) = parts.last_mut() {
-                part.repo.insert(path, entry);
-                part.manifests.extend(manifest);
+                part.repo.extend(unit.repo);
+                part.manifests.extend(unit.manifests);
             }
         }
         assert!(self.repo.is_empty() && !parts.is_empty());
+        assert_eq!(
+            parts.iter().map(|part| part.repo.len()).sum::<usize>(),
+            count
+        );
         Ok(parts)
+    }
+
+    /// Take the files below `repo/` out in their order, those of one pack together and every other
+    /// one alone, each time with their manifests.
+    fn take_units(&mut self) -> Result<Vec<Self>> {
+        let mut units: Vec<Self> = Vec::new();
+        let mut last_pack = None;
+        // The paths of the files of a pack differ in their ends only, so they are neighbours.
+        for (path, entry) in std::mem::take(&mut self.repo) {
+            let pack = pack_of(&path);
+            if pack.is_none() || pack != last_pack {
+                units.push(Self::default());
+            }
+            last_pack = pack;
+            let manifest = match manifest_of(&entry) {
+                Some(digest) => Some((digest, self.manifest(&digest)?.clone())),
+                None => None,
+            };
+            if let Some(unit) = units.last_mut() {
+                unit.manifests.extend(manifest);
+                unit.repo.insert(path, entry);
+            }
+        }
+        Ok(units)
     }
 
     /// The directories of a snapshot of `slice` with this listing.
@@ -215,20 +239,66 @@ impl Listing {
         self.manifests.retain(|digest, _| needed.contains(digest));
     }
 
-    /// Remove the files of packs that lack their pack or index, which Git cannot use.
-    pub fn retain_whole_packs(&mut self) {
+    /// Remove the files of packs that lack their pack or index, which Git cannot use. Returns
+    /// them with their manifests, because another listing of the same snapshot may have the rest.
+    #[must_use]
+    pub fn take_half_packs(&mut self) -> Self {
+        let whole = self.whole_packs();
+        let is_half = |path: &str| pack_of(path).is_some_and(|id| !whole.contains(&id));
+        let (half, rest) = std::mem::take(&mut self.repo)
+            .into_iter()
+            .partition(|(path, _)| is_half(path));
+        self.repo = rest;
+        let mut halves = Self {
+            repo: half,
+            area: BTreeMap::new(),
+            manifests: BTreeMap::new(),
+        };
+        let needed = halves.repo.values().filter_map(manifest_of);
+        halves.manifests = needed
+            .filter_map(|digest| Some((digest, self.manifests.get(&digest)?.clone())))
+            .collect();
+        halves
+    }
+
+    /// The packs that are whole only if the files of all `halves` are taken together. These are
+    /// from [`Listing::take_half_packs`] of the listings of one snapshot.
+    #[must_use]
+    pub fn join_half_packs<'a>(halves: impl IntoIterator<Item = &'a Self>) -> Self {
+        let mut joined = Self::default();
+        for half in halves {
+            let repo = half.repo.iter();
+            joined
+                .repo
+                .extend(repo.map(|(path, it)| (path.clone(), it.clone())));
+            let manifests = half.manifests.iter();
+            joined
+                .manifests
+                .extend(manifests.map(|(digest, chunks)| (*digest, chunks.clone())));
+        }
+        drop(joined.take_half_packs());
+        joined.retain_needed_manifests();
+        joined
+    }
+
+    /// Names of the packs that have both their pack and their index here.
+    fn whole_packs(&self) -> BTreeSet<String> {
         let mut parts: BTreeMap<String, BTreeSet<PackPart>> = BTreeMap::new();
         for path in self.repo.keys() {
             if let RepoPath::GitPack { id, part } = classify_repo_path(path) {
                 parts.entry(id).or_default().insert(part);
             }
         }
-        self.repo.retain(|path, _| match classify_repo_path(path) {
-            RepoPath::GitPack { id, .. } => parts.get(&id).is_some_and(|parts| {
-                parts.contains(&PackPart::Pack) && parts.contains(&PackPart::Index)
-            }),
-            _ => true,
-        });
+        parts.retain(|_, it| it.contains(&PackPart::Pack) && it.contains(&PackPart::Index));
+        parts.into_keys().collect()
+    }
+}
+
+/// Name of the pack that the file at `path` below `repo/` is of.
+fn pack_of(path: &str) -> Option<String> {
+    match classify_repo_path(path) {
+        RepoPath::GitPack { id, .. } => Some(id),
+        _ => None,
     }
 }
 
@@ -578,13 +648,74 @@ mod tests {
         }
     }
 
+    /// Path of the file of a pack whose name is made of the digit `id`.
+    fn pack(id: char, end: &str) -> String {
+        let id = id.to_string().repeat(40);
+        format!(".git/objects/pack/pack-{id}.{end}")
+    }
+
+    fn link(len: usize) -> SharedEntry {
+        SharedEntry::File {
+            payload: InodePayload::Symlink {
+                target: "x".repeat(len),
+            },
+            mode: 0o777,
+            size: 1,
+            mtime_ns: 1,
+        }
+    }
+
+    /// This is what once hid the history of a Space: the index was the last file of one part, and
+    /// the pack the first of the next, so whoever read them found neither.
+    #[test]
+    fn no_pack_is_divided_between_two_parts() {
+        const FILE_BYTES: usize = 100_000;
+        // Room that is left for the pack: not even for the index, for that, and for all.
+        for (room, together) in [
+            (FILE_BYTES / 2, 1),
+            (3 * FILE_BYTES / 2, 1),
+            (5 * FILE_BYTES / 2, 0),
+        ] {
+            let mut listing = Listing::default();
+            listing.repo.insert(object(1), link(1));
+            let rest = LISTING_PART_BYTES - room - listing.repo_bytes().unwrap();
+            listing.repo.insert(object(1), link(1 + rest));
+            for end in ["idx", "pack"] {
+                listing.repo.insert(pack('a', end), link(FILE_BYTES));
+            }
+            // Something else makes it a listing that has to be divided.
+            listing.repo.insert(pack('b', "idx"), link(FILE_BYTES));
+            listing.repo.insert(pack('b', "pack"), link(FILE_BYTES));
+            let before = listing.repo.clone();
+            let parts = listing.take_parts().unwrap();
+            assert_eq!(parts.len(), 2, "{room}");
+            for end in ["idx", "pack"] {
+                assert!(parts[together].repo.contains_key(&pack('a', end)), "{room}");
+            }
+            for part in &parts {
+                assert!(part.repo_bytes().unwrap() <= LISTING_PART_BYTES);
+                assert_eq!(part.clone().take_half_packs(), Listing::default());
+            }
+            let all = parts.into_iter().flat_map(|part| part.repo);
+            assert_eq!(all.collect::<BTreeMap<_, _>>(), before);
+        }
+
+        // Together they are larger than a part, and still are in one.
+        let mut listing = Listing::default();
+        for end in ["idx", "pack"] {
+            listing
+                .repo
+                .insert(pack('a', end), link(LISTING_PART_BYTES / 2));
+        }
+        listing.repo.insert(object(1), link(1));
+        let parts = listing.take_parts().unwrap();
+        let counts = parts.iter().map(|part| part.repo.len());
+        assert_eq!(counts.collect::<Vec<_>>(), [1, 2]);
+    }
+
     #[test]
     fn only_whole_packs_are_kept() {
         let mut listing = Listing::default();
-        let pack = |id: char, end: &str| {
-            let id = id.to_string().repeat(40);
-            format!(".git/objects/pack/pack-{id}.{end}")
-        };
         for (id, end) in [
             ('a', "pack"),
             ('a', "idx"),
@@ -596,7 +727,7 @@ mod tests {
             listing.repo.insert(pack(id, end), file(b"x").0);
         }
         listing.repo.insert(object(1), file(b"x").0);
-        listing.retain_whole_packs();
+        let halves = listing.take_half_packs();
         let left: Vec<_> = listing.repo.into_keys().collect();
         let mut expected = vec![
             pack('a', "pack"),
@@ -606,5 +737,38 @@ mod tests {
         ];
         expected.sort();
         assert_eq!(left, expected);
+        let halves: Vec<_> = halves.repo.into_keys().collect();
+        assert_eq!(
+            halves,
+            [pack('b', "pack"), pack('b', "rev"), pack('c', "idx")]
+        );
+    }
+
+    #[test]
+    fn halves_of_a_pack_in_two_listings_make_a_whole_one() {
+        let (large, manifest) = file(&vec![7; 300_000]);
+        let half = |files: &[(char, &str)]| {
+            let mut listing = Listing::default();
+            for (id, end) in files {
+                listing.repo.insert(pack(*id, end), large.clone());
+            }
+            listing.manifests.extend(manifest.clone());
+            listing.repo.insert(object(1), file(b"one").0);
+            let halves = listing.take_half_packs();
+            assert_eq!(listing.repo.len(), 1);
+            assert_eq!(halves.repo.len(), files.len());
+            assert_eq!(halves.manifests.len(), 1);
+            halves
+        };
+        let first = half(&[('a', "idx"), ('b', "idx"), ('b', "rev")]);
+        let second = half(&[('a', "pack"), ('c', "pack")]);
+        let joined = Listing::join_half_packs([&first, &second]);
+        let paths: Vec<_> = joined.repo.keys().cloned().collect();
+        assert_eq!(paths, [pack('a', "idx"), pack('a', "pack")]);
+        assert!(!joined.chunks().unwrap().is_empty());
+        for alone in [&[&first][..], &[&second], &[]] {
+            let joined = Listing::join_half_packs(alone.iter().copied());
+            assert_eq!(joined, Listing::default());
+        }
     }
 }
