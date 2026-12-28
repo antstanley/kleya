@@ -599,6 +599,13 @@ fn is_blocked(refs: &RefMap, name: &RefName) -> bool {
     refs.keys().any(is_near)
 }
 
+/// Refs that only show what the store has, without those whose commits are not here.
+fn complete_shown(merge: &RefMerge, incomplete: &BTreeSet<RefName>) -> BTreeMap<RefName, Oid> {
+    let shown = merge.shown.iter();
+    let shown = shown.filter(|(name, _)| !incomplete.contains(*name));
+    shown.map(|(name, oid)| (name.clone(), *oid)).collect()
+}
+
 /// Change the refs of this host in one transaction. Returns those that have to wait.
 fn apply_refs(
     vfs: &SpaceVfs,
@@ -612,6 +619,8 @@ fn apply_refs(
         let mut now = local_refs(change)?.refs;
         let held = held_refs(change, workspaces)?;
         let mut done: Vec<&RefChange> = Vec::new();
+        // Values that have no second name yet, so the refs that have them stay as they are.
+        let mut unsaved: Vec<&RefValue> = Vec::new();
         // On the disk of a copy, branches belong to the programs.
         let is_copied = change.is_copied()?;
         for item in merge.changes.iter().filter(|_| !is_copied) {
@@ -619,6 +628,10 @@ fn apply_refs(
             let is_ready = !incomplete.contains(name)
                 && (is_published || !item.after_publish)
                 && now.get(name) == item.from.as_ref()
+                && !item
+                    .from
+                    .as_ref()
+                    .is_some_and(|value| unsaved.contains(&value))
                 && !held.0.contains(name)
                 && (item.to.is_some() || name.as_str() != "HEAD")
                 && !(item.to.is_some() && is_blocked(&now, name))
@@ -632,9 +645,7 @@ fn apply_refs(
                 continue;
             }
             waiting.insert(name.clone());
-            if is_copy(name) && item.to.is_some() {
-                break;
-            }
+            unsaved.extend(item.to.as_ref().filter(|_| is_copy(name)));
         }
         let changes: BTreeMap<RefName, Option<RefValue>> = done
             .iter()
@@ -649,10 +660,7 @@ fn apply_refs(
             ..Copies::default()
         };
         Copies::add(change, vfs.store(), copies)?;
-        let shown = merge.shown.iter();
-        let shown = shown.filter(|(name, _)| !incomplete.contains(*name));
-        let shown = shown.map(|(name, oid)| (name.clone(), *oid)).collect();
-        replace_refs(change, SHOWN_REMOTE, &shown)?;
+        replace_refs(change, SHOWN_REMOTE, &complete_shown(merge, incomplete))?;
         update(
             change,
             CoordBases::NAME,
