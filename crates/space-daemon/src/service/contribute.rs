@@ -103,16 +103,28 @@ impl Failed {
 #[derive(Debug, Clone, Default)]
 pub(super) struct ApplyReport {
     pub(super) last_applied_at: Option<u64>,
-    /// Why something was not applied, by the key of its lease or the name of its workspace.
-    errors: BTreeMap<String, String>,
+    /// What was not applied, by the key of its lease or the name of its workspace.
+    errors: BTreeMap<String, Unapplied>,
     /// Why `jj` may hide commits here.
     pub(super) jj_problem: Option<String>,
+}
+
+/// Why something was not applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Unapplied {
+    reason: String,
+    lacks_commits: bool,
 }
 
 impl ApplyReport {
     /// One of the reasons why something is not applied.
     pub(super) fn error(&self) -> Option<&str> {
-        self.errors.values().next().map(String::as_str)
+        self.errors.values().next().map(|it| it.reason.as_str())
+    }
+
+    /// Whether something is not applied because commits are missing.
+    pub(super) fn lacks_commits(&self) -> bool {
+        self.errors.values().any(|it| it.lacks_commits)
     }
 }
 
@@ -140,13 +152,33 @@ impl Contributions {
 
     /// Keep or drop the reason of a failure. One that is repeated is logged once.
     fn note(&self, what: &str, failed: Option<String>) {
+        self.note_shown(
+            what,
+            Shown {
+                problem: failed,
+                ..Shown::default()
+            },
+        );
+    }
+
+    /// Keep or drop the reason why something is not `shown`.
+    fn note_shown(&self, what: &str, shown: Shown) {
         let mut report = self.report();
         let before = report.errors.remove(what);
-        if let Some(reason) = failed {
-            if before.as_ref() != Some(&reason) {
+        let Shown {
+            problem,
+            lacks_commits,
+            ..
+        } = shown;
+        if let Some(reason) = problem {
+            if before.is_none_or(|before| before.reason != reason) {
                 warn!(what, %reason, "a contribution is not complete here");
             }
-            report.errors.insert(what.to_owned(), reason);
+            let unapplied = Unapplied {
+                reason,
+                lacks_commits,
+            };
+            report.errors.insert(what.to_owned(), unapplied);
         }
     }
 
@@ -464,7 +496,7 @@ impl SpaceDaemon {
             let applied = Box::pin(self.apply_lease(job, &object.key)).await;
             let shown = applied.unwrap_or_else(|err| Shown {
                 problem: Some(err.to_string()),
-                lacks_large: false,
+                ..Shown::default()
             });
             if shown.lacks_large {
                 let key = object.key.clone();
@@ -472,7 +504,7 @@ impl SpaceDaemon {
                 self.contributions.large_wanted.notify_one();
             }
             let has_failed = shown.problem.is_some();
-            self.contributions.note(&object.key, shown.problem);
+            self.contributions.note_shown(&object.key, shown);
             let earlier = failed.filter(|_| is_same);
             let failed = has_failed.then(|| Failed::after(earlier, Instant::now()));
             let etag = object.etag;
@@ -571,8 +603,11 @@ impl SpaceDaemon {
             if restored.is_ok() {
                 info!(%workspace, "took over the branches and operations of the workspace");
             }
-            let reason = restored.unwrap_or_else(|err| Some(err.to_string()));
-            self.contributions.note(workspace.as_str(), reason);
+            let restored = restored.unwrap_or_else(|err| Shown {
+                problem: Some(err.to_string()),
+                ..Shown::default()
+            });
+            self.contributions.note_shown(workspace.as_str(), restored);
         }
         Ok(())
     }
@@ -583,7 +618,7 @@ impl SpaceDaemon {
         workspace: &WorkspaceName,
         confirmed: &Blake3Digest,
         left: Unrestored,
-    ) -> Result<Option<String>> {
+    ) -> Result<Shown> {
         // While it is not taken over, every snapshot of the workspace has the same linked tree.
         let source = SnapshotSource::new(&self.content, job.store.as_ref());
         let trust = Trust::Known(&job.domain_keys, *confirmed);
@@ -630,7 +665,8 @@ impl SpaceDaemon {
         self.copy_wanted.notify_one();
         let why = restored.or_else(|| {
             let report = self.contributions.report();
-            report.errors.get(workspace.as_str()).cloned()
+            let unapplied = report.errors.get(workspace.as_str());
+            unapplied.map(|it| it.reason.clone())
         });
         why.unwrap_or_else(|| "its branches and commits are not taken over yet".into())
     }

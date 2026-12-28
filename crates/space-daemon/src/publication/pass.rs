@@ -14,6 +14,7 @@ use super::{
 };
 use crate::{
     contributions::{
+        apply::missing_commits,
         reader::Tips,
         repository::{find, Repository},
         tools::config_entries,
@@ -76,7 +77,8 @@ struct Seen {
 pub struct PassReport {
     /// Whether everything that was captured is stored.
     pub is_published: bool,
-    /// Whether the stored state was applied, apart from what the rest of this names.
+    /// Whether the stored state was applied, apart from what the rest of this names, and with the
+    /// commits of every ref.
     pub is_applied: bool,
     /// Whether there was anything to publish or to apply.
     pub had_work: bool,
@@ -705,10 +707,10 @@ fn report_of(
     let problem =
         problem.or_else(|| stopped_at.map(|path| format!("'shared/{path}' has changed meanwhile")));
     let missing = names.incomplete.first();
-    let missing = missing.map(|name| format!("commits of '{name}' are missing"));
+    let missing = missing.map(missing_commits);
     PassReport {
         is_published: true,
-        is_applied: true,
+        is_applied: names.incomplete.is_empty(),
         had_work: had_work || stopped.is_some(),
         left_out,
         problem: problem.or(missing),

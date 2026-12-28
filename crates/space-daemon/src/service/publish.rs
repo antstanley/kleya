@@ -21,7 +21,7 @@ use space_core::{
     access::KnownAccess,
     crypto::AttachSubkeys,
     limits::{FLUSH_COMMIT_ATTEMPTS_MAX, SHARED_POLL_SECONDS},
-    model::{IrohEndpointId, SpaceConfig, SpaceGrant, StoreCopyWindow},
+    model::{IrohEndpointId, SharedPublicationState, SpaceConfig, SpaceGrant, StoreCopyWindow},
     shared::{RefName, SHOWN_REMOTE},
     slices::SpaceIgnore,
     Result, SpaceError,
@@ -80,6 +80,8 @@ pub(super) struct PublicationReport {
     pub(super) last_error: Option<String>,
     /// Why something is not applied.
     pub(super) problem: Option<String>,
+    /// Whether refs are not applied because their commits are missing.
+    pub(super) lacks_commits: bool,
     /// What the last pass has left on this host.
     pub(super) left_out: BTreeSet<String>,
 }
@@ -160,6 +162,7 @@ impl Publications {
                     report.last_published_at = Some(now);
                 }
                 report.left_out.clone_from(&passed.left_out);
+                report.lacks_commits = !passed.coord.incomplete.is_empty();
                 if passed.is_applied {
                     report.last_applied_at = Some(now);
                 }
@@ -185,6 +188,19 @@ impl Publications {
 pub(super) struct SharedReports {
     pub(super) applied: ApplyReport,
     pub(super) published: PublicationReport,
+}
+
+impl SharedReports {
+    /// The state of a host that has nothing to store. After a pass that failed, what is missing
+    /// may be there by now.
+    pub(super) fn stored_state(&self) -> SharedPublicationState {
+        let lacks_commits = self.published.lacks_commits || self.applied.lacks_commits();
+        if lacks_commits && self.published.last_error.is_none() {
+            SharedPublicationState::Incomplete
+        } else {
+            SharedPublicationState::Clean
+        }
+    }
 }
 
 impl AttachedSpace {
