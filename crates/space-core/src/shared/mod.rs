@@ -38,6 +38,7 @@ mod listing;
 mod lost;
 mod names;
 mod parts;
+mod passed_on;
 mod paths;
 mod ref_merge;
 mod refs;
@@ -59,6 +60,7 @@ pub use listing::{Listing, ListingTree};
 pub use lost::take_lost;
 pub use names::{edit_names, EditedNames, Given, NameEdit, NameEditError, SeenPaths};
 pub use parts::{ContributionListing, DividedContribution};
+pub use passed_on::{take_passed_on, PassedOn, PassedOnInput};
 pub use paths::{conflict_name, merge_paths, PathChange, PathMerge, PathMergeInput, SharedEntry};
 pub use ref_merge::{
     merge_refs, merge_refs_of_limited_writer, Ancestry, AncestryQuestion, RefBases, RefChange,

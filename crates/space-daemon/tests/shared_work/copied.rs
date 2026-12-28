@@ -68,13 +68,13 @@ impl Copied {
         }
     }
 
-    async fn join(&self, workspace: &str) {
+    pub(super) async fn join(&self, workspace: &str) {
         self.attach(workspace, false).await;
         self.copy_in().await;
     }
 
     /// Store everything of the workspace, as `kleya space ws flush` does.
-    async fn store(&self, workspace: &str) {
+    pub(super) async fn store(&self, workspace: &str) {
         let flushed = self.ipc(SpaceIpcRequest::WsFlush {
             ipc_version: IPC_VERSION_V1,
             workspace: name(workspace),

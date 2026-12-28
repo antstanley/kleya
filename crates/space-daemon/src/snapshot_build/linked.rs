@@ -53,6 +53,8 @@ pub(super) struct Found {
 struct Chosen {
     head: Option<Oid>,
     branches: ContributedBranches,
+    /// Objects of tags and remote-tracking refs that are not here.
+    missing: BTreeSet<Oid>,
     /// Whether all names of commits are in it. `jj` may have more.
     is_complete: bool,
 }
@@ -65,6 +67,7 @@ impl Chosen {
         Self {
             head: None,
             branches,
+            missing: BTreeSet::new(),
             is_complete: true,
         }
     }
@@ -89,6 +92,7 @@ impl Repository {
         }
         let refs = self.refs.refs.values();
         let refs = refs.filter_map(|value| resolve(&self.refs.refs, value));
+        let refs = refs.filter(|oid| !chosen.missing.contains(oid));
         let mut refs: BTreeSet<Oid> = refs.collect();
         refs.extend(chosen.branches.branches.values().copied());
         refs.extend(chosen.head);
@@ -112,8 +116,12 @@ impl Repository {
         let mut chosen = Chosen {
             head: head.and_then(|value| resolve(&self.refs.refs, value)),
             branches: contributed_branches(&shared.own_refs(&self.refs)),
+            missing: BTreeSet::new(),
             is_complete: true,
         };
+        let named = chosen.branches.passed_on.values().copied().collect();
+        chosen.missing = linked.reader.missing(linked.tools.as_ref(), named).await;
+        chosen.branches.leave_out_missing(&chosen.missing);
         let config = config.values.into_iter();
         let config = config.filter(|(key, values)| !shared.has_config(key, values));
         let config = config.map(|(key, _)| key);
@@ -299,7 +307,7 @@ pub(super) async fn find_linked<G: Clone + Send + 'static>(
     };
     let parts = Parts {
         refs: join(
-            &chosen.branches.kept,
+            &chosen.branches.for_next_holder(),
             contributed.branches.clone(),
             linked.with_areas,
         ),
@@ -336,7 +344,8 @@ fn join(own: &Branches, carried: Branches, with_areas: bool) -> Branches {
 }
 
 /// Read what the workspace repeats of its last holder, with the branches that no shared one
-/// contains yet and the marks that its operations need.
+/// contains yet, the marks that its operations need, and the tags and remote-tracking refs that are
+/// not shared.
 async fn find_carried<G>(
     job: &SnapshotJob<G>,
     linked: &LinkedJob,
@@ -354,18 +363,20 @@ async fn find_carried<G>(
         linked.reader.note_carried(workspace, epoch, known);
         carried
     };
-    let (branches, kept) = last_refs(job.files.vfs.store(), workspace)?;
+    let last = last_refs(job.files.vfs.store(), workspace)?;
     let tips = shared.branch_tips();
-    let mut left = not_contained(branches, &tips, linked.tools.as_ref()).await;
+    let mut left = not_contained(last.branches, &tips, linked.tools.as_ref()).await;
     if carried.has_operations() {
-        left.extend(kept);
+        left.extend(last.kept);
     }
+    let passed_on = last.passed_on.into_iter();
+    left.extend(passed_on.filter(|(name, oid)| !shared.has_ref(name, *oid)));
     Ok((carried, left))
 }
 
 /// What goes into the linked tree beside the repository.
 struct Parts {
-    /// Branches, and the marks of `jj` that keep commits.
+    /// Branches, the marks of `jj` that keep commits, tags and remote-tracking refs.
     refs: Branches,
     /// What is repeated of the last holder.
     carried: Option<Arc<Carried>>,

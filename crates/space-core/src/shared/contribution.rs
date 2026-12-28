@@ -33,10 +33,15 @@ pub const LINKED_HEAD: &str = "head";
 pub const LINKED_REPO: &str = "repo";
 /// Directory of the linked tree with artifacts.
 pub const LINKED_ARTIFACTS: &str = "artifacts";
-/// Path below [`LINKED_REPO`] of the contributed branches, in the format of `packed-refs`.
+/// Path below [`LINKED_REPO`] of the contributed branches and of the refs for the next holder of the
+/// workspace, in the format of `packed-refs`.
 pub const LINKED_REFS: &str = ".git/packed-refs";
 /// Name below `refs/remotes/space/<ws>/` of the workspace's current commit.
 const SHOWN_HEAD: &str = "head";
+/// Where Git keeps tags.
+const TAGS: &str = "refs/tags/";
+/// Where Git keeps what it knows of the refs of remotes.
+const REMOTES: &str = "refs/remotes/";
 /// Where `jj` names each of its commits, so that Git does not delete it: `refs/jj/keep/<commit>`.
 const JJ_KEPT: &str = "refs/jj/keep/";
 
@@ -54,7 +59,8 @@ pub struct ContributedPack<'a> {
 pub struct LinkedFiles<'a> {
     /// Current commit of the workspace.
     pub head: Option<Oid>,
-    /// Contributed branches, a file that [`super::read_refs`] reads.
+    /// Contributed branches, and refs for the next holder of the workspace, in a file that
+    /// [`super::read_refs`] reads.
     pub refs: Option<&'a InodeEntry>,
     /// Loose Git objects by their name, which their content need not match.
     pub objects: BTreeMap<Oid, &'a InodeEntry>,
@@ -256,9 +262,11 @@ pub struct ContributedBranches {
     /// Refs that `jj` has set to keep its commits. Its operations name commits that no branch
     /// leads to, and without all of them `jj` cannot open the repository.
     pub kept: BTreeMap<RefName, Oid>,
-    /// Refs that stay on this host: tags, a stash, other refs, and branches whose name is taken by
-    /// the workspace's current commit. What a fetch or `jj` can make again is not listed, such as
-    /// copies of the refs of a Git remote.
+    /// Tags and remote-tracking refs. Operations of `jj` name them, and `jj` takes one that is
+    /// missing for deleted. They are only for the next holder of the workspace, and never shown.
+    pub passed_on: BTreeMap<RefName, Oid>,
+    /// Refs that stay on this host: a stash, notes, other refs, and branches whose name is taken
+    /// by the workspace's current commit. What a fetch or `jj` can make again is not listed.
     pub left_out: BTreeSet<String>,
 }
 
@@ -266,6 +274,25 @@ pub struct ContributedBranches {
 const CONFLICT_HEX_LEN: usize = 8;
 
 impl ContributedBranches {
+    /// Everything that is only for the next holder of the workspace.
+    #[must_use]
+    pub fn for_next_holder(&self) -> BTreeMap<RefName, Oid> {
+        let refs = self.kept.iter().chain(&self.passed_on);
+        refs.map(|(name, oid)| (name.clone(), *oid)).collect()
+    }
+
+    /// Leave out the refs for the next holder whose object is one of `missing`, because that
+    /// cannot be contributed. A fetch makes a remote-tracking ref again, so only tags are listed.
+    pub fn leave_out_missing(&mut self, missing: &BTreeSet<Oid>) {
+        let (gone, there) = std::mem::take(&mut self.passed_on)
+            .into_iter()
+            .partition(|(_, oid)| missing.contains(oid));
+        self.passed_on = there;
+        let gone: BTreeMap<RefName, Oid> = gone;
+        let tags = gone.keys().filter(|name| is_tag(name));
+        self.left_out.extend(tags.map(ToString::to_string));
+    }
+
     /// Add bookmarks of `jj`, which a repository need not have as branches. A bookmark with
     /// another commit than the branch of its name, or with several, is added under more names.
     pub fn add_bookmarks<'a>(&mut self, bookmarks: impl IntoIterator<Item = (&'a str, Oid)>) {
@@ -303,13 +330,24 @@ fn is_taken(branch: &str) -> bool {
     rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
+/// Whether the ref is a tag.
+pub(super) fn is_tag(name: &RefName) -> bool {
+    name.as_str().starts_with(TAGS)
+}
+
+/// Whether a ref goes to the next holder of the workspace. A link such as `origin/HEAD` would
+/// become a ref that no fetch moves, so it does not.
+fn is_passed_on(name: &RefName, value: &RefValue) -> bool {
+    is_tag(name) || value.oid().is_some() && name.as_str().starts_with(REMOTES)
+}
+
 /// Choose from the refs of this host, as [`super::read_refs`] returns them, those that a workspace
 /// contributes.
 #[must_use]
 pub fn contributed_branches(files: &RefFiles) -> ContributedBranches {
     let mut found = ContributedBranches::default();
     let can_be_made_again = |name: &str| {
-        let dirs = ["refs/remotes/", "refs/jj/"];
+        let dirs = [REMOTES, "refs/jj/"];
         name == "HEAD" || dirs.iter().any(|dir| name.starts_with(dir))
     };
     for (name, value) in &files.refs {
@@ -322,6 +360,9 @@ pub fn contributed_branches(files: &RefFiles) -> ContributedBranches {
             (None, Some(oid)) if kept.is_some_and(|commit| *commit == oid.to_string()) => {
                 found.kept.insert(name.clone(), oid);
             }
+            (None, Some(oid)) if is_passed_on(name, value) => {
+                found.passed_on.insert(name.clone(), oid);
+            }
             _ if can_be_made_again(name.as_str()) => {}
             _ => {
                 found.left_out.insert(name.to_string());
@@ -332,7 +373,8 @@ pub fn contributed_branches(files: &RefFiles) -> ContributedBranches {
     found.left_out.extend(skipped);
     found.left_out.extend(files.unreadable.iter().cloned());
     assert!(found.branches.keys().all(|name| name.branch().is_some()));
-    assert!(found.kept.keys().all(|name| name.branch().is_none()));
+    let mut others = found.kept.keys().chain(found.passed_on.keys());
+    assert!(others.all(|name| name.branch().is_none()));
     found
 }
 
