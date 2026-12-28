@@ -77,8 +77,8 @@ impl HomeLock {
 
 impl Drop for HomeLock {
     fn drop(&mut self) {
-        // Closing alone would not end it at once if another thread is just starting a program, which
-        // has a copy of the descriptor until then.
+        // Closing alone would not end it at once if another thread is just starting a program,
+        // which has a copy of the descriptor until then.
         let _ = flock(&self.directory, FlockOperation::Unlock);
     }
 }
