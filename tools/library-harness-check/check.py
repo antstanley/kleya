@@ -94,7 +94,7 @@ def inline_table(values):
 
 
 def write_library(root, log, port, late=False):
-    """A Library with a skill, a neutral plugin and servers of every kind, and one more if `late`."""
+    """A Library with skills, a neutral plugin and servers of every kind. `late` adds a server."""
     token = '{ credential = "check" }'
     script = json.dumps(str(HERE / "server.py"))
     python = json.dumps(sys.executable)
@@ -467,7 +467,9 @@ def verify(run, skills):
         "stdio of a plugin": outcome("check-plugin", {
             "args": [f"{run.contents}/x", f"{data}/y"],
             "cwd": str(run.contents),
-            "env": {"CHECK_TOKEN": SECRET, "PLUGIN_ROOT": str(run.contents), "PLUGIN_DATA": str(data)},
+            "env": {
+                "CHECK_TOKEN": SECRET, "PLUGIN_ROOT": str(run.contents), "PLUGIN_DATA": str(data),
+            },
         }),
         "http, literal headers": outcome("/literal", {"headers": LITERAL_HEADERS}),
     }
