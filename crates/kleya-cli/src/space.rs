@@ -69,6 +69,7 @@ mod grants;
 mod host_env;
 mod host_files;
 mod init;
+mod jj_config;
 mod local_copy;
 mod lost_record;
 mod mount;

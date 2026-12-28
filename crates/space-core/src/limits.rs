@@ -170,6 +170,14 @@ pub const EXEC_STUCK_LOOK_SECONDS: u64 = 10;
 const _: () = assert!(EXEC_STUCK_LOOK_SECONDS >= EXEC_LEASE_POLL_SECONDS);
 /// Time between `SIGTERM` and `SIGKILL` for the child of a paused or fenced workspace, in seconds.
 pub const EXEC_STOP_GRACE_SECONDS: u64 = 10;
+/// Longest time that `kleya space exec` waits for the version and the paths of `jj`, in seconds.
+pub const EXEC_JJ_TIMEOUT_SECONDS: u64 = 5;
+/// Oldest `jj` that a Space supports: major, minor and patch.
+pub const JJ_VERSION_MIN: (u32, u32, u32) = (0, 39, 0);
+/// Oldest `jj` that reads settings in `/etc/jj`.
+pub const JJ_SYSTEM_CONFIG_VERSION: (u32, u32, u32) = (0, 43, 0);
+/// Oldest `jj` that knows `revsets.git-sign-on-push`, and warns of `git.sign-on-push`.
+pub const JJ_SIGN_REVSET_VERSION: (u32, u32, u32) = (0, 47, 1);
 /// Stale recovery ceiling on `refs/git_lock.sealed` in seconds.
 pub const GIT_LOCK_TTL_SECONDS: u64 = 15;
 /// Age of the last renewal at which a holder renews `refs/git_lock.sealed`, in seconds.
