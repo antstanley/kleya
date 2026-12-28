@@ -119,7 +119,7 @@ Also, current text:
 
 Becomes:
 
-> - **Tags and remote-tracking refs go to the next holder only.** No other host shows them. A tag whose objects cannot be contributed, or a name that is too long, is left out and listed under `local_only`.
+> - **Tags and remote-tracking refs go to the next holder only.** No other host shows them. A tag whose objects are missing here, or whose name is too long, is left out and listed under `local_only`. A remote-tracking ref like that is left out too, and the next `git fetch` brings it back. So is a link such as `refs/remotes/origin/HEAD`, which `jj` does not use.
 > - **What stays.** Stashes, notes, reflogs, hooks and Git config do not leave a limited host.
 
 Also, current text:
@@ -136,8 +136,8 @@ Also, current text:
 
 Becomes:
 
-> - Tags and remote-tracking refs are written if this host lacks them. A tag that has another value here stays, and the contributed one is kept at `refs/space-diverged/tags/<tag>-<endpoint_short>`. Of two values of a remote-tracking ref, the commit that contains the other is kept, or else the contributed one. The next `git fetch` corrects it.
-> - `jj` operations are added, and their heads come last, after all these refs. A program that runs `jj` meanwhile therefore never sees an operation whose refs are still to come. The heads replace those of this host if they contain them. Otherwise both stay,
+> - Tags and remote-tracking refs are written if this host lacks them, and none is deleted. A tag that has another value here stays, and the contributed one is kept at `refs/space-diverged/tags/<tag>-<endpoint_short>`. Of two values of a remote-tracking ref, the commit that contains the other is kept, or else the contributed one. The next `git fetch` corrects it.
+> - `jj` operations are added, and their heads come last: in one transaction with all these refs, or in a [local copy](08-local-copy.md) after Git has written the refs. So a program that runs `jj` meanwhile, or a daemon that is killed, never leaves an operation whose refs are still to come. The heads replace those of this host if they contain them. Otherwise both stay,
 
 Also, current text:
 
@@ -390,7 +390,7 @@ J3 and J4 depend on nothing and can start at once. The attribute files of macOS 
 
 **J0.** The daemon already runs `jj` on its own mount in [`tools.rs`](../../crates/space-daemon/src/contributions/tools.rs). `plain_command` there gets `HOME` and `XDG_CONFIG_HOME` in a directory of mode `0700` that ends with the local store. The command for the setting is the one exception that needs the real `HOME` and, if set, `XDG_CONFIG_HOME`, and no other variable but `PATH`. Ask for the value first, with `config list --repo`. A user who runs `jj` with another `XDG_CONFIG_HOME` than the daemon is not covered. J3 covers that in `kleya space exec`.
 
-**J2.** `contributed_branches` in [`contribution.rs`](../../crates/space-core/src/shared/contribution.rs) chooses the refs, and `shown_refs` there must go on to ignore the new ones. Their tips count as needed objects in [`repository.rs`](../../crates/space-daemon/src/contributions/repository.rs). Objects that were fetched on this host are contributed today, so the contribution should grow by the refs only. Measure it with a remote that has many. In [`restore.rs`](../../crates/space-daemon/src/contributions/restore.rs), `restore` calls `restore_operations` before `change_until_done`. Split it: the files of operations and tables first, then the refs, then the heads.
+**J2.** `contributed_branches` in [`contribution.rs`](../../crates/space-core/src/shared/contribution.rs) chooses the refs, and `shown_refs` there must go on to ignore the new ones. Their tips count as needed objects in [`repository.rs`](../../crates/space-daemon/src/contributions/repository.rs). Objects that were fetched on this host are contributed today, so the contribution should grow by the refs only. Measure it with a remote that has many. In [`restore.rs`](../../crates/space-daemon/src/contributions/restore.rs), `restore` calls `restore_operations` before `change_until_done`. Split it: the files of operations and tables first, then the refs and the heads in one transaction. An earlier text had the heads in a transaction of their own after the refs. A daemon that is killed between the two would then have noted the contribution as taken without its operations.
 
 **J1.** `MANAGED_REMOTE` in [`refs.rs`](../../crates/space-core/src/shared/refs.rs) has the place. Changing the constant alone breaks three things:
 

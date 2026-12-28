@@ -1,6 +1,6 @@
 # 08 — Local Copy on Hosts without a Mount
 
-**Status:** Draft · **Date:** 2026-12-27 · **Owner:** Kleya maintainers · **Scope:** spaces
+**Status:** Draft · **Date:** 2026-12-28 · **Owner:** Kleya maintainers · **Scope:** spaces
 
 **Read first:** [`02-namespace-and-vcs.md`](02-namespace-and-vcs.md), [`03-sparse-storage-and-s3.md`](03-sparse-storage-and-s3.md#flush) and [`05-loopback-nfs-and-recovery.md`](05-loopback-nfs-and-recovery.md).
 
@@ -225,7 +225,7 @@ If a program makes a `.jj/` in a copy all the same, it gets the [managed setting
 
 - ignored files,
 - [attribute files of macOS](02-namespace-and-vcs.md#directory-layout-and-slice-routing), such as those from an archive, which are never stored,
-- what this host [does not contribute](02-namespace-and-vcs.md#contributions), such as tags and stashes, which `status` lists under `local_only`,
+- what this host [does not contribute](02-namespace-and-vcs.md#contributions), such as stashes and notes, which `status` lists under `local_only`,
 - sockets, pipes and devices, which stderr names.
 
 "Written" means that the call of the program has returned. What a program still holds in its own buffers is not written.

@@ -302,7 +302,7 @@ The [Library Guide](library.md) shows how to add skills, plugins and credentials
 kleya terminate dev    # ends the Node and deletes its disk
 ```
 
-If a Space is open on the Node, `kleya terminate` closes it first, so that the edits and commits in its workspaces are stored. Two things are lost: stashes, which [stay on the Node](spaces.md#what-stays-on-a-host), and tags, unless you attached the Space with `--shared-write`. If it is not certain that all edits are stored, the command keeps the Node and asks you, also with `--yes`.
+If a Space is open on the Node, `kleya terminate` closes it first, so that the edits and commits in its workspaces are stored. Stashes are lost, because they [stay on the Node](spaces.md#what-stays-on-a-host). If it is not certain that all edits are stored, the command keeps the Node and asks you, also with `--yes`.
 
 ## 5. Create and mount your first Space
 

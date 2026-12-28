@@ -308,7 +308,8 @@ With `jj`, run `jj git import` first. The bookmarks are then `agent-1/feature@sp
 - **Such a host needs a workspace to share its commits.** One that has the Space mounted without a workspace sees the commits of others. Its own go out with the next workspace that it attaches.
 - **It moves no branch of yours.** You decide what of its work you merge.
 - **Artifacts** of other hosts are in `artifacts/.ws/<ws>/`, which is read-only. A file reaches other hosts once it is renamed into place: write it under another name, such as `artifacts/.report.tmp`, and then `mv` it. One written directly to its path may be incomplete, so it stays on its host.
-- **Some things stay on their host:** tags, stashes, hooks, Git settings such as remotes, and `shared/`, which is read-only there except for claims. A branch named `head` stays too, and so do artifacts that were not renamed into place. `kleya space status` names them after `local_only=`.
+- **Tags and the state of your remotes**, such as `origin/main`, move with the workspace: the next host that attaches it has them. No other host sees them. If the next host has another tag of the same name, it keeps its own, and the other one is at `refs/space-diverged/tags/<tag>-<host>`.
+- **Some things stay on their host:** stashes, notes, hooks, Git settings such as remotes, and `shared/`, which is read-only there except for claims. A branch named `head` stays too, and so do artifacts that were not renamed into place. `kleya space status` names them after `local_only=`.
 
 **When another host attaches the workspace**, it goes on where the last one stopped: with the files, the branch, what was staged, an unfinished rebase, and the history of `jj operation log`. If both hosts have changed a branch differently, yours stays and the other one is kept as `space-diverged/<branch>-<host>`. An artifact with other content becomes `<name>.conflict-<host>`. `kleya space status` lists both until you delete them. If the operations of `jj` on both hosts exclude each other, yours stay. Then make a new `jj` workspace from the branch that you need. Work that had no bookmark is at `space-diverged/<ws>-<host>`. The repositories of submodules stay on their host. On the new one, Git fails with `not a git repository` until you delete the file `.git` in the directory of each submodule and run `git submodule update --init`.
 
@@ -337,12 +338,12 @@ It fetches nothing. The commits of the others appear in its repository by themse
 
 ```bash
 cd ~/space/work/ws/merge
-git switch main
+git switch main                    # in a Space that you use with Git only
 git branch -r --list 'space/*'
 git merge space/agent-1/feature    # `main` then moves on every host
 ```
 
-With `jj`:
+With `jj`, also if you use Git beside it, do not switch to `main`:
 
 ```bash
 jj git import
@@ -350,6 +351,8 @@ jj new main agent-1/feature@space -m "merge"
 jj bookmark set main
 jj git export
 ```
+
+After `git switch main`, the branch is checked out in this workspace. A branch that is checked out [does not follow the other hosts](#branches-that-all-hosts-share): their new value appears at `space-shared/main` instead.
 
 - **Run nothing else on that Node.** Everything that uses the Space there has full access, not only the merging agent.
 - **Do not build or test the work of other agents there.** Let a Node with access to one workspace do that, and let the merging agent act on the result.
@@ -942,7 +945,7 @@ Edits are [stored in the bucket](#when-edits-are-stored) soon after you make the
 
 `kleya space status work` shows each workspace as `clean`, `pending`, `flushing`, `failing`, `paused`, `fenced` or `suspended`, with the number and size of files that are not stored. Without a running daemon it says whether a store is kept and whether that may have edits that are stored nowhere else.
 
-**Commits, artifacts and `shared/` are stored too**, by a host [with access to the whole Space](#branches-that-all-hosts-share) even if it holds no workspace. A host that is limited to workspaces stores its commits, branches and artifacts with the next flush of a workspace that it holds, and [other hosts see them](#commits-of-other-hosts). Its tags stay on it. Stashes and Git settings stay on every host. If something is on this host only, the local store is kept after every unmount, `status` lists the directory as `unpublished`, and `ws release` warns about `repo/`. `kleya terminate` names it, because it is lost with the Node.
+**Commits, artifacts and `shared/` are stored too**, by a host [with access to the whole Space](#branches-that-all-hosts-share) even if it holds no workspace. A host that is limited to workspaces stores its commits, branches and artifacts with the next flush of a workspace that it holds, and [other hosts see them](#commits-of-other-hosts). Its tags go to the next host that attaches the workspace, and to no other. Stashes and Git settings stay on every host. If something is on this host only, the local store is kept after every unmount, `status` lists the directory as `unpublished`, and `ws release` warns about `repo/`. `kleya terminate` names it, because it is lost with the Node.
 
 **To delete a store**, run `kleya space unmount work --discard`. It stores what it can, says what would be lost and asks. It deletes whatever is on this host only, so rescue that first. Apart from terminating a Node and [`kleya space quarantine delete`](#getting-edits-back-from-a-quarantine), nothing else deletes edits that are stored nowhere else.
 

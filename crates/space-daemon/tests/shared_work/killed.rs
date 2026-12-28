@@ -9,7 +9,13 @@ use crate::{
     TestKleyad,
 };
 use kleya_net::HostIdentity;
-use space_nfs::crash::steps_taken;
+use space_core::model::LocalStoreRecord;
+use space_nfs::{
+    crash::steps_taken,
+    proto::FType3,
+    storage::{Room, ROOT_INO},
+    EncryptedLocalStore,
+};
 use std::fs;
 
 const REFS: [&str; 3] = [
@@ -18,6 +24,7 @@ const REFS: [&str; 3] = [
     "refs/tags/v1",
 ];
 const HEADS: &str = "repo/.jj/repo/op_heads/heads";
+const OPERATIONS: &str = "repo/.jj/repo/op_store/operations";
 
 impl Lab {
     /// The Space in the bucket of `root`, which outlives this process.
@@ -40,8 +47,6 @@ impl Lab {
     /// The host `name` in `root`, with what it had when its last process ended.
     async fn host_again(&self, root: &Path, name: &str) -> Host {
         let (place, before) = (root.join(name), root.join(format!("{name}-before")));
-        // The mount of a daemon that was killed is still there, and nobody answers it.
-        drop(MountGuard::new(&place.join("mnt")));
         let is_known = place.exists();
         if is_known {
             fs::rename(&place, &before).unwrap();
@@ -98,7 +103,17 @@ pub(crate) async fn take(root: &Path) {
     let lab = Lab::at(root).await;
     let host = lab.host_again(root, "b").await;
     fs::write(root.join("first"), steps_taken().to_string()).unwrap();
+    // Each change is lost with the process until it is synced, as after any `fsync` of a program.
+    // With one after another, the next daemon finds what was there at every step.
+    let vfs = host.daemon.daemon().vfs().await.unwrap();
+    let syncs = tokio::spawn(async move {
+        loop {
+            vfs.store().synced().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    });
     host.attach("agent-1", false).await;
+    syncs.abort();
     // Nothing else unmounts it if the process gets this far. The files are for the next one.
     let Host {
         _guard: guard,
@@ -109,18 +124,52 @@ pub(crate) async fn take(root: &Path) {
     std::mem::forget(node);
 }
 
-/// The next daemon never has the operations without the refs, and ends with both.
-async fn check(root: PathBuf) {
-    let lab = Lab::at(&root).await;
-    let host = lab.host_again(&root, "b").await;
-    if host.has_heads().await {
-        let packed = host.served("repo/.git/packed-refs").await;
-        let packed = String::from_utf8(packed.unwrap_or_default()).unwrap();
+/// Content of the file at `path` in a store that no daemon uses, or `None` if there is none. Of a
+/// directory, the names in it.
+fn left_at(store: &EncryptedLocalStore, path: &str) -> Option<String> {
+    let tx = store.begin(Room::Free).unwrap();
+    let mut ino = ROOT_INO;
+    for name in path.split('/') {
+        ino = *tx.dirents(ino).unwrap().get(name)?;
+    }
+    let inode = tx.inode(ino).unwrap().unwrap();
+    if inode.ftype == FType3::Dir {
+        let names = tx.dirents(ino).unwrap().into_keys();
+        return Some(names.collect::<Vec<_>>().join("\n"));
+    }
+    Some(String::from_utf8(tx.read_file(&inode).unwrap()).unwrap())
+}
+
+/// What a killed daemon has left has no operation that counts without the refs that it names. A
+/// new daemon would soon end the work, so this looks before one starts. Returns whether the store
+/// has something of the contribution.
+fn check_store(lab: &Lab, place: &Path) -> bool {
+    let dir = LocalStoreRecord::store_dir(&place.join("state"), &lab.auth.config.space_name);
+    let Some(record) = LocalStoreRecord::read(&dir).unwrap() else {
+        return false;
+    };
+    let key = lab.auth.keys.derive_local_key(&record.salt().unwrap());
+    let store = EncryptedLocalStore::open(&dir, *key, 1 << 30).unwrap();
+    let heads = left_at(&store, HEADS).unwrap_or_default();
+    if heads.lines().any(|name| name != "lock") {
+        let packed = left_at(&store, "repo/.git/packed-refs").unwrap_or_default();
         for name in REFS {
-            let loose = host.served(&format!("repo/.git/{name}")).await;
-            assert!(packed.contains(name) || loose.is_some(), "no {name}");
+            assert!(packed.contains(name), "an operation without {name}");
         }
     }
+    left_at(&store, OPERATIONS).is_some()
+}
+
+/// The next daemon ends with the operations and the refs.
+async fn check(root: PathBuf) {
+    // The mount of a daemon that was killed is still there, and nobody answers it.
+    drop(MountGuard::new(&root.join("b/mnt")));
+    let lab = Lab::at(&root).await;
+    if !check_store(&lab, &root.join("b")) {
+        // Then it begins as any new holder does.
+        return;
+    }
+    let host = lab.host_again(&root, "b").await;
     host.attach("agent-1", false).await;
     host.follow().await;
     assert!(host.has_heads().await);
