@@ -37,6 +37,13 @@ shift 3
 exec /usr/bin/timeout -k 1 1 "$@"
 "#;
 
+/// A `curl` that notes what it is asked for, and saves an empty file.
+const NOTE_URL: &str = r#"#!/bin/sh
+echo "$*" >~/asked
+while [ "$1" != -o ]; do shift; done
+: >"$2"
+"#;
+
 /// Which digest the step expects.
 #[derive(Clone, Copy)]
 enum Digest {
@@ -83,6 +90,18 @@ fn with_digest(steps: &str, digest: &str) -> String {
     replaced
 }
 
+/// The step as it is rendered, without the `#` before it.
+fn nodejs_steps() -> String {
+    let cfg = AwsProviderConfig {
+        node_major: NODE_MAJOR,
+        ..sample_cfg("https", false, false)
+    };
+    let spec = sample_spec(Enrollment::Fingerprint, &["nodes"]);
+    let script = render_node_bootstrap(&spec, &cfg).unwrap();
+    let steps = user_setup(&script).split("# Node.js.").nth(1).unwrap();
+    steps.split("\n\ncurl ").next().unwrap().to_owned()
+}
+
 /// Run the step in `home`. `curl` saves the packed release and then runs `after_download`.
 fn install_nodejs(home: &Path, after_download: &str, digest: Digest) -> (bool, String) {
     for directory in ["etc/profile.d", "tmp"] {
@@ -96,17 +115,9 @@ fn install_nodejs(home: &Path, after_download: &str, digest: Digest) -> (bool, S
          while [ \"$1\" != -o ]; do shift; done\n\
          cp ~/archive \"$2\"\n{after_download}\n"
     );
-    let cfg = AwsProviderConfig {
-        node_major: NODE_MAJOR,
-        ..sample_cfg("https", false, false)
-    };
-    let spec = sample_spec(Enrollment::Fingerprint, &["nodes"]);
-    let script = render_node_bootstrap(&spec, &cfg).unwrap();
-    let steps = user_setup(&script).split("# Node.js.").nth(1).unwrap();
-    let steps = steps.split("\n\ncurl ").next().unwrap();
     let steps = match digest {
-        Digest::Matching => with_digest(steps, &sha256(&home.join("archive"))),
-        Digest::OfTheTemplate => steps.to_owned(),
+        Digest::Matching => with_digest(&nodejs_steps(), &sha256(&home.join("archive"))),
+        Digest::OfTheTemplate => nodejs_steps(),
     };
     let stubs = [
         ("curl", curl.as_str()),
@@ -114,6 +125,20 @@ fn install_nodejs(home: &Path, after_download: &str, digest: Digest) -> (bool, S
         ("timeout", TIMEOUT),
     ];
     run_steps(home, &stubs, &format!("export TMPDIR=~/tmp\n#{steps}"))
+}
+
+/// Run `script` in a login shell that reads only the file that the step writes for it.
+fn in_shell(shell: &[&str], path: &str, script: &str) -> String {
+    let output = std::process::Command::new(shell[0])
+        .args(&shell[1..])
+        .arg(format!("{PROFILE}{script}"))
+        .env_clear()
+        .env("HOME", "/home/dev")
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{shell:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap()
 }
 
 /// Nothing of the download stays, whatever happened.
@@ -170,5 +195,54 @@ fn a_nodejs_that_fails_or_hangs_leaves_a_ready_node() {
         // It stays, so that `mise install` can complete the installation later.
         assert!(home.join(".local/bin/mise").exists(), "{log}");
         assert_clean(home);
+    }
+}
+
+#[test]
+fn each_architecture_gets_its_own_release_of_mise() {
+    let arm64 = "7f2ecbb43caa10644b2ecc0f8e8b31a51005632582f93a74d1cbcce374e4c954";
+    let x64 = "7fee46c8757c9f54917b913f79658f9861b0f9fe02034c415277c94a6958fcf9";
+    for (machine, name, digest) in [("aarch64", "arm64", arm64), ("x86_64", "x64", x64)] {
+        let home = tempfile::tempdir().unwrap();
+        let steps = nodejs_steps();
+        // `/tmp` is in memory on a Node, and too small for the files on a small one.
+        assert!(steps.contains("mktemp -d \"${TMPDIR:-/var/tmp}/"));
+        let uname = format!("#!/bin/sh\necho {machine}\n");
+        let stubs = [
+            ("sudo", SUDO),
+            ("uname", uname.as_str()),
+            ("curl", NOTE_URL),
+            ("sha256sum", "#!/bin/sh\ncat >~/checked\nexit 1\n"),
+        ];
+        std::fs::create_dir_all(home.path().join("etc/profile.d")).unwrap();
+        let steps = format!("export TMPDIR=~\n#{steps}");
+        let (finished, log) = run_steps(home.path(), &stubs, &steps);
+        assert!(finished && log.contains(WARNING), "{log}");
+        let read = |file: &str| std::fs::read_to_string(home.path().join(file)).unwrap();
+        let asked = read("asked");
+        assert!(
+            asked.ends_with(&format!("-linux-{name}.tar.gz\n")),
+            "{asked}"
+        );
+        assert!(read("checked").starts_with(&format!("{digest}  ")));
+    }
+}
+
+#[test]
+fn login_shells_search_the_commands_of_mise_last_and_once() {
+    const SHIMS: &str = "/home/dev/.local/share/mise/shims";
+    let zsh = std::path::Path::new("/usr/bin/zsh").exists();
+    let shells: [&[&str]; 2] = [
+        &["/bin/bash", "--norc", "-uec"],
+        &["/usr/bin/zsh", "-f", "-uec"],
+    ];
+    for shell in shells.iter().take(1 + usize::from(zsh)) {
+        let print = "printf %s \"$PATH\"";
+        let added = in_shell(shell, "/usr/bin:/bin", print);
+        assert_eq!(added, format!("/usr/bin:/bin:{SHIMS}"), "{shell:?}");
+        // `kleya-noded` has added it already, and a user may want it first.
+        for path in [added, format!("{SHIMS}:/usr/bin")] {
+            assert_eq!(in_shell(shell, &path, print), path, "{shell:?}");
+        }
     }
 }

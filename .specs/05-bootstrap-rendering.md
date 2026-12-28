@@ -39,7 +39,7 @@ The template installs [mise](https://mise.jdx.dev) into `~/.local/bin/mise`, and
 
 mise reads `/etc/mise` with the lowest precedence, so a setting or version in `~/.config/mise/config.toml` replaces that of Kleya, and Kleya writes no configuration in the home directory.
 
-The download of mise may take 120 seconds and the installation of Node.js another 120, after which it is killed. If either fails or is killed, the bootstrap goes on and writes `kleya: warning: Node.js was not installed` to its log. A later `mise install` completes an installation that was cut off.
+The download of mise may take 120 seconds and the installation of Node.js another 120, after which it is killed. If either fails or is killed, the bootstrap goes on and writes `kleya: warning: Node.js was not installed` to its log. A later `mise install` completes an installation that was cut off. The archive is unpacked in `/var/tmp`, because `/tmp` is in memory on Amazon Linux 2023 and too small for it on an instance with 512 MiB.
 
 **What a repository can cause.** A program that is started through a shim reads the configuration of mise, such as `mise.toml` and `.tool-versions`, in its working directory and the directories above it:
 

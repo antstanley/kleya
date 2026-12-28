@@ -50,11 +50,12 @@ case ":$PATH:" in
 esac
 KLEYA_PROFILE
 # A Node is of use without Node.js, so neither a failure nor a stall may end the bootstrap.
+# The files need 330 MB while they are unpacked, and `/tmp` is in memory.
 case "$(uname -m)" in
 x86_64) mise=x64 sum=7fee46c8757c9f54917b913f79658f9861b0f9fe02034c415277c94a6958fcf9 ;;
 *) mise=arm64 sum=7f2ecbb43caa10644b2ecc0f8e8b31a51005632582f93a74d1cbcce374e4c954 ;;
 esac
-work=$(mktemp -d) &&
+work=$(mktemp -d "${TMPDIR:-/var/tmp}/mise.XXXXXX") &&
     curl --proto '=https' -fsSL --max-time 120 -o "$work/mise.tar.gz" "https://github.com/jdx/mise/releases/download/v2026.12.19/mise-v2026.12.19-linux-$mise.tar.gz" &&
     echo "$sum  $work/mise.tar.gz" | sha256sum -c - &&
     tar -xzf "$work/mise.tar.gz" -C "$work" mise/bin/mise &&
