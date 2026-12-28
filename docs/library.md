@@ -70,7 +70,7 @@ dev	create	.codex/config.toml#mcp_servers.issues
 dev	missing-command	issues
 ```
 
-`missing-command` means that the Library is attached, but the program of this server is not on the Node. Kleya installs no programs. `missing-credential` names a value that this release cannot deliver yet. The server starts without it.
+`missing-command` means that the Library is attached, but the program of this server is not on the Node. `attach` installs no programs. New AWS Nodes have `npx` from their first boot. If yours has none, [install Node.js](troubleshooting.md#program--not-found-in--exit-74). `missing-credential` names a value that this release cannot deliver yet. The server starts without it.
 
 ### Attach it at launch
 

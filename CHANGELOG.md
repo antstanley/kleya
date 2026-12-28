@@ -38,6 +38,7 @@ If you mount without the line, and `kleya` sees the variable, it stops and shows
 
 **For scripts:**
 
+- New Nodes have no `nvm`. A job or script that calls it fails there. Use `mise use -g node@22` to choose another version of Node.js.
 - `kleya terminate` prints `terminated: id=<id> name=<name>`, or `gone: id=<id> name=<name>`, in place of `terminated <id>`. Also with `--yes`, it first asks the provider about the Node, and fails if there is no answer.
 - `kleya launch` prints `ready: id=<id> name=<name>` as soon as the Node is ready, or `running: …` if it does not wait. The line `connect with: …` repeats the `--config`, `--profile` and `--region` that you gave.
 - `kleya list` has more columns: backend, size, market, start and end. Use `--json` for a stable form. An instance that shuts down is `Terminating`, and no longer `Stopping`.
@@ -58,6 +59,7 @@ If you mount without the line, and `kleya` sees the variable, it stops and shows
 - **A session that needs too much memory no longer takes the others down.** On newly launched Nodes each session has a limit, and `--memory` sets another. [Older Nodes](docs/nodes.md#nodes-that-you-set-up-or-launched-earlier) need two systemd files for it. See [Memory](docs/nodes.md#memory).
 - **`kleya terminate` finishes a Node that is gone**, for example a spot instance that AWS took back. It removes the record on your machine, and the name is free again. See [`kleya terminate`](docs/cli-reference.md#kleya-terminate).
 - **New Nodes have Codex** beside Claude Code. If a program is missing on a Node, the error names it and where Kleya looked.
+- **`node`, `npm` and `npx` work on new Nodes in every program**, also in `kleya node exec`, `kleya node harness` and for the MCP servers of a Library. New Nodes get Node.js from [mise](https://mise.jdx.dev), and a repository can choose its own version. If Node.js cannot be installed, the Node becomes ready without it. For a Node that you already have, [run two commands](docs/troubleshooting.md#program--not-found-in--exit-74). See [Programs on a Node](docs/nodes.md#interactive-exec-harness-and-connect).
 - **`kleya` works on a Node.** Programs there find the daemons by themselves, so `kleya node exec dev -- kleya cap list` shows what runs on `dev`.
 - **`kleya launch --backend` chooses how a provider runs a Node.** AWS has one backend so far, `ec2`, so nothing changes for you yet.
 
