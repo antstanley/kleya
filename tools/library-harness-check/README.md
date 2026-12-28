@@ -93,4 +93,4 @@ Every point must be `ok`: `omp read mcp://` lists the resources of all servers, 
 |---|---|
 | `check.py` | Writes the Library, prepares one home directory for each harness, starts it and compares |
 | `server.py` | MCP server over stdio and Streamable HTTP that records how it is started and called |
-| [`attach_library.rs`](../../crates/kleya-cli/examples/attach_library.rs) | Attaches a Library to a home directory with the store of `kleya-noded`, or removes it |
+| [`attach_library.rs`](../../crates/kleya-cli/examples/attach_library.rs) | Attaches a Library to a home directory with the store that `kleya-noded` uses, or removes it |

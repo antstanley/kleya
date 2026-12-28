@@ -919,6 +919,8 @@ If the reason is `the index is not valid at column …`, the `kleya-noded` of th
 
 If a command exits `74` with `the earlier state is not back yet`, or every `kleya library` command for the Node names a file that cannot be parsed, a change was interrupted. Repair the file that is named and run `kleya library status --node <handle>`, which completes or undoes the change. Other commands work meanwhile.
 
+If a command says `another program is changing a Library in this home directory`, nothing was changed. Kleya waited five seconds for the other program. Repeat the command.
+
 ## `kleya update` issues
 
 - **Exit `2` in non-interactive shells:** `kleya update` refuses to prompt when stdin is not a terminal; pass `kleya update --yes` (or `--check` to inspect only).

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed: Nodes
+
+- **Two programs no longer change a Library in one home directory at the same time.** `kleya-noded` now locks the home directory for `kleya library attach`, `detach` and `status`, and waits up to five seconds for others. Other commands do not wait. If it cannot get the lock, [repeat the command](docs/troubleshooting.md#kleya-library-attach-or-detach-is-refused-exit-2).
+
 ## v0.1.0-rc.9
 
 This release brings the [Library](docs/library.md): skills and MCP servers for all your coding agents, written down once. It also prepares your AWS account with one command, gives programs on Nodes your stored secrets, and makes installs and builds in a Space faster.

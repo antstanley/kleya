@@ -276,12 +276,13 @@ The page `06-library.md` does not exist yet. Its text is a block of [Attach a Li
 >
 > | Constant | Value | Purpose |
 > |---|---|---|
-> | `LIBRARY_LOCK_WAIT_SECONDS` | `10` | Longest wait for another command that changes a set |
+> | `LIBRARY_LOCK_WAIT_SECONDS` | `5` | Longest wait for another command that changes a set. Below the `10` seconds that `status` gives a Node, so that the Node can still say why it did not answer |
+> | `LIBRARY_LOCK_RETRY_MILLISECONDS` | `20` | Time between two attempts to get the lock |
 > | `LIBRARY_HISTORY_SEARCH_SECONDS` | `60` | Longest search of a repository for tracked paths |
 > | `LIBRARY_GITIGNORE_BYTES_MAX` | `65_536` | Existing `.gitignore` to which Kleya adds lines |
 > | `LIBRARY_PROJECTS_MAX` | `256` | Projects with a set. One more is refused (`2`), and the message names `status --here` |
 >
-> Compile-time assertions: `LIBRARY_LOCK_WAIT_SECONDS < LIBRARY_CHANGE_TIMEOUT_SECONDS` and `LIBRARY_GITIGNORE_BYTES_MAX < LIBRARY_CONFIG_BYTES_MAX`.
+> Compile-time assertions: `LIBRARY_LOCK_WAIT_SECONDS < LIBRARY_STATUS_TIMEOUT_SECONDS`, `LIBRARY_LOCK_RETRY_MILLISECONDS < LIBRARY_LOCK_WAIT_SECONDS * 1_000` and `LIBRARY_GITIGNORE_BYTES_MAX < LIBRARY_CONFIG_BYTES_MAX`.
 >
 > ---
 >
@@ -682,7 +683,7 @@ The [quick start of the Library guide](../../docs/library.md) will begin with th
 
 Each pull request is complete by itself and has its tests, user documentation and packaged skill.
 
-1. **Move the store.** `crates/node-daemon/src/library/` moves to the new crate `crates/library-store`, with the lock of the home directory and without any other change of behaviour. The tests move along, and so does the example `attach_library` of `kleya-cli`, with which `tools/library-harness-check` works.
+1. **Move the store.** `crates/node-daemon/src/library/` moves to the new crate `crates/library-store`, with the lock of the home directory and without any other change of behaviour. The tests move along. The example `attach_library`, with which `tools/library-harness-check` works, uses the new crate and stays in `kleya-cli`, whose code reads the Library.
 2. **The user** (step 1 of the request): `use`, `use --none` and `status` for this machine, with links, variables, originals and the exchange of files. Servers with a credential are left out with exit `1`. This is useful without the later pull requests: every skill and every server without a secret is there for all harnesses of the user.
 3. **Projects** (step 2 of the request): `--project`, the places in a project, the ignore files, the search of the history, and the causes `tracked` and `hidden`.
 4. **`kleya library run`,** for servers without a credential.
@@ -694,8 +695,8 @@ Pull request 5 needs the digest of a server's definition and the list of servers
 
 References are to `feat/library-kiro` at `11ddbac`.
 
-- **Store.** `LibraryStore::open`, `attach`, `detach` and `status` in `crates/node-daemon/src/library/mod.rs:49-208` already take a home and a state directory. What ties them to the daemon is `crate::{invalid, failure}`, `storage::private_dir`, and `RemoteMachine` in `attach` and `check_machine`. `private_dir` moves along. In place of `RemoteMachine`, the store gets what `node-core::library::machine` reads from it, and `check_machine` stays in `node-daemon`.
-- **Lock.** `crates/node-daemon/src/session.rs:560-585` holds `machine.lock` around every use of the store. The home lock goes into `library-store`, on a descriptor of the directory that `Tree::open` (`tree.rs:108`) opens. `with_machine_store` also serves `exec` and jobs, and calls `library::recover` for each of them. Requests about a Library take the home lock before `machine.lock`. The others only try it, without waiting, if there is a journal of a Library, and go on without the recovery if it is taken. A `kleya-noded` from before pull request 1 does not take it; `use` on such a machine is protected only by the second look before each rename.
+- **Store.** `LibraryStore::open`, `attach`, `detach` and `status` in `crates/node-daemon/src/library/mod.rs:49-208` already take a home and a state directory. What ties them to the daemon is `crate::{invalid, failure}`, `storage::private_dir`, and `RemoteMachine` in `attach` and `check_machine`. `private_dir` moves along. In place of `RemoteMachine`, the store gets what `node-core::library::machine` reads from it, and `check_machine` stays in `node-daemon`. `crates/node-daemon/src/library/` is now `crates/library-store/src/`, with `mod.rs` as `lib.rs`.
+- **Lock.** `crates/node-daemon/src/session.rs:560-585` holds `machine.lock` around every use of the store. The home lock goes into `library-store`, on a descriptor of its own of the directory that `Tree::open` (`tree.rs:108`) opens, because it is taken before the store is opened. `with_machine_store` also serves `exec` and jobs, and calls `library::recover` for each of them. Requests about a Library take the home lock before `machine.lock`. The others only try it, without waiting, if there is a journal of a Library, and go on without the recovery if it is taken. A `kleya-noded` from before pull request 1 does not take it; `use` on such a machine is protected only by the second look before each rename.
 - **Places.** `HarnessId::skills_directory`, `servers_file` and `directory_variables` (`crates/node-core/src/library/harness/mod.rs:135-172`) get a scope, user or project. The places stay pure data. `library-store` opens one `Tree` for each real directory, so that following a link once does not weaken the rule against links below it.
 - **Shared skills.** `render` (`mod.rs`) always writes `.agents/skills`. It gets the scope and the harnesses of the set, and does so always only for a Node.
 - **Skill directories.** Today the store looks at files only: a directory of the user with the name of a skill and without `SKILL.md` receives the files of the Library, and keeps them apart correctly at removal. The conflict `exists` for such a directory is new, and holds only for `use`, so that attached Nodes do not change.
