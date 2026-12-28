@@ -1,6 +1,6 @@
 # 03 — Process I/O, Compression and Terminal Lifecycle
 
-**Status:** Draft · **Date:** 2026-12-27 · **Owner:** Ant Stanley · **Scope:** nodes
+**Status:** Draft · **Date:** 2026-12-28 · **Owner:** Ant Stanley · **Scope:** nodes
 
 `kleya-noded` supervises foreground `exec`, `harness`, and interactive login shell processes over role-tagged `UnixStream` bridges from `kleyad`.
 
@@ -26,6 +26,8 @@ A program starts with these variables and no others from the daemon. Later rows 
 | `kleya-noded` | `HOME`, `USER`, `LANG`, `PATH`, `TERM` with a PTY, and `KLEYA_RUNTIME_DIR` with the runtime directory of the daemon, so that `kleya` on the Node reaches the same daemons |
 | `RemoteMachine.env`, then `RemoteJob.env` | As configured |
 | Secrets of the command | Those of [`--preset`](../../11-credentials-and-sso.md#secrets-for-programs), for a program, a shell, a terminal adapter or every step of a job. If they have a variable of the `agent` preset, the other variables of that preset are removed, so that a program never has two logins |
+
+`PATH` has `~/.local/bin`, `~/.cargo/bin`, `/usr/local/bin`, `/usr/bin`, `/bin`, `/usr/sbin`, `/sbin` and `~/.local/share/mise/shims`, in this order and with the home directory written out. It is the same on Linux and macOS, whether or not mise is installed. The last one has the [commands that mise installs](../../05-bootstrap-rendering.md#nodejs). Because it is last, a shim never replaces a program of the same name in another directory. A `PATH` in the `env` of `RemoteMachine` or `RemoteJob` replaces the whole value, so it must name the shims itself if they are wanted. The settings of mise that Kleya writes are only on Nodes that it has launched in AWS. Elsewhere mise has its own defaults, and a shim fails in a repository with configuration that is not trusted, until the user runs `mise settings shims.untrusted_config=skip`. A Library server whose command is in none of these directories is reported in `missing_commands`. A shim counts as present even if the version that it would start is not installed yet.
 
 If a program is not found, the reason names it and the `PATH`: `program 'codex' not found in /home/ec2-user/.local/bin:…`. A program that was named with a `/` is not sought there, and the reason has no `PATH`. Pipes, a PTY, the steps of a job and a remote `TerminalAdapter` give the same reason. A reason has at most 200 characters: of a program name with more than 100 the end is kept, and a reason that was cut ends in `…`.
 
@@ -99,6 +101,8 @@ A request that fails without a status, for example because the next step of a jo
 - *Sessions end with `kleya-noded`.* **No `KillMode=process`.** systemd 252 cannot start a process in a group that already divides its memory, so a restart with programs left would fail with `219/CGROUP`.
 - *`77` for every failure after a kill.* **Also if the program ended much later, but not for a shell or for `75`.** A shell for people often outlives many failures, and its status says nothing about them. Kleya cannot know what a build tool made of the loss. The line on stderr has the status of the program, so nothing is hidden. An agent that lost a compiler, recovered and then failed for another reason is reported with `77` too.
 - *Processes that leave their process group.* **They live on, as before.** Terminal servers and build daemons are started this way on purpose.
+- *Place of mise's shims.* **Last in `PATH`.** A tool that a repository or `npm install -g` brings can have commands named `claude`, `codex`, `git` or `kleya`, and mise makes shims for them. Last, they cannot replace the installed ones. The price: where `/usr/local/bin` or `/usr/bin` has a `node` or `python3`, that one runs, and not the version of mise. A user who wants mise first sets `PATH` in the machine settings.
+- *Shims on every Node.* **No check for mise.** A directory that does not exist costs nothing, and mise that is installed later works at once. If mise keeps its shims elsewhere (`MISE_DATA_DIR`, `XDG_DATA_HOME`, or its setting `shims_dir`), the user sets `PATH`.
 
 **Open questions**
 
