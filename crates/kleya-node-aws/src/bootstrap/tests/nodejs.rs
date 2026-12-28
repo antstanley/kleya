@@ -70,12 +70,15 @@ fn sha256(file: &Path) -> String {
 
 /// `steps` with `digest` in place of those of mise for the two architectures.
 fn with_digest(steps: &str, digest: &str) -> String {
-    let mut parts = steps.split(" sum=");
-    let mut replaced = parts.next().unwrap().to_owned();
-    for part in parts {
+    let mut parts = steps.split(" sum=").map(str::to_owned);
+    let before = parts.next().unwrap();
+    let after = parts.map(|mut part| {
         assert!(part[..64].bytes().all(|byte| byte.is_ascii_hexdigit()));
-        replaced.push_str(&format!(" sum={digest}{}", &part[64..]));
-    }
+        part.replace_range(..64, digest);
+        part
+    });
+    let replaced = std::iter::once(before).chain(after);
+    let replaced = replaced.collect::<Vec<_>>().join(" sum=");
     assert_eq!(replaced.matches(digest).count(), 2, "{replaced}");
     replaced
 }

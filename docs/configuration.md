@@ -86,7 +86,7 @@ ami_alias = "amazon-linux-2023-arm64" # "amazon-linux-2023-arm64" (default) or "
 # instance_profile_arn = "arn:aws:iam::111122223333:instance-profile/<name>"
 install_ghostty_terminfo = true       # default: true
 install_dev_tools = false             # install AL2023 "Development Tools" group; default: false
-node_major = 24                       # Node.js major version (>= 18); default: 24
+node_major = 24                       # Node.js major version (>= 18), installed with mise; default: 24
 python_version = "3.12"               # Python version installed in bootstrap; default: "3.12"
 
 # Only for a `kleya` that you built yourself. A release finds its Linux binaries without this.

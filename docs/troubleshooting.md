@@ -80,6 +80,15 @@ The Node has no such program in the directories that the message lists. These ar
 kleya node exec dev -- sudo grep 'kleya: warning' /var/log/cloud-init-output.log
 ```
 
+**`node`, `npm` or `npx`:** A Node that was launched with an earlier release has them only in an interactive `bash`, from nvm. If the first boot of a newer one could not install them, its log has `Node.js was not installed`. In both cases:
+
+```bash
+kleya node update dev
+kleya node exec dev -- sh -c 'curl -fsSL https://mise.run | sh && ~/.local/bin/mise use -g node@24 && ~/.local/bin/mise settings shims.untrusted_config=skip && ~/.local/bin/mise settings node.compile=false'
+```
+
+nvm stays, and its Node.js still comes first in an interactive `bash`. To remove it, delete `~/.nvm` and the lines with `NVM_DIR` in `~/.bashrc`.
+
 ### `the kleyad of this Node does not answer` (exit `74`)
 
 With `KLEYA_RUNTIME_DIR=/run/kleya`, `kleya` uses the `kleyad` that systemd runs. It never starts one of its own there, which would cut the Node off from the paired machine. It waits up to 10 seconds for a restart, and then fails. `systemctl status kleyad` shows the reason, and `sudo systemctl restart kleyad` starts it again.

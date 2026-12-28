@@ -281,13 +281,19 @@ s3() { aws --profile admin --region $other s3api "$@"; }
    ```
    `kleya launch --wait-bootstrap` must return `0` on the first boot, without a reboot of the Node. Check this on Amazon Linux 2023 before each release: no automated test covers the file modes of a real first boot.
 
-4. Check the coding harnesses of a newly launched Node. No automated test runs their real installers:
+4. Check the coding harnesses and Node.js of a newly launched Node. No automated test runs their real installers:
    ```bash
    kleya node exec e2e-smoke -- claude --version
    kleya node exec e2e-smoke -- codex --version
+   kleya node exec e2e-smoke -- npx --version        # Node.js without a login shell
+   kleya node exec e2e-smoke -- zsh -lc 'node -v'    # the same Node.js in a login shell
+   kleya node exec e2e-smoke -- bash -lc 'node -v'
+   # Warns that mise.toml is skipped, and prints the version: mise reads /etc/mise.
+   kleya node exec e2e-smoke -- sh -c 'mkdir -p t && cd t && echo "env.A = \"1\"" > mise.toml && node -v'
    kleya node exec e2e-smoke -- grep hasCompletedOnboarding .claude.json
    kleya node exec e2e-smoke -- no-such-program      # 74, names the program and the PATH
    ```
+   Then attach the Library of [Getting started](getting-started.md#give-your-agents-a-library) with a real server. No row may be `missing-command`.
 
 5. Check that a harness gets a login. Store a token of your own first, and end it at its issuer afterwards:
    ```bash
