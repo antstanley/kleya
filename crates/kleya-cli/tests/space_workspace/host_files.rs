@@ -5,7 +5,12 @@ use crate::{
     nfs_client::kernel::can_mount,
 };
 use space_core::model::AuthorIdentity;
-use std::{fs, os::unix::fs::PermissionsExt as _, path::PathBuf};
+use std::{
+    fs,
+    io::ErrorKind,
+    os::unix::fs::{symlink, PermissionsExt as _},
+    path::PathBuf,
+};
 
 /// Prints what `exec` has set.
 const PRINT: &str = "env | grep -E '^(CARGO|KLEYA_HOST|PNPM|XDG)' | sort";
@@ -28,6 +33,13 @@ async fn exec(host: &Host, version: &str, options: &[&str], script: &str) -> Out
         fs::create_dir_all(&bin).unwrap();
         fs::write(bin.join("uv"), text).unwrap();
         fs::set_permissions(bin.join("uv"), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // That of the system can be too old for a Space, as on macOS 15.
+    let paths = std::env::var_os("PATH").unwrap();
+    let mut gits = std::env::split_paths(&paths).map(|dir| dir.join("git"));
+    let git = gits.find(|git| git.is_file()).expect("git is in PATH");
+    if let Err(error) = symlink(git, bin.join("git")) {
+        assert_eq!(error.kind(), ErrorKind::AlreadyExists, "{error}");
     }
     let path = std::env::join_paths([bin, "/usr/bin".into(), "/bin".into()]).unwrap();
     let mut command = host.exec_with(options, script);
