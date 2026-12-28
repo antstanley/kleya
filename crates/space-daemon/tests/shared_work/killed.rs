@@ -175,7 +175,7 @@ async fn check(root: PathBuf) {
     assert!(host.has_heads().await);
     forget_attributes().await;
     let said = host
-        .sh("cd ws/agent-1; jj status 2>&1; jj log 2>&1; cat work")
+        .sh("cd ws/agent-1; jj git import 2>&1; jj log 2>&1; cat work")
         .await;
     assert!(!said.contains("Abandoned"), "{said}");
     let names = fs::read_to_string(root.join("names")).unwrap();
