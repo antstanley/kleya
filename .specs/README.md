@@ -55,6 +55,7 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 - [See the state of all Nodes at once](changes/2026-12-26-node_health.md)
 - [Serve OMP and Kiro from a Library, and complete Antigravity](changes/2026-12-27-library_harnesses.md)
 - [Make `jj` safe and complete in a Space](changes/2026-12-27-jj_first_class.md)
+- [New Nodes get Node.js from mise](changes/2026-12-28-node_mise.md)
 
 ### Merged
 
