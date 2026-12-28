@@ -6,7 +6,7 @@ Run it by hand on a throwaway Linux host, or on macOS, after a change to an adap
 
 ## Run it
 
-It needs Python 3.9 or later. It logs in nowhere and needs no account, except [with a login for Kiro CLI](#kiro-cli-with-a-login), and changes nothing outside the directory of `--work`. Install the harnesses with a temporary `HOME`, so that they do not touch your own settings:
+It needs Python 3.9 or later. It logs in nowhere and needs no account, and changes nothing outside the directory of `--work`. [A login for Kiro CLI](#kiro-cli-with-a-login) is an option, with rules of its own. Install the harnesses with a temporary `HOME`, so that they do not touch your own settings:
 
 ```sh
 export CHECK="$(mktemp -d)"
@@ -23,7 +23,9 @@ python3 tools/library-harness-check/check.py \
 
 The script prints each point as `ok`, `FAIL` with what a server got, or `not seen`, and exits with `1` unless all are `ok`. For `not seen`, look at `<work>/<name>/output.txt`, which has the output of the harness, and at `servers.jsonl` beside it. A point that needs a login shows `not checked, needs a login` and does not count as a failure: the skills of Antigravity CLI, and everything that Kiro CLI itself has to show.
 
-At the end, the script ends the processes that a harness left in the background. It finds them by the variable `KLEYA_LIBRARY_CHECK` in their environment, which has the directory of the run, and ends no other process.
+At the end, the script ends the processes that a harness left in the background. It finds them by the variable `KLEYA_LIBRARY_CHECK` in their environment, which has the directory of the run, and ends no other process. macOS does not show the environment of its own programs, such as `/bin/sleep`, so the script cannot find one of these that a harness has left.
+
+**Ctrl-C stops the check** within seconds: it ends the harnesses, asks no model any more, and prints no points. `kill` does the same.
 
 ## Pinned versions
 
@@ -61,15 +63,18 @@ python3 tools/library-harness-check/check.py \
   kiro="$(command -v kiro-cli)" kiro-v2="$(command -v kiro-cli)"
 ```
 
-- **`--no-model`** leaves out the questions, so the run costs nothing.
+- **`--no-model`** leaves out the questions, so the run costs nothing. Without it, the script first prints how many questions it asks.
 - **`--model`** takes a name from `kiro-cli chat --list-models`, which also shows what each costs. `qwen3-coder-next` was the cheapest on 2026-12-28 and good enough.
 - **Your login stays where it is.** Kiro runs with your real home directory, because it finds its login there. The script does not read it. The files of Kleya go to a directory of the run, which Kiro gets in [`KIRO_HOME`](https://kiro.dev/docs/configuration.md).
-- **Your own settings are compared** before and after: `~/.kiro/settings`, `~/.kiro/skills` and `~/.agents/skills`. The last line must say `unchanged`. If you use Kiro at the same time, a difference can be your own.
+- **Kiro itself writes outside `--work`.** Beside its login, in `~/Library/Application Support/kiro-cli` or `~/.local/share/kiro-cli`, it keeps its database and small state files, as in every session. V2 also makes an empty directory there for each agent of the check, and the script removes these.
+- **Kiro may copy sign-ins.** By its documentation, V3 copies existing sign-ins to MCP servers into a new `KIRO_HOME`. The script removes each `KIRO_HOME` at the end, also after Ctrl-C. After `kill -9` or a crash of the machine, remove `$CHECK` yourself.
+- **Updates, telemetry and memory of Kiro are off** in the check, because Kiro does not see your own settings there.
+- **Your own settings are compared** before and after: `~/.kiro/settings`, `~/.kiro/skills`, `~/.kiro/agents` and `~/.agents/skills`. The last line must say `unchanged`. If you use Kiro at the same time, a difference can be your own.
 - **V3 also reads your own `~/.agents/skills`.** The script compares only their names, but `acp-*.jsonl` in the directory of the run has their descriptions. Delete `$CHECK` at the end, and do not publish these files.
 
-Every point must be `ok`. Some say what Kiro does *not* do, such as `mcp.json with comments` for V2. If such a point fails, Kiro has changed, so correct the guide. `not checked, this user has none` means that you have no skill in `~/.agents/skills`.
+Every point must be `ok`. If `configuration is read` says that nobody is logged in, run `kiro-cli login`. Some say what Kiro does *not* do, such as `mcp.json with comments` for V2. If such a point fails, Kiro has changed, so correct the guide. `not checked, this user has none` means that you have no skill in `~/.agents/skills`.
 
-**On a throwaway Node, with a key.** `--login kiro` and `--login kiro-v2` give Kiro the key in `KIRO_API_KEY`, and a home directory of its own. Kiro gives an API key [only to paid plans](https://kiro.dev/docs/getting-started/authentication.md), and an administrator may have to allow it. This way checks the servers, the skills and the approvals, and not the points that need a session over ACP.
+**On a throwaway Node, with a key.** `--login kiro` and `--login kiro-v2` give Kiro the key in `KIRO_API_KEY`, and a home directory of its own. Kiro gives an API key [only to paid plans](https://kiro.dev/docs/getting-started/authentication.md), and an administrator may have to allow it. This way checks the servers, the skills and the approvals, and not the points that need a session over ACP. It always asks a model, so it does not take `--no-model`.
 
 1. On your own machine, store the key, then open a shell on the throwaway Node that has it. Kleya puts the key into no file on the Node and into no command line:
 
@@ -109,5 +114,6 @@ Every point must be `ok`: `omp read mcp://` lists the resources of all servers, 
 |---|---|
 | `check.py` | Writes the Library, prepares one home directory for each harness, starts it and compares |
 | `kiro.py` | The points that only Kiro CLI has, and its sessions over ACP |
+| `test_check.py` | Tests of the script itself with a stand-in for Kiro. Run `python3 tools/library-harness-check/test_check.py` after a change to it. CI does not |
 | `server.py` | MCP server over stdio and Streamable HTTP that records how it is started and called |
 | [`attach_library.rs`](../../crates/kleya-cli/examples/attach_library.rs) | Attaches a Library to a home directory with the store of `kleya-noded`, or removes it |

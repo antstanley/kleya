@@ -43,12 +43,14 @@ A new section before "Snapshot tests":
 >
 > With a stored login, these rules hold:
 >
-> - The check reads, copies and moves no file of the login. Kiro finds it by itself.
-> - Kleya's files go only below the directory of the run. The check compares `~/.kiro/settings`, `~/.kiro/skills` and `~/.agents/skills` before and after by their digests, and a difference is a failure.
+> - The check reads, copies and moves no file of the login. Kiro finds it by itself. It may copy sign-ins to MCP servers into `KIRO_HOME`, so the check removes each `KIRO_HOME` at the end.
+> - The check writes only below the directory of the run. It compares `~/.kiro/settings`, `~/.kiro/skills`, `~/.kiro/agents` and `~/.agents/skills` before and after by their digests, and a difference is a failure.
+> - Kiro keeps its own state beside its login, as in every session. The check removes only the empty directories that V2 makes there for the agents of the check. It switches off updates, telemetry and memory, because Kiro does not see the user's settings.
 > - It never passes `--trust-all-tools`. A run approves only the tools of the servers of the check and reading its skills.
-> - It ends only processes that carry the mark of the run in their environment. `HOME` is no such mark here, because every process of the user has the same.
+> - It says how many questions it will ask a model before it starts. An interrupt ends the run at once, and no further question is asked.
+> - It ends only processes that it has started, or that carry the mark of the run in their environment. `HOME` is no such mark here, because every process of the user has the same.
 >
-> A point is `ok`, `FAIL`, `not seen` or `not checked`. The first is a pass and the last is none: it names what is missing. A point about a refusal is `ok` only if the harness tried the call.
+> A point is `ok`, `FAIL`, `not seen` or `not checked`. `FAIL` and `not seen` make the run fail. `not checked` does not, but it proves nothing, and says what is missing. A point about something that does not happen is `ok` only if the same session shows that it works. A point about a refusal is `ok` only if the harness tried the call and the server got none.
 
 ---
 
@@ -93,7 +95,7 @@ On 2026-12-28 with Kiro CLI 3.14.0 on macOS 27, arm64, with the login of `kiro-c
 | 7 | Read, also with a byte order mark | **The whole file is ignored** for a comment, a trailing comma or a byte order mark, and a run says nothing |
 | 8 | Proven. Of two skills with one name, the one in `.kiro/skills` is loaded, seen with a workspace | Proven |
 | 9 | Read | Not read |
-| 10 | Proven. The approval is a rule with `capability: skill`. The guide did not say that one is needed | Proven. The approval is `toolsSettings.read.allowedPaths` of an agent |
+| 10 | Proven. The approval is a rule with `capability: skill`. The guide did not say that one is needed | Proven. The approval is `toolsSettings.read.allowedPaths` of an agent, where `~` is the home directory |
 | 11 | Proven. The run exits `0` | The same |
 | 12 | Proven | Proven, but not with a custom agent: there `allowedTools` in its file is needed |
 | 13 | Proven | Not read, as documented |
@@ -103,7 +105,7 @@ On 2026-12-28 with Kiro CLI 3.14.0 on macOS 27, arm64, with the login of `kiro-c
 | 16 | Proven. The first screen in a terminal is the same as without Kleya's files | Proven for a session over ACP |
 | 17 | Proven | Proven |
 
-One thing nobody had asked: of several tools with one name, V2 offers only one, from a server that differs from run to run. V3 offers all of them.
+Two things nobody had asked. `kiro-cli chat --v3` rewrites the JSON file of a custom agent to its own format when it starts, and keeps a copy with the ending `.bak`. The fields that V2 reads stay. And of several tools with one name, V2 offers only one, from a server that differs from run to run. V3 offers all of them.
 
 The adapter needed no change. Its comments and the guide did.
 
@@ -117,6 +119,7 @@ Kiro documents [`KIRO_HOME`](https://kiro.dev/docs/configuration.md) for a separ
 
 - `tools/library-harness-check/check.py` — `--stored-login`, the mark for processes, `ps` in place of `/proc` on macOS, the scope of `mcp list`.
 - `tools/library-harness-check/kiro.py` — the sessions over ACP and the points that only Kiro has.
+- `tools/library-harness-check/test_check.py` — tests of the check with a stand-in for Kiro.
 - `tools/library-harness-check/server.py` — answer and record `tools/call`.
 - [`crates/node-core/src/library/harness/kiro.rs`](../../../crates/node-core/src/library/harness/kiro.rs) — only if a statement is wrong.
 
@@ -146,4 +149,3 @@ Kiro documents [`KIRO_HOME`](https://kiro.dev/docs/configuration.md) for a separ
 
 - Does the same hold on Linux, and with an API key? Nobody has run it there with a login. *Recommendation:* run the check on a Node when a key is at hand.
 - Does `--trust-tools=@server` work in V3 with a custom agent? It was tried only without one.
-- Does `~` in `allowedPaths` mean the home directory for V2? Kiro documents it. The check used an absolute path, because the real `~/.kiro` is not to be touched.

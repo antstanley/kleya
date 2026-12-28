@@ -4,12 +4,14 @@
 Each harness gets a home directory with settings of a user, into which `attach_library` attaches a
 Library as `kleya-noded` does, and a clean environment. At the end the Library is removed again.
 Two servers record how they are started and called. Nothing logs in, unless --login gives a harness
-the key of an account or --stored-login lets it use the login of this machine. Nothing outside the
-directory of --work is changed. See README.md.
+the key of an account or --stored-login lets it use the login of this machine. The check writes only
+into the directory of --work. With --stored-login, Kiro itself keeps its state where its login is.
+See README.md.
 """
 
 import argparse
 import concurrent.futures
+import contextlib
 import hashlib
 import json
 import os
@@ -46,7 +48,6 @@ LITERAL_HEADERS = {
 }
 ARGUMENT = "x 'y' \"z\" $(touch pwned) `touch pwned` $1 *"
 WAIT_SECONDS = 45
-LOGIN_WAIT_SECONDS = 180  # A model answers.
 LOGIN_NEEDED = "not checked, needs a login"
 # Harnesses that show a point only after a login.
 LOGIN_SKILLS = ("antigravity", "kiro", "kiro-v2")
@@ -55,8 +56,15 @@ LOGIN_SERVERS = ("kiro", "kiro-v2")
 LOGIN_VARIABLES = {"kiro": "KIRO_API_KEY", "kiro-v2": "KIRO_API_KEY"}
 # Harnesses that find the login of this machine although their configuration is elsewhere.
 STORED_LOGINS = ("kiro", "kiro-v2")
+# Kiro does not see the settings of the user here. Without these, it could update its program, send
+# telemetry and remember the questions, even if the user has switched that off.
+QUIET_KIRO = {
+    "app.disableAutoupdates": True, "telemetry.enabled": False, "memory.mode": "disabled",
+}
 # In the environment of every process of a run, so that the script ends no other one.
 MARK = "KLEYA_LIBRARY_CHECK"
+# What stops the check: Ctrl-C, the end of the terminal, and `kill`.
+SIGNALS = (signal.SIGINT, signal.SIGHUP, signal.SIGTERM)
 # Only the text of a skill has its word, so a harness that knows the word has read the skill.
 SKILL_WORDS = {"check-skill": "marzipan", "plugin-skill": "periscope"}
 # Settings that a user had before, with comments and layout that must survive.
@@ -163,7 +171,8 @@ def marked_processes(mark):
     """Processes of this user with `mark` in their environment."""
     found = []
     if sys.platform == "darwin":
-        # Prints the environment behind the command, separated by spaces.
+        # Prints the environment behind the command, separated by spaces. macOS hides that of its
+        # own programs, such as /bin/sleep.
         command = ["/bin/ps", "-xwwE", "-o", "pid=,command="]
         text = subprocess.run(command, stdout=subprocess.PIPE, check=True).stdout
         for line in text.splitlines():
@@ -185,11 +194,18 @@ def real_configuration():
     digests = {}
     for place in kiro_cli.REAL:
         for path in sorted((pathlib.Path.home() / place).rglob("*")):
-            if path.is_symlink():
-                digests[str(path)] = os.readlink(path)
-            elif path.is_file():
-                digests[str(path)] = hashlib.sha256(path.read_bytes()).hexdigest()
+            try:
+                if path.is_symlink():
+                    digests[str(path)] = os.readlink(path)
+                elif path.is_file():
+                    digests[str(path)] = hashlib.sha256(path.read_bytes()).hexdigest()
+            except OSError as error:
+                digests[str(path)] = type(error).__name__  # Not readable, or just removed.
     return digests
+
+
+class Stopped(Exception):
+    """The user has stopped the check."""
 
 
 class Run:
@@ -210,6 +226,9 @@ class Run:
         self.compared = None  # How many records `verify` compares, or None for all.
         self.questions = 0  # To a model.
         self.credits = 0.0
+        self.stop = options.stop
+        self.processes = []  # What `start` has started.
+        options.runs.append(self)
         self.model = options.model
         self.no_model = options.no_model
         self.words = SKILL_WORDS
@@ -222,6 +241,10 @@ class Run:
         self.settings, self.before = SETTINGS.get(name, (None, None))
         if self.settings:
             write(self.home / self.settings, self.before)
+        self.stored = name in options.stored_login
+        self.homes = [self.home]
+        if self.stored:
+            write(self.home / kiro_cli.OPTIONS, json.dumps(QUIET_KIRO))
         self.program = options.attach
         self.attach(self.home, self.state, "library")
         # A later Library of the run has contents of its own beside these.
@@ -238,7 +261,6 @@ class Run:
             MARK: str(self.root),
             **VARIABLES,
         }
-        self.stored = name in options.stored_login
         if self.stored:
             # Kiro finds its login by the real home directory, and all else by KIRO_HOME.
             self.env |= {k: os.environ[k] for k in ("HOME", "USER", "TMPDIR") if k in os.environ}
@@ -259,23 +281,37 @@ class Run:
     def second_home(self, name, files):
         """Another home directory with these files of the user and the Library."""
         home = self.root / name
+        self.homes.append(home)
         (home / "my work").mkdir(parents=True)
-        for path, text in files.items():
+        for path, text in {kiro_cli.OPTIONS: json.dumps(QUIET_KIRO), **files}.items():
             write(home / path, text)
         self.attach(home, self.root / f"{name}-state", "library")
         return home
 
+    def start(self, *args, **options):
+        """Start the harness in its own process group, unless the user has stopped the check."""
+        if self.stop.is_set():
+            raise Stopped
+        process = subprocess.Popen(
+            [self.binary, *args], cwd=self.project, start_new_session=True,
+            **{"env": self.env, "stdout": subprocess.PIPE, **options},
+        )
+        self.processes.append(process)
+        return process
+
+    def end(self):
+        """End what `start` has started, and what that left behind, known by the mark."""
+        for process in self.processes:
+            if process.poll() is None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+        for pid in marked_processes(f"{MARK}={self.root}"):
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+
     def call(self, *args, timeout=WAIT_SECONDS):
         """Run the harness without a terminal and return what it printed."""
-        with subprocess.Popen(
-            [self.binary, *args],
-            cwd=self.project,
-            env=self.env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        ) as process:
+        with self.start(*args, stdin=subprocess.DEVNULL, stderr=subprocess.STDOUT) as process:
             try:
                 text = process.communicate(timeout=timeout)[0]
             except subprocess.TimeoutExpired:
@@ -288,13 +324,15 @@ class Run:
             output.write(f"$ {self.name} {' '.join(args)}\n{text}\n")
         return text
 
-    def stop_leftovers(self):
-        """End background processes of the harness, known by the mark of this run."""
-        for pid in marked_processes(f"{MARK}={self.root}"):
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except OSError:
-                continue  # It has just ended.
+    def close(self):
+        """End what the harness left in the background, and remove what a login left here."""
+        try:
+            self.end()
+        finally:
+            self.http.shutdown()
+            # Kiro puts sessions, memories and copies of sign-ins to MCP servers into KIRO_HOME.
+            for home in self.homes if self.stored else ():
+                shutil.rmtree(home / ".kiro", ignore_errors=True)
 
     def records(self):
         if not self.log.exists():
@@ -304,7 +342,7 @@ class Run:
     def wait_for(self, *servers, seconds=15):
         """Wait until each server was started or called."""
         deadline = time.monotonic() + seconds
-        while time.monotonic() < deadline:
+        while time.monotonic() < deadline and not self.stop.is_set():
             seen = {record["server"] for record in self.records()}
             if seen.issuperset(servers):
                 return True
@@ -321,15 +359,7 @@ def claude_code(run):
 
 def codex(run):
     """Ask the app server, which starts every configured server."""
-    process = subprocess.Popen(
-        [run.binary, "app-server"],
-        cwd=run.project,
-        env=run.env,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
+    process = run.start("app-server", stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
     client = {"name": "kleya-check", "title": "check", "version": "1"}
     requests = [
         {"id": 1, "method": "initialize", "params": {"clientInfo": client}},
@@ -392,14 +422,18 @@ def antigravity(run):
 
 def kiro(run):
     """Without a login, Kiro shows nothing: even its list of servers asks for one."""
-    run.extra["configuration is read"] = kiro_cli.listed(run) or LOGIN_NEEDED
+    listed = kiro_cli.listed(run)
+    run.extra["configuration is read"] = listed or LOGIN_NEEDED
+    if run.stored and not listed:
+        run.extra["configuration is read"] = "FAIL nobody is logged in: run `kiro-cli login`"
+        return []
     if not run.login and not run.stored:
         return []
     run.skills = []
     if run.stored:
-        run.extra.update(kiro_cli.free_points(run))
-    if run.login or not run.no_model:
-        run.extra.update(kiro_cli.model_points(run))
+        kiro_cli.free_points(run, run.extra)
+    if not run.no_model:
+        kiro_cli.model_points(run, run.extra)
     return run.skills
 
 
@@ -436,6 +470,8 @@ def detach(run):
         return f"FAIL {left}"
     if not run.settings:
         return "ok"
+    if not (run.home / run.settings).exists():
+        return "FAIL the file of the user is gone"
     text = (run.home / run.settings).read_text()
     if text == run.before:
         return "ok"
@@ -500,8 +536,38 @@ def check(name, binary, options):
             version += f", {run.questions} questions to a model, {run.credits:.2f} credits shown"
         return version, verify(run, skills)
     finally:
-        run.stop_leftovers()
-        run.http.shutdown()
+        run.close()
+
+
+def wait(runs, options):
+    """Wait for all runs. After an interrupt, end them at once: no more questions to a model."""
+    try:
+        concurrent.futures.wait(runs.values())
+        return
+    except KeyboardInterrupt:
+        for number in SIGNALS:
+            signal.signal(number, signal.SIG_IGN)
+        options.stop.set()
+        print("stopping, please wait", file=sys.stderr)
+    while concurrent.futures.wait(runs.values(), timeout=0.5).not_done:
+        for run in options.runs:
+            run.end()
+
+
+def report(runs):
+    """Print the points of each run, and return whether one has failed."""
+    failed = False
+    for name, run in runs.items():
+        if run.exception():
+            failed = True
+            print(f"{name}\n  FAIL {type(run.exception()).__name__}: {run.exception()}")
+            continue
+        version, results = run.result()
+        print(f"{name} ({version})")
+        for point, result in results.items():
+            failed |= result != "ok" and not result.startswith("not checked")
+            print(f"  {point}: {result}")
+    return failed
 
 
 def main():
@@ -514,7 +580,7 @@ def main():
     parser.add_argument("--stored-login", action="append", default=[], choices=STORED_LOGINS,
                         help="let this harness use the login that this machine has")
     parser.add_argument("--no-model", action="store_true",
-                        help="with --stored-login: leave out what costs credits")
+                        help="with --stored-login: ask no model, which costs credits")
     parser.add_argument("--model", default="auto", help="the model of Kiro for the questions")
     parser.add_argument("harness", nargs="+", metavar="NAME=BINARY", help=", ".join(HARNESSES))
     options = parser.parse_args()
@@ -529,21 +595,32 @@ def main():
             parser.error(f"a login for {name} needs {name}=BINARY")
     if set(options.login) & set(options.stored_login):
         parser.error("give a harness either --login or --stored-login")
+    if options.login and options.no_model:
+        parser.error("--no-model needs --stored-login: with a key, all points need a model")
     for name in options.login:
         if not os.environ.get(LOGIN_VARIABLES[name]):
             parser.error(f"--login {name} needs {LOGIN_VARIABLES[name]} in the environment")
     pathlib.Path(options.work).mkdir(mode=0o700)
-    before = real_configuration()
+    options.stop = threading.Event()
+    options.runs = []
+    for number in SIGNALS:
+        if signal.getsignal(number) != signal.SIG_IGN:  # As with nohup.
+            signal.signal(number, signal.default_int_handler)
+    asked = [] if options.no_model else options.login + options.stored_login
+    if asked:
+        count = len(asked) * kiro_cli.QUESTIONS
+        print(f"asks {options.model} {count} questions, which cost credits of the account",
+              file=sys.stderr)
+    before = real_configuration() if options.stored_login else {}
+    bases = kiro_cli.knowledge_bases()
     with concurrent.futures.ThreadPoolExecutor() as pool:
         runs = {name: pool.submit(check, name, path, options) for name, path in chosen.items()}
-    failed = False
-    for name, run in runs.items():
-        version, results = run.result()
-        print(f"{name} ({version})")
-        for point, result in results.items():
-            failed |= result != "ok" and not result.startswith("not checked")
-            print(f"  {point}: {result}")
+        wait(runs, options)
+    if options.stop.is_set():
+        print("stopped, so no point is shown")
+    failed = options.stop.is_set() or report(runs)
     if options.stored_login:
+        kiro_cli.remove_empty(kiro_cli.knowledge_bases() - bases)
         after = real_configuration()
         changed = sorted(p for p in before | after if before.get(p) != after.get(p))
         failed |= bool(changed)

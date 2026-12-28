@@ -142,12 +142,14 @@ Kiro CLI shows nothing without a login. The check can use one in two ways:
 
 With a stored login, these rules hold:
 
-- The check reads, copies and moves no file of the login. Kiro finds it by itself.
-- Kleya's files go only below the directory of the run. The check compares `~/.kiro/settings`, `~/.kiro/skills` and `~/.agents/skills` before and after by their digests, and a difference is a failure.
+- The check reads, copies and moves no file of the login. Kiro finds it by itself. It may copy sign-ins to MCP servers into `KIRO_HOME`, so the check removes each `KIRO_HOME` at the end.
+- The check writes only below the directory of the run. It compares `~/.kiro/settings`, `~/.kiro/skills`, `~/.kiro/agents` and `~/.agents/skills` before and after by their digests, and a difference is a failure.
+- Kiro keeps its own state beside its login, as in every session. The check removes only the empty directories that V2 makes there for the agents of the check. It switches off updates, telemetry and memory, because Kiro does not see the user's settings.
 - It never passes `--trust-all-tools`. A run approves only the tools of the servers of the check and reading its skills.
-- It ends only processes that carry the mark of the run in their environment. `HOME` is no such mark here, because every process of the user has the same.
+- It says how many questions it will ask a model before it starts. An interrupt ends the run at once, and no further question is asked.
+- It ends only processes that it has started, or that carry the mark of the run in their environment. `HOME` is no such mark here, because every process of the user has the same.
 
-A point is `ok`, `FAIL`, `not seen` or `not checked`. The first is a pass and the last is none: it names what is missing. A point about a refusal is `ok` only if the harness tried the call.
+A point is `ok`, `FAIL`, `not seen` or `not checked`. `FAIL` and `not seen` make the run fail. `not checked` does not, but it proves nothing, and says what is missing. A point about something that does not happen is `ok` only if the same session shows that it works. A point about a refusal is `ok` only if the harness tried the call and the server got none.
 
 ---
 
