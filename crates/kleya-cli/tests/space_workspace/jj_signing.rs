@@ -153,8 +153,8 @@ async fn the_settings_of_the_user_stay() {
     assert!(!user.exists(), "{made:?}");
     assert_eq!(printed[1], own);
     assert!(made.stdout.contains("Permission denied"), "{made:?}");
-    let mode = fs::metadata(own).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o500);
+    let permissions = fs::metadata(own).unwrap().permissions();
+    assert_eq!(permissions.mode() & 0o777, 0o500);
 
     // With one it goes there, and `conf.d` counts too.
     let dir = user.parent().unwrap();
