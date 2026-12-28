@@ -227,7 +227,7 @@ OMP (`omp`) gets its servers in `~/.omp/agent/mcp.json` and reads the skills in 
 
 ### Kiro
 
-Kiro CLI (`kiro`) gets its servers in `~/.kiro/settings/mcp.json`, and its own copy of the skills in `~/.kiro/skills/`. Kiro has two engines, and they differ in what follows. Without `--v3` or `--v2`, a session in a terminal uses V3, and a run with `--no-interactive` uses V2.
+Kiro CLI (`kiro`) gets its servers in `~/.kiro/settings/mcp.json`, and its own copy of the skills in `~/.kiro/skills/`. Kiro has two engines, and they differ in what follows. Without `--v3` or `--v2`, a session in a terminal uses V3, and a run with `--no-interactive` uses V2, if you have not set `chat.agentEngine`.
 
 - **Keep `mcp.json` free of comments and trailing commas.** V3 reads such a file. V2 and the command `kiro-cli mcp` ignore all of it, and your own servers with it. A run with V2 does not say so. The same goes for a byte order mark. Kleya writes none of these and leaves yours in place.
 - **See what Kiro has** with `kiro-cli mcp list`, without a scope. `kiro-cli mcp list global` shows only the servers of your custom agents.
@@ -244,7 +244,7 @@ Kleya installs a server and never approves its tools. In a session that nobody c
 | Harness | Without an approval | How you allow the server `docs` |
 |---|---|---|
 | Antigravity CLI | The call is denied, the run goes on and exits `0` | `"permissions": {"allow": ["mcp(docs/*)"]}` in `~/.gemini/antigravity-cli/settings.json` |
-| Kiro CLI | The call is denied, the run goes on and exits `0` | `--trust-tools=@docs`. With `--v3`, also a rule in `~/.kiro/settings/permissions.yaml`, see below. V2 does not read that file |
+| Kiro CLI | The call is denied, the run goes on and exits `0` | `--trust-tools=@docs`, or with `--v3` a rule in `~/.kiro/settings/permissions.yaml`, see below. V2 does not read that file |
 | OMP | The call runs, because the default mode approves all tools | Nothing. In the modes `always-ask` and `always-ask-cached`, the call fails |
 
 The row of Kiro CLI is checked with the real program. The others follow the documentation of the harnesses.
@@ -262,7 +262,7 @@ rules:
     effect: allow
 ```
 
-V2 reads a skill with its tool `read`. Allow that for the directory of the skills in a custom agent, `~/.kiro/agents/worker.json`, and start it with `--v2 --agent worker`. `--trust-tools=@docs` has no effect with such an agent, so allow the server there too:
+V2 reads a skill with its tool `read`. Allow that for the directory of the skills in a custom agent, `~/.kiro/agents/worker.json`. `--trust-tools=@docs` has no effect with such an agent, so allow the server there too:
 
 ```json
 {
@@ -273,6 +273,14 @@ V2 reads a skill with its tool `read`. Allow that for the directory of the skill
   "toolsSettings": { "read": { "allowedPaths": ["~/.kiro/skills"] } }
 }
 ```
+
+Then start a run with this agent:
+
+```sh
+kiro-cli chat --v2 --agent worker --no-interactive "What does the skill review ask for?"
+```
+
+If you later run Kiro with V3, it adds fields of its own to `worker.json` and keeps a copy as `worker.json.bak`. The fields above stay.
 
 ### What is not checked yet
 
