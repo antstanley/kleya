@@ -6,7 +6,7 @@
 use super::{
     copy_suffix,
     ref_merge::{copy_place, copy_ref},
-    refs::{clashes, COPIES_OF_BRANCHES},
+    refs::{clashes, has_parent, COPIES_OF_BRANCHES},
     since, Ancestry, AncestryQuestion, HeldRefs, Oid, RefName, Since,
 };
 use crate::model::WorkspaceName;
@@ -124,21 +124,40 @@ pub fn take_over(input: TakeOverInput<'_>) -> TakeOver {
 fn keep_copy(
     result: &mut Branches,
     input: TakeOverInput<'_>,
-    (dir, tail): (&str, &str),
+    place: (&str, &str),
     oid: Oid,
 ) -> RefName {
+    let copy = copy_name(result, input.blocked, (place, input.author_short), &oid);
+    result.insert(copy.clone(), oid);
+    copy
+}
+
+/// A name in `dir` for the copy of `tail` of the host `author`, at which `value` is already or
+/// that is free.
+pub(super) fn copy_name<V: PartialEq>(
+    refs: &BTreeMap<RefName, V>,
+    blocked: &BTreeSet<RefName>,
+    ((dir, tail), author): ((&str, &str), &str),
+    value: &V,
+) -> RefName {
+    // No number helps if a ref has the name of a directory of the copy. Without directories of its
+    // own, the copy has none that a ref can have the name of.
+    let tail = if has_parent(refs, &format!("{dir}/{tail}")) {
+        tail.replace('/', "-")
+    } else {
+        tail.to_owned()
+    };
     let mut number = 1;
     loop {
-        let copy = copy_ref(dir, tail, &copy_suffix(input.author_short, number));
-        if result.get(&copy) == Some(&oid) {
+        let copy = copy_ref(dir, &tail, &copy_suffix(author, number));
+        if refs.get(&copy) == Some(value) {
             return copy;
         }
-        let is_new = !result.contains_key(&copy) && !input.blocked.contains(&copy);
-        if is_new && !clashes(result, copy.as_str()) {
-            result.insert(copy.clone(), oid);
+        let is_new = !refs.contains_key(&copy) && !blocked.contains(&copy);
+        if is_new && !clashes(refs, copy.as_str()) {
             return copy;
         }
-        // There are more numbers than branches.
+        // There are more numbers than refs.
         number += 1;
     }
 }
@@ -263,6 +282,18 @@ mod tests {
             assert_eq!(result, case.local);
             assert_eq!(done, TakeOver::default());
         }
+    }
+
+    #[test]
+    fn a_copy_finds_a_name_below_one_that_is_taken() {
+        // Copies of `x` have the name of the directory that a copy of `x-<author>/y` would need.
+        let taken = format!("space-diverged/x-{AUTHOR}");
+        let below = format!("x-{AUTHOR}/y");
+        let case = Case::new(&[], &[(&taken, 4), (&below, 1)], &[(&below, 2)]);
+        let (result, done) = case.run(&ancestry());
+        let copy = name(&format!("refs/heads/space-diverged/x-{AUTHOR}-y-{AUTHOR}"));
+        assert_eq!(result.get(&copy), Some(&commit(2)));
+        assert_eq!(done.diverged.len(), 1);
     }
 
     #[test]
