@@ -42,9 +42,11 @@ const CONFIG_KEY_MISSING: i32 = 5;
 const SAMPLE_OBJECTS: usize = 1_024;
 /// Longest part of an error message of a tool that is passed on.
 const STDERR_BYTES_MAX: u64 = 1_024;
-/// Prints the name of a bookmark as a JSON string, and then its commits.
-const BOOKMARKS: &str = "name.escape_json() ++ \" \" ++ \
-     added_targets.map(|c| c.commit_id()).join(\",\") ++ \"\\n\"";
+/// Prints the name of a local bookmark as a JSON string, and then its commits. `jj` also lists one
+/// that was deleted while its remote still has it, and then the one of the remote. If the first is
+/// asked for commits, it prints an error.
+const BOOKMARKS: &str = "if(!remote, name.escape_json() ++ \" \" ++ \
+     if(present, added_targets.map(|c| c.commit_id()).join(\",\")) ++ \"\\n\")";
 
 /// The setting without which `jj` hides the commits of a ref that is gone.
 const ABANDON_UNREACHABLE: &str = "git.abandon-unreachable-commits";

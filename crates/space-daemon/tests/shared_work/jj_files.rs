@@ -153,6 +153,38 @@ async fn pushed_work_stays_on_the_next_host() {
     }
 }
 
+/// The remote still has the bookmark, so `jj` lists it as deleted, and that of the remote below it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn work_is_stored_after_a_pushed_bookmark_was_deleted() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0x89);
+    let (owner, limited) = owner_and_limited(&lab).await;
+    let next = lab.host_for(&["agent-1"]).await;
+    push_and_go_on(&limited).await;
+    limited.publish("agent-1").await;
+    limited
+        .in_workspace("jj bookmark delete --quiet feat")
+        .await;
+    limited.work(&["later"]).await;
+    limited.publish("agent-1").await;
+    limited.hand_to(&next).await;
+    next.loses_nothing(&["pushed", "later"]).await;
+    let feat = next
+        .in_workspace("jj bookmark list --quiet --all feat -T 'separate(\" \", name, remote, present) ++ \"\\n\"'")
+        .await;
+    assert!(
+        feat.contains("feat false") && feat.contains("feat origin true"),
+        "{feat}"
+    );
+    let branch = "git -C repo/.git rev-parse --verify refs/heads/feat";
+    assert!(!next.try_sh(branch).await.0);
+    for host in [owner, limited, next] {
+        host.stop().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tagged_work_stays_on_the_next_host() {
     if !can_mount() {
