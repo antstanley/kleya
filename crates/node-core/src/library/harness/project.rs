@@ -120,7 +120,7 @@ pub(super) fn finish(mut rendered: Rendered) -> Result<Rendered> {
         };
         rendered.files.insert(path.to_owned(), file);
         let (directory, name) = path.rsplit_once('/').unwrap_or_default();
-        debug_assert!(!directory.is_empty());
+        debug_assert_ne!(directory, "", "{path}");
         rendered.ignores.insert(
             format!("{directory}/{IGNORE_FILE}"),
             ignore_lines(directory, name),
@@ -156,8 +156,8 @@ fn ignore_lines(directory: &str, name: &str) -> String {
     if directory == OPENCODE_DIRECTORY {
         names.extend(OPENCODE_FILES);
     }
-    let names: String = names.iter().map(|name| format!("/{name}\n")).collect();
-    format!("{IGNORE_BEGIN}\n{names}{IGNORE_END}\n")
+    let names = names.join("\n/");
+    format!("{IGNORE_BEGIN}\n/{names}\n{IGNORE_END}\n")
 }
 
 /// A configuration file with nothing but the servers of a table.
@@ -199,6 +199,15 @@ impl Rendered {
     }
 }
 
+/// The servers that `harness` gets in a project, which are those without a credential.
+#[must_use]
+pub fn project_servers(library: &Library, harness: HarnessId) -> BTreeSet<LibraryServerName> {
+    let reader = super::Reader::Project(&[]);
+    let servers = library.index().servers.iter();
+    let servers = servers.filter(|(name, entry)| reader.reads(harness, name, entry));
+    servers.map(|(name, _)| name.clone()).collect()
+}
+
 /// Servers in the files of Codex and `OpenCode` that OMP does not get from its own file. It reads
 /// theirs too.
 #[must_use]
@@ -206,14 +215,14 @@ pub fn servers_that_omp_finds(
     library: &Library,
     harnesses: &[HarnessId],
 ) -> BTreeSet<LibraryServerName> {
-    let servers = library.index().servers.iter().filter(|(name, entry)| {
-        let is_for = |harness| {
-            super::Reader::Project(harnesses).reads(harness, name, entry)
-                && harnesses.contains(&harness)
-        };
-        !is_for(HarnessId::Omp) && (is_for(HarnessId::Codex) || is_for(HarnessId::Opencode))
-    });
-    servers.map(|(name, _)| name.clone()).collect()
+    let of = |harness| {
+        let is_in_use = harnesses.contains(&harness);
+        let servers = is_in_use.then(|| project_servers(library, harness));
+        servers.unwrap_or_default()
+    };
+    let mut found = of(HarnessId::Codex);
+    found.extend(of(HarnessId::Opencode));
+    &found - &of(HarnessId::Omp)
 }
 
 /// Refuse what is harmless in the file of its harness, but not where another program reads it.

@@ -28,8 +28,8 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub use project::{
-    other_project_name, rival_files, servers_that_omp_finds, RivalFile, IGNORE_ALL, IGNORE_FILE,
-    PROJECT_PLUGIN, TEMPORARY_FILE,
+    other_project_name, project_servers, rival_files, servers_that_omp_finds, RivalFile,
+    IGNORE_ALL, IGNORE_FILE, PROJECT_PLUGIN, TEMPORARY_FILE,
 };
 
 /// Directory for skills that most harnesses read, below the home directory or the

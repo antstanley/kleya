@@ -815,12 +815,12 @@ fn a_project_gets_whole_files_that_git_ignores() {
     let mut text = String::new();
     for (path, file) in &all.files {
         match &file.source {
-            FileSource::Generated(contents) => text += &format!("== {path}\n{contents}"),
-            FileSource::Bundle(from) => text += &format!("== {path} from {from}\n"),
+            FileSource::Generated(contents) => text.extend(["== ", path, "\n", contents]),
+            FileSource::Bundle(from) => text.extend(["== ", path, " from ", from, "\n"]),
         }
     }
     for (path, lines) in &all.ignores {
-        text += &format!("== {path}, lines\n{lines}");
+        text.extend(["== ", path, ", lines\n", lines]);
     }
     insta::assert_snapshot!(
         "project",

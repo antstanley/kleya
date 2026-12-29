@@ -3,6 +3,8 @@
 mod conflicts;
 mod harnesses;
 mod interrupted;
+mod project;
+mod project_interrupted;
 mod reports;
 mod user;
 mod user_interrupted;
