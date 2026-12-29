@@ -679,8 +679,8 @@ impl Applier {
             // Git may have deleted objects that were here.
             self.held_packs.forget(linked);
         }
-        let has_other_cause = offered.problem.is_some() && !lacks_large;
-        let lacks_commits = !has_other_cause && !incomplete.is_empty();
+        // A ref that waits for a large object is not one whose commits nobody has.
+        let lacks_commits = offered.problem.is_none() && !incomplete.is_empty();
         let problem = offered.problem.or_else(|| {
             let first = incomplete.first()?;
             Some(missing_commits(first))

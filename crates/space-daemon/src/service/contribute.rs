@@ -105,6 +105,10 @@ pub(super) struct ApplyReport {
     pub(super) last_applied_at: Option<u64>,
     /// What was not applied, by the key of its lease or the name of its workspace.
     errors: BTreeMap<String, Unapplied>,
+    /// Keys of leases to try again without a wait, because their commits may be here by now.
+    again: BTreeSet<String>,
+    /// Roots of `union-cas` whose files have come here since the daemon began.
+    roots: u64,
     /// Why `jj` may hide commits here.
     pub(super) jj_problem: Option<String>,
 }
@@ -125,6 +129,22 @@ impl ApplyReport {
     /// Whether something is not applied because commits are missing.
     pub(super) fn lacks_commits(&self) -> bool {
         self.errors.values().any(|it| it.lacks_commits)
+    }
+
+    /// Have the leases that lack commits tried again, because the shared slices have other files
+    /// than when they were looked at. Returns whether there are any. A workspace that this host has
+    /// taken over is not taken over again, so that stays as it is.
+    fn try_incomplete_again(&mut self) -> bool {
+        // Before the first root came, there were no shared commits to find.
+        let is_known = self.roots > 1;
+        let Self { errors, again, .. } = self;
+        let is_lease = |what: &str| WorkspaceName::new(what).is_err();
+        let leases = errors.iter_mut().filter(|(what, _)| is_lease(what));
+        for (what, unapplied) in leases.filter(|(_, it)| it.lacks_commits) {
+            unapplied.lacks_commits = is_known;
+            again.insert(what.clone());
+        }
+        !again.is_empty()
     }
 }
 
@@ -179,6 +199,23 @@ impl Contributions {
                 lacks_commits,
             };
             report.errors.insert(what.to_owned(), unapplied);
+        }
+    }
+
+    /// The files of another root of `union-cas` are here.
+    pub(super) fn note_root(&self) {
+        let mut report = self.report();
+        report.roots += 1;
+        if report.try_incomplete_again() {
+            self.wanted.notify_one();
+        }
+    }
+
+    /// A root that came while a lease was looked at did not have it tried again.
+    fn note_roots_since(&self, before: u64) {
+        let mut report = self.report();
+        if report.roots != before && report.try_incomplete_again() {
+            self.wanted.notify_one();
         }
     }
 
@@ -484,15 +521,17 @@ impl SpaceDaemon {
             };
             WorkspaceName::new(what).is_ok_and(is_own) || seen.contains_key(what)
         });
-        let fetched = std::mem::take(&mut self.contributions.large().fetched);
+        let mut again = std::mem::take(&mut self.contributions.report().again);
+        again.append(&mut self.contributions.large().fetched);
         for object in found {
             let (before, now) = (seen.get(&object.key), Instant::now());
             let is_same = before.is_some_and(|before| before.etag == object.etag);
             let failed = before.and_then(|before| before.failed);
             let is_due = failed.is_some_and(|failed| failed.again_at <= now);
-            if is_same && !is_due && !fetched.contains(&object.key) {
+            if is_same && !is_due && !again.contains(&object.key) {
                 continue;
             }
+            let roots = self.contributions.report().roots;
             let applied = Box::pin(self.apply_lease(job, &object.key)).await;
             let shown = applied.unwrap_or_else(|err| Shown {
                 problem: Some(err.to_string()),
@@ -505,6 +544,7 @@ impl SpaceDaemon {
             }
             let has_failed = shown.problem.is_some();
             self.contributions.note_shown(&object.key, shown);
+            self.contributions.note_roots_since(roots);
             let earlier = failed.filter(|_| is_same);
             let failed = has_failed.then(|| Failed::after(earlier, Instant::now()));
             let etag = object.etag;
@@ -754,5 +794,37 @@ impl SpaceDaemon {
                 "branches, commits and shared files are still being stored; try again soon";
             Err(SpaceError::Io(std::io::Error::other(reason)))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_root_has_the_leases_that_lack_commits_tried_again() {
+        let unapplied = |lacks_commits| Unapplied {
+            reason: "commits are missing".into(),
+            lacks_commits,
+        };
+        let all = || {
+            let all = [("leases/1", true), ("leases/2", false), ("agent-1", true)];
+            BTreeMap::from(all.map(|(what, lacks)| (what.to_owned(), unapplied(lacks))))
+        };
+        for (roots, is_known) in [(0, false), (1, false), (2, true)] {
+            let mut report = ApplyReport {
+                errors: all(),
+                roots,
+                ..ApplyReport::default()
+            };
+            assert!(report.try_incomplete_again(), "{roots}");
+            assert_eq!(report.again, BTreeSet::from(["leases/1".to_owned()]));
+            assert_eq!(report.errors["leases/1"], unapplied(is_known), "{roots}");
+            assert!(!report.errors["leases/2"].lacks_commits);
+            // One that was taken over is not looked at again.
+            assert!(report.errors["agent-1"].lacks_commits);
+        }
+        let mut report = ApplyReport::default();
+        assert!(!report.try_incomplete_again());
     }
 }

@@ -52,6 +52,12 @@ pub(super) struct Listed {
     pub(super) divided: Arc<Listing>,
 }
 
+/// Paths of the pack and of the index that the file of a pack at `path` belongs to.
+fn pack_files(path: &str) -> [String; 2] {
+    let stem = path.rsplit_once('.').map_or(path, |(stem, _)| stem);
+    ["pack", "idx"].map(|end| format!("{stem}.{end}"))
+}
+
 impl Listed {
     /// `halves` are the files of packs that the first snapshot has only half of, beside `own`.
     pub(super) fn new<'a>(
@@ -67,8 +73,10 @@ impl Listed {
             parts: parts.iter().map(|part| Arc::clone(&part.paths)).collect(),
             divided: Arc::default(),
         };
-        // One that is whole somewhere is not divided any more.
-        divided.repo.retain(|path, _| !listed.contains(path));
+        // One that is whole somewhere is not divided any more, whatever else there is of it: no
+        // root could take that in alone, so each host would write one after the other.
+        let is_whole = |path: &str| pack_files(path).iter().any(|file| listed.contains(file));
+        divided.repo.retain(|path, _| !is_whole(path));
         divided.retain_needed_manifests();
         listed.divided = Arc::new(divided);
         listed
@@ -103,8 +111,9 @@ impl Listed {
 }
 
 impl SliceJob {
-    /// Have the files of the packs that no snapshot lists as a whole. No note says that they are
-    /// here, because the next root of a host that may publish lists them again.
+    /// Have the files of the packs that no snapshot lists as a whole. Only the memory of this
+    /// daemon says that they are here, because the next root of a host that may publish lists them
+    /// again.
     pub(super) async fn adopt_divided(&self, divided: Arc<Listing>) -> Result<()> {
         if divided.repo.is_empty() {
             return Ok(());
@@ -201,12 +210,19 @@ mod tests {
         assert!(half.divided.repo.is_empty() && !half.contains(&index));
 
         let again = part(&[&index, &pack], &[]);
+        // The one that is whole lacks a file of it, which no root could list without the pack.
+        let reverse = format!(".git/objects/pack/pack-{name}.rev");
+        let third = part(&[], &[&pack, &reverse]);
         for whole in [
             listed(&[&index, &pack], &none, &[&first, &second]),
             listed(&[], &none, &[&first, &second, &again]),
+            listed(&[&index, &pack], &none, &[&first, &third]),
+            listed(&[], &none, &[&first, &third, &again]),
         ] {
             assert!(whole.divided.repo.is_empty());
             assert!(whole.contains(&index) && whole.contains(&pack));
         }
+        let all = listed(&[], &none, &[&first, &third]);
+        assert_eq!(all.divided.repo.len(), 3);
     }
 }

@@ -670,16 +670,27 @@ mod tests {
     #[test]
     fn no_pack_is_divided_between_two_parts() {
         const FILE_BYTES: usize = 100_000;
+        let files = ["idx", "pack"].map(|end| (pack('a', end), link(FILE_BYTES)));
+        let whole = Listing {
+            repo: files.into(),
+            ..Listing::default()
+        };
+        let whole = whole.repo_bytes().unwrap();
         // Room that is left for the pack: not even for the index, for that, and for all.
         for (room, together) in [
             (FILE_BYTES / 2, 1),
             (3 * FILE_BYTES / 2, 1),
-            (5 * FILE_BYTES / 2, 0),
+            (whole - 1, 1),
+            (whole, 0),
+            (whole + 1, 0),
         ] {
             let mut listing = Listing::default();
-            listing.repo.insert(object(1), link(1));
+            // The length of a long name takes more bytes itself.
+            let large = LISTING_PART_BYTES / 2;
+            listing.repo.insert(object(1), link(large));
             let rest = LISTING_PART_BYTES - room - listing.repo_bytes().unwrap();
-            listing.repo.insert(object(1), link(1 + rest));
+            listing.repo.insert(object(1), link(large + rest));
+            assert_eq!(listing.repo_bytes().unwrap(), LISTING_PART_BYTES - room);
             for end in ["idx", "pack"] {
                 listing.repo.insert(pack('a', end), link(FILE_BYTES));
             }

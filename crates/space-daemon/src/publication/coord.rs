@@ -42,9 +42,6 @@ const TABLES: &str = ".jj/repo/store/extra";
 const TABLE_HEADS: &str = ".jj/repo/store/extra/heads";
 const CONFIG: &str = ".git/config";
 const PACKED_REFS: &str = ".git/packed-refs";
-/// Beginnings of the names of copies that a merge makes. If one cannot be made, nothing after it
-/// is changed, because a commit would lose its last name.
-const COPIES: [&str; 2] = ["refs/heads/space-diverged/", "refs/space-diverged/"];
 /// Rounds of asking Git about commits. One answer can lead to other questions, but not to many.
 const ROUNDS_MAX: usize = 16;
 
@@ -106,8 +103,10 @@ pub struct CoordOutcome {
     pub waiting: BTreeSet<RefName>,
     /// Paths in `shared/` that this host has changed and may not publish.
     pub unpublished: BTreeSet<String>,
-    /// Refs whose commits are not here.
+    /// Refs whose commits are not here, or all that change if nobody can tell.
     pub incomplete: BTreeSet<RefName>,
+    /// Whether Git has said that commits of the refs in `incomplete` are missing.
+    pub lacks_commits: bool,
     /// Files of refs that cannot be read.
     pub unreadable: BTreeSet<String>,
     /// A path in `shared/` that has changed meanwhile, so that the rest waits.
@@ -546,7 +545,7 @@ impl SliceJob {
             .map(|stored| Arc::clone(&stored.listing));
         let listing = listing.unwrap_or_default();
         let (merge, held) = (Arc::clone(merge), self.held.clone());
-        let endpoint = self.endpoint;
+        let (endpoint, can_tell) = (self.endpoint, self.tools().is_some());
         turn.applied = None;
         let finished = self.blocking(move |vfs| {
             vfs.record_flushed(&local.read)?;
@@ -561,6 +560,7 @@ impl SliceJob {
             if let Some(repo) = local.repo.as_ref() {
                 outcome.unreadable.clone_from(&repo.refs.unreadable);
                 outcome.waiting = apply_refs(vfs, &merge.refs, &held, &incomplete, is_published)?;
+                outcome.lacks_commits = can_tell && !incomplete.is_empty();
                 if let Some(config) = config {
                     apply_config(vfs, &merge.config, &repo.config_file, &config)?;
                 }
@@ -585,10 +585,6 @@ impl SliceJob {
     }
 }
 
-fn is_copy(name: &RefName) -> bool {
-    COPIES.iter().any(|dir| name.as_str().starts_with(dir))
-}
-
 /// Whether Git cannot keep `name` beside the refs in `refs`.
 fn is_blocked(refs: &RefMap, name: &RefName) -> bool {
     let dir = format!("{name}/");
@@ -597,6 +593,13 @@ fn is_blocked(refs: &RefMap, name: &RefName) -> bool {
         other.as_str().starts_with(&dir) || above.is_some_and(|rest| rest.starts_with('/'))
     };
     refs.keys().any(is_near)
+}
+
+/// Whether the ref `name` has to keep its commit, because the copy that `merge` makes of it is
+/// among those that are `waiting`. The copy may have a later commit, so its name decides.
+fn waits_for_copy(merge: &RefMerge, name: &RefName, waiting: &BTreeSet<RefName>) -> bool {
+    let copy = merge.diverged.get(name).and_then(Option::as_ref);
+    copy.is_some_and(|copy| waiting.contains(copy))
 }
 
 /// Refs that only show what the store has, without those whose commits are not here.
@@ -619,8 +622,6 @@ fn apply_refs(
         let mut now = local_refs(change)?.refs;
         let held = held_refs(change, workspaces)?;
         let mut done: Vec<&RefChange> = Vec::new();
-        // Values that have no second name yet, so the refs that have them stay as they are.
-        let mut unsaved: Vec<&RefValue> = Vec::new();
         // On the disk of a copy, branches belong to the programs.
         let is_copied = change.is_copied()?;
         for item in merge.changes.iter().filter(|_| !is_copied) {
@@ -628,10 +629,7 @@ fn apply_refs(
             let is_ready = !incomplete.contains(name)
                 && (is_published || !item.after_publish)
                 && now.get(name) == item.from.as_ref()
-                && !item
-                    .from
-                    .as_ref()
-                    .is_some_and(|value| unsaved.contains(&value))
+                && !waits_for_copy(merge, name, &waiting)
                 && !held.0.contains(name)
                 && (item.to.is_some() || name.as_str() != "HEAD")
                 && !(item.to.is_some() && is_blocked(&now, name))
@@ -645,7 +643,6 @@ fn apply_refs(
                 continue;
             }
             waiting.insert(name.clone());
-            unsaved.extend(item.to.as_ref().filter(|_| is_copy(name)));
         }
         let changes: BTreeMap<RefName, Option<RefValue>> = done
             .iter()
@@ -749,4 +746,56 @@ pub(super) fn add_head(change: &mut SharedChange<'_>, path: &str) -> Result<()> 
         return Ok(());
     }
     change.put(path, Staged::local(FILE_MODE, Vec::new()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use space_core::{model::IrohEndpointId, shared::RefBases};
+
+    #[test]
+    fn a_branch_waits_for_its_copy_also_if_that_has_a_later_commit() {
+        let endpoint = IrohEndpointId::from_bytes([7; 32]);
+        let oid = |digit: &str| Oid::new(&digit.repeat(40)).unwrap();
+        let refs = |all: &[(&str, &str)]| -> RefMap {
+            let refs = all.iter();
+            refs.map(|(name, digit)| (RefName::new(*name).unwrap(), RefValue::Oid(oid(digit))))
+                .collect()
+        };
+        let (topic, other) = ("refs/heads/topic", "refs/heads/other");
+        let copy = format!("refs/heads/space-diverged/topic-{}", endpoint.short_hex());
+        let (bases, held, skipped) = (RefBases::default(), HeldRefs::default(), BTreeSet::new());
+        let local = refs(&[(topic, "1"), (other, "1")]);
+        // Commit 3 contains 1, and 2 has nothing to do with them.
+        let mut ancestry = Ancestry::default();
+        for (ancestor, descendant) in [("1", "2"), ("2", "1"), ("1", "3"), ("3", "1")] {
+            let question = AncestryQuestion {
+                ancestor: oid(ancestor),
+                descendant: oid(descendant),
+            };
+            ancestry.insert(question, (ancestor, descendant) == ("1", "3"));
+        }
+        for kept in ["1", "3"] {
+            let stored = refs(&[(topic, "2"), (other, "3"), (&copy, kept)]);
+            let merge = merge_refs(&RefMergeInput {
+                endpoint: &endpoint,
+                bases: &bases,
+                local: &local,
+                stored: &stored,
+                skipped: &skipped,
+                held: &held,
+                ancestry: &ancestry,
+            });
+            let copy = RefName::new(copy.as_str()).unwrap();
+            assert_eq!(merge.stored.get(&copy), Some(&RefValue::Oid(oid(kept))));
+            let [topic, other] = [topic, other].map(|name| RefName::new(name).unwrap());
+            let waiting = BTreeSet::from([copy]);
+            assert!(waits_for_copy(&merge, &topic, &waiting), "{kept}");
+            assert!(!waits_for_copy(&merge, &topic, &BTreeSet::new()));
+            assert!(
+                !waits_for_copy(&merge, &other, &waiting),
+                "it loses nothing"
+            );
+        }
+    }
 }

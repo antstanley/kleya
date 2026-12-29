@@ -469,7 +469,11 @@ impl SliceJob {
             let own = Arc::clone(&listing);
             self.adopt(slice, own, (*named.digest(), false)).await?;
             if slice == SharedSlice::UnionCas {
-                self.adopt_divided(Arc::clone(&divided)).await?;
+                // Whoever has packed the repository anew since does not get them again.
+                let before = cache.stored.as_ref().map(|before| &before.divided.repo);
+                if before != Some(&divided.repo) {
+                    self.adopt_divided(Arc::clone(&divided)).await?;
+                }
                 self.renounce_unlisted(listed).await?;
             }
         }
