@@ -66,7 +66,7 @@ cargo llvm-cov --version       # cargo install cargo-llvm-cov --locked
 cargo deny --version           # cargo install cargo-deny --locked
 node --version                 # >= 22 (for infra/downloads CDK stack)
 pnpm --version                 # 12.29.0 (for infra/downloads CDK stack)
-jj --version                   # https://github.com/jj-vcs/jj  — preferred VCS
+jj --version                   # https://github.com/jj-vcs/jj  — preferred VCS; the tests of Spaces need 0.48.0 or newer
 lefthook version               # brew install lefthook   — pre-push hook runner
 docker --version               # optional; required only for local Floci tests
 gh --version                   # for releases + `gh actions-lock`

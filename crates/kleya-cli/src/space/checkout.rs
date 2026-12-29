@@ -284,6 +284,9 @@ impl<'a> From<'a> {
     pub(super) async fn check_out(&self) -> Result<()> {
         let workspace = self.workspace;
         self.empty_workspace().await?;
+        // A Git that cannot open the repository, because it is too old, finds no revision either.
+        let open = ["rev-parse", "--git-dir"];
+        self.run("git", &self.repo(), &open).await?;
         let commit = self.commit().await?;
         // That can have taken a minute.
         let found = self.empty_workspace().await?;

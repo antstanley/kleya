@@ -11,7 +11,7 @@
 
 - **`jj` signs your commits in `kleya space exec`**, with the key of the workspace, when you push them. Until then they are unsigned. A commit gets a new ID when it is signed, and `jj sign` signs work that is never pushed. Your own settings of `jj` stay, except those for signing. See [Signing with `jj`](docs/spaces.md#signing-with-jj).
 - **An empty workspace says how to begin.** A new workspace is an empty directory, in which `git` and `jj` find no repository. `kleya space mount --ws`, `ws attach`, `attach`, `launch --space` and `node harness --space` now say so on stderr, with the command that helps.
-- **`kleya space ws attach <NAME> <WS> --from <REVISION>`** checks out a branch or commit in an empty workspace, ready for `jj`. [Begin with `jj`](docs/spaces.md#begin-with-jj) shows every line from a new Space to the first commit.
+- **`kleya space ws attach <NAME> <WS> --from <REVISION>`** checks out a branch or commit in an empty workspace, ready for `jj`. [Begin with `jj`](docs/spaces.md#begin-with-jj) shows every line from a new Space to the first commit. It never removes or replaces a file of yours, also if it fails.
 - **`kleya space status` warns about a workspace with a repository of its own**, whose commits no other host sees. [Bring them over](docs/troubleshooting.md#a-workspace-has-a-repository-of-its-own). `--json` has the new field `checkouts`.
 - **`kleya space verify-commit` says that a commit is not signed.** Before, it said `instance not found: name=not found: 'gpgsig header'`. It now exits `2` for such a commit, and no longer `3`.
 

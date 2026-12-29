@@ -122,7 +122,7 @@ async fn the_guide_can_be_typed_line_by_line() {
     assert!(!ours.stderr.contains("repository of its own"), "{ours:#?}");
     host.end().await;
 
-    let host = live(VcsMode::Both).await;
+    let host = live(VcsMode::Jj).await;
     let origin = host.home.path().join("origin.git");
     let make = format!(
         "git init -q --bare -b main {0}; cd {0}\n{1}",
@@ -296,7 +296,14 @@ async fn a_checkout_that_fails_or_is_interrupted_leaves_nothing() {
     let late = late.replace("'Error: no'", "'Error: no' >&2");
     let half =
         format!("{git} \"$@\" || exit; [ \"$1\" != worktree ] || {{ echo bad >&2; exit 3; }}");
+    let refuses = "echo 'fatal: unknown repository extension found:' >&2
+                   printf '\\trelativeworktrees\\n' >&2; exit 128";
     for (program, script, reason) in [
+        (
+            "git",
+            refuses,
+            "git has failed: fatal: unknown repository extension found: relativeworktrees",
+        ),
         (
             "jj",
             old,

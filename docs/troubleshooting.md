@@ -630,6 +630,7 @@ Do not run `jj git init` in `repo/`, or in an empty workspace. In a new Space th
 - **`is attached and has files`:** `--from` never writes over files. Move them away first, including those whose names begin with a dot.
 - **`has files that the checkout did not make`:** the checkout has failed and is removed, and somebody has written files into the workspace meanwhile. They are still there. Move them away before you repeat the command.
 - **`is not jj 0.48.0 or newer`, or `jj is not installed`:** install a newer `jj`, or use the Git command in the message.
+- **`unknown repository extension found: relativeworktrees`:** your `git` is older than 2.48. Install a newer one. On a Mac, `brew install git` does that.
 - **`is a missing but already registered worktree`:** somebody has deleted the files of the workspace together with its `.git`. Run `git -C ~/space/<SPACE>/repo worktree prune`, and repeat the command.
 
 ### A workspace `has a repository of its own`

@@ -362,6 +362,8 @@ cd ../ws/agent-1
 jj log
 ```
 
+If the main branch of your project has another name, such as `master`, use that in place of `main`.
+
 - **On a Node**, put `kleya node exec dev -- ` before the `kleya` command. `kleya launch --space` and `kleya node harness --space` print it for you if the workspace is empty.
 - **The bookmark makes your work a branch.** Hosts with access to the whole Space [share it](#branches-that-all-hosts-share), and the work of a limited one appears [below the name of its workspace](#commits-of-other-hosts). Move it with `jj bookmark set main -r @-` after more commits.
 - **`jj` warns that it is `inside a Git worktree`** and proposes `jj workspace add`. Ignore that here.
