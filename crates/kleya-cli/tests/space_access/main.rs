@@ -19,6 +19,8 @@ mod node_revoke;
 mod on_node;
 #[path = "../on_terminal/mod.rs"]
 mod on_terminal;
+#[path = "../open_home/mod.rs"]
+mod open_home;
 #[path = "../own_config/mod.rs"]
 mod own_config;
 mod place;

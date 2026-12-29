@@ -1,6 +1,6 @@
 //! One host with the Space `demo` attached and mounted.
 
-use crate::nfs_client::kernel::MountGuard;
+use crate::{nfs_client::kernel::MountGuard, open_home::OpenHome};
 use kleya_net::{bind_endpoint, close_endpoint, BusRouter, BusServer, HostIdentity};
 use space_core::{
     crypto::{
@@ -49,7 +49,7 @@ pub struct Out {
 pub struct Host {
     // Unmounts before the directories are removed.
     _guard: MountGuard,
-    pub home: tempfile::TempDir,
+    pub home: OpenHome,
     pub mountpoint: PathBuf,
     router: Arc<BusRouter>,
     kleyad: JoinHandle<kleya_core::Result<()>>,
@@ -149,8 +149,7 @@ async fn store_manifest(
 impl Host {
     /// A host that holds the workspace `agent-1`.
     pub async fn start(author: Option<AuthorIdentity>) -> Self {
-        // The path of a socket has to be short.
-        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let home = OpenHome::new();
         let mountpoint = home.path().join("mnt");
         let guard = MountGuard::new(&mountpoint);
         let run_dir = home.path().join("run");

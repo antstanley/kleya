@@ -283,7 +283,7 @@ When `SpaceConfig.commit_signing` is `true` (default), acquiring or attaching a 
 
 1. If the caller has no `JJ_CONFIG`: `/etc/jj/config.toml` and `/etc/jj/conf.d`, as far as they exist, because `jj` reads them only while `JJ_CONFIG` is not set. `jj` older than 0.43.0 never reads them, and does not get them. Then the paths that `jj config path --user` prints.
 2. If the caller has one: its paths, unchanged. Only those that an outer `kleya space exec` has added are left out.
-3. The directory `jj/<space>/<ws>/revset` in the [runtime directory](../../core/specs/03-capability-bus-ipc.md), which only `kleya` writes (mode `0500`), with the file `kleya.toml`.
+3. The directory `jj/<space>/<ws>/revset` in the [runtime directory](../../core/specs/03-capability-bus-ipc.md), which only `kleya` writes (mode `0500`), with the file `kleya.toml`. It has no secret and stays there after an unmount.
 
 | Setting in the file | Value |
 |---|---|
