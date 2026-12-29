@@ -101,7 +101,7 @@ kleya node configure dev machine.json
 kleya node apply dev job.json
 ```
 
-If the connection ends without a result, `kleya` exits `74` and says `the connection to Node '...' ended before the program did`. The program was ended too. Do not simply start it again: run `kleya status`, and read `journalctl -u kleyad -u kleya-noded` on the Node, because a lack of memory can be the cause. With `ended before it answered` (`node configure`, `copy`, `terminal`), the Node may have carried out the request, so check that first.
+If the connection ends without a result, `kleya` exits `74` and says `the connection to Node '...' ended before the program did`. The program was ended too. If the message says that the Node was terminated or stopped, and perhaps that its spot capacity was taken back, tell the user: only a new Node helps. Do not simply start it again: run `kleya status`, and read `journalctl -u kleyad -u kleya-noded` on the Node, because a lack of memory can be the cause. With `ended before it answered` (`node configure`, `copy`, `terminal`), the Node may have carried out the request, so check that first.
 
 ### Memory on a Node
 

@@ -2,6 +2,7 @@
 
 use crate::{
     bus::{is_invalid_reply, name_of_node},
+    lost_node,
     memory::{SessionEnd, Unsaid},
     node::{random_digest, read_next_node_frame},
     node_session::is_hang_up,
@@ -162,18 +163,19 @@ impl Control {
     /// The error of a session that ended without an answer.
     fn lost(&self) -> Error {
         let node = name_of_node(&self.host_id);
-        let reason = if self.runs_program {
-            format!(
-                "the connection to Node '{node}' ended before the program did. kleyad or \
-                 kleya-noded may have restarted there, and the program was then ended"
+        let (what, guess) = if self.runs_program {
+            (
+                "before the program did",
+                "kleyad or kleya-noded may have restarted there, and the program was then ended",
             )
         } else {
-            format!(
-                "the connection to Node '{node}' ended before it answered. kleyad or kleya-noded \
-                 may have restarted there"
+            (
+                "before it answered",
+                "kleyad or kleya-noded may have restarted there",
             )
         };
-        Error::Io(io::Error::new(io::ErrorKind::UnexpectedEof, reason))
+        let what = format!("the connection to Node '{node}' ended {what}");
+        lost_node::lost(&self.host_id, what, guess)
     }
 }
 
