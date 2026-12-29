@@ -346,7 +346,14 @@ mod tests {
             let path = std::env::join_paths(paths).unwrap();
             Program::find("tool", &path, &top).map(|found| found.path)
         };
-        let found = find(&[Path::new("."), &root, &link, &top, &other]);
+        // Neither a directory nor a file that cannot be started is a program.
+        let (directory, file) = (root.join("directory"), root.join("file"));
+        std::fs::create_dir_all(directory.join("tool")).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        std::fs::write(file.join("tool"), "").unwrap();
+        let no_program = std::fs::Permissions::from_mode(0o600);
+        std::fs::set_permissions(file.join("tool"), no_program).unwrap();
+        let found = find(&[Path::new("."), &directory, &file, &link, &top, &other]);
         assert_eq!(found.unwrap(), other.join("tool"));
         let refused = find(&[Path::new(""), &link, &top]).unwrap_err();
         assert_eq!(crate::exit_code::code_for(&refused), 2);

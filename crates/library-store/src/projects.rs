@@ -170,18 +170,7 @@ impl<'a> Projects<'a> {
         Ok(())
     }
 
-    /// Whether the set in `state` is for the directory `root`, which has the path that it names.
-    ///
-    /// # Errors
-    ///
-    /// Returns an I/O error if `root` cannot be read.
-    pub fn is_at(&self, state: &Path, root: &Path) -> Result<bool> {
-        let now = ProjectRecord::of(root)?;
-        let record = read_record(state).ok().flatten();
-        Ok(record.is_some_and(|record| self.is_for(state, &record, &now)))
-    }
-
-    /// The same, for the project as it is `now`.
+    /// Whether the set in `state` with this `record` is for the project as it is `now`.
     fn is_for(&self, state: &Path, record: &ProjectRecord, now: &ProjectRecord) -> bool {
         // A backup that was put back is another directory with the same files.
         record.path == now.path
@@ -359,4 +348,87 @@ pub fn remove_record(state: &Tree) -> Result<()> {
         state.remove(PROJECT, (&before, LIBRARY_CONFIG_BYTES_MAX))?;
     }
     state.sync()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::private_dir;
+
+    #[test]
+    fn a_set_that_was_only_begun_is_not_listed_and_goes() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let projects = Projects::new(&home, home.join("in-use"));
+        assert!(!projects.is_begun().unwrap());
+        assert_eq!(projects.list().unwrap(), []);
+        projects.tidy().unwrap();
+        for (id, file) in [
+            ("a", None),
+            ("b", Some(TEMPORARY)),
+            ("c", Some("library.json")),
+        ] {
+            let state = home.join("in-use/projects").join(id);
+            for directory in [&home.join("in-use"), &home.join("in-use/projects"), &state] {
+                private_dir(directory).unwrap();
+            }
+            if let Some(file) = file {
+                fs::write(state.join(file), "x").unwrap();
+            }
+        }
+        assert!(projects.is_begun().unwrap());
+        // One with a file of a set is damaged, and not for Kleya to throw away.
+        let known = KnownProject {
+            state: home.join("in-use/projects/c"),
+            path: None,
+        };
+        assert_eq!(projects.list().unwrap(), std::slice::from_ref(&known));
+        projects.tidy().unwrap();
+        for (id, is_there) in [("a", false), ("b", false), ("c", true)] {
+            assert_eq!(home.join("in-use/projects").join(id).exists(), is_there);
+        }
+        let state = Tree::open(&known.state).unwrap();
+        write_record(&state, &home).unwrap();
+        assert_eq!(projects.list().unwrap()[0].path.as_deref(), Some(&*home));
+        // What says whose it is goes last.
+        assert!(remove_record(&state).is_err());
+        fs::remove_file(known.state.join("library.json")).unwrap();
+        remove_record(&state).unwrap();
+        assert_eq!(fs::read_dir(&known.state).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_read_is_an_error() {
+        let home = tempfile::tempdir().unwrap();
+        fs::write(home.path().join("projects"), "").unwrap();
+        let projects = Projects::new(home.path(), home.path().to_path_buf());
+        assert!(projects.list().is_err());
+    }
+
+    #[test]
+    fn a_directory_is_known_by_its_number_and_its_time() {
+        let record = |device, inode, created| ProjectRecord {
+            version: VERSION,
+            path: format!("/{device}").into(),
+            device,
+            inode,
+            created,
+        };
+        let known = record(1, 2, Some(3));
+        for (other, is_same) in [
+            (record(1, 2, Some(3)), true),
+            // The number of the device is another one after a restart.
+            (record(9, 2, Some(3)), true),
+            // The number of a file that is gone was used again.
+            (record(1, 2, Some(4)), false),
+            (record(1, 9, Some(3)), false),
+            // Without a time on one side, the device has to say it.
+            (record(1, 2, None), true),
+            (record(9, 2, None), false),
+            (record(1, 9, None), false),
+        ] {
+            assert_eq!(known.is_same_directory(&other), is_same, "{other:?}");
+            assert_eq!(other.is_same_directory(&known), is_same, "{other:?}");
+        }
+    }
 }

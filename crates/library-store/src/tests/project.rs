@@ -595,6 +595,15 @@ fn a_set_goes_with_its_project_and_not_with_a_copy_or_a_new_one() {
 
     fs::rename(&old, &new).unwrap();
     assert_eq!(find(&new).unwrap(), state);
+    // Not if somebody has changed it on the way.
+    let text = fs::read_to_string(new.join(REVIEW)).unwrap();
+    fs::write(new.join(REVIEW), "other").unwrap();
+    assert_eq!(find(&new).unwrap(), None);
+    fs::write(new.join(REVIEW), text).unwrap();
+    // Nor if there is still something at the old path.
+    fs::create_dir(&old).unwrap();
+    assert_eq!(find(&new).unwrap(), None);
+    fs::remove_dir(&old).unwrap();
     assert_eq!(project.status().report.items, []);
     let known = Projects::new(&home, home.join(".config/kleya/in-use")).list();
     assert_eq!(known.unwrap()[0].path.as_ref(), Some(&new));

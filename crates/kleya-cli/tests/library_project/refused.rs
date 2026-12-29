@@ -195,3 +195,69 @@ fn without_git_a_repository_is_refused() {
     assert_eq!((code, out.as_str()), (2, ""), "{err}");
     assert!(err.contains("git is needed"), "{err}");
 }
+
+#[test]
+fn variables_of_git_do_not_lead_the_search_elsewhere() {
+    let machine = Machine::new();
+    let (root, other) = (machine.repository("project"), machine.repository("other"));
+    machine.commit(&root, ".codex/config.toml", "a = 1\n");
+    machine.git(&root, &["rm", "-q", ".codex/config.toml"]);
+    machine.git(&root, &["commit", "-q", "-m", "gone"]);
+    let library = machine.path("team");
+    let args = ["use", library.to_str().unwrap(), "--project"];
+    let mut command = machine.kleya(&root, &args);
+    command.env("GIT_DIR", other.join(".git"));
+    command.env("GIT_INDEX_FILE", machine.path("absent"));
+    let (code, out, err) = answer(command.output().unwrap());
+    assert_eq!(code, 2, "{err}");
+    assert!(tracked(&out, ".codex/config.toml"), "{out}{err}");
+}
+
+#[test]
+fn a_taken_lock_of_a_project_ends_a_command_without_a_change() {
+    let machine = Machine::new();
+    let root = machine.repository("project");
+    let before = files(&root);
+    let held = library_store::HomeLock::attempt(&root).unwrap();
+    assert!(matches!(held, library_store::Locking::Held(_)));
+    let library = machine.path("team");
+    let args = ["use", library.to_str().unwrap(), "--project"];
+    let (code, out, err) = machine.run(&root, &args);
+    assert_eq!(code, 74, "{err}");
+    let row = format!("{}\tfailed\tio: another program", root.display());
+    assert!(out.starts_with(&row), "{out}");
+    assert_eq!(files(&root), before);
+    drop(held);
+    assert!(machine.install(&root, "team").contains("in this project"));
+}
+
+#[test]
+fn servers_that_omp_starts_too_are_named() {
+    let machine = Machine::new();
+    let root = machine.repository("project");
+    let library = machine.path("team");
+    let said = "omp starts the server 'local' too";
+    for (harnesses, is_said) in [(&["codex"][..], true), (&["codex", "omp"], false)] {
+        let mut args = vec!["use", library.to_str().unwrap(), "--project"];
+        args.extend(harnesses.iter().flat_map(|name| ["--harness", *name]));
+        let (code, _, err) = machine.run(&root, &args);
+        assert_eq!((code, err.contains(said)), (0, is_said), "{err}");
+    }
+}
+
+#[test]
+fn a_dry_run_leaves_even_what_was_only_begun() {
+    let machine = Machine::new();
+    let root = machine.repository("project");
+    let begun = machine.state().join("kleya/in-use/projects/ab");
+    fs::create_dir_all(&begun).unwrap();
+    for path in begun.ancestors().take(3) {
+        fs::set_permissions(path, Permissions::from_mode(0o700)).unwrap();
+    }
+    let library = machine.path("team");
+    let args = ["use", library.to_str().unwrap(), "--project", "--dry-run"];
+    assert_eq!(machine.run(&root, &args).0, 0);
+    assert!(begun.exists());
+    machine.install(&root, "team");
+    assert!(!begun.exists());
+}
