@@ -77,7 +77,7 @@ instance_type = "m8g.xlarge"          # default: "m8g.xlarge"
 disk_gib = 100                        # root disk in GiB, 8-16384; default: 100
 market = "spot"                       # "spot" (default) or "on-demand"
 spot_type = "one-time"                # "one-time" (default) or "persistent"; not with market = "on-demand"
-ami_alias = "amazon-linux-2023-arm64" # "amazon-linux-2023-arm64" (default) or "amazon-linux-2023-x86_64"
+# ami_alias = "amazon-linux-2023-arm64" # or "amazon-linux-2023-x86_64"; default: the one that fits the instance type
 # ami_id = "ami-0123456789abcdef0"    # optional explicit AMI ID overriding ami_alias
 # subnet_id = "subnet-0123456789abcd" # optional subnet overriding default VPC lookup
 # Only for a KMS key and instance profile that `kleya node provider setup aws` did not make.

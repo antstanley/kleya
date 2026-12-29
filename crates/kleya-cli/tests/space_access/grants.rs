@@ -25,7 +25,7 @@ type Kept<'a> = (
 );
 
 /// How a Node can change a workspace again that its grant leaves out.
-const GO_ON: &str = "to let the node go on there, repeat `kleya space attach`";
+const GO_ON: &str = "to let the node go on there";
 const NOT_STORED: &str = "node 'box-1' has branches, commits or artifacts that are not stored yet";
 const HARNESS: [&str; 5] = ["node", "harness", "box-1", "--space", "alpha"];
 
@@ -510,12 +510,27 @@ async fn an_attach_says_what_becomes_of_workspaces_that_it_leaves_out() {
     assert!(line("agent-2").is_some_and(|line| line.contains("stored nowhere else")));
     assert_eq!(line("main"), None);
     assert!(out.stderr.contains("--shared-write"), "{out:?}");
-    assert!(out.stderr.contains(GO_ON), "{out:?}");
+    // The last grant is verified, but no hint gives the Node full access again.
+    let go_on = out.stderr.lines().find(|line| line.contains(GO_ON));
+    assert!(
+        go_on.is_some_and(|it| it.contains("a --ws for each") && !it.contains("--shared-write")),
+        "{out:?}"
+    );
     assert!(out.stderr.contains(NOT_STORED), "{out:?}");
     assert!(
         !out.stderr.contains("it ends at"),
         "the new one lasts longer: {out:?}"
     );
+
+    // A verified grant for workspaces makes the command whole.
+    let limited = bench.grant(&member, &["agent-1", "main"], None, ends).await;
+    let mut node = FakeNode::new(status_of(&bench, Some(limited), &held[..1], &held[..1]));
+    node.statuses.push(status_of(&bench, None, &held[..1], &[]));
+    let (out, _) = node.run(&bench, &member, &args).await;
+    let out = out.exits(0);
+    let command = " space attach alpha --node box-1 --ws main --ws agent-1\n";
+    let go_on = out.stderr.find(GO_ON).map(|at| &out.stderr[at..]);
+    assert!(go_on.is_some_and(|it| it.contains(command)), "{out:?}");
 }
 
 /// What a Node said before it got the new grant is not repeated as if it were still so.
@@ -553,6 +568,8 @@ async fn an_attach_does_not_say_more_of_left_out_workspaces_than_it_knows() {
             "{out:?}"
         );
         assert_eq!(out.stderr.contains(GO_ON), told.is_some(), "{out:?}");
+        let repeats = "a --ws for each workspace that it is to change, also for those of this";
+        assert_eq!(out.stderr.contains(repeats), told.is_some(), "{out:?}");
         assert!(!out.stderr.contains(NOT_STORED), "{out:?}");
     }
 

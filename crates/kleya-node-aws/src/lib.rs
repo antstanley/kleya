@@ -5,6 +5,7 @@
 
 #![allow(clippy::module_name_repetitions)]
 
+pub mod architecture;
 pub mod backend;
 pub mod bootstrap;
 pub mod client;

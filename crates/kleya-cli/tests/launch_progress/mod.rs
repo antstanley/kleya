@@ -29,6 +29,7 @@ use tokio::{
 };
 
 mod library;
+mod lost;
 // Not on macOS, where a secret would go to the Keychain of whoever runs the tests.
 #[cfg(not(target_os = "macos"))]
 mod secrets;
@@ -44,15 +45,15 @@ fn hex(digit: &str) -> String {
 
 /// A Node that a launch gets, as its `kleyad` and `kleya-noded` answer.
 struct Script {
-    /// Attempts to pair that fail, with their reasons.
-    unreachable: VecDeque<&'static str>,
+    /// Attempts to pair that fail, and why.
+    unreachable: VecDeque<(BusErrorCode, &'static str)>,
     /// Revisions of the `kleyad` of this host, and of the two daemons on the Node.
     local: &'static str,
     kleyad: &'static str,
     noded: &'static str,
     /// Whether each request started by `kleya` ignores that the Node is not ready.
     started: Vec<bool>,
-    /// Answers to `Check`. The last one is repeated.
+    /// Answers to `Check`. The last one is repeated. Without any, the stream is closed.
     readiness: VecDeque<NodeFrame>,
     /// Programs that `kleya` has started.
     requests: Vec<NodeRequest>,
@@ -127,9 +128,9 @@ impl Script {
                     (binding.host_id.as_str(), frame),
                     ("new-1", CoreFrame::Park)
                 );
-                if let Some(reason) = self.unreachable.pop_front() {
+                if let Some((code, reason)) = self.unreachable.pop_front() {
                     return BusResponse::Error {
-                        code: BusErrorCode::NoAnswer,
+                        code,
                         reason: reason.into(),
                     };
                 }
@@ -193,6 +194,9 @@ async fn answer_check(mut stream: UnixStream, script: &Mutex<Script>, stdout: &P
     }
     let asked: NodeFrame = read_frame(&mut stream).await.unwrap();
     assert!(matches!(asked, NodeFrame::Check));
+    if script.lock().unwrap().readiness.is_empty() {
+        return;
+    }
     let (answer, was_ready) = {
         let mut script = script.lock().unwrap();
         let only_one_left = script.readiness.len() == 1;
@@ -445,20 +449,37 @@ async fn a_launch_says_what_it_waits_for_and_ready_only_when_the_node_is() {
         busy("cloud-init is running: stage '\u{202e}final'"),
         NodeFrame::ready(),
     ]);
-    script.unreachable = ["no connection yet", "no connection yet"].into();
+    script.unreachable = [(BusErrorCode::NoAnswer, "no connection yet"); 2].into();
     let run = launch(script, &[]).await;
     assert_eq!(run.code, Some(0), "{}", run.stderr);
     assert_eq!(run.stdout, format!("{READY}{CONNECT}"));
     let expected = [
         LAUNCHED,
         RUNNING,
-        "waiting: no connection yet",
+        "waiting: the Node is still booting",
         PAIRED,
         "waiting: cloud-init is running: stage 'init'",
         "waiting: cloud-init is running: stage '\\u202efinal'",
     ];
     assert_eq!(stages(&run.stderr), expected);
     assert_eq!(run.state, Some(HostBindingState::Paired));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_boots_only_until_it_was_reached() {
+    const BOOTING: &str = "waiting: the Node is still booting";
+    let waits = |first| async move {
+        let mut script = Script::new([NodeFrame::ready()]);
+        script.unreachable = [first, (BusErrorCode::NoAnswer, "gone again")].into();
+        let run = launch(script, &[]).await;
+        assert_eq!(run.code, Some(0), "{}", run.stderr);
+        stages(&run.stderr)[2..4].to_vec()
+    };
+    // Only a Node that was reached can leave a request without its answer.
+    let reached = waits((BusErrorCode::Stale, "no reply")).await;
+    assert_eq!(reached, ["waiting: no reply", "waiting: gone again"]);
+    let other = waits((BusErrorCode::Io, "disk full")).await;
+    assert_eq!(other, ["waiting: disk full", BOOTING]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -820,6 +841,10 @@ fn a_store_that_cannot_be_read_does_not_break_a_list() {
 /// Run `kleya cap list` for a paired Node whose `kleyad` gives `answer` after `delay`.
 async fn list_after(delay: u64, answer: BusResponse) -> (Option<i32>, String, Duration) {
     let host = Host::new();
+    let store = BindingStore::open_at(host.tmp.path().join("bindings")).unwrap();
+    let mut binding = store.resolve(UPDATED_NODE).unwrap().unwrap();
+    binding.provider = PluginName::new("mock").unwrap();
+    store.save(&binding, None).unwrap();
     let listener = PrivateUnixListener::bind(host.run_dir.join(KLEYAD_SOCKET_NAME)).unwrap();
     let kleyad = tokio::spawn(async move {
         let mut stream = listener.accept().await;
@@ -859,7 +884,8 @@ async fn a_node_that_answers_late_or_never_is_named() {
     let (code, stderr, waited) = never;
     assert_eq!(code, Some(74), "{stderr}");
     assert!(stderr.starts_with(&hint), "{stderr}");
-    let text = "It may be starting, stopped or without a network. 'kleya list' shows its state";
+    let text = "It may be starting, stopped or without a network. \
+                'kleya list --provider mock' shows its state";
     let within = (4..=waited.as_secs())
         .map(|s| format!("Node '{UPDATED_NODE}' did not answer within {s} s. {text}"))
         .any(|expected| stderr.contains(&expected));
