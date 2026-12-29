@@ -30,6 +30,23 @@ const MANIFEST_FIELDS: [&str; 13] = [
     "extensions",
 ];
 
+/// The file in which a repository lists its plugins for the marketplace of a harness, such as
+/// `.agents/plugins/marketplace.json`.
+const MARKETPLACE_FILE: &str = "marketplace.json";
+
+/// Fields with which an entry of a marketplace adds something to its plugin.
+const COMPONENT_FIELDS: [&str; 9] = [
+    "agents",
+    "commands",
+    "extensions",
+    "hooks",
+    "lspServers",
+    "mcpServers",
+    "monitors",
+    "outputStyles",
+    "skills",
+];
+
 /// A plugin without the parts that its entry omits.
 #[derive(Debug)]
 pub(super) struct Plugin {
@@ -105,6 +122,13 @@ impl<'a> Omit<'a> {
         Ok(())
     }
 
+    /// Note a part that needs no `omit`. An entry that has it all the same stays valid.
+    fn harmless(&mut self, name: &str) {
+        if let Some(wanted) = self.wanted.get(name) {
+            self.found.insert(wanted);
+        }
+    }
+
     fn finish(&self) -> Result<()> {
         match self.wanted.difference(&self.found).next() {
             Some(name) => Err(config_invalid(format!(
@@ -142,9 +166,9 @@ pub(super) fn read(
     for root in &roots {
         match root.strip_suffix('/') {
             Some(directory) if directory.contains('.') => {
-                omit.part("extensions", &format!("the directory '{root}'"))?;
+                let why = leave_out(root, &files, &mut omit)?;
                 files.retain(|path, _| !path.starts_with(root.as_str()));
-                notes.push(Note::new(&item, format!("'{root}' is left out")));
+                notes.push(Note::new(&item, format!("'{root}' is left out{why}")));
             }
             None if root == "hooks.json" => {
                 omit.part("hooks", "hooks.json")?;
@@ -168,6 +192,36 @@ pub(super) fn read(
     }
     assert!(files.contains_key("plugin.json") && !files.contains_key("hooks.json"));
     Ok(Plugin { servers, files })
+}
+
+/// Check that the directory `root`, which belongs to one client, may be left out. Return what the
+/// note about it adds.
+fn leave_out(root: &str, files: &LibraryTree, omit: &mut Omit<'_>) -> Result<&'static str> {
+    assert!(root.ends_with('/'), "a directory");
+    let mut inside = files.iter().filter(|(path, _)| path.starts_with(root));
+    let Some((path, _)) = inside.find(|(path, file)| !lists_plugins(path, file)) else {
+        // Every harness gets the skills and servers from Kleya, so none misses this.
+        omit.harmless("extensions");
+        return Ok(", because it only lists plugins for a marketplace");
+    };
+    omit.part("extensions", &format!("'{path}' in the directory '{root}'"))?;
+    Ok("")
+}
+
+/// Whether `file` is the list of a marketplace and nothing else.
+fn lists_plugins(path: &str, file: &LibraryFile) -> bool {
+    #[derive(Deserialize)]
+    struct Marketplace {
+        plugins: Vec<BTreeMap<String, IgnoredAny>>,
+    }
+
+    if path.rsplit('/').next() != Some(MARKETPLACE_FILE) {
+        return false;
+    }
+    parse_json::<Marketplace>(file, MARKETPLACE_FILE).is_ok_and(|marketplace| {
+        let mut fields = marketplace.plugins.iter().flat_map(BTreeMap::keys);
+        fields.all(|field| !COMPONENT_FIELDS.contains(&field.as_str()))
+    })
 }
 
 /// Parse JSON without quoting it in an error, because it could hold a secret.

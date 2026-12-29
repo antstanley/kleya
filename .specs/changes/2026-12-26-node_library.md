@@ -124,7 +124,8 @@ Links in the quoted text resolve from this file and are adjusted at the merge.
 > | `${PLUGIN_ROOT}`, `${PLUGIN_DATA}` | Replaced by absolute paths on the Node in `args`, `env` and `cwd`, and set in the environment of the plugin's stdio servers |
 > | `mcp.json`, `sse` | No common support. Refused unless `omit` lists `mcp.<server>` |
 > | `hooks.json` | No common support. Refused unless `omit` lists `hooks`; then it is not sent |
-> | A field `extensions` in `plugin.json` or of a server in `mcp.json`, or a root directory with a `.` in its name | Belongs to one client. Refused unless `omit` lists `extensions`; then the directory is not sent, and the field has no effect |
+> | A field `extensions` in `plugin.json` or of a server in `mcp.json`, or a root directory with a `.` in its name | Belongs to one client. Refused unless `omit` lists `extensions`; then the directory is not sent, and the field has no effect. The message names the first file of the directory that is the reason |
+> | A root directory with a `.` in its name that has only `marketplace.json` files, such as `.agents/plugins/marketplace.json` | A list of plugins for the marketplace of one harness, which nothing on a Node needs. Not sent, also without `omit`, and `kleya library check` says so. It counts as a list only if it is JSON with an array `plugins` whose entries add no component, such as `hooks` or `mcpServers`, to a plugin |
 > | Any other entry at the root | Sent with the package. `kleya library check` names it |
 >
 > `mcp.<server>` in `omit` leaves out a server of any transport. An `omit` entry that matches nothing is an error. A package with only a client-specific manifest, such as `.claude-plugin/plugin.json`, is not a neutral plugin. Its `skills/` directory can be used as a `[skills.<label>]` path, and its MCP servers are declared in `library.toml`.
