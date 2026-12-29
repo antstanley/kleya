@@ -8,6 +8,7 @@ pub(crate) mod mounts;
 mod nodes;
 mod project;
 mod repository;
+mod run;
 mod show;
 mod status;
 
@@ -68,6 +69,11 @@ async fn execute(
             nodes::detach(cfg, &nodes, change, cancel).await
         }
         LibraryCommand::Use(args) => here::change(args, cancel).await,
+        LibraryCommand::Run {
+            library,
+            without_skills,
+            command,
+        } => run::start(library, !without_skills, command, cancel).await,
         LibraryCommand::Status {
             library,
             here,

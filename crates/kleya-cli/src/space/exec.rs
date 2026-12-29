@@ -81,11 +81,11 @@ impl Lost {
 }
 
 /// The terminal as it was before the command, which cannot restore it itself if it is killed.
-pub(super) struct Terminal(Termios);
+pub(crate) struct Terminal(Termios);
 
 impl Terminal {
     /// `None` without a terminal, or in the background of its shell, which then uses it itself.
-    pub(super) fn read() -> Option<Self> {
+    pub(crate) fn read() -> Option<Self> {
         let stdin = io::stdin();
         let modes = tcgetattr(&stdin).ok()?;
         // A terminal that does not control this session has no foreground.
@@ -93,7 +93,7 @@ impl Terminal {
         (!others).then_some(Self(modes))
     }
 
-    pub(super) fn restore(&self) {
+    pub(crate) fn restore(&self) {
         let stdin = io::stdin();
         // The command may have made another group the foreground, and changing a terminal from the
         // background stops the program that does it.

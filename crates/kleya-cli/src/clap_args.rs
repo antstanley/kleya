@@ -241,6 +241,23 @@ pub enum LibraryCommand {
         override_usage = "kleya library use [OPTIONS] <LIBRARY>\n       kleya library use --none [OPTIONS]"
     )]
     Use(LibraryUseArgs),
+    /// Start a coding harness with a Library that only this process gets
+    ///
+    /// Writes no file into the project or the settings of the harness. For claude, opencode
+    /// (version 1), and codex, which gets the servers only.
+    #[command(
+        override_usage = "kleya library run [OPTIONS] <LIBRARY>\n       -- <HARNESS> [ARG]..."
+    )]
+    Run {
+        /// Name below ~/.config/kleya/libraries, or a path that contains a '/'
+        library: String,
+        /// Leave the skills out. Needed for codex, which cannot get them this way
+        #[arg(long)]
+        without_skills: bool,
+        /// The harness, by its name in PATH or by its path, and its arguments
+        #[arg(last = true, required = true, value_name = "HARNESS")]
+        command: Vec<String>,
+    },
     /// Install or update a Library on paired Nodes
     #[command(
         override_usage = "kleya library attach [OPTIONS] <LIBRARY>\n       --node <HANDLE>..."

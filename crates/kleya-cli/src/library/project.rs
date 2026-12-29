@@ -22,6 +22,9 @@ use tokio_util::sync::CancellationToken;
 
 /// The file that makes a directory a local copy of a Space.
 const COPY_ID: &str = ".kleya/copy-id";
+/// What to do where a project cannot have files.
+const WITHOUT_FILES: &str = "To start a harness with a Library and without a file in the project, \
+                             run kleya library run";
 /// Hex digits of the 16 random bytes that name a set.
 const ID_DIGITS: usize = 32;
 
@@ -90,7 +93,7 @@ impl Root {
         if let Some(copy) = root.ancestors().find(|path| has(path, COPY_ID)) {
             return Err(invalid(format!(
                 "the project is in the local copy {} of a Space. The files would reach other \
-                 hosts, which do not have what they refer to",
+                 hosts, which do not have what they refer to. {WITHOUT_FILES}",
                 copy.display()
             )));
         }
@@ -107,7 +110,7 @@ fn refuse_space(path: &Path, spaces: &[PathBuf]) -> Result<()> {
     space.map_or(Ok(()), |space| {
         Err(invalid(format!(
             "the project is in the Space that is mounted at {}. The files would reach other \
-             hosts, which do not have what they refer to",
+             hosts, which do not have what they refer to. {WITHOUT_FILES}",
             space.display()
         )))
     })
@@ -217,6 +220,7 @@ pub(super) fn install(
     let _root = lock(root.path(), cancel)?;
     let projects = projects(machine)?;
     if !options.dry_run {
+        machine.tidy_runs();
         projects.tidy()?;
     }
     let state = match projects.find(root.path())? {
@@ -244,7 +248,7 @@ pub(super) fn install(
     })
 }
 
-fn new_id() -> Result<String> {
+pub(super) fn new_id() -> Result<String> {
     let digits = random_digest()?.as_str().chars().take(ID_DIGITS).collect();
     Ok(digits)
 }
@@ -282,6 +286,7 @@ pub(super) fn remove(
     let _home = machine.lock(cancel)?;
     let projects = projects(machine)?;
     if !options.dry_run {
+        machine.tidy_runs();
         projects.tidy()?;
     }
     if is_there {
@@ -449,6 +454,7 @@ mod tests {
         for path in ["a", "a/b/c"] {
             let error = Root::check(&home.join(path), &home).unwrap_err();
             assert!(error.to_string().contains("local copy"), "{error}");
+            assert!(error.to_string().contains("kleya library run"), "{error}");
         }
     }
 
@@ -458,6 +464,7 @@ mod tests {
         for path in ["/home/a/work", "/home/a/work/ws/x"] {
             let error = refuse_space(Path::new(path), &spaces).unwrap_err();
             assert!(error.to_string().contains("mounted at /home/a/work"));
+            assert!(error.to_string().contains("kleya library run"));
         }
         // A Space in a project does not get the files.
         for path in ["/home/a", "/home/a/works"] {
