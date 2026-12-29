@@ -225,11 +225,11 @@ fn reason(printed: &str) -> String {
         starts.any(|start| line.starts_with(start))
     };
     let is_advice = |line: &&str| line.starts_with("hint:") || line.starts_with("Hint:");
-    let error = lines.iter().rposition(|line| is_error(&line));
+    let error = lines.iter().rposition(is_error);
     let first = error.unwrap_or_else(|| {
         let last = lines
             .iter()
-            .rposition(|line| !line.is_empty() && !is_advice(&line));
+            .rposition(|line| !line.is_empty() && !is_advice(line));
         last.unwrap_or(lines.len())
     });
     let told = lines[first..].iter().take_while(|line| !is_advice(line));
