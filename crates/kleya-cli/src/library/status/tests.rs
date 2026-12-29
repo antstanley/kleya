@@ -177,12 +177,12 @@ fn each_situation_has_its_exit_code() {
         (incomplete(Unchanged), Some(State::Current), 1),
         (incomplete(Refused), None, 2),
     ] {
-        let result = LibraryNodeStatus::changed("dev", report);
+        let result = LibraryNodeStatus::changed(At::Node("dev"), report);
         assert_eq!((result.state, result.code_of_change()), (state, code));
     }
     let here = Here::Is(&ours.index().name, ours.digest());
     let code = |report, here, is_named| {
-        LibraryNodeStatus::reported("dev", report, here).code_of_status(is_named)
+        LibraryNodeStatus::reported(At::Node("dev"), report, here).code_of_status(is_named)
     };
     assert_eq!(code(report(Status, Some(&ours)), here, true), 0);
     assert_eq!(code(incomplete(Status), here, false), 1);
@@ -190,7 +190,7 @@ fn each_situation_has_its_exit_code() {
     assert_eq!(code(report(Status, None), here, false), 0);
     assert_eq!(code(report(Status, None), here, true), 1);
     let lost = Error::Io(std::io::Error::other("a\u{1b}[2J\n".repeat(100)));
-    let lost = LibraryNodeStatus::failed("dev", Some(State::Unreachable), &lost);
+    let lost = LibraryNodeStatus::failed(At::Node("dev"), Some(State::Unreachable), &lost);
     assert_eq!(lost.code_of_status(false), 74);
     let reason = lost.reason.unwrap();
     assert!(reason.len() <= REMOTE_REASON_CHARS_MAX && !reason.contains(char::is_control));
@@ -216,7 +216,7 @@ fn each_situation_has_its_exit_code() {
 fn json_has_the_fields_of_the_schema() {
     let ours = library("team");
     let report = report(LibraryOutcome::Changed, Some(&ours));
-    let json = serde_json::to_value(LibraryNodeStatus::changed("dev", report)).unwrap();
+    let json = serde_json::to_value(LibraryNodeStatus::changed(At::Node("dev"), report)).unwrap();
     assert_eq!(json["node"], "dev");
     assert_eq!(json["state"], "current");
     assert_eq!(json["report"]["items"], json!([]));

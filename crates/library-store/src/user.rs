@@ -17,6 +17,7 @@ use node_core::library::{
 };
 use std::{
     collections::BTreeSet,
+    fs,
     path::{Path, PathBuf},
 };
 
@@ -78,6 +79,12 @@ pub struct Used {
 }
 
 impl Used {
+    /// The answer to a request for the status if there is no set.
+    #[must_use]
+    pub fn none() -> Self {
+        Self::new(report(LibraryOutcome::Status, None, &Items::default()))
+    }
+
     fn new(report: LibraryReport) -> Self {
         Self {
             report,
@@ -143,11 +150,13 @@ impl<'a> UserSet<'a> {
     }
 
     /// Create the state directory. Everything in the directory of all sets is ignored by Git, and
-    /// that is so before anything else is in it.
-    fn create_state(&mut self) -> Result<()> {
+    /// that is so before anything else is in it. Returns the directories above it that are new,
+    /// which belong to the set until it is removed.
+    fn create_state(&mut self) -> Result<BTreeSet<String>> {
         if self.is_present {
-            return Ok(());
+            return Ok(BTreeSet::new());
         }
+        let created = self.directories_above(|path| fs::symlink_metadata(path).is_err());
         let state = State {
             all: parent(self.store.state_path)?.to_path_buf(),
             user: self.store.state_path,
@@ -167,11 +176,24 @@ impl<'a> UserSet<'a> {
         }
         self.store.state = tree;
         self.is_present = true;
-        Ok(())
+        Ok(created)
     }
 
-    /// Remove the state directory if nothing is in it, and the one for all sets likewise.
-    fn remove_state(&self) -> Result<()> {
+    /// The directories between the home directory and that of all sets for which `is_wanted` holds.
+    fn directories_above(&self, is_wanted: impl Fn(&Path) -> bool) -> BTreeSet<String> {
+        let home = self.store.home_path;
+        let above = self.store.state_path.ancestors().skip(2);
+        let above = above.take_while(|path| *path != home && path.starts_with(home));
+        let keys = above.filter(|path| is_wanted(path)).filter_map(|path| {
+            let key = path.strip_prefix(home).ok()?;
+            key.to_str().map(str::to_owned)
+        });
+        keys.collect()
+    }
+
+    /// Remove the state directory if nothing is in it, and the one for all sets likewise. The
+    /// directories above go too if they are among those that Kleya `created`.
+    fn remove_state(&self, created: &BTreeSet<String>) -> Result<()> {
         let all = parent(self.store.state_path)?;
         let name = self
             .store
@@ -185,6 +207,12 @@ impl<'a> UserSet<'a> {
             tree.remove(IGNORE_FILE, (&before, LIBRARY_CONFIG_BYTES_MAX))?;
             let name = all.file_name().and_then(|name| name.to_str());
             Tree::open(parent(all)?)?.remove_empty_directory(name.unwrap_or_default())?;
+            // The deepest first.
+            for path in self.directories_above(|_| true).iter().rev() {
+                if created.contains(path) {
+                    self.store.home.remove_empty_directory(path)?;
+                }
+            }
         }
         Ok(())
     }
@@ -257,7 +285,7 @@ impl<'a> UserSet<'a> {
             self.store.home.add(real, &created.unwrap_or_default())?;
         }
         let store = &self.store;
-        let (next, conflicts) =
+        let (mut next, conflicts) =
             plan::next_record(&store.home, library, &rendered, old.as_ref(), Some(set))?;
         let mut plan = store.compare(old.as_ref(), Some(&next), request.options.force)?;
         plan.items.extend(conflicts);
@@ -268,7 +296,8 @@ impl<'a> UserSet<'a> {
         }
         if outcome == LibraryOutcome::Changed {
             begin()?;
-            self.create_state()?;
+            let created = self.create_state()?;
+            next.directories.extend(created.iter().cloned());
             if has_moved {
                 // The way back leads through the directories as they are now.
                 self.store.disk().save(old.as_ref())?;
@@ -276,7 +305,7 @@ impl<'a> UserSet<'a> {
             let installed = self.store.install(library, old.as_ref(), next, plan.seen);
             if installed.is_err() && old.is_none() {
                 // Nothing is in it, unless the change has to be completed later.
-                let _ = self.remove_state();
+                let _ = self.remove_state(&created);
             }
             (attached, outdated) = installed?;
         }
@@ -297,7 +326,7 @@ impl<'a> UserSet<'a> {
         let old = self.settled()?;
         let Some(old) = old else {
             if self.is_present && !options.dry_run {
-                self.remove_state()?;
+                self.remove_state(&BTreeSet::new())?;
             }
             let outcome = if options.dry_run {
                 LibraryOutcome::Planned
@@ -327,7 +356,7 @@ impl<'a> UserSet<'a> {
             begin()?;
             outdated = store.disk().change(Some(&old), None, plan.seen)?;
             attached = None;
-            if let Err(error) = self.remove_state() {
+            if let Err(error) = self.remove_state(&old.directories) {
                 tracing::warn!(%error, "the state directory of the set is not removed");
             }
         }
@@ -343,9 +372,8 @@ impl<'a> UserSet<'a> {
     ///
     /// Returns an error if a stopped change cannot be completed or a file cannot be read.
     pub fn status(&mut self, around: &Surroundings<'_>) -> Result<Used> {
-        let none = || Used::new(report(LibraryOutcome::Status, None, &Items::default()));
         let Some(record) = self.settled()? else {
-            return Ok(none());
+            return Ok(Used::none());
         };
         let Some(set) = record.set.clone() else {
             return Err(failure("the record of the set is damaged"));
