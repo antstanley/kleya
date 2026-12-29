@@ -33,8 +33,8 @@ use space_core::{
     shared::{
         classify_repo_path, conflict_copy, contributed_branches, encode_branches, read_refs,
         resolve, shown_refs, take_over, take_passed_on, Ancestry, AncestryQuestion, Branches,
-        HeldRefs, LinkedFiles, Oid, PassedOn, PassedOnInput, RefFiles, RefName, RefValue, RepoPath,
-        TakeOver, TakeOverInput, LINKED_REPO, MANAGED_REMOTE,
+        Folding, HeldRefs, LinkedFiles, Oid, PassedOn, PassedOnInput, RefFiles, RefName, RefValue,
+        RepoPath, TakeOver, TakeOverInput, LINKED_REPO, MANAGED_REMOTE,
     },
     slices::CONTRIBUTED_ARTIFACTS,
     vcs::{canonical_worktree_backpointer, CANONICAL_WORKTREE_COMMONDIR, JJ_GIT_TARGET_POINTER},
@@ -47,6 +47,7 @@ use std::{
     sync::Arc,
 };
 use tokio::task::JoinSet;
+use tracing::info;
 
 const FILE_MODE: u32 = 0o644;
 const JJ_REPO: &str = "repo/.jj/repo";
@@ -160,6 +161,8 @@ struct Known {
     /// Whether the repository is one on a disk, and then whether programs can have a branch of it
     /// checked out there.
     has_worktrees: Option<bool>,
+    /// What that disk ignores in the names of refs. The mount ignores nothing.
+    folding: Folding,
 }
 
 /// Changes of branches in a repository that is on a disk.
@@ -299,6 +302,7 @@ impl Applier {
             if let Some(copy) = &self.copy {
                 read_branches(copy).await?;
                 known.has_worktrees = Some(copy.has_worktrees().await?);
+                known.folding = copy.folding().await?;
             }
             let (bundle, plan) = (Arc::clone(bundle), Arc::clone(plan));
             let now = known.clone();
@@ -675,6 +679,7 @@ fn choose_refs(
         unnamed: unnamed.map(|head| (workspace, head)),
         held: &held,
         ancestry: &known.ancestry,
+        folding: known.folding,
     }))
 }
 
@@ -689,6 +694,7 @@ fn choose_passed_on(plan: &Plan, refs: &RefFiles, known: &Known) -> PassedOn {
         local: refs,
         contributed: &plan.offered.passed_on,
         ancestry: &known.ancestry,
+        folding: known.folding,
     })
 }
 
@@ -773,6 +779,10 @@ fn change_all(
     note_restored(change, plan, has_linked)?;
     if let Some(heads) = &plan.heads {
         replace_heads(change, heads)?;
+    }
+    if !passed_on.left_out.is_empty() {
+        let names = &passed_on.left_out;
+        info!(%workspace, ?names, "Git cannot have these beside others here; fetch brings them");
     }
     Ok(Step::Done)
 }
@@ -987,6 +997,126 @@ fn take_artifacts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        contributions::tools::RepoTools,
+        local_copy::{
+            disk::{Disk, OWN_DIR},
+            names::find_folding,
+        },
+    };
+
+    const REPO: &str = "repo/.git";
+
+    /// Run Git in the repository below `dir`, and return what it prints.
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let done = std::process::Command::new("git")
+            .args(["-c", "user.name=Kleya", "-c", "user.email=k@example.com"])
+            .args(args)
+            .env("GIT_DIR", dir.join(REPO))
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&done.stderr);
+        assert!(done.status.success(), "{args:?}: {said}");
+        String::from_utf8(done.stdout).unwrap().trim().to_owned()
+    }
+
+    fn refs_in(dir: &Path) -> Branches {
+        let listed = git(dir, &["for-each-ref", "--format=%(objectname) %(refname)"]);
+        let refs = listed.lines().filter_map(|line| line.split_once(' '));
+        refs.map(|(oid, name)| (RefName::new(name).unwrap(), Oid::new(oid).unwrap()))
+            .collect()
+    }
+
+    /// The disk is the one on which the tests run. That of a Mac takes the names for one.
+    #[tokio::test]
+    async fn refs_that_a_disk_takes_for_one_do_not_stop_a_takeover() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(REPO)).unwrap();
+        std::fs::create_dir(dir.path().join(OWN_DIR)).unwrap();
+        git(dir.path(), &["init", "-q", "--bare"]);
+        // Git for macOS would show a name in one form that it has written in the other.
+        git(dir.path(), &["config", "core.precomposeUnicode", "false"]);
+        let tree = git(dir.path(), &["mktree", "--missing"]);
+        let commit = |of: &str| Oid::new(&git(dir.path(), &["commit-tree", "-m", of, &tree]));
+        let (mine, theirs) = (commit("mine").unwrap(), commit("theirs").unwrap());
+        let refs = |names: &[&str], oid: Oid| -> Branches {
+            let names = names.iter();
+            names.map(|it| (RefName::new(*it).unwrap(), oid)).collect()
+        };
+        let local = ["refs/heads/dir/a", "refs/heads/foo", "refs/tags/v1"];
+        for name in local {
+            git(dir.path(), &["update-ref", name, &mine.to_string()]);
+        }
+        let local = refs(&local, mine);
+        assert_eq!(refs_in(dir.path()), local);
+        let branches = ["Dir/b", "Foo", "caf\u{e9}", "cafe\u{301}"];
+        let branches = branches.map(|branch| format!("refs/heads/{branch}"));
+        let branches = refs(&branches.each_ref().map(String::as_str), theirs);
+        let others = [
+            "refs/remotes/origin/A",
+            "refs/remotes/origin/a",
+            "refs/tags/V1",
+        ];
+        let others = refs(&others, theirs);
+        let files = local.iter();
+        let files = RefFiles {
+            refs: files
+                .map(|(name, oid)| (name.clone(), RefValue::Oid(*oid)))
+                .collect(),
+            ..RefFiles::default()
+        };
+        let edits = |folding| {
+            let taken = take_over(TakeOverInput {
+                author_short: "0a0b0c0d",
+                bases: &Branches::new(),
+                local: &local,
+                blocked: &BTreeSet::new(),
+                contributed: &branches,
+                missing: &BTreeSet::new(),
+                unnamed: None,
+                held: &HeldRefs::default(),
+                ancestry: &Ancestry::default(),
+                folding,
+            });
+            let passed_on = take_passed_on(PassedOnInput {
+                author_short: "0a0b0c0d",
+                bases: &Branches::new(),
+                local: &files,
+                contributed: &others,
+                ancestry: &Ancestry::default(),
+                folding,
+            });
+            moves(&taken, &passed_on.changes, &files).edits
+        };
+
+        let folding = find_folding(&Disk::open_root(dir.path()).unwrap()).unwrap();
+        let mount = dir.path().to_path_buf();
+        let tools = RepoTools::new(mount, CONTRIBUTION_TOOL_TIMEOUT, Arc::default());
+        if !folding.is_exact() {
+            // As if the disk was like others. This is why the names count.
+            let refused = tools.update_refs(&edits(Folding::default())).await;
+            assert!(refused.unwrap().is_err());
+            assert_eq!(refs_in(dir.path()), local);
+        }
+        let edits = edits(folding);
+        tools.update_refs(&edits).await.unwrap().unwrap();
+        let mut expected = local.clone();
+        expected.extend(
+            edits
+                .into_iter()
+                .filter_map(|edit| Some((edit.name, edit.to?))),
+        );
+        assert_eq!(refs_in(dir.path()), expected);
+        // Every branch and tag has its commit, under one name or another.
+        let written = expected.iter().filter(|(_, oid)| **oid == theirs);
+        let fetched = written.filter(|(name, _)| name.as_str().starts_with("refs/remotes/"));
+        let is_one = |is_one: bool| usize::from(is_one);
+        assert_eq!(fetched.count(), 2 - is_one(folding.ignores_case));
+        let written = expected.values().filter(|oid| **oid == theirs);
+        assert_eq!(written.count(), 7 - is_one(folding.ignores_case));
+    }
 
     #[test]
     fn operations_of_two_hosts_have_room_up_to_the_limit() {

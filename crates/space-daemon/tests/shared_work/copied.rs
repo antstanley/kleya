@@ -3,6 +3,7 @@
 use super::*;
 use crate::disk_support::{disk_dir, DiskDir};
 use space_core::model::LocalCopyState;
+use std::collections::BTreeMap;
 
 /// A host that has the Space as a local copy, and the directory of that.
 pub(super) struct Copied(pub(super) Host, #[allow(dead_code)] DiskDir);
@@ -81,6 +82,108 @@ impl Copied {
         });
         assert_eq!(flushed.await, SpaceIpcResponse::Ok);
     }
+}
+
+/// Whether the disk of the copies takes `one` and `other` for one name.
+fn is_one_file(one: &str, other: &str) -> bool {
+    let dir = disk_dir();
+    std::fs::write(dir.path().join(one), "").unwrap();
+    dir.path().join(other).exists()
+}
+
+/// Names of the refs in what [`moves::OWN_REFS`] prints, by their commits.
+fn by_commit(refs: &str) -> BTreeMap<&str, &str> {
+    let refs = refs.lines().map(|line| line.split_once(' ').unwrap());
+    refs.collect()
+}
+
+/// `KLEYA_COPY_TEST_DIR` can name a directory on a disk that ignores case, such as an XFS that was
+/// made with `-n version=ci`. There Git refuses many of these refs beside each other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refs_whose_names_differ_only_in_case_come_to_a_copy() {
+    if !can_mount() {
+        return;
+    }
+    let (ignores_case, ignores_form) = (
+        is_one_file("Foo", "foo"),
+        is_one_file("caf\u{e9}", "cafe\u{301}"),
+    );
+    let lab = Lab::new(0xF5);
+    let a = lab.host().await;
+    a.attach("agent-1", false).await;
+    a.sh(GIT_REPOSITORY).await;
+    let refs = a.make_refs_of_one_file().await;
+    a.release("agent-1").await;
+
+    let b = Copied::new(&lab, "agent-1").await;
+    let shared = b.shared().await;
+    assert_eq!(shared.last_error, None);
+    let there = b.sh(moves::OWN_REFS).await;
+    let (wanted, found) = (by_commit(&refs), by_commit(&there));
+    let renamed = wanted
+        .iter()
+        .filter(|(oid, name)| found.get(*oid) != Some(*name));
+    let renamed: Vec<_> = renamed.map(|(oid, name)| (*name, found.get(oid))).collect();
+    // Three pairs of branches, the tags, and the two forms of a letter.
+    let copies = 4 * usize::from(ignores_case) + usize::from(ignores_form);
+    assert_eq!(shared.diverged_refs.len(), copies, "{shared:?}");
+    assert_eq!(
+        renamed.len(),
+        copies + usize::from(ignores_case),
+        "{renamed:?}"
+    );
+    for (name, copy) in renamed {
+        // The next fetch brings a remote-tracking ref.
+        let is_there = copy.is_some_and(|copy| copy.contains("space-diverged/"));
+        assert_eq!(is_there, !name.starts_with("refs/remotes/"), "{name}");
+    }
+    b.sh("git -C repo/.git fsck --connectivity-only").await;
+
+    // Every commit goes on to the next host.
+    b.store("agent-1").await;
+    b.release("agent-1").await;
+    a.attach("agent-1", false).await;
+    assert_eq!(a.shared().await.last_error, None);
+    let back = a.sh(moves::OWN_REFS).await;
+    assert!(by_commit(&back).keys().eq(wanted.keys()), "{back}\n{refs}");
+    b.0.stop().await;
+    a.stop().await;
+}
+
+/// One such pair would otherwise keep the refs of all hosts from this one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn contributions_with_names_that_differ_only_in_case_show_in_a_copy() {
+    if !can_mount() {
+        return;
+    }
+    let ignores_case = is_one_file("Foo", "foo");
+    let lab = Lab::new(0xF6);
+    let a = lab.host().await;
+    let b = Copied::new(&lab, "agent-2").await;
+    a.attach("agent-1", false).await;
+    a.sh(GIT_REPOSITORY).await;
+    a.sh("cd repo/.git; for name in Foo Head foo; do git update-ref refs/heads/$name main; done")
+        .await;
+    a.publish("agent-1").await;
+    let all = ["Foo", "Head", "foo", "head", "main"];
+    for _ in 0..2 {
+        b.follow().await;
+        let shown = all
+            .iter()
+            .filter(|name| !ignores_case || !["Head", "foo"].contains(name));
+        let shown: Vec<_> = shown.map(|name| format!("space/agent-1/{name}")).collect();
+        b.prints(SHOWN, &shown.join("\n")).await;
+    }
+    // There is room now.
+    a.sh("git -C repo/.git update-ref -d refs/heads/Foo").await;
+    a.publish("agent-1").await;
+    b.follow().await;
+    b.prints("git -C repo/.git rev-parse space/agent-1/foo", &{
+        a.sh("git -C repo/.git rev-parse main").await
+    })
+    .await;
+    b.0.stop().await;
+    a.stop().await;
 }
 
 const STATUS: &str = "git -C ws/agent-1 status --porcelain";

@@ -32,6 +32,7 @@
 mod bases;
 mod config;
 mod contribution;
+mod folding;
 mod git_files;
 mod heads;
 mod listing;
@@ -54,6 +55,7 @@ pub use contribution::{
     contributed_branches, encode_branches, shown_refs, ContributedBranches, ContributedPack,
     LinkedFiles, LINKED_ARTIFACTS, LINKED_HEAD, LINKED_REFS, LINKED_REPO,
 };
+pub use folding::{Folding, Spellings};
 pub use git_files::{index_objects, named_objects, pack_objects};
 pub use heads::{merge_heads, Head, HeadMerge};
 pub use listing::{Listing, ListingTree};
