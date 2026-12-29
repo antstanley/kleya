@@ -10,6 +10,7 @@ mod kiro;
 mod launcher;
 mod omp;
 mod opencode;
+mod project;
 
 use super::{
     bundle::Library,
@@ -26,7 +27,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Directory for skills that most harnesses read, below the home directory.
+pub use project::{
+    other_project_name, rival_files, servers_that_omp_finds, RivalFile, IGNORE_ALL, IGNORE_FILE,
+    PROJECT_PLUGIN, TEMPORARY_FILE,
+};
+
+/// Directory for skills that most harnesses read, below the home directory or the
+/// root of a project.
 pub const SHARED_SKILLS: &str = ".agents/skills";
 
 /// Directories of a Node that adapters write into entries.
@@ -129,32 +136,49 @@ pub struct Rendered {
     pub files: BTreeMap<String, RenderedFile>,
     /// Entries in configuration files.
     pub tables: Vec<ConfigTable>,
+    /// Lines of ignore files by their path, only in a project. Somebody else can have a file there.
+    pub ignores: BTreeMap<String, String>,
+}
+
+/// For whom the files of a harness are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    /// The user, below the home directory.
+    User,
+    /// One project, below its root.
+    Project,
 }
 
 impl HarnessId {
-    /// Where the harness finds skills, below the home directory.
+    /// Where the harness finds skills, below the directory of the scope.
     #[must_use]
-    pub const fn skills_directory(self) -> &'static str {
-        match self {
-            Self::ClaudeCode => claude_code::SKILLS,
-            Self::Kiro => kiro::SKILLS,
-            Self::Antigravity | Self::Codex | Self::Grok | Self::Omp | Self::Opencode => {
+    pub const fn skills_directory(self, scope: Scope) -> &'static str {
+        match (self, scope) {
+            (Self::ClaudeCode, _) => claude_code::SKILLS,
+            (Self::Kiro, _) => kiro::SKILLS,
+            (Self::Grok, Scope::Project) => grok::PROJECT_SKILLS,
+            (Self::Antigravity | Self::Codex | Self::Grok | Self::Omp | Self::Opencode, _) => {
                 SHARED_SKILLS
             }
         }
     }
 
-    /// Where the harness finds MCP servers, below the home directory.
+    /// Where the harness finds MCP servers, below the directory of the scope.
     #[must_use]
-    pub const fn servers_file(self) -> &'static str {
-        match self {
-            Self::Antigravity => antigravity::FILES[0],
-            Self::ClaudeCode => claude_code::MCP_FILE,
-            Self::Codex => codex::FILES[0],
-            Self::Grok => grok::FILES[0],
-            Self::Kiro => kiro::FILES[0],
-            Self::Omp => omp::FILES[0],
-            Self::Opencode => opencode::FILES[0],
+    pub const fn servers_file(self, scope: Scope) -> &'static str {
+        match (self, scope) {
+            (Self::Antigravity, Scope::User) => antigravity::FILES[0],
+            (Self::Antigravity, Scope::Project) => ".agents/mcp_config.json",
+            (Self::ClaudeCode, Scope::User) => claude_code::MCP_FILE,
+            (Self::ClaudeCode, Scope::Project) => claude_code::PROJECT_MCP_FILE,
+            // These have the same path in both.
+            (Self::Codex, _) => codex::FILES[0],
+            (Self::Grok, _) => grok::FILES[0],
+            (Self::Kiro, _) => kiro::FILES[0],
+            (Self::Omp, Scope::User) => omp::FILES[0],
+            (Self::Omp, Scope::Project) => ".omp/mcp.json",
+            (Self::Opencode, Scope::User) => opencode::FILES[0],
+            (Self::Opencode, Scope::Project) => ".opencode/opencode.json",
         }
     }
 
@@ -265,12 +289,30 @@ pub fn render_here(
     let mut rendered = Rendered::default();
     if harnesses
         .iter()
-        .any(|harness| harness.skills_directory() == SHARED_SKILLS)
+        .any(|harness| harness.skills_directory(Scope::User) == SHARED_SKILLS)
     {
         copy_skills(library, SHARED_SKILLS, &mut rendered);
     }
     render_into(&mut rendered, library, paths, Reader::Here(harnesses))?;
     Ok(rendered)
+}
+
+/// Run the adapters of `harnesses` for one project on the machine of the operator. Every file is
+/// one of Kleya, and none is hidden from Git without a line in an ignore file.
+///
+/// # Errors
+///
+/// Returns [`kleya_core::Error::ConfigInvalid`] if a server cannot be expressed, or if the Library
+/// has something that a project cannot have.
+pub fn render_project(
+    library: &Library,
+    paths: &NodePaths,
+    harnesses: &[HarnessId],
+) -> Result<Rendered> {
+    project::check(library, harnesses)?;
+    let mut rendered = Rendered::default();
+    render_into(&mut rendered, library, paths, Reader::Project(harnesses))?;
+    project::finish(rendered)
 }
 
 /// Who reads what the adapters write.
@@ -280,6 +322,8 @@ enum Reader<'a> {
     Node,
     /// These harnesses on the machine of the operator.
     Here(&'a [HarnessId]),
+    /// These harnesses in one project.
+    Project(&'a [HarnessId]),
 }
 
 impl Reader<'_> {
@@ -292,10 +336,18 @@ impl Reader<'_> {
         harnesses.contains(&harness) && (matches!(self, Self::Node) || !needs_credential())
     }
 
+    const fn scope(self) -> Scope {
+        match self {
+            Self::Node | Self::Here(_) => Scope::User,
+            Self::Project(_) => Scope::Project,
+        }
+    }
+
     const fn plugin_description(self) -> &'static str {
         match self {
             Self::Node => "MCP servers of the Kleya Library of this Node",
             Self::Here(_) => "MCP servers of the Kleya Library in use here",
+            Self::Project(_) => "MCP servers of the Kleya Library in use in this project",
         }
     }
 }
@@ -309,12 +361,14 @@ fn render_into(
     let index = library.index();
     let is_read = |harness: &&HarnessId| match reader {
         Reader::Node => true,
-        Reader::Here(harnesses) => harnesses.contains(harness),
+        Reader::Here(harnesses) | Reader::Project(harnesses) => harnesses.contains(harness),
     };
     for harness in index.harnesses.iter().filter(is_read) {
         let servers = servers_of(library, *harness, paths, reader)?;
-        if harness.skills_directory() != SHARED_SKILLS {
-            copy_skills(library, harness.skills_directory(), rendered);
+        let skills = harness.skills_directory(reader.scope());
+        // On a Node and for the user, the shared one has been written already.
+        if skills != SHARED_SKILLS || reader.scope() == Scope::Project {
+            copy_skills(library, skills, rendered);
         }
         if servers.is_empty() {
             continue;
@@ -322,7 +376,12 @@ fn render_into(
         match harness {
             HarnessId::Antigravity => rendered.tables.push(antigravity::table(&servers)?),
             HarnessId::ClaudeCode => {
-                claude_code::plugin(&servers, reader.plugin_description(), &mut rendered.files);
+                let name = match reader.scope() {
+                    Scope::User => LIBRARY_RESERVED_NAME,
+                    Scope::Project => PROJECT_PLUGIN,
+                };
+                let about = (name, reader.plugin_description());
+                claude_code::plugin(&servers, about, &mut rendered.files);
             }
             HarnessId::Codex => rendered.tables.push(codex::table(&servers)),
             HarnessId::Grok => rendered.tables.push(grok::table(&servers)),

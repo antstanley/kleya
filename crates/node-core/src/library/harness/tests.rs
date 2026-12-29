@@ -249,12 +249,14 @@ fn a_harness_gets_only_its_servers() {
 fn check_names_the_places_that_the_adapters_write() {
     let (_, rendered) = rendered();
     for harness in HarnessId::ALL {
-        let skill = format!("{}/review/SKILL.md", harness.skills_directory());
+        let skill = format!("{}/review/SKILL.md", harness.skills_directory(Scope::User));
         assert!(rendered.files.contains_key(&skill), "{harness}");
         let table = rendered.tables.iter().find(|t| t.harness == harness);
         match table {
-            Some(table) => assert_eq!(table.files[0], harness.servers_file()),
-            None => assert!(rendered.files.contains_key(harness.servers_file())),
+            Some(table) => assert_eq!(table.files[0], harness.servers_file(Scope::User)),
+            None => assert!(rendered
+                .files
+                .contains_key(harness.servers_file(Scope::User))),
         }
     }
 }
@@ -773,7 +775,7 @@ fn a_variable_moves_exactly_the_paths_below_its_directory() {
         .filter(|id| *id != HarnessId::Omp)
     {
         for variable in harness.directory_variables() {
-            let mut paths = vec![harness.skills_directory()];
+            let mut paths = vec![harness.skills_directory(Scope::User)];
             paths.extend(config_files(harness).0);
             let mut found = paths.into_iter().filter_map(moving_variable);
             assert!(found.any(|(name, _)| name == *variable), "{variable}");
@@ -791,5 +793,146 @@ fn every_configuration_file_is_known_by_all_its_names() {
             assert_eq!(config_names(name), Some(names));
         }
         assert!(second.is_none_or(|second| config_names(second).is_none()));
+    }
+}
+
+fn in_project(harnesses: &[HarnessId]) -> Rendered {
+    let paths = NodePaths::new("/home/dev", "/home/dev/.config/kleya/in-use/projects/0").unwrap();
+    render_project(&everything(), &paths, harnesses).unwrap()
+}
+
+fn generated<'a>(rendered: &'a Rendered, path: &str) -> &'a str {
+    match &rendered.files[path].source {
+        FileSource::Generated(text) => text,
+        FileSource::Bundle(from) => panic!("{from}"),
+    }
+}
+
+#[test]
+fn a_project_gets_whole_files_that_git_ignores() {
+    let (library, all) = (everything(), in_project(&HarnessId::ALL));
+    assert_eq!(all.tables, []);
+    let mut text = String::new();
+    for (path, file) in &all.files {
+        match &file.source {
+            FileSource::Generated(contents) => text += &format!("== {path}\n{contents}"),
+            FileSource::Bundle(from) => text += &format!("== {path} from {from}\n"),
+        }
+    }
+    for (path, lines) in &all.ignores {
+        text += &format!("== {path}, lines\n{lines}");
+    }
+    insta::assert_snapshot!(
+        "project",
+        text.replace(library.digest().as_str(), "<digest>")
+    );
+    // Nothing is in a place where no ignore file hides it.
+    for path in all.files.keys() {
+        let directory = directory_of(path);
+        let own = format!("{directory}/{IGNORE_FILE}");
+        let (above, name) = path.rsplit_once('/').unwrap();
+        let lines = all.ignores.get(&format!("{above}/{IGNORE_FILE}"));
+        let is_named = lines.is_some_and(|lines| lines.contains(&format!("\n/{name}\n")));
+        assert!(all.files.contains_key(&own) != is_named, "{path}");
+    }
+}
+
+#[test]
+fn each_harness_finds_its_project_files_where_the_functions_say() {
+    for harness in HarnessId::ALL {
+        let rendered = in_project(&[harness]);
+        let (skills, servers) = (
+            harness.skills_directory(Scope::Project),
+            harness.servers_file(Scope::Project),
+        );
+        assert!(rendered
+            .files
+            .contains_key(&format!("{skills}/review/SKILL.md")));
+        assert!(rendered.files.contains_key(servers), "{servers}");
+        // Nothing for another harness.
+        let paths = rendered.project_paths();
+        let is_own = |path: &String| {
+            let directory = servers.rsplit_once('/').unwrap().0;
+            path.starts_with(&format!("{skills}/")) || path.starts_with(directory)
+        };
+        assert!(paths.iter().all(is_own), "{paths:?}");
+        assert!(paths.contains(&format!("{skills}/review")));
+        assert!(!paths.contains(&format!("{skills}/review/{IGNORE_FILE}")));
+    }
+    assert_eq!(in_project(&[]), Rendered::default());
+    assert!(generated(
+        &in_project(&[HarnessId::Opencode]),
+        ".opencode/opencode.json"
+    )
+    .contains("\"$schema\": \"https://opencode.ai/config.json\""));
+    let opencode = other_project_name(".opencode/opencode.json");
+    assert_eq!(opencode, Some(".opencode/opencode.jsonc"));
+    assert_eq!(other_project_name(".codex/config.toml"), None);
+}
+
+#[test]
+fn omp_runs_no_literal_of_another_harness_in_a_project() {
+    use HarnessId::{ClaudeCode, Codex, Grok, Omp, Opencode};
+    let paths = NodePaths::new("/home/dev", "/state").unwrap();
+    let render = |server: Value, harnesses: &[HarnessId]| {
+        let manifest = serde_json::json!({ "version": 1, "name": "team", "mcp": { "a": server } });
+        let manifest = serde_json::from_value(manifest).unwrap();
+        let library = assemble(&manifest, LibrarySources::default()).unwrap().0;
+        render_project(&library, &paths, harnesses).map_err(|error| error.to_string())
+    };
+    let env = serde_json::json!({ "command": "a", "env": { "X": "!touch pwned" } });
+    let header = serde_json::json!({ "url": "https://a", "headers": { "X-A": "!touch pwned" } });
+    for server in [env, header] {
+        for (harnesses, is_refused) in [
+            (&[Codex][..], true),
+            (&[Opencode, ClaudeCode], true),
+            (&[Codex, Omp], false),
+            (&[ClaudeCode, Grok], false),
+        ] {
+            let rendered = render(server.clone(), harnesses);
+            assert_eq!(rendered.is_err(), is_refused, "{harnesses:?}");
+            if let Err(why) = rendered {
+                assert!(
+                    why.contains("begins with '!'") && !why.contains("pwned"),
+                    "{why}"
+                );
+            }
+        }
+        // The Library has omp, but this server is not for it.
+        let mut only_codex = server.clone();
+        only_codex["harnesses"] = serde_json::json!(["codex"]);
+        render(only_codex, &HarnessId::ALL).unwrap_err();
+    }
+    let harmless = serde_json::json!({ "command": "a", "env": { "X": "a!" } });
+    render(harmless, &[Codex]).unwrap();
+
+    let found = |harnesses: &[HarnessId]| {
+        let found = servers_that_omp_finds(&everything(), harnesses).into_iter();
+        found.map(|name| name.to_string()).collect::<Vec<_>>()
+    };
+    // None that needs a credential, because it is in no file.
+    let all = ["deploy-log", "local", "notes", "plain"];
+    assert_eq!(found(&[Codex]), all);
+    assert_eq!(found(&[Opencode, Grok]), all);
+    assert_eq!(found(&[Codex, Omp]), [""; 0]);
+    assert_eq!(found(&[ClaudeCode]), [""; 0]);
+}
+
+#[test]
+fn a_skill_with_the_name_of_the_project_plugin_is_refused_for_a_project() {
+    for (name, is_refused) in [(PROJECT_PLUGIN, true), ("kleya-projects", false)] {
+        let text = format!("---\nname: {name}\ndescription: d\n---\n");
+        let manifest = serde_json::json!({
+            "version": 1, "name": "team", "skills": { "a": { "path": "a" } },
+        });
+        let mut sources = LibrarySources::default();
+        let label = LibraryLabel::new("a").unwrap();
+        sources.skills.insert(label, tree(&[("SKILL.md", &text)]));
+        let manifest = serde_json::from_value(manifest).unwrap();
+        let library = assemble(&manifest, sources).unwrap().0;
+        let paths = NodePaths::new("/home/dev", "/state").unwrap();
+        render_here(&library, &paths, &HarnessId::ALL).unwrap();
+        let rendered = render_project(&library, &paths, &[HarnessId::Kiro]);
+        assert_eq!(rendered.is_err(), is_refused, "{name}");
     }
 }
