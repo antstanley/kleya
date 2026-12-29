@@ -227,7 +227,7 @@ After a merge, `ci.yml` skips each job that passed on the PR if `main` now has e
 | `dist manifest` (lists what a release would publish; fails on a broken `[workspace.metadata.dist]`) | Yes |
 | `cargo llvm-cov nextest --workspace --fail-under-lines 50` (the tests, run once, with coverage) | Yes |
 | `cargo deny check` | Yes |
-| Mount and terminal tests on macOS 26 (`macos` job; a push to `main` also runs them on macOS 15 and 27) | Yes |
+| Mount, terminal and Library tests on macOS 26 (`macos` job; a push to `main` also runs them on macOS 15 and 27) | Yes |
 | Floci integration test (`floci` job) | **No** (continue-on-error; see above) |
 
 Commit `Cargo.lock` with every change to a manifest. If the first step fails, run `cargo update --workspace`, review any third-party version that changed, and commit the file.

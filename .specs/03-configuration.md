@@ -78,7 +78,7 @@ instance_type = "m8g.xlarge"
 disk_gib = 100               # 8-16384
 market = "spot"
 spot_type = "one-time"
-ami_alias = "amazon-linux-2023-arm64"
+# ami_alias = "amazon-linux-2023-arm64"  # default: the image that fits instance_type
 install_ghostty_terminfo = true
 ```
 

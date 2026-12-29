@@ -25,7 +25,7 @@ async fn problems_come_first_and_then_what_is_unknown_the_hosts_and_the_spaces()
     assert_eq!(out.code, 1, "{out:?}");
     let expected = "\
         problem\tdev\tspace 'work': access ends in 1h 40m. Before that, run kleya space attach \
-        work --node dev with the --ws or --shared-write that it should have\n\
+        work --node dev with every --ws, or the --shared-write, that it should have\n\
         unknown\tdev-3\tdid not answer within 0 s. It may be starting, stopped or gone. 'kleya \
         terminate dev-3 --provider mock' with the --region and --profile of its launch removes the record if it is \
         gone, and asks before it ends one that is not\n\

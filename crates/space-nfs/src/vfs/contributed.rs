@@ -19,7 +19,7 @@ use crate::{
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use space_core::{
     limits::{LOCAL_EXTENT_BYTES, MODE_MASK, SHARED_REFS_BYTES_MAX},
-    model::{Blake3Digest, ChunkRef, InodePayload, WorkspaceName},
+    model::{Blake3Digest, ChunkRef, InodePayload, UnpublishedArea, WorkspaceName},
     shared::Oid,
     Result, SpaceError,
 };
@@ -789,6 +789,27 @@ impl SpaceVfs {
             tx.commit_unsynced()?;
         }
         self.store.catch_up()
+    }
+
+    /// Note that the shared slices do not hold these files after all, and where they are stored
+    /// instead. This host has them to publish then, unless they have changed since.
+    pub fn renounce_shared(&self, inos: &[u64], state: Option<Contributed>) -> Result<()> {
+        assert_ne!(state, Some(Contributed::Shared));
+        for batch in inos.chunks(crate::limits::FLUSHED_BATCH_FILES) {
+            let _guard = self.lock_metadata();
+            let mut tx = self.store.begin(Room::Reserve)?;
+            for ino in batch {
+                let inode = tx.inode(*ino)?;
+                let inode = inode.filter(|it| it.contributed == Some(Contributed::Shared));
+                if let Some(mut inode) = inode {
+                    inode.contributed = state;
+                    tx.put_inode(&inode)?;
+                }
+            }
+            tx.update_edits(|edits| edits.mark(&EditMark::Area(UnpublishedArea::Repo)))?;
+            tx.commit_unsynced()?;
+        }
+        Ok(())
     }
 
     /// Note where files are stored beside the snapshots of this host's workspaces, or that they

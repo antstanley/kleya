@@ -1778,13 +1778,13 @@
       "additionalProperties": false,
       "required": ["state", "scope", "diverged_refs", "conflict_paths", "unpublished"],
       "properties": {
-        "state": { "enum": ["clean", "pending", "publishing", "failing"] },
+        "state": { "enum": ["clean", "pending", "publishing", "failing", "incomplete"] },
         "scope": { "enum": ["shared", "contribution"] },
         "last_published_at": { "type": "integer", "minimum": 0 },
         "last_applied_at": {
           "type": "integer",
           "minimum": 0,
-          "description": "When this host last looked for changes of others and had applied all of them. With a mount and a grant that may only contribute, the earlier of the time for the shared data and that for the contributions of others."
+          "description": "When this host last looked for changes of others and had applied all of them, with the commits of every branch. With a mount and a grant that may only contribute, the earlier of the time for the shared data and that for the contributions of others."
         },
         "last_error": { "type": "string", "minLength": 1 },
         "diverged_refs": {

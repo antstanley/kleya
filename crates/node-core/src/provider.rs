@@ -160,6 +160,10 @@ pub struct ProviderNode {
     /// When the provider will end it by itself (RFC 3339).
     #[serde(default)]
     pub expires_at: Option<String>,
+    /// Whether the provider has stopped or ended it because it needed its spot capacity. It is
+    /// sent only if that is so.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reclaimed: bool,
     /// Optional operator-facing single-line summary (e.g. instance type / AZ).
     #[serde(default)]
     pub summary: Option<String>,
@@ -1239,6 +1243,7 @@ mod tests {
             market: Some(MarketKind::Spot),
             started_at: Some("2026-12-27T08:00:00Z".into()),
             expires_at: None,
+            reclaimed: false,
             summary: Some("m8g.xlarge".into()),
         }
     }
@@ -1290,8 +1295,12 @@ mod tests {
         for field in ["instance_type", "market", "started_at", "expires_at"] {
             plain.as_object_mut().unwrap().remove(field);
         }
-        let plain: ProviderNode = serde_json::from_value(plain).unwrap();
+        assert!(plain.get("reclaimed").is_none(), "only sent if it is so");
+        let mut plain: ProviderNode = serde_json::from_value(plain).unwrap();
         plain.validate().unwrap();
+        assert!(!plain.reclaimed);
+        plain.reclaimed = true;
+        assert_eq!(serde_json::to_value(plain).unwrap()["reclaimed"], true);
     }
 
     #[test]

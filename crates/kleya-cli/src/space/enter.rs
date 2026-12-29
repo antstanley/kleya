@@ -68,7 +68,8 @@ pub(super) fn not_mounted(space: &SpaceName, workspace: &WorkspaceName) -> Error
     } else {
         format!(
             "run on the machine of its owner: kleya space attach {space} --node <NODE> --ws \
-             {workspace}"
+             {workspace}. That replaces the last grant, so repeat every other option that this \
+             host had: each --ws, or --shared-write"
         )
     };
     Error::ConfigInvalid {

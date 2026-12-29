@@ -256,6 +256,7 @@ impl SliceJob {
             local.retain_lacking(&stored)?;
             let merge = self.merge_area(&local.area, &stored)?;
             let is_needed = !local.repo.is_empty()
+                || !stored.divided.repo.is_empty()
                 || merge.publishes()
                 || place.is_repair()
                 || is_in_doubt
@@ -263,10 +264,13 @@ impl SliceJob {
             let mut listed = Vec::new();
             if is_needed {
                 let mut listing = Listing::clone(&stored.listing);
+                // Hosts of an earlier version look for a whole pack in each snapshot alone.
+                listing.repo.extend(stored.divided.repo.clone());
+                listing.manifests.extend(stored.divided.manifests.clone());
                 listing.repo.extend(local.repo.clone());
                 listing.area.clone_from(&merge.stored);
                 listing.manifests.extend(local.manifests.clone());
-                listing.retain_whole_packs();
+                drop(listing.take_half_packs());
                 let ours = local.repo.keys();
                 listed.extend(
                     ours.filter(|path| listing.repo.contains_key(*path))
