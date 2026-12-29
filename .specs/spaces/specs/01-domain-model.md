@@ -1,6 +1,6 @@
 # 01 — Domain Model
 
-**Status:** Draft · **Date:** 2026-12-27 · **Owner:** Ant Stanley · **Scope:** spaces
+**Status:** Draft · **Date:** 2026-12-29 · **Owner:** Ant Stanley · **Scope:** spaces
 
 **Read first:** [`../../01-domain-model.md`](../../01-domain-model.md) and [`canonical-types.schema.json`](canonical-types.schema.json).
 
@@ -65,7 +65,8 @@
 | `ATTACH_RESTORE_WAIT` | `8 s` | How long `ws attach` waits for the branch, index and operations of the last holder (`space-daemon`) |
 | `TEARDOWN_PUBLISH_TIMEOUT` | `10 s` | Limit on storing contributions before the operating system unmounts (`space-daemon`) |
 | `JJ_VERSION_MIN` | `0.39.0` | Oldest `jj` whose bookmarks are contributed (`space-daemon`) |
-| `CONNECTIVITY_CHECKS_MAX` | `1_024` | Commands that look for the contributed branches with missing commits, by halving. Branches that are not decided by then count as incomplete (`space-daemon`) |
+| `CONNECTIVITY_CHECKS_MAX` | `1_024` | Commands that look for the contributed branches with missing commits, by halving, and again as many for the refs that only go to the next holder. Those that are not decided by then count as incomplete (`space-daemon`) |
+| `ANCESTRY_QUESTIONS_AT_ONCE` | `8` | Git processes that say at the same time which of two commits contains the other, when a workspace is taken over (`space-daemon`) |
 | `PACK_BEGIN_BYTES_MIN` | `64` | Bytes at the beginning of an unfinished Git pack that have to be the same as those of a contributed one before it is deleted (`space-nfs`) |
 | `JJ_HEADS_MAX` | `16` | Concurrent `jj` operations that a snapshot can contribute (`space-daemon`) |
 | `CONTRIBUTED_OBJECT_MEMORY_BYTES` | `10_485_760` | Largest contributed Git object that is checked in memory. A larger one, or a larger pack, is downloaded while other contributions are applied (10 MiB) |

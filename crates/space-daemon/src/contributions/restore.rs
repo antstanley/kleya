@@ -21,7 +21,7 @@ use super::{
     Copies, Unrestored,
 };
 use crate::{
-    limits::{CONTRIBUTION_TOOL_TIMEOUT, JJ_HEADS_MAX},
+    limits::{ANCESTRY_QUESTIONS_AT_ONCE, CONTRIBUTION_TOOL_TIMEOUT, JJ_HEADS_MAX},
     local_copy::keeper::LocalCopy,
     publication::CoordRefs,
     snapshot_sync::{stage_file, stage_files},
@@ -46,6 +46,7 @@ use std::{
     path::Path,
     sync::Arc,
 };
+use tokio::task::JoinSet;
 
 const FILE_MODE: u32 = 0o644;
 const JJ_REPO: &str = "repo/.jj/repo";
@@ -260,15 +261,16 @@ impl Applier {
     /// Leave out the refs of `offered` with commits that are missing.
     async fn complete_refs(&self, offered: Offered) -> Result<CompleteRefs> {
         let offered_refs = offered.branches.unwrap_or_default();
-        let mut refs = offered_refs.for_next_holder();
-        refs.extend(offered_refs.branches);
+        let others = offered_refs.for_next_holder();
+        let mut branches = offered_refs.branches;
         let head = RefName::new("HEAD")?;
-        refs.extend(offered.head.map(|oid| (head.clone(), oid)));
-        let (mut refs, missing) = self.complete(refs).await?;
-        let head = refs.remove(&head);
-        let (branches, others): (Branches, Branches) = refs
-            .into_iter()
-            .partition(|(name, _)| name.branch().is_some());
+        branches.extend(offered.head.map(|oid| (head.clone(), oid)));
+        // Git is asked only so often. Thousands of other refs must not use that up, because a
+        // branch that is not decided counts as missing.
+        let (mut branches, mut missing) = self.complete(branches).await?;
+        let head = branches.remove(&head);
+        let (others, more) = self.complete(others).await?;
+        missing.extend(more);
         let (kept, passed_on) = others
             .into_iter()
             .partition(|(name, _)| offered_refs.kept.contains_key(name));
@@ -312,14 +314,7 @@ impl Applier {
                     });
                 }
                 Step::Ask(questions) => {
-                    for question in questions {
-                        let AncestryQuestion {
-                            ancestor,
-                            descendant,
-                        } = question;
-                        let answer = self.tools.is_ancestor(&ancestor, &descendant).await?;
-                        known.ancestry.insert(question, answer.unwrap_or(false));
-                    }
+                    self.ask(questions, &mut known.ancestry).await?;
                 }
                 Step::Move(moves) => {
                     let copy = self.copy.as_ref().ok_or_else(locked)?;
@@ -333,6 +328,37 @@ impl Applier {
         Err(SpaceError::Conflict {
             reason: "the branches of this host change all the time".into(),
         })
+    }
+
+    /// Have Git answer `questions`, a few at the same time: there can be one for each of thousands
+    /// of remote-tracking refs. What it cannot tell counts as a no.
+    async fn ask(
+        &self,
+        questions: BTreeSet<AncestryQuestion>,
+        ancestry: &mut Ancestry,
+    ) -> Result<()> {
+        let mut waiting = questions.into_iter();
+        let mut asked = JoinSet::new();
+        loop {
+            while asked.len() < ANCESTRY_QUESTIONS_AT_ONCE {
+                let Some(question) = waiting.next() else {
+                    break;
+                };
+                let tools = self.tools.clone();
+                asked.spawn(async move {
+                    let AncestryQuestion {
+                        ancestor,
+                        descendant,
+                    } = question;
+                    (question, tools.is_ancestor(&ancestor, &descendant).await)
+                });
+            }
+            let Some(answered) = asked.join_next().await else {
+                return Ok(());
+            };
+            let (question, answer) = answered.map_err(std::io::Error::other)?;
+            ancestry.insert(question, answer?.unwrap_or(false));
+        }
     }
 
     /// Add the operations of `jj`, and decide which of them become heads. If this host has others
