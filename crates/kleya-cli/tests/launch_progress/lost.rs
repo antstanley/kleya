@@ -94,6 +94,12 @@ async fn a_lost_node_is_called_what_its_provider_says() {
         assert_eq!(stderr.contains(SPOT), reclaimed, "{stderr}");
         assert_eq!(stderr.contains(GUESS), state == "running", "{stderr}");
     }
+    // An answer about another Node says nothing about this one.
+    let mut other = node("terminated", false);
+    other["node"]["node_id"] = "new-2".into();
+    let (code, stderr, runs) = configure(false, "mock", &other).await;
+    assert_eq!((code, runs), (Some(74), 1), "{stderr}");
+    assert!(stderr.contains(GUESS), "{stderr}");
     let unknown = json!({"kind": "error", "id": 1, "code": "provider", "message": "no login"});
     let (code, stderr, runs) = configure(false, "mock", &unknown).await;
     assert_eq!((code, runs), (Some(74), 1), "{stderr}");

@@ -740,12 +740,13 @@ mod tests {
         use clap::Parser as _;
         let root = HybridSigningKeyPair::generate().unwrap();
         let access = first_access(&SpaceDomainKeys::derive_from_master(&[9; 32], KeyId::FIRST));
-        let before = |names: &[&str]| {
+        let before_as = |role, names: &[&str]| {
             let names = names.iter().map(|name| parse_ws_name(name).unwrap());
             let (member, key) = (IrohEndpointId::from_bytes([7; 32]), root.public_key());
-            let (names, role) = (names.collect(), GrantRole::Writer);
+            let names = names.collect();
             sign_space_grant(&root, &access, member, key.clone(), role, names, 10, 20).unwrap()
         };
+        let before = |names: &[&str]| before_as(GrantRole::Writer, names);
         let new = |names: &[&str], shared_write| {
             AttachOptions::to_enter(flags(names, shared_write).unwrap().unwrap(), None)
         };
@@ -786,6 +787,11 @@ mod tests {
             (ws, mountpoint),
             (vec!["b".into(), "a".into()], full.mountpoint.clone())
         );
+
+        // An attach lets the host write, so it gives a right to read only if it gives all.
+        let reader = before_as(GrantRole::Reader, &["a"]);
+        assert!(Again::of(&new(&["b"], false), &reader).is_none());
+        assert!(Again::of(&new(&["b"], true), &reader).is_some());
 
         // A copy has no full access, and a grant only so many workspaces.
         full.copy = true;

@@ -45,8 +45,8 @@ fn hex(digit: &str) -> String {
 
 /// A Node that a launch gets, as its `kleyad` and `kleya-noded` answer.
 struct Script {
-    /// Attempts to pair that fail, with their reasons.
-    unreachable: VecDeque<&'static str>,
+    /// Attempts to pair that fail, and why.
+    unreachable: VecDeque<(BusErrorCode, &'static str)>,
     /// Revisions of the `kleyad` of this host, and of the two daemons on the Node.
     local: &'static str,
     kleyad: &'static str,
@@ -128,9 +128,9 @@ impl Script {
                     (binding.host_id.as_str(), frame),
                     ("new-1", CoreFrame::Park)
                 );
-                if let Some(reason) = self.unreachable.pop_front() {
+                if let Some((code, reason)) = self.unreachable.pop_front() {
                     return BusResponse::Error {
-                        code: BusErrorCode::NoAnswer,
+                        code,
                         reason: reason.into(),
                     };
                 }
@@ -446,7 +446,7 @@ async fn a_launch_says_what_it_waits_for_and_ready_only_when_the_node_is() {
         busy("cloud-init is running: stage '\u{202e}final'"),
         NodeFrame::ready(),
     ]);
-    script.unreachable = ["no connection yet", "no connection yet"].into();
+    script.unreachable = [(BusErrorCode::NoAnswer, "no connection yet"); 2].into();
     let run = launch(script, &[]).await;
     assert_eq!(run.code, Some(0), "{}", run.stderr);
     assert_eq!(run.stdout, format!("{READY}{CONNECT}"));
@@ -460,6 +460,23 @@ async fn a_launch_says_what_it_waits_for_and_ready_only_when_the_node_is() {
     ];
     assert_eq!(stages(&run.stderr), expected);
     assert_eq!(run.state, Some(HostBindingState::Paired));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_boots_only_until_it_was_reached() {
+    const BOOTING: &str = "waiting: the Node is still booting";
+    let waits = |first| async move {
+        let mut script = Script::new([NodeFrame::ready()]);
+        script.unreachable = [first, (BusErrorCode::NoAnswer, "gone again")].into();
+        let run = launch(script, &[]).await;
+        assert_eq!(run.code, Some(0), "{}", run.stderr);
+        stages(&run.stderr)[2..4].to_vec()
+    };
+    // Only a Node that was reached can leave a request without its answer.
+    let reached = waits((BusErrorCode::Stale, "no reply")).await;
+    assert_eq!(reached, ["waiting: no reply", "waiting: gone again"]);
+    let other = waits((BusErrorCode::Io, "disk full")).await;
+    assert_eq!(other, ["waiting: disk full", BOOTING]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
