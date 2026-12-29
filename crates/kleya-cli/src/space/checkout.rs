@@ -216,6 +216,30 @@ fn failed(reason: impl Into<String>) -> Error {
     Error::Io(io::Error::other(reason.into()))
 }
 
+/// Why Git or `jj` has failed, in one line. Progress and warnings come before the error, and
+/// advice after it. An error of Git can go on in the next line.
+fn reason(printed: &str) -> String {
+    let lines: Vec<_> = printed.lines().map(str::trim).collect();
+    let is_error = |line: &&str| {
+        let mut starts = ["fatal:", "error:", "Error:"].iter();
+        starts.any(|start| line.starts_with(start))
+    };
+    let is_advice = |line: &&str| line.starts_with("hint:") || line.starts_with("Hint:");
+    let error = lines.iter().rposition(|line| is_error(&line));
+    let first = error.unwrap_or_else(|| {
+        let last = lines
+            .iter()
+            .rposition(|line| !line.is_empty() && !is_advice(&line));
+        last.unwrap_or(lines.len())
+    });
+    let told = lines[first..].iter().take_while(|line| !is_advice(line));
+    let told: Vec<_> = told.copied().filter(|line| !line.is_empty()).collect();
+    if told.is_empty() {
+        return "it printed no reason".into();
+    }
+    told.join(" ")
+}
+
 /// A checkout that somebody has asked for.
 pub(super) struct From<'a> {
     space: &'a SpaceName,
@@ -425,13 +449,11 @@ impl<'a> From<'a> {
             return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
         }
         let printed = String::from_utf8_lossy(&output.stderr);
-        let mut lines = printed.lines().map(str::trim);
-        let last = lines.rfind(|line| !line.is_empty() && !line.starts_with("hint:"));
-        let last = last.unwrap_or("it printed no reason");
-        let told = format!("{program} has failed: {last}");
+        let reason = reason(&printed);
+        let told = format!("{program} has failed: {reason}");
         // Git says so in both ways, depending on its version.
         let is_in_use = ["already used by worktree", "already checked out"];
-        if program == "git" && is_in_use.iter().any(|it| last.contains(it)) {
+        if program == "git" && is_in_use.iter().any(|it| reason.contains(it)) {
             return Err(refused(told));
         }
         Err(failed(told))
@@ -597,6 +619,27 @@ mod tests {
 
         for quiet in ["own", "not-held"] {
             assert_eq!(begin(&both, Host::Here, quiet), None);
+        }
+    }
+
+    #[test]
+    fn the_reason_of_a_program_is_its_whole_error_without_advice() {
+        for (printed, told) in [
+            (
+                "Preparing worktree\nfatal: 'x' is a missing but already registered worktree;\n\
+                 use 'add -f' to override\n",
+                "fatal: 'x' is a missing but already registered worktree; use 'add -f' to override",
+            ),
+            (
+                "Warning: a\nError: The target repo already exists\nHint: b\n",
+                "Error: The target repo already exists",
+            ),
+            ("one\nbad\n\nhint: c\nhint: d\n", "bad"),
+            ("hint: c\n", "it printed no reason"),
+            ("\n", "it printed no reason"),
+            ("", "it printed no reason"),
+        ] {
+            assert_eq!(reason(printed), told, "{printed}");
         }
     }
 

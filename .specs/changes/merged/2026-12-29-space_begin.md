@@ -1,6 +1,6 @@
 # Change: Say how to begin in an empty workspace, and make its worktree
 
-**Status:** Proposed · **Date:** 2026-12-29 · **Owner:** Kleya maintainers · **Target:** spaces, cli
+**Status:** Merged · **Merged:** 2026-12-29 · **Date:** 2026-12-29 · **Owner:** Kleya maintainers · **Target:** spaces, cli
 
 A new workspace is an empty directory, and nothing says that it needs a Git worktree first. Every command that attaches a workspace will say so in one line, with the command that helps. `kleya space ws attach <name> <ws> --from <revision>` will make the worktree, with `jj` in it if the Space was made for `jj`. `kleya space status` will warn about a workspace that has a repository of its own.
 
@@ -10,7 +10,7 @@ A new workspace is an empty directory, and nothing says that it needs a Git work
 
 After `kleya launch --space work --ws agent-1`, `git status` in `ws/agent-1` says `not a git repository`. Who then runs `jj git init --colocate` there, as every guide to `jj` says, gets a new repository in the workspace. It works, and no other host ever shows its commits. In `repo/`, the same command fails with `The target repo already exists`, because a mount has empty directories in `repo/.jj/repo/` for what other hosts have.
 
-[`space_repository`](2026-12-26-space_repository.md) answers this with `import` and `ws attach --branch`. It is accepted and not built. This change is the smaller part of it that a newcomer needs first, and leaves the rest as it is there.
+[`space_repository`](../2026-12-26-space_repository.md) answers this with `import` and `ws attach --branch`. It is accepted and not built. This change is the smaller part of it that a newcomer needs first, and leaves the rest as it is there.
 
 ---
 
@@ -18,13 +18,13 @@ After `kleya launch --space work --ws agent-1`, `git status` in `ws/agent-1` say
 
 | Canonical page | Nature of change |
 |---|---|
-| [`spaces/specs/02-namespace-and-vcs.md`](../spaces/specs/02-namespace-and-vcs.md) | New section "Beginning in a workspace"; Decisions |
-| [`spaces/specs/06-ipc-and-daemon.md`](../spaces/specs/06-ipc-and-daemon.md) | `--from`, the hint, the warning, the request `checkouts` |
-| [`spaces/specs/canonical-types.schema.json`](../spaces/specs/canonical-types.schema.json) | `checkouts` as request and answer, `WorkspaceCheckout` |
-| [`08-testing.md`](../08-testing.md) | Regression coverage |
-| [`space_repository`](2026-12-26-space_repository.md) (accepted, not built) | `--from` without `--branch` is no usage error; the hint for an empty workspace is there already |
+| [`spaces/specs/02-namespace-and-vcs.md`](../../spaces/specs/02-namespace-and-vcs.md) | New section "Beginning in a workspace"; Decisions |
+| [`spaces/specs/06-ipc-and-daemon.md`](../../spaces/specs/06-ipc-and-daemon.md) | `--from`, the hint, the warning, the request `checkouts` |
+| [`spaces/specs/canonical-types.schema.json`](../../spaces/specs/canonical-types.schema.json) | `checkouts` as request and answer, `WorkspaceCheckout` |
+| [`08-testing.md`](../../08-testing.md) | Regression coverage |
+| [`space_repository`](../2026-12-26-space_repository.md) (accepted, not built) | `--from` without `--branch` is no usage error; the hint for an empty workspace is there already |
 
-User documentation: [`docs/spaces.md`](../../docs/spaces.md) with a section "Begin with `jj`", [`docs/cli-reference.md`](../../docs/cli-reference.md), [`docs/troubleshooting.md`](../../docs/troubleshooting.md) and the [skill](../../skills/using-kleya/SKILL.md).
+User documentation: [`docs/spaces.md`](../../../docs/spaces.md) with a section "Begin with `jj`", [`docs/cli-reference.md`](../../../docs/cli-reference.md), [`docs/troubleshooting.md`](../../../docs/troubleshooting.md) and the [skill](../../../skills/using-kleya/SKILL.md).
 
 ---
 
@@ -76,14 +76,14 @@ After the paragraph on `artifact list`:
 > | The branch that `HEAD` names | `workspace 'agent-1' is empty: git and jj find no repository in it yet. To check out 'main' there, run: kleya space ws attach work agent-1 --from main (by hand: cd <mountpoint>/repo && git worktree add --detach ../ws/agent-1 main && cd ../ws/agent-1 && jj git init --colocate)` |
 > | Other refs only | The same with `<REVISION>`, and `a revision` in place of `'main'` |
 > | No ref | `workspace 'agent-1' is empty, and so is the repository of the Space. To begin a project there, run: cd <mountpoint>/repo && git worktree add --orphan -b main ../ws/agent-1 && cd ../ws/agent-1 && jj git init --colocate` |
-> | Not been read from the bucket since the attach | The first line without the commands by hand, because they would not wait |
+> | Not been read from the bucket since the attach, and the branch that `HEAD` names is not there | The second line without the commands by hand, because they would not wait |
 >
 > For a Node, the line begins with `on node 'dev', `, and its command with `kleya node exec dev -- `. It has the commands by hand only if there is no other, as `kleya node exec dev -- sh -c '<commands>'`. A Space made for `git` gets the commands without `jj`. stdout and the exit code stay as they are, also if the daemon does not answer or is too old to know the request. A [local copy](#local-copies) gets no such line.
 >
 > **`ws attach NAME WS --from REVISION`** also makes the checkout, with the `git` and `jj` of the user who runs `kleya`, and with their settings:
 >
 > 1. It attaches the workspace. One that this host holds already stays as it is.
-> 2. The workspace must be empty. If the shared slices were not read since the attach, or lack the revision, it waits for them, for at most `SHARED_READ_WAIT_SECONDS` (60).
+> 2. The workspace must be empty. If the revision is not there and the shared slices were not read since the attach, it waits for them, for at most `SHARED_READ_WAIT_SECONDS` (60).
 > 3. `jj` must be 0.48.0 or newer (`JJ_CHECKOUT_VERSION`), if the Space was made for it. An older one was not tested beside a Git worktree.
 > 4. It runs the commands of the table, with the commit that `REVISION` names, and then makes the [managed setting](02-namespace-and-vcs.md#jujutsu-jj-workspace-mechanics) of `jj`, because the daemon does so only at its next look.
 >
@@ -91,8 +91,8 @@ After the paragraph on `artifact list`:
 >
 > | Failure | Exit |
 > |---|---|
-> | `REVISION` is empty, begins with `-` or names no commit, the workspace has files, or with `git` a branch with its name is at another commit or checked out elsewhere | `2` |
-> | The Space is a local copy or not mounted here, `git` or `jj` is missing, too old or fails. The message has the last line that the program printed | `2` for the first, else `74` |
+> | `REVISION` is empty, begins with `-` or names no commit, the Space is a local copy or not mounted here, the workspace has files, or with `git` a branch with its name is at another commit or checked out elsewhere | `2` |
+> | `git` or `jj` is missing, too old or fails, or the shared slices could not be read in time and lack the revision. The message has the error that the program printed | `74` |
 > | Interrupt | `130` |
 >
 > **A workspace with a repository of its own** gets one line on stderr of `kleya space status`: `workspace 'agent-1' has a repository of its own, which is not the one of the Space: other hosts do not see its commits. How to bring them over is in the troubleshooting guide`. `--json` has all that the daemon answered under `checkouts`, or `null` if it did not.
@@ -130,7 +130,7 @@ The request has `ipc_version` and `kind` (`checkouts`). The answer has `kind`, `
 
 ## Implementation notes
 
-1. The daemon answers in a new module beside [`jj_setting.rs`](../../crates/space-daemon/src/contributions/jj_setting.rs), whose reader of `.jj/repo` it uses.
+1. The daemon answers in a new module beside [`jj_setting.rs`](../../../crates/space-daemon/src/contributions/jj_setting.rs), whose reader of `.jj/repo` it uses.
 2. `kleya` has the hint and the checkout in a new module `space/checkout.rs`. `git worktree remove` cannot clean up in a mount, because `ws/<ws>/` itself cannot be deleted. So `kleya` empties the directory and deletes the worktree that `.git` in it names.
 3. `jj git init --colocate` beside a Git worktree was tried with `jj` 0.48.0 and Git 2.50.1: it warns that it is `inside a Git worktree`, imports the branches, and leaves `HEAD` detached.
 

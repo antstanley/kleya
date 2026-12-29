@@ -240,8 +240,13 @@ Packages of pnpm and uv, and most of what Cargo writes, are [outside the mount](
 A workspace is a checkout of its own in `ws/<ws>/`: a worktree of Git, or a workspace of `jj`. Give one to each person and each agent. One host holds it at a time, and only that host can change its files. This is called its **lease**.
 
 ```bash
-# Attach a workspace locally
+# Attach a workspace locally. A new one is an empty directory
 kleya space ws attach work agent-1
+
+# Attach it, and check out a branch or commit in it
+kleya space ws attach work agent-1 --from main
+
+# With another lease mode
 kleya space ws attach work agent-1 --lease-mode strict
 
 # List workspaces leased on this host
@@ -257,6 +262,8 @@ kleya space ws release work agent-1
 # Take over a workspace from another host, for example one that is gone
 kleya space ws attach work agent-1 --takeover
 ```
+
+An attach without `--from` says on stderr if the workspace is empty, and shows the command that fills it. See [Begin with `jj`](#begin-with-jj).
 
 In every Space, Git checks files out with 16 processes from 100 files on, because each new file waits for the disk. `kleya-spaced` keeps `checkout.workers` in `repo/.git/config` at 16. To use another number for one command, run `git -c checkout.workers=4 worktree add ...`.
 

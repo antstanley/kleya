@@ -326,6 +326,8 @@ kleya space ws list work
 
 `init` makes a key and writes it to `~/.config/kleya/spaces/work.key`. **Keep a copy of this file in a safe place.** Without it nobody can open the Space as its owner, and there is no way to restore it.
 
+The workspace is still empty, and `mount` says so. To make the first commit in it, or to bring a project that you have, go on with [Begin with `jj`](spaces.md#begin-with-jj).
+
 In `~/space/work/` you find:
 
 - **`ws/main/`**, your workspace. Work in it as in any folder, with `git` or `jj`. Only one machine at a time can change a workspace, so give each machine and each agent one of its own. Build folders such as `target/` and `node_modules/`, and files such as `.env.local`, stay on this machine and are never uploaded.

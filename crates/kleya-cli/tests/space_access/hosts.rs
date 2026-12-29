@@ -199,6 +199,14 @@ async fn mount<F: std::future::Future<Output = ()>>(
     mount_with(bench, member, refusals, between, &refused()).await
 }
 
+/// What a daemon says that does not know the question about checkouts.
+fn before_checkouts() -> SpaceIpcResponse {
+    SpaceIpcResponse::Error {
+        code: SpaceIpcErrorCode::Invalid,
+        reason: "invalid SpaceIpcRequest JSON: unknown variant `checkouts`".into(),
+    }
+}
+
 /// The same with a daemon that gives `status` as its status.
 async fn mount_with<F: std::future::Future<Output = ()>>(
     bench: &Bench,
@@ -241,6 +249,7 @@ async fn mount_with<F: std::future::Future<Output = ()>>(
                     }
                 }
                 SpaceIpcRequest::Status { .. } => status.clone(),
+                SpaceIpcRequest::Checkouts { .. } => before_checkouts(),
                 other => panic!("unexpected request {other:?}"),
             };
             write_frame(&mut stream, &answer).await.unwrap();
@@ -548,10 +557,7 @@ impl FakeNode {
             statuses: vec![status],
             gets_busy: false,
             ending: Vec::new(),
-            checkouts: SpaceIpcResponse::Error {
-                code: SpaceIpcErrorCode::Invalid,
-                reason: "invalid SpaceIpcRequest JSON: unknown variant `checkouts`".into(),
-            },
+            checkouts: before_checkouts(),
         }
     }
 

@@ -9,6 +9,7 @@ use space_core::model::VcsMode;
 use std::{fs, os::unix::fs::PermissionsExt as _, path::Path, time::Duration};
 
 const GUIDE: &str = include_str!("../../../../docs/spaces.md");
+const PROBLEMS: &str = include_str!("../../../../docs/troubleshooting.md");
 const FROM: [&str; 6] = ["space", "ws", "attach", "demo", "agent-2", "--from"];
 /// A commit on `main` in the repository, and none of a workspace.
 const COMMIT: &str = "cd repo
@@ -80,9 +81,9 @@ impl Host {
     }
 }
 
-/// The blocks of commands in a section of the guide.
-fn typed(section: &str) -> Vec<String> {
-    let (_, text) = GUIDE.split_once(&format!("\n{section}\n")).unwrap();
+/// The blocks of commands in a section of a page.
+fn typed(page: &str, section: &str) -> Vec<String> {
+    let (_, text) = page.split_once(&format!("\n{section}\n")).unwrap();
     let text = text.split("\n### ").next().unwrap();
     let blocks = text.split("```bash\n").skip(1);
     let blocks = blocks.map(|block| block.split("```").next().unwrap().to_owned());
@@ -101,7 +102,7 @@ async fn the_guide_can_be_typed_line_by_line() {
     if !can_mount() {
         return;
     }
-    let blocks = typed("### Begin with `jj`");
+    let blocks = typed(GUIDE, "### Begin with `jj`");
     let [new, second, existing] = &blocks[..] else {
         panic!("expected three blocks: {blocks:#?}");
     };
@@ -332,5 +333,43 @@ async fn the_status_warns_of_a_repository_that_is_not_the_one_of_the_space() {
         assert!(!out.stderr.contains(warning));
         host.prints("rm -rf ws/agent-1/.git ws/agent-1/.jj").await;
     }
+    host.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_commits_of_a_repository_of_its_own_can_be_brought_over() {
+    if !can_mount() {
+        return;
+    }
+    let blocks = typed(PROBLEMS, "### A workspace `has a repository of its own`");
+    let [rescue] = &blocks[..] else {
+        panic!("expected one block: {blocks:#?}");
+    };
+    let host = live(VcsMode::Both).await;
+    host.prints(
+        "cd ws/agent-1; jj git init; echo a > a; jj commit -m one; echo b > .b; mkdir c; echo c > c/c",
+    )
+    .await;
+    let old = host.home.path().join("agent-1-old").display().to_string();
+    let out = host
+        .types(&here(&host, rescue).replace("~/agent-1-old", &old))
+        .await;
+    assert_eq!(out.code, Some(0), "{out:#?}");
+    let state = "cd ws/agent-1; cat a .b c/c; git -C ../../repo log --format=%s rescued";
+    assert_eq!(host.prints(state).await, "a\nb\nc\n\none");
+    let out = ended(host.kleya(&["space", "status", "demo"])).await;
+    assert!(!out.stderr.contains("repository of its own"), "{out:#?}");
+
+    // Files that were deleted with their `.git` leave a worktree that Git still knows.
+    host.prints("cd ws/agent-1; rm -rf .git .jj .b a c").await;
+    let from = [
+        "space", "ws", "attach", "demo", "agent-1", "--from", "rescued",
+    ];
+    let out = ended(host.kleya(&from)).await;
+    let known = "is a missing but already registered worktree";
+    assert!(out.stderr.contains(known), "{out:#?}");
+    host.prints("git -C repo worktree prune").await;
+    let out = ended(host.kleya(&from)).await;
+    assert_eq!(out.code, Some(0), "{out:#?}");
     host.end().await;
 }

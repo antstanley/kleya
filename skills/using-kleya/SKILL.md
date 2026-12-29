@@ -162,7 +162,11 @@ kleya space mount work --ws main
 kleya space status work --json
 
 # Manage isolated workspaces (jj workspaces & git worktrees)
-kleya space ws attach work agent-1
+# A new workspace is an empty directory. --from checks out a branch or commit, ready for git and jj (jj 0.48.0 or newer).
+# Never run `git init`, `git clone` or `jj git init` in an empty workspace: no other host would see the commits.
+# In a Space without a commit, run the commands that the attach prints on stderr
+kleya space ws attach work agent-1 --from main
+kleya node exec dev -- kleya space ws attach work agent-1 --from main    # the same for a workspace on a Node
 kleya space ws list work --json
 kleya space ws flush work agent-1     # wait until every edit so far is in the bucket
 kleya space ws release work agent-1
