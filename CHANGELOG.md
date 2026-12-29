@@ -6,16 +6,29 @@
 
 - **`kleya library status` also shows this machine,** as its first row. In `--json`, each item now has `place` (`machine` or `node`) and `path`, and `node` is `null` for this machine. A script that expects a Node in every item has to look at `place`, or name its Nodes with `--node`.
 
+### Nodes
+
+- **`kleya launch --instance-type c7i.large` works without a setting for the image.** If you have set neither `ami_alias` nor `ami_id`, the image is the one for the architecture of the instance type. If you have set one that does not fit, the launch exits `2`, says which setting it is, and starts nothing. Before, AWS refused it with exit `70`. The same holds for `--dry-run`, and for a launch without binaries for the architecture.
+- **A spot Node that AWS took back is named as such.** If a command loses its connection to a Node, `kleya` asks the provider once what became of it, and the message says that the Node was stopped or terminated, and whether its spot capacity was taken back. Update `kleya` together with `kleya-node-aws`: an older `kleya` cannot read an answer about such a Node.
+- **The hint for a Node that does not answer names its provider**, as in `kleya list --provider aws`. Without `default_provider` in the configuration, the command as printed before did not work.
+- **A launch says `the Node is still booting`** while the Node has not connected yet. Before, it said `no connection with the Node was reached in time`, which looked like an error in each launch that worked. If the Node never connects, the message at the end still has the reason.
+
+### Spaces
+
+- **A message that asks for `kleya space attach` no longer hides that it replaces the last grant.** After an attach that leaves out a workspace, the hint is the whole command, with the `--ws` of the last grant too, if Kleya could verify that grant. It never suggests `--shared-write`. Everywhere else it says that every `--ws` has to be repeated. Before, whoever typed the command as printed took the other workspaces away from the Node.
+- **`jj` signs your commits in `kleya space exec`**, with the key of the workspace, when you push them. Until then they are unsigned. A commit gets a new ID when it is signed, and `jj sign` signs work that is never pushed. Your own settings of `jj` stay, except those for signing. See [Signing with `jj`](docs/spaces.md#signing-with-jj).
+- **`kleya space verify-commit` says that a commit is not signed.** Before, it said `instance not found: name=not found: 'gpgsig header'`. It now exits `2` for such a commit, and no longer `3`.
+
+### Credentials
+
+- **`kleya creds approve` says what hides a stored secret.** If a plugin `kleya-auth-<name>` or a binding in `[credentials]` supplies the credential, the message names it and where it is, and says what to do to use the stored secret. `kleya creds store` and `status` say the same. Which of them is used has not changed.
+
 ### Library
 
 - **Use a Library on your own machine.** `kleya library use team` gives its skills and MCP servers to the coding agents on the machine where you run it, without a Node, a daemon or a cloud account. `kleya library use --none` takes them away and puts your configuration files back byte for byte. `--harness` picks some of the agents, `--follow-links` allows settings that are linked into a repository, and `kleya library status --here` shows what is in use. Servers that need a credential are left out for now. See [Use it on this machine](docs/library.md#use-it-on-this-machine).
 - **Kiro CLI is checked with a login.** Kiro CLI 3.14.0 on macOS, with both of its engines, reads the servers and skills of a Library, gets every value as you wrote it, and leaves your settings as they were. Nothing changes in what Kleya writes.
+- **A plugin may bring its entry for a marketplace.** A directory such as `.agents/` that only has a `marketplace.json` is left out of the package and no longer needs `omit = ["extensions"]`. If something else in it is refused, the message names the file.
 - **The Library Guide says what to look out for.** In a run without a terminal, Kiro also asks before it reads a skill, so allow the skills as well as the servers. Its V2 engine, which such a run uses by default, ignores all of `mcp.json` for one comment or trailing comma. `127.0.0.1` works in a `url` like `localhost`. See [Kiro](docs/library.md#kiro) and [Sessions without a terminal](docs/library.md#sessions-without-a-terminal).
-
-### Spaces
-
-- **`jj` signs your commits in `kleya space exec`**, with the key of the workspace, when you push them. Until then they are unsigned. A commit gets a new ID when it is signed, and `jj sign` signs work that is never pushed. Your own settings of `jj` stay, except those for signing. See [Signing with `jj`](docs/spaces.md#signing-with-jj).
-- **`kleya space verify-commit` says that a commit is not signed.** Before, it said `instance not found: name=not found: 'gpgsig header'`. It now exits `2` for such a commit, and no longer `3`.
 
 ### Fixed: Spaces
 
@@ -27,6 +40,7 @@
 ### Fixed: Nodes
 
 - **Two `kleya-noded` with the same home directory no longer change its Library at the same time.** `kleya-noded` now locks the home directory for `kleya library attach`, `detach` and `status`, and waits up to five seconds for others. Other commands do not wait. If it cannot get the lock, [repeat the command](docs/troubleshooting.md#kleya-library-attach-or-detach-is-refused-exit-2).
+- **A program names its commit again after `cargo mutants`.** If a copy of the sources was built with the same `CARGO_TARGET_DIR`, the next build named only the package version, and `kleya` refused to work with its own daemons.
 
 ## v0.1.0-rc.9
 

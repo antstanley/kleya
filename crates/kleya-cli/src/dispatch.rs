@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     caller,
     clap_args::{Cli, Cmd, ConfigCmd, SpaceCommand},
-    config_loader, output,
+    config_loader, lost_node, output,
 };
 
 /// Dispatch a parsed CLI invocation.
@@ -67,9 +67,19 @@ pub async fn run(cli: Cli, cancel: CancellationToken) -> Result<i32> {
         return Ok(0);
     }
 
+    let done = Box::pin(run_command(cli, &cfg, &cancel)).await;
+    match done {
+        // The terminal has its usual modes again here.
+        Err(error) => Err(lost_node::explained(error, &cfg, &cancel).await),
+        Ok(code) => Ok(code),
+    }
+}
+
+/// Run a command that needs the configuration `cfg`.
+async fn run_command(cli: Cli, cfg: &ParsedConfig, cancel: &CancellationToken) -> Result<i32> {
     match cli.command {
-        Cmd::Daemon { action } => crate::cap::run_daemon(action, &cfg, &cancel).await,
-        Cmd::Cap { action } => crate::cap::run_cap(action, &cfg, &cancel).await,
+        Cmd::Daemon { action } => crate::cap::run_daemon(action, cfg, cancel).await,
+        Cmd::Cap { action } => crate::cap::run_cap(action, cfg, cancel).await,
         Cmd::Update(ref a) => {
             let options = crate::update::Options {
                 check: a.check,
@@ -78,13 +88,13 @@ pub async fn run(cli: Cli, cancel: CancellationToken) -> Result<i32> {
                 version: a.release.clone(),
                 json: a.json,
             };
-            crate::update::run(&options, &cfg, &cancel).await
+            crate::update::run(&options, cfg, cancel).await
         }
-        Cmd::Launch(ref args) => crate::node::run_launch(args, &cli, &cfg, &cancel).await,
-        Cmd::List(ref args) => crate::node::run_list(args, &cli, &cfg, &cancel).await,
-        Cmd::Status(ref args) => crate::status::run(&args.handles, args.json, &cfg, &cancel).await,
-        Cmd::Connect(ref args) => crate::node::run_connect(args, &cli, &cfg, &cancel).await,
-        Cmd::Terminate(ref args) => crate::terminate::run(args, &cli, &cfg, &cancel).await,
+        Cmd::Launch(ref args) => crate::node::run_launch(args, &cli, cfg, cancel).await,
+        Cmd::List(ref args) => crate::node::run_list(args, &cli, cfg, cancel).await,
+        Cmd::Status(ref args) => crate::status::run(&args.handles, args.json, cfg, cancel).await,
+        Cmd::Connect(ref args) => crate::node::run_connect(args, &cli, cfg, cancel).await,
+        Cmd::Terminate(ref args) => crate::terminate::run(args, &cli, cfg, cancel).await,
         Cmd::Node { action } => {
             let cli_ctx = Cli {
                 command: Cmd::Config {
@@ -98,11 +108,11 @@ pub async fn run(cli: Cli, cancel: CancellationToken) -> Result<i32> {
                 verbose: cli.verbose,
                 log_format: cli.log_format,
             };
-            Box::pin(crate::node::run_node(action, &cli_ctx, &cfg, &cancel)).await
+            Box::pin(crate::node::run_node(action, &cli_ctx, cfg, cancel)).await
         }
-        Cmd::Space { action } => crate::space::run_space(action, &cfg, &cancel).await,
-        Cmd::Creds { action } => crate::creds::run(action, &cfg, &cancel).await,
-        Cmd::Library { ref action } => crate::library::run(action, &cli, &cfg, &cancel).await,
+        Cmd::Space { action } => crate::space::run_space(action, cfg, cancel).await,
+        Cmd::Creds { action } => crate::creds::run(action, cfg, cancel).await,
+        Cmd::Library { ref action } => crate::library::run(action, &cli, cfg, cancel).await,
         Cmd::Config { .. } | Cmd::Completions(_) => Ok(0),
     }
 }

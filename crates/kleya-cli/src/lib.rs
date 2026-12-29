@@ -24,6 +24,7 @@ mod launch_rest;
 mod launch_wait;
 pub mod library;
 pub mod logging;
+mod lost_node;
 pub mod memory;
 mod missing_nodes;
 pub mod node;

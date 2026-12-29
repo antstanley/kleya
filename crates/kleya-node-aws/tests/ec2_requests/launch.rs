@@ -18,11 +18,11 @@ const GROUP: &str = "<securityGroupInfo><item><groupId>sg-0123456789abcdef0</gro
     <vpcId>vpc-0123456789abcdef0</vpcId><ipPermissionsEgress><item><ipProtocol>-1</ipProtocol>\
     <ipRanges><item><cidrIp>0.0.0.0/0</cidrIp></item></ipRanges></item></ipPermissionsEgress>\
     </item></securityGroupInfo>";
-const INSTANCE: &str = "<instancesSet><item><instanceId>i-0123456789abcdef0</instanceId>\
+pub const INSTANCE: &str = "<instancesSet><item><instanceId>i-0123456789abcdef0</instanceId>\
     <instanceState><name>pending</name></instanceState><tagSet><item><key>kleya:managed</key>\
     <value>true</value></item></tagSet></item></instancesSet>";
 
-fn reply(body: &str) -> Answer {
+pub fn reply(body: &str) -> Answer {
     Answer::Reply(body.into())
 }
 
@@ -35,7 +35,7 @@ fn image(size: u32) -> Answer {
     ))
 }
 
-fn subnet() -> Answer {
+pub fn subnet() -> Answer {
     reply(
         "<subnetSet><item><subnetId>subnet-0123456789abcdef0</subnetId>\
          <vpcId>vpc-0123456789abcdef0</vpcId><availabilityZone>eu-west-1b</availabilityZone>\
@@ -44,7 +44,7 @@ fn subnet() -> Answer {
 }
 
 /// The calls of a launch up to the last one, which gets `last`.
-fn script(last: Answer) -> Vec<(&'static str, Answer)> {
+pub fn script(last: Answer) -> Vec<(&'static str, Answer)> {
     vec![
         ("DescribeImages", image(8)),
         ("DescribeSubnets", subnet()),
@@ -53,7 +53,7 @@ fn script(last: Answer) -> Vec<(&'static str, Answer)> {
     ]
 }
 
-fn config() -> AwsProviderConfig {
+pub fn config() -> AwsProviderConfig {
     let pin = |name: &str| ArtifactPin {
         url: format!("https://releases.kleya.dev/test/{name}"),
         sha256: "a".repeat(64),
@@ -76,7 +76,7 @@ fn config() -> AwsProviderConfig {
     }
 }
 
-fn spec() -> NodeLaunchSpec {
+pub fn spec() -> NodeLaunchSpec {
     NodeLaunchSpec {
         name: "devbox".into(),
         launch_nonce: "1".repeat(64),
@@ -94,7 +94,7 @@ fn spec() -> NodeLaunchSpec {
     }
 }
 
-async fn launch(
+pub async fn launch(
     fake: &FakeEc2,
     spec: &NodeLaunchSpec,
     cfg: &AwsProviderConfig,

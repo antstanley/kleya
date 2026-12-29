@@ -93,10 +93,20 @@ pub fn map_instance(instance: &e::Instance, scope: &str) -> Result<ProviderNode>
         market: market_of(instance),
         started_at: started_at(instance)?,
         expires_at: None,
+        reclaimed: is_reclaimed(instance),
         summary: instance_type,
     };
     node.validate()?;
     Ok(node)
+}
+
+/// Whether EC2 has stopped or terminated a spot instance to have its capacity back.
+fn is_reclaimed(instance: &e::Instance) -> bool {
+    let reason = instance.state_reason().and_then(e::StateReason::code);
+    matches!(
+        reason,
+        Some("Server.SpotInstanceTermination" | "Server.SpotInstanceShutdown")
+    )
 }
 
 fn state_of(instance: &e::Instance) -> ProviderNodeState {
@@ -163,6 +173,25 @@ mod tests {
             let node = map_instance(&instance, "acct/eu-west-1").unwrap();
             assert_eq!(node.market, market);
             assert_eq!(node.started_at.as_deref(), Some("2026-12-27T08:00:00Z"));
+        }
+    }
+
+    #[test]
+    fn only_a_reason_of_spot_says_that_the_capacity_was_taken_back() {
+        for (code, expected) in [
+            (Some("Server.SpotInstanceTermination"), true),
+            (Some("Server.SpotInstanceShutdown"), true),
+            (Some("Client.UserInitiatedShutdown"), false),
+            (Some("Client.InstanceInitiatedShutdown"), false),
+            (None, false),
+        ] {
+            let reason = code.map(|code| e::StateReason::builder().code(code).build());
+            let instance = e::Instance::builder()
+                .instance_id("i-0123456789abcdef0")
+                .set_state_reason(reason)
+                .build();
+            let node = map_instance(&instance, "123456789012/eu-west-1").unwrap();
+            assert_eq!(node.reclaimed, expected, "{code:?}");
         }
     }
 
