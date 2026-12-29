@@ -11,8 +11,8 @@
 use super::{
     applied_name,
     apply::{
-        change_refs, is_locked, locked, pack_refs, show_refs, unpack_own_refs, Applier, Large,
-        Offered, GIT_DIR,
+        change_refs, is_locked, locked, missing_commits, pack_refs, show_refs, unpack_own_refs,
+        Applier, Large, Offered, Shown, GIT_DIR,
     },
     bases_name,
     carried::{carried_name, is_carried, last_refs, Carried},
@@ -189,7 +189,7 @@ impl Applier {
         takeover: Takeover<'_>,
         bundle: &Arc<SnapshotBundle>,
         linked: &LinkedFiles<'_>,
-    ) -> Result<Option<String>> {
+    ) -> Result<Shown> {
         // From here on this host is the one that has to have all of it.
         self.held_packs.forget(linked);
         let mut offered = self.install(bundle, linked, Large::Fetch).await?;
@@ -198,9 +198,9 @@ impl Applier {
         // is known about them, and none was deleted.
         let has_branches = offered.branches.is_some();
         let offered = self.complete_refs(offered).await?;
-        if let Some(first) = offered.missing.first() {
-            problem.get_or_insert_with(|| format!("commits of '{first}' are missing"));
-        }
+        let missing = offered.missing.first();
+        let lacks_commits = problem.is_none() && missing.is_some();
+        problem = problem.or_else(|| missing.map(missing_commits));
         let Takeover {
             workspace,
             others,
@@ -255,7 +255,12 @@ impl Applier {
             peeled,
         });
         let changed = self.change_until_done(bundle, &plan).await;
-        changed.map(|()| problem.or(aside))
+        changed?;
+        Ok(Shown {
+            problem: problem.or(aside),
+            lacks_commits,
+            lacks_large: false,
+        })
     }
 
     /// Leave out the refs of `offered` with commits that are missing.

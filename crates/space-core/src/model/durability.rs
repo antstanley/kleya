@@ -146,6 +146,9 @@ pub enum SharedPublicationState {
     Publishing,
     /// The last attempt to store them failed.
     Failing,
+    /// This host has nothing to store, but it cannot show branches of others, because commits of
+    /// them are missing here.
+    Incomplete,
 }
 
 impl std::fmt::Display for SharedPublicationState {
@@ -155,6 +158,7 @@ impl std::fmt::Display for SharedPublicationState {
             Self::Pending => "pending",
             Self::Publishing => "publishing",
             Self::Failing => "failing",
+            Self::Incomplete => "incomplete",
         })
     }
 }
@@ -181,9 +185,9 @@ pub struct SharedPublicationStatus {
     /// When this host last stored its changes, in Unix seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_published_at: Option<u64>,
-    /// When this host last looked for changes of others and had applied all that it could. On a
-    /// host with a mount that may only contribute, the time since when both the shared data and
-    /// the contributions of others are complete.
+    /// When this host last looked for changes of others and had applied them, with the commits of
+    /// every branch. On a host with a mount that may only contribute, the time since when both the
+    /// shared data and the contributions of others are complete.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_applied_at: Option<u64>,
     /// Why something is not stored, or a change of another host not applied.
@@ -202,7 +206,12 @@ impl SharedPublicationStatus {
     /// Whether changes exist on this host only that it is about to store.
     #[must_use]
     pub const fn is_pending(&self) -> bool {
-        !matches!(self.state, SharedPublicationState::Clean)
+        match self.state {
+            SharedPublicationState::Clean | SharedPublicationState::Incomplete => false,
+            SharedPublicationState::Pending
+            | SharedPublicationState::Publishing
+            | SharedPublicationState::Failing => true,
+        }
     }
 
     fn is_valid(&self) -> bool {
@@ -483,14 +492,23 @@ mod tests {
     }
 
     #[test]
-    fn only_a_clean_state_has_nothing_to_store() {
-        use SharedPublicationState::{Clean, Failing, Pending, Publishing};
-        for state in [Clean, Pending, Publishing, Failing] {
+    fn only_some_states_have_something_to_store() {
+        use SharedPublicationState::{Clean, Failing, Incomplete, Pending, Publishing};
+        for (state, is_pending) in [
+            (Clean, false),
+            (Incomplete, false),
+            (Pending, true),
+            (Publishing, true),
+            (Failing, true),
+        ] {
             let shared = SharedPublicationStatus {
                 state,
                 ..Default::default()
             };
-            assert_eq!(shared.is_pending(), state != Clean, "{state}");
+            assert_eq!(shared.is_pending(), is_pending, "{state}");
+            // People and programs read the same names.
+            let name = serde_json::to_value(state).unwrap();
+            assert_eq!(name, state.to_string());
         }
     }
 }

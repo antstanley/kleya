@@ -20,6 +20,10 @@
 - A host that loses its access to the whole Space keeps the branches of a workspace that it had from a limited host. Before, it dropped them, and the next host took them for deleted.
 - `kleya space quarantine delete --yes` stops if a tag of the quarantine would be lost, and names it with its object. Before, a commit that only a tag led to was deleted without a word.
 - Taking over a workspace no longer hangs or fails if a branch, such as `space-diverged`, has the name of the directory in which a second value of a branch is kept.
+- **New hosts of a Space get all branches again.** Once a Space had many commits, `kleya` could list a Git pack in a way that hosts which joined later did not find it. They showed no branches at all, and every host said `clean`. Your data was in the bucket all the time. This heals by itself: a new host finds such a pack, and after the update a host with access to the whole Space lists it again for older ones. Unmount the Space and mount it again after the update.
+- **A host publishes what the shared data lacks.** If the host has commits that a shared branch needs and that are not in the bucket, it stores them, and says `unpublished=repo/` until that is done.
+- **`kleya space status` says `state=incomplete`** in place of `clean` if commits of shared branches are missing on this host, and what to do. `last_applied` stays at the time when everything was there, and `kleya status` reports a problem after five minutes. A script that waits for `clean` should end at `incomplete` too, because nothing of this host waits then. An older `kleya` cannot read the new state, so update your own machine before the Nodes. See [Troubleshooting](docs/troubleshooting.md#commits-of--are-missing-here-and-in-the-shared-data).
+- A copy of a diverged branch whose commits are missing no longer keeps other branches from moving.
 
 ### Fixed: Nodes
 

@@ -197,7 +197,7 @@ These are problems:
 | `disk` | Less than 10 % and less than 20 GiB of the volume of the home directory or of `/tmp` is free |
 | `memory` | On Linux, less than 10 % is free. A lower limit of a container or service counts |
 | `access-ends` | Access to a Space ends within two hours, or has ended |
-| `bucket` | A Space has heard nothing complete from its bucket for five minutes, and reports an error |
+| `bucket` | A Space has heard nothing complete from its bucket for five minutes, and reports an error or misses commits |
 | `edits` | Edits are not stored: a workspace is `failing`, `paused`, `fenced` or `suspended`, shared data is `failing`, edits are in quarantine and not restored, or a Space without access may have some |
 | `mount` | A Space is not mounted where it was, or a mount hangs |
 | `revision` | `kleyad` or `kleya-noded` is of another build than this `kleya` and refuses commands |
@@ -606,7 +606,7 @@ If there is something to say about `repo/`, `artifacts/` and `shared/`, a line s
 
 | Field | Meaning |
 |---|---|
-| `state` | `clean`, `pending`, `publishing` or `failing`: whether [shared data](spaces.md#branches-that-all-hosts-share) waits to be stored, or on a host limited to workspaces its [commits and artifacts](spaces.md#commits-of-other-hosts) |
+| `state` | `clean`, `pending`, `publishing` or `failing`: whether [shared data](spaces.md#branches-that-all-hosts-share) waits to be stored, or on a host limited to workspaces its [commits and artifacts](spaces.md#commits-of-other-hosts). `incomplete`: nothing waits, but [commits of other hosts are missing](troubleshooting.md#commits-of--are-missing-here-and-in-the-shared-data) |
 | `last_published`, `last_applied` | When this host last stored its own, and last had everything of the others, both their shared data and their contributions |
 | `diverged_refs`, `conflict_paths` | Copies of branches and files that this host and another one had changed differently. A copy of a branch disappears once you have merged it. Delete the others when you no longer need them |
 | `local_only` | What stays on this host, such as `refs/stash`, `config remote.origin.url` or `artifacts/report.txt`, if that file was not renamed into place |
