@@ -2,12 +2,15 @@
 //!
 //! It is an `flock` on the home directory itself, so it leaves no file and ends with its process.
 
-use crate::tree::{io, open_root};
+use crate::{
+    failure,
+    tree::{io, open_root},
+};
 use kleya_core::Result;
 use node_core::library::limits::LIBRARY_LOCK_RETRY_MILLISECONDS;
 use rustix::{
     fs::{flock, FlockOperation},
-    io::Errno,
+    io::{fcntl_setfd, Errno, FdFlags},
 };
 use std::{
     os::fd::OwnedFd,
@@ -93,6 +96,31 @@ impl Drop for HomeLock {
         // Closing alone would not end it at once if another thread is just starting a program,
         // which has a copy of the descriptor until then.
         let _ = flock(&self.directory, FlockOperation::Unlock);
+    }
+}
+
+/// A lock that several processes have together: this one, and every program that inherits its
+/// descriptor. It ends when the last of them has ended or closed it.
+#[derive(Debug)]
+pub struct SharedLock(OwnedFd);
+
+impl SharedLock {
+    /// Lock `directory`, which this process has just created.
+    pub fn take(directory: &Path) -> Result<Self> {
+        let directory = open_root(directory)?;
+        match judge(flock(&directory, FlockOperation::NonBlockingLockExclusive))? {
+            Answer::Held => Ok(Self(directory)),
+            Answer::Taken => Err(failure("another program has locked a new directory")),
+            Answer::Unsupported => Err(failure(
+                "the file system of ~/.config/kleya has no locks, so nobody could tell when a \
+                 harness has ended",
+            )),
+        }
+    }
+
+    /// Let the programs that this process starts from now on inherit the lock.
+    pub fn share(&self) -> Result<()> {
+        fcntl_setfd(&self.0, FdFlags::empty()).map_err(io)
     }
 }
 

@@ -8,6 +8,8 @@
 //! [`ProjectSet`] is the set of one project of the operator, whose files are kept out of the
 //! repository. This crate starts no program: a [`Repository`] says what is tracked.
 //!
+//! [`Runs`] keeps what one process of a harness gets, until it has ended.
+//!
 //! [`UserSet`] is the store for the machine of the operator. It also follows the links and
 //! variables that the operator allows, and brings configuration files back as they were.
 
@@ -28,6 +30,7 @@ mod project;
 mod projects;
 mod record;
 mod resolve;
+mod run;
 mod state;
 mod tree;
 mod user;
@@ -55,6 +58,7 @@ pub use private_dir::private_dir;
 pub use project::{ProjectSet, Repository};
 pub use projects::{KnownProject, Projects};
 pub use resolve::{Link, Surroundings};
+pub use run::{PlannedRun, Run, Runs};
 pub use user::{Moved, Request, Used, UserSet};
 
 const FILE_MODE: u32 = 0o600;
