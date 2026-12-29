@@ -281,6 +281,12 @@ impl ContributedBranches {
         refs.map(|(name, oid)| (name.clone(), *oid)).collect()
     }
 
+    /// The tags among the refs for the next holder.
+    pub fn tags(&self) -> impl Iterator<Item = (&RefName, Oid)> {
+        let tags = self.passed_on.iter().filter(|(name, _)| is_tag(name));
+        tags.map(|(name, oid)| (name, *oid))
+    }
+
     /// Leave out the refs for the next holder whose object is one of `missing`, because that
     /// cannot be contributed. A fetch makes a remote-tracking ref again, so only tags are listed.
     pub fn leave_out_missing(&mut self, missing: &BTreeSet<Oid>) {

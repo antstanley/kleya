@@ -277,3 +277,53 @@ async fn a_host_without_its_store_gets_its_own_artifacts_back() {
     a.stop().await;
     b.stop().await;
 }
+
+/// The commit and the message of a tag are in no branch, and a restore shows no tags.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quarantine_is_not_deleted_with_a_tag_that_is_nowhere_else() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0xED);
+    let (a, b) = (lab.host().await, lab.publisher().await);
+    a.attach("agent-1", false).await;
+    a.sh(GIT_REPOSITORY).await;
+    a.publish("agent-1").await;
+    b.attach("agent-1", true).await;
+    a.sh("cd ws/agent-1; echo mine > one.txt; cd ../../repo/.git
+         git tag light $(git commit-tree -m light 'main^{tree}'); git tag same main
+         git tag -a noted -m noted main; git update-ref refs/remotes/origin/main light")
+        .await;
+    let (light, noted) = (a.rev("light").await, a.rev("noted").await);
+    let fenced = Box::pin(a.daemon.daemon().flush_workspace(&name("agent-1"))).await;
+    fenced.unwrap_err();
+
+    let listed = b.quarantine().await;
+    b.restore(&listed).await;
+    let shown = &listed.id.name;
+    b.sh(&format!(
+        "git -C repo/.git branch main 'refs/remotes/space/{shown}/main'"
+    ))
+    .await;
+    let SpaceIpcResponse::Error { reason, .. } = b.delete(&listed, false).await else {
+        panic!("tags were discarded without being asked for");
+    };
+    assert!(reason.contains("has 2 commits"), "{reason}");
+    for lost in [
+        format!("refs/tags/light {light}"),
+        format!("refs/tags/noted {noted}"),
+    ] {
+        assert!(reason.contains(&lost), "{reason}");
+    }
+    // What the message says is enough to keep them.
+    b.sh(&format!(
+        "cd repo/.git; git update-ref refs/tags/light {light}
+         git update-ref refs/tags/noted {noted}"
+    ))
+    .await;
+    assert_eq!(b.delete(&listed, false).await, SpaceIpcResponse::Ok);
+    b.prints("git -C repo/.git cat-file -p noted | tail -n 1", "noted")
+        .await;
+    a.stop().await;
+    b.stop().await;
+}

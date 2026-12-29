@@ -13,6 +13,7 @@
 - The operations of `jj` arrive together with the branches and tags that they name, also if `kleya-spaced` is killed meanwhile.
 - Commits are stored after `jj bookmark delete` of a bookmark that was pushed. Before, a host that is limited to workspaces stored none until the bookmark was deleted on the remote too, and `ws release` failed with `jj printed no bookmark`.
 - A host that loses its access to the whole Space keeps the branches of a workspace that it had from a limited host. Before, it dropped them, and the next host took them for deleted.
+- `kleya space quarantine delete --yes` stops if a tag of the quarantine would be lost, and names it with its object. Before, a commit that only a tag led to was deleted without a word.
 - Taking over a workspace no longer hangs if a branch has the name of the directory in which a second value of a branch is kept.
 
 ## v0.1.0-rc.9
