@@ -1,4 +1,14 @@
 use kleya_core::Error;
+use std::{os::unix::process::ExitStatusExt as _, process::ExitStatus};
+
+/// Status of a process that a signal ended, without the number of the signal.
+pub(crate) const SIGNAL_STATUS_BASE: i32 = 128;
+
+/// The status of a program that `kleya` ran in the foreground, as a shell reports it.
+pub(crate) fn of_program(ended: ExitStatus) -> i32 {
+    let by_signal = || ended.signal().map(|signal| SIGNAL_STATUS_BASE + signal);
+    ended.code().or_else(by_signal).unwrap_or(1)
+}
 
 /// Map a domain error to the process exit code documented in `.specs/07-error-model.md`.
 #[must_use]
@@ -31,6 +41,13 @@ pub fn code_for(err: &Error) -> i32 {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_keeps_its_status_and_a_signal_adds_128() {
+        for (raw, code) in [(0, 0), (7 << 8, 7), (255 << 8, 255), (9, 137), (15, 143)] {
+            assert_eq!(of_program(ExitStatus::from_raw(raw)), code);
+        }
+    }
 
     #[test]
     fn cancelled_maps_to_130() {

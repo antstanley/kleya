@@ -15,6 +15,7 @@ use crate::{
         NodeKindArg, ProgramSecrets, ProviderCommand, SessionLimit,
     },
     envelope::{print_json_list, ProviderPluginStatus},
+    exit_code::SIGNAL_STATUS_BASE,
     interrupt::{give_way, refuse_interrupted, told_apart, wait_or_cancel},
     launch_rest::Step,
     launch_wait::{self, pair_and_wait, Progress, WaitEnd},
@@ -80,8 +81,6 @@ use tokio::{
 };
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
-/// Status of a process that a signal ended, without the number of the signal.
-const SIGNAL_STATUS_BASE: i32 = 128;
 const WAIT_RUNNING_TIMEOUT_SECS: u32 = 600;
 const STREAM_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 const LOST_OUTPUT_PAUSE: Duration = Duration::from_millis(LOST_OUTPUT_PAUSE_MILLIS);

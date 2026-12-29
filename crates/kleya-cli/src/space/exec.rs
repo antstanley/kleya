@@ -4,8 +4,7 @@ use super::{
     author, enter, host_env, jj_config, map_space_ipc_error, parse_space_name, parse_ws_name,
     send_local_space_ipc, sign_commit, start::is_absent,
 };
-use crate::caller::Kleya;
-use crate::output;
+use crate::{caller::Kleya, exit_code, output};
 use kleya_core::{secrets::other_logins, Error, Result};
 use kleya_ipc::hide_memory;
 use nix::{
@@ -25,8 +24,7 @@ use space_core::{
     },
 };
 use std::{
-    collections::BTreeMap, io, os::unix::process::CommandExt as _, path::PathBuf,
-    process::ExitStatus, time::Duration,
+    collections::BTreeMap, io, os::unix::process::CommandExt as _, path::PathBuf, time::Duration,
 };
 use tokio::process::{Child, Command};
 use tokio_util::sync::CancellationToken;
@@ -159,10 +157,6 @@ fn outcome(stopped: io::Result<()>) -> String {
     }
 }
 
-fn exit_code(status: ExitStatus) -> i32 {
-    status.code().unwrap_or(1)
-}
-
 /// End the command, which gets some time to do so itself.
 ///
 /// Only the command itself is signaled. Moving it to a process group of its own would take the
@@ -247,7 +241,7 @@ impl Target {
         // `biased`, so that a command which has ended by itself is never reported as stopped.
         let lost = tokio::select! {
             biased;
-            status = child.wait() => return Ok(exit_code(status?)),
+            status = child.wait() => return Ok(exit_code::of_program(status?)),
             lost = self.wait_until_lost(builds) => lost,
         };
         output::hint(format_args!(

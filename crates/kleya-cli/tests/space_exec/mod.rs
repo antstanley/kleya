@@ -534,6 +534,15 @@ async fn an_unwatched_program_outlives_its_workspace_but_is_not_started_in_a_los
     daemon.abort();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_program_that_a_signal_ends_has_the_status_that_a_shell_gives_it() {
+    let host = Host::new(WorkspaceLeaseState::Held);
+    let daemon = host.serve();
+    let (code, _, stderr) = output(host.exec("kill -KILL $$")).await;
+    assert_eq!(code, Some(137), "{stderr}");
+    daemon.abort();
+}
+
 /// Whoever started `kleya` signals the program, and learns by which signal it ended.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unwatched_program_takes_the_place_of_kleya() {
