@@ -56,6 +56,7 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 - [Serve OMP and Kiro from a Library, and complete Antigravity](changes/2026-12-27-library_harnesses.md)
 - [Use a Library on the operator's own machine and in one project](changes/2026-12-27-library_use.md)
 - [Make `jj` safe and complete in a Space](changes/2026-12-27-jj_first_class.md)
+- [Say how to begin in an empty workspace, and make its worktree](changes/2026-12-29-space_begin.md)
 
 ### Merged
 
