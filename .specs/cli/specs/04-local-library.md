@@ -40,14 +40,14 @@ The set is in `~/.config/kleya/in-use/user/`: the ownership record, the journal,
 
 For a request about a Library, `kleya-noded` takes the lock of its home directory too, so a Node and an operator who share an account exclude each other.
 
-**Interruption.** The next `use` or `status` completes a change that was stopped, or undoes it. SIGINT before the first write changes nothing. After it, the change is completed first. Both exit `130`. A failed write, such as on a full disk, leads back to the state before. If there is no room for that either, the journal and the originals stay, the command says so (`74`), and the next one goes on from there.
+**Interruption.** The next `use` or `status` completes a change that was stopped, or undoes it. SIGINT before the first write changes nothing. After it, the change is completed first. Both exit `130`. A failed write, such as on a full disk, leads back to the state before. If there is no room for that either, the journal and the originals stay, the command says so (`74`), and the next one goes on from there. If the record or the journal cannot be read, every command says where it is (`74`) and changes nothing, so that the originals stay.
 
 ## Bringing back what was there
 
 Merging an entry into a file can change its layout, for example when a JSON object was on one line. A Node accepts that. Here, Kleya keeps more:
 
 1. Before the first change of a configuration file that exists, `use` copies its bytes to `originals/`, and records the digest of what it writes.
-2. If the file still has that digest at the next `use`, the new set is merged into the original. At `use --none`, the original bytes are written back.
+2. If the file still has that digest at the next `use`, or is the original again, for example after a checkout of a repository, the new set is merged into the original. At `use --none`, the original bytes are written back.
 3. If somebody else has changed the file since, the original is out of date and is deleted. Kleya then changes only its own entries, as on a Node. All values and comments of others stay, the layout can differ from the first one, and stderr says so.
 
 An original can hold a secret that the user keeps in the configuration of a harness. It has mode `0600`, is never printed, and is deleted with the set.
@@ -62,7 +62,7 @@ After the last write, `use` and `use --none` read every configuration file again
 
 ## Links and moved directories
 
-**Links.** Many operators keep `~/.claude`, `~/.codex` or `~/.agents` in a repository and link to it. A link on the way to an item is the conflict `path`, as on a Node, and the message shows where it leads. With `--follow-links`, Kleya resolves the links once, prints each real directory, and records it. Later commands use the record and need no option. The files then appear in that repository, and stderr says so. A target that belongs to another user, cannot be written, or lies in a mounted Space stays a conflict. If two places lead to the same directory, for example `~/.claude/skills` to `~/.agents/skills`, each item is written and recorded once. If the home directory itself is a repository, stderr says that the files appear there, also without a link. A link outside the home directory that belongs to `root`, such as `/tmp` on macOS, is always followed.
+**Links.** Many operators keep `~/.claude`, `~/.codex` or `~/.agents` in a repository and link to it. A link on the way to an item is the conflict `path`, as on a Node, and the message shows where it leads. With `--follow-links`, Kleya resolves the links once, prints each real directory, and records it. Later commands use the record and need no option. The files then appear in that repository, and stderr says so. A target that belongs to another user, cannot be written, or lies in a mounted Space stays a conflict, and stderr does not offer the option for it. If two places lead to the same directory, for example `~/.claude/skills` to `~/.agents/skills`, each item is written and recorded once. If the home directory itself or a directory of a harness in it is a repository, stderr says that the files appear there, also without a link. A link outside the home directory that belongs to `root`, such as `/tmp` on macOS, is always followed.
 
 **Variables.** `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GROK_HOME`, `KIRO_HOME` and `XDG_CONFIG_HOME` (for `opencode`) move the directory of a harness. `use` follows the value in its own environment, prints it, and records it. An empty value counts as none. A value that is not an absolute path, and the variables of `omp` (`PI_CODING_AGENT_DIR`, `PI_CONFIG_DIR`, `OMP_PROFILE` and `PI_PROFILE`), are the conflict `machine`.
 

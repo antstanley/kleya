@@ -4,6 +4,11 @@ use super::{
     user::{for_all, one, two, Machine, GROK, NO_PATH},
     *,
 };
+use std::{
+    cell::Cell,
+    panic::{catch_unwind, AssertUnwindSafe},
+    rc::Rc,
+};
 
 /// Move `path` to `to` and leave a link.
 fn link_to(machine: &Machine, path: &str, to: &Path) {
@@ -58,6 +63,7 @@ fn a_link_is_followed_only_with_consent_and_then_remembered() {
         let link = Link {
             at: machine.home(path).canonicalize().unwrap(),
             to: file.clone(),
+            is_usable: true,
         };
         assert_eq!(refused.blocked_links.len(), 1);
         assert_eq!(refused.blocked_links[0].to, link.to);
@@ -117,6 +123,11 @@ fn a_link_that_kleya_may_not_follow_stays_a_conflict() {
     refused(&|machine| link_to(machine, ".codex", Path::new(".codex")));
     // Where the operator cannot write, or somebody else can.
     if !rustix::process::geteuid().is_root() {
+        let machine = Machine::new();
+        link_to(&machine, ".codex", Path::new("/etc"));
+        let used = machine.try_use(&one(), true, Options::default()).unwrap();
+        let usable = used.blocked_links.iter().map(|link| link.is_usable);
+        assert!(usable.eq([false]));
         refused(&|machine| link_to(machine, ".codex", Path::new("/etc")));
         refused(&|machine| {
             let to = outside(machine, "closed");
@@ -315,4 +326,61 @@ fn a_place_whose_name_cannot_be_shown_has_its_usual_one() {
     assert!(to.join("config.toml").exists());
     machine.remove();
     assert!(!to.join("config.toml").exists());
+}
+
+/// A move of the files of a harness out of a directory that Kleya created, and back, can stop
+/// anywhere. The record then names one place, and the rest of the work is at the other one.
+#[test]
+fn a_move_of_the_files_can_stop_anywhere() {
+    let moved = |machine: &mut Machine, to: Option<&Path>| {
+        machine.variables = to
+            .map(|to| ("CLAUDE_CONFIG_DIR".to_owned(), to.join("new/claude").into()))
+            .into_iter()
+            .chain(to.map(|to| ("CODEX_HOME".to_owned(), to.join("codex").into())))
+            .collect();
+    };
+    for is_back in [true, false] {
+        for_every_step(|at| {
+            let mut machine = Machine::with_settings();
+            let there = outside(&machine, "there");
+            fs::create_dir(there.join("codex")).unwrap();
+            fs::write(there.join("codex/config.toml"), CODEX_TEXT).unwrap();
+            let before = machine.snapshot();
+            moved(&mut machine, is_back.then_some(&*there));
+            machine.install(&one());
+            moved(&mut machine, (!is_back).then_some(&*there));
+            let (count, reached) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(false)));
+            let is_reached = Rc::clone(&reached);
+            machine.node.hook = Some(Rc::new(move |_, _| {
+                let now = count.replace(count.get() + 1);
+                is_reached.set(is_reached.get() || now == at);
+                assert!(now != at, "stopped by the test");
+                Ok(())
+            }));
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                drop(machine.try_use(&one(), false, Options::default()));
+            }));
+            machine.node.hook = None;
+            machine.try_remove(Options::default()).unwrap();
+            assert_eq!(machine.snapshot(), before, "{is_back} at {at}");
+            let text = fs::read_to_string(there.join("codex/config.toml")).unwrap();
+            assert_eq!(text, CODEX_TEXT, "{is_back} at {at}");
+            assert_eq!(fs::read_dir(&there).unwrap().count(), 1, "{at}");
+            assert_eq!(fs::read_dir(there.join("codex")).unwrap().count(), 1);
+            assert!(!machine.home(".config/kleya/in-use").exists(), "{at}");
+            reached.get()
+        });
+    }
+}
+
+#[test]
+fn nothing_is_left_behind_a_link_to_the_directory_of_the_state() {
+    let machine = Machine::new();
+    fs::create_dir(machine.home("dot")).unwrap();
+    symlink("dot", machine.home(".config")).unwrap();
+    let before = machine.snapshot();
+    follow(&machine, &one());
+    assert!(machine.home("dot/kleya/in-use/user").exists());
+    machine.remove();
+    assert_eq!(machine.snapshot(), before);
 }

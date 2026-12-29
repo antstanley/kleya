@@ -33,6 +33,8 @@ pub struct Link {
     pub at: PathBuf,
     /// Where the way leads in the end.
     pub to: PathBuf,
+    /// Whether Kleya can write there, so that consent is all that is missing.
+    pub is_usable: bool,
 }
 
 /// Where a place is.
@@ -111,6 +113,7 @@ pub fn resolve(
                 let link = link.map(|at| Link {
                     at,
                     to: real.clone(),
+                    is_usable: true,
                 });
                 match key_of(home.real, &real) {
                     Some(real) => {
@@ -132,9 +135,11 @@ pub fn resolve(
                 resolved
                     .conflicts
                     .push((place.to_owned(), LibraryCause::Path));
-                resolved
-                    .blocked_links
-                    .extend(link.map(|at| Link { at, to: real }));
+                resolved.blocked_links.extend(link.map(|at| Link {
+                    at,
+                    to: real,
+                    is_usable: false,
+                }));
             }
             Err(Refused) => resolved
                 .conflicts

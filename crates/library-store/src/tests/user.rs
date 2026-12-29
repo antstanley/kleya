@@ -683,3 +683,106 @@ fn an_old_copy_that_a_harness_writes_back_is_merged_again() {
         assert_eq!(machine.snapshot(), before);
     }
 }
+
+#[test]
+fn a_file_that_a_checkout_brought_back_still_has_its_original() {
+    let machine = Machine::with_settings();
+    let before = machine.snapshot();
+    machine.install(&one());
+    machine.node.write(KIRO, ONE_LINE);
+    let used = machine.try_use(&two(), false, FORCE).unwrap();
+    assert_eq!(used.report.outcome, LibraryOutcome::Changed, "{used:?}");
+    assert_eq!(used.outdated, NO_PATH);
+    assert_eq!(machine.originals(), 6);
+    assert!(machine.node.read(KIRO).contains("example.com/2"));
+    machine.remove();
+    assert_eq!(machine.snapshot(), before);
+}
+
+#[test]
+fn a_damaged_state_directory_is_named_and_changes_nothing() {
+    for name in ["library.json", "pending-library.json"] {
+        let machine = Machine::with_settings();
+        machine.install(&one());
+        let before = machine.snapshot();
+        fs::write(machine.state().join(name), "{").unwrap();
+        for error in [
+            machine.try_status().unwrap_err(),
+            machine.try_remove(FORCE).unwrap_err(),
+            machine.try_use(&two(), false, FORCE).unwrap_err(),
+        ] {
+            let text = error.to_string();
+            assert!(text.contains(".config/kleya/in-use/user"), "{text}");
+            assert!(text.contains("originals/"), "{text}");
+        }
+        assert_eq!(machine.snapshot(), before);
+        assert_eq!(machine.originals(), 6);
+    }
+    // An exchange without a journal has ended.
+    let machine = Machine::with_settings();
+    let before = machine.snapshot();
+    machine.install(&one());
+    fs::write(machine.state().join("pending-exchange.json"), "{").unwrap();
+    machine.install(&two());
+    machine.remove();
+    assert_eq!(machine.snapshot(), before);
+}
+
+#[test]
+fn a_foreign_directory_among_the_copies_stops_nothing() {
+    let machine = Machine::with_settings();
+    let before = machine.snapshot();
+    machine.install(&one());
+    fs::create_dir_all(machine.state().join("originals/0/mine")).unwrap();
+    assert_eq!(machine.status().report.items, []);
+    machine.remove();
+    assert_eq!(machine.snapshot(), before);
+    // Every copy is gone all the same.
+    assert_eq!(machine.originals(), 1);
+}
+
+#[test]
+fn the_rest_of_a_stopped_removal_goes_with_the_next_one() {
+    for left in [
+        &[][..],
+        &[".gitignore"],
+        &[".gitignore", ".kleya-library.tmp"],
+    ] {
+        let machine = Machine::new();
+        let all = machine.home(".config/kleya/in-use");
+        fs::create_dir_all(&all).unwrap();
+        for name in left {
+            fs::write(all.join(name), "*\n").unwrap();
+        }
+        machine.try_remove(DRY_RUN).unwrap();
+        assert!(all.exists());
+        machine.try_remove(Options::default()).unwrap();
+        assert!(!all.exists(), "{left:?}");
+        // What somebody else has put there stays.
+        fs::create_dir_all(&all).unwrap();
+        fs::write(all.join("mine"), "x").unwrap();
+        machine.try_remove(Options::default()).unwrap();
+        assert!(all.join("mine").exists());
+    }
+}
+
+#[test]
+fn an_error_of_the_system_names_the_file() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let machine = Machine::with_settings();
+    let before = machine.snapshot();
+    let directory = machine.home(".codex");
+    fs::set_permissions(&directory, Permissions::from_mode(0o500)).unwrap();
+    let error = machine.try_use(&one(), false, Options::default());
+    let error = error.unwrap_err().to_string();
+    fs::set_permissions(&directory, Permissions::from_mode(0o700)).unwrap();
+    assert!(error.contains(CODEX), "{error}");
+    assert!(error.contains("the earlier state is back"), "{error}");
+    let mut after = machine.snapshot();
+    after.retain(|path, _| path != ".codex");
+    let mut before = before;
+    before.retain(|path, _| path != ".codex");
+    assert_eq!(after, before);
+}

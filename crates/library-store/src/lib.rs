@@ -5,8 +5,8 @@
 //! changes nothing that is not in there, and never follows a link below the home directory. The
 //! caller holds the [`HomeLock`], and keeps everybody else out of the state directory.
 //!
-//! [`UserSet`] is the store for the machine of the operator. It also follows the links and variables
-//! that the operator allows, and brings configuration files back as they were.
+//! [`UserSet`] is the store for the machine of the operator. It also follows the links and
+//! variables that the operator allows, and brings configuration files back as they were.
 
 mod attributes;
 mod change;

@@ -1,7 +1,7 @@
 //! Copies of configuration files from before the first change: `<state_dir>/originals/`.
 //!
-//! To merge an entry can change the layout of a file. While the file is as Kleya wrote it, a new set
-//! is therefore merged into the copy, and the bytes of the copy are written back at the end. A copy
+//! To merge an entry can change the layout of a file. While the file is as Kleya wrote it, a new
+//! set is therefore merged into the copy, and the bytes of the copy are written back at the end. A copy
 //! can hold a secret of the operator. No error quotes it.
 
 use crate::{
@@ -92,7 +92,10 @@ impl Originals<'_> {
         }
         let has_entries = from.is_some_and(|from| from.configs.contains_key(path));
         let is_before = if has_entries {
-            before.as_ref().is_some_and(|before| before.written == now)
+            // Also as it was before Kleya, which a checkout of a repository brings back.
+            before
+                .as_ref()
+                .is_some_and(|before| before.written == now || before.blake3 == now)
         } else {
             after.as_ref().is_some_and(|after| after.blake3 == now)
         };
@@ -126,7 +129,8 @@ impl Originals<'_> {
             let has_entries = old.is_some_and(|old| old.configs.contains_key(path));
             let original = if has_entries {
                 let known = old.and_then(|old| old.original(path));
-                match known.filter(|known| known.written == digest(&now)) {
+                let now = digest(&now);
+                match known.filter(|known| known.written == now || known.blake3 == now) {
                     Some(known) => self.read(known)?,
                     None => None,
                 }
@@ -175,13 +179,18 @@ impl Originals<'_> {
         let kept = set.into_iter().flat_map(|set| set.originals.values());
         let kept: Vec<String> = kept.map(|copy| name_of(&copy.blake3)).collect();
         self.0.remove_leftover(&format!("{DIRECTORY}/x"))?;
+        let mut cleaned = Ok(());
         for name in self.0.names(DIRECTORY)? {
             let path = format!("{DIRECTORY}/{name}");
             if !kept.contains(&path) {
-                let found = self.0.read(&path, LIBRARY_CONFIG_BYTES_MAX)?;
-                self.0.remove(&path, (&found, LIBRARY_CONFIG_BYTES_MAX))?;
+                // What cannot be removed does not keep the others, which can hold secrets.
+                let removed = self.0.read(&path, LIBRARY_CONFIG_BYTES_MAX);
+                let removed = removed
+                    .and_then(|found| self.0.remove(&path, (&found, LIBRARY_CONFIG_BYTES_MAX)));
+                cleaned = cleaned.and(removed.map(|_| ()));
             }
         }
+        cleaned?;
         if kept.is_empty() {
             self.0.remove_empty_directory(DIRECTORY)?;
         }

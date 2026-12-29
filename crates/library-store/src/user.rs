@@ -68,7 +68,9 @@ pub struct Used {
     pub harnesses: Vec<HarnessId>,
     /// Real directories outside of the usual places, with the variable that names each.
     pub led: Vec<(PathBuf, Option<&'static str>)>,
-    /// Links that Kleya may follow only with consent.
+    /// Files that the set has or would have.
+    pub files: Vec<PathBuf>,
+    /// Links that Kleya may follow only with consent, or cannot follow.
     pub blocked_links: Vec<Link>,
     /// Configuration files that somebody else has changed, so that their layout can differ.
     pub outdated: Vec<PathBuf>,
@@ -91,6 +93,7 @@ impl Used {
             source: None,
             harnesses: Vec::new(),
             led: Vec::new(),
+            files: Vec::new(),
             blocked_links: Vec::new(),
             outdated: Vec::new(),
             moved: Vec::new(),
@@ -201,47 +204,82 @@ impl<'a> UserSet<'a> {
             .file_name()
             .and_then(|name| name.to_str());
         let tree = Tree::open(all)?;
+        tree.remove_leftover(IGNORE_FILE)?;
         let is_gone = tree.remove_empty_directory(name.unwrap_or_default())?;
-        if is_gone && tree.names("")? == [IGNORE_FILE] {
+        // A removal that was stopped can have taken this file already.
+        if is_gone && tree.names("")?.iter().all(|name| name == IGNORE_FILE) {
             let before = tree.read(IGNORE_FILE, LIBRARY_CONFIG_BYTES_MAX)?;
-            tree.remove(IGNORE_FILE, (&before, LIBRARY_CONFIG_BYTES_MAX))?;
+            if before != Found::Absent {
+                tree.remove(IGNORE_FILE, (&before, LIBRARY_CONFIG_BYTES_MAX))?;
+            }
             let name = all.file_name().and_then(|name| name.to_str());
             Tree::open(parent(all)?)?.remove_empty_directory(name.unwrap_or_default())?;
             // The deepest first.
             for path in self.directories_above(|_| true).iter().rev() {
                 if created.contains(path) {
-                    self.store.home.remove_empty_directory(path)?;
+                    // One above it can be a link of the operator.
+                    let path = self.store.home_path.join(path);
+                    let name = path.file_name().and_then(|name| name.to_str());
+                    let above = Tree::open(parent(&path)?)?;
+                    above.remove_empty_directory(name.unwrap_or_default())?;
                 }
             }
         }
         Ok(())
     }
 
-    /// Make the files of a record known that are outside the home directory.
-    fn reach(&mut self, record: Option<&Record>) -> Result<()> {
-        let Some(record) = record else {
-            return Ok(());
-        };
-        for (_, real) in record.places().iter() {
-            self.store.home.add(real, &record.directories)?;
+    /// Make every path known that is outside the home directory and that a record or a stopped
+    /// exchange names. After a harness has moved, some are at none of the places of the record.
+    fn reach(&mut self, records: &[&Record], exchanged: Option<&str>) -> Result<()> {
+        let directories = records.iter().flat_map(|record| &record.directories);
+        let created: BTreeSet<String> = directories.cloned().collect();
+        for record in records {
+            let places = record.places();
+            let paths = places.iter().map(|(_, real)| real).chain(record.paths());
+            for path in paths {
+                self.store.home.add(path, &created)?;
+            }
+        }
+        for path in created.iter().map(String::as_str).chain(exchanged) {
+            self.store.home.add(path, &created)?;
         }
         Ok(())
+    }
+
+    /// Say where the record is, because nobody can bring the files back without it.
+    fn in_state<T>(&self, result: Result<T>) -> Result<T> {
+        result.map_err(|error| {
+            tracing::debug!(%error, "the state of the set cannot be read");
+            failure(&format!(
+                "the record in {} cannot be read: it is damaged, or another version of Kleya wrote \
+                 it. Copies of your settings are in originals/ there, so keep it",
+                self.store.state_path.display()
+            ))
+        })
     }
 
     /// End a change that was stopped, and read the record.
     fn settled(&mut self) -> Result<Option<Record>> {
         let (record, journal) = {
             let disk = self.store.disk();
-            (disk.record()?, disk.journal()?)
+            (
+                self.in_state(disk.record())?,
+                self.in_state(disk.journal())?,
+            )
         };
-        let has_journal = journal.is_some();
-        self.reach(record.as_ref())?;
-        self.reach(journal.and_then(|journal| journal.next).as_ref())?;
-        if has_journal {
+        if let Some(journal) = journal {
+            let exchanged = self.in_state(self.store.disk().exchanged())?;
+            let records: Vec<_> = record.iter().chain(&journal.next).collect();
+            self.reach(&records, exchanged.as_deref())?;
             self.store.recover()?;
         } else if self.is_present {
-            // A change that ended before its journal was there can have left copies.
-            self.store.disk().clean(record.as_ref())?;
+            let records: Vec<_> = record.iter().collect();
+            self.reach(&records, None)?;
+            // A change that ended before its journal was there can have left copies. They are in
+            // the way of nothing.
+            if let Err(error) = self.store.disk().clean(record.as_ref()) {
+                tracing::warn!(%error, "old copies in the state directory are not removed");
+            }
         }
         self.store.attached()
     }
@@ -288,6 +326,7 @@ impl<'a> UserSet<'a> {
         let (mut next, conflicts) =
             plan::next_record(&store.home, library, &rendered, old.as_ref(), Some(set))?;
         let mut plan = store.compare(old.as_ref(), Some(&next), request.options.force)?;
+        let files: BTreeSet<String> = next.paths().map(str::to_owned).collect();
         plan.items.extend(conflicts);
         let outcome = outcome_of(old.as_ref(), &next, &plan, request.options.dry_run);
         let (mut attached, mut outdated) = (old.clone(), BTreeSet::new());
@@ -313,6 +352,7 @@ impl<'a> UserSet<'a> {
         self.add_needs(&mut report, library, &harnesses, around.search_path);
         let mut used = self.used(report, library, &harnesses, &resolved);
         used.outdated = self.paths(&outdated);
+        used.files = self.paths(&files);
         Ok(used)
     }
 
@@ -325,7 +365,8 @@ impl<'a> UserSet<'a> {
     pub fn remove(&mut self, options: Options, begin: &dyn Fn() -> Result<()>) -> Result<Used> {
         let old = self.settled()?;
         let Some(old) = old else {
-            if self.is_present && !options.dry_run {
+            let all = parent(self.store.state_path)?;
+            if !options.dry_run && all.try_exists()? {
                 self.remove_state(&BTreeSet::new())?;
             }
             let outcome = if options.dry_run {

@@ -78,7 +78,8 @@ fn keep_attributes(old: &OwnedFd, found: &Stat, file: &File) -> Result<()> {
 /// Longest value of an attribute and longest list of names, in bytes. It is the limit of Linux.
 const ATTRIBUTE_BYTES_MAX: usize = 65_536;
 
-/// Pass over a failure for an attribute of the system, which it sets by itself and may keep from us.
+/// Pass over a failure for an attribute of the system, which it sets by itself and may keep from
+/// us.
 fn unless_ours(name: &[u8]) -> impl Fn(Errno) -> Result<()> + '_ {
     let is_ours = name.starts_with(b"user.") || name.starts_with(b"system.posix_acl");
     move |error| if is_ours { Err(io(error)) } else { Ok(()) }

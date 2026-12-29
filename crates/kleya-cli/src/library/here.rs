@@ -14,7 +14,7 @@ use node_core::library::{
     limits::LIBRARY_LOCK_WAIT_SECONDS, HarnessId, Library, LibraryItemState, LibraryOutcome,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     io,
     path::{Path, PathBuf},
@@ -261,6 +261,17 @@ fn repository_of(path: &Path) -> Option<&Path> {
     path.ancestors().find(is_repository)
 }
 
+/// The repositories in which `files` appear. One above the home directory is not the operator's.
+fn repositories_of<'a>(files: &'a [PathBuf], home: &Path) -> BTreeSet<&'a Path> {
+    let home = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
+    let directories: BTreeSet<&Path> = files.iter().filter_map(|file| file.parent()).collect();
+    let found = directories.into_iter().filter_map(|directory| {
+        let repository = repository_of(directory)?;
+        (repository.starts_with(&home) || !directory.starts_with(&home)).then_some(repository)
+    });
+    found.collect()
+}
+
 /// Say on stderr what the operator should know or do about the change.
 fn advise(used: &Used, machine: &Machine, args: &LibraryUseArgs) {
     let outcome = used.report.outcome;
@@ -293,16 +304,7 @@ fn advise(used: &Used, machine: &Machine, args: &LibraryUseArgs) {
         }
         return;
     }
-    let mut repositories: Vec<_> = used
-        .led
-        .iter()
-        .map(|(path, _)| repository_of(path))
-        .collect();
-    // One for the whole home directory concerns every file.
-    repositories.push(repository_of(&machine.home).filter(|path| *path == machine.home));
-    repositories.sort_unstable();
-    repositories.dedup();
-    for repository in repositories.into_iter().flatten() {
+    for repository in repositories_of(&used.files, &machine.home) {
         output::hint(format_args!(
             "files of the Library appear in your repository {}",
             repository.display()
@@ -332,6 +334,15 @@ fn advise_refused(used: &Used) {
         output::hint("  --force gives up what was modified or is missing");
     }
     for link in &used.blocked_links {
+        if !link.is_usable {
+            output::hint(format_args!(
+                "  {} is a symlink to {}, which Kleya cannot use: it belongs to another user, or \
+                 you cannot write there",
+                link.at.display(),
+                link.to.display()
+            ));
+            continue;
+        }
         output::hint(format_args!(
             "  {} is a symlink, and the files would go to {}: add --follow-links to allow that",
             link.at.display(),
@@ -370,5 +381,22 @@ mod tests {
             }
             std::fs::remove_dir(&marker).unwrap();
         }
+    }
+
+    #[test]
+    fn the_repositories_of_the_operator_are_those_with_a_file() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        for name in [".git", "home/.claude/.git", "home/unused/.git", "dot/.jj"] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+        }
+        let files = ["home/.claude/skills/a/b", "home/.codex/c", "dot/kiro.json"];
+        let files = files.map(|file| root.join(file));
+        let found = repositories_of(&files, &root.join("home"));
+        let expected = [root.join("dot"), root.join("home/.claude")];
+        assert!(found.into_iter().eq(expected.iter()), "{expected:?}");
+        // The whole home directory.
+        std::fs::create_dir(root.join("home/.git")).unwrap();
+        assert_eq!(repositories_of(&files, &root.join("home")).len(), 3);
     }
 }

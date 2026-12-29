@@ -77,11 +77,11 @@ After a change, stderr says for each harness what a session that runs already ne
 - **A server that needs a credential is left out.** This release cannot give it one. Everything else is installed, stderr names the server, and the exit code is `1`.
 - **`default_library` has no effect here.** It is for `kleya launch`.
 
-**Your settings are in a repository?** If `~/.codex` or `~/.claude` is a link, for example into a repository with your dotfiles, `use` refuses it and shows where it leads. Add `--follow-links` once to allow it. The files of the Library then appear in that repository, so take care not to commit them.
+**Your settings are in a repository?** If `~/.codex` or `~/.claude` is a link, for example into a repository with your dotfiles, `use` refuses it and shows where it leads. Add `--follow-links` once to allow it. The files of the Library then appear in that repository, so take care not to commit them. stderr also names the repository if a directory such as `~/.claude` is one itself.
 
 **You moved a directory?** `use` follows `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GROK_HOME`, `KIRO_HOME` and `XDG_CONFIG_HOME` if they are set, and says so. They must be absolute paths. If one changes later, `status` shows `drifted` with both directories, and the next `use` moves the files. Kleya cannot follow the variables of OMP, such as `PI_CODING_AGENT_DIR`: unset them, or leave OMP out with `--harness`.
 
-Kleya keeps its records and the copies in `~/.config/kleya/in-use/`. The copies can hold secrets that you wrote into your settings, so only you can read them, and Git ignores the directory. `use --none` deletes it.
+Kleya keeps its records and the copies in `~/.config/kleya/in-use/`. The copies can hold secrets that you wrote into your settings, so only you can read them, and Git ignores the directory. `use --none` deletes it. Do not change or delete it yourself: without it, Kleya no longer knows which entries are its own. If it is damaged, see [Troubleshooting](troubleshooting.md#the-record-of-kleya-library-use-cannot-be-read-exit-74).
 
 ## Put it on Nodes
 

@@ -933,6 +933,17 @@ Nothing was changed on this machine. Each `conflict` row names the item and the 
 
 If a command exits `74` with `another program is changing a Library in this home directory`, nothing was changed. Wait for the other `kleya` and repeat it. If the reason is `the file system of the home directory has no locks`, Kleya cannot work there, because two commands at once could damage your settings.
 
+If the reason is `... must be a directory of your own user with mode 0700`, somebody has changed the directory in which Kleya keeps its record. Look at who owns it, and take the rights of others away with `chmod 700`.
+
+## The record of `kleya library use` cannot be read (exit `74`)
+
+`kleya library use` keeps a record of what it wrote in `~/.config/kleya/in-use/user/`. If that record is damaged, Kleya changes nothing, because it no longer knows which entries are yours. If a newer `kleya` wrote it, use that version again. Otherwise clean up by hand:
+
+1. End your harnesses, and copy `~/.config/kleya/in-use/` to a safe place. It can hold secrets from your settings.
+2. Each file in its `originals/` is a configuration file as it was before the first `use`. The names say nothing, so look inside. If you changed nothing since, copy it back over the file of the harness. Otherwise remove the servers of the Library from that file.
+3. Delete the skills of the Library, and `kleya-library`, from the `skills` directories of your harnesses. `kleya library check` prints where each harness gets them.
+4. Delete `~/.config/kleya/in-use/`, and run `kleya library use` again.
+
 ## `kleya update` issues
 
 - **Exit `2` in non-interactive shells:** `kleya update` refuses to prompt when stdin is not a terminal; pass `kleya update --yes` (or `--check` to inspect only).

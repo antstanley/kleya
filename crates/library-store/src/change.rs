@@ -93,6 +93,13 @@ impl Disk<'_> {
         Ok(journal)
     }
 
+    /// The configuration file whose exchange was stopped, if any.
+    pub fn exchanged(&self) -> Result<Option<String>> {
+        Ok(self
+            .load::<Exchange>(EXCHANGE)?
+            .map(|exchange| exchange.path))
+    }
+
     /// Whether there is a journal, readable or not.
     pub fn has_journal(&self) -> Result<bool> {
         Ok(self.state.read(JOURNAL, 0)? != Found::Absent)
@@ -234,8 +241,10 @@ impl Disk<'_> {
     /// Remove copies and contents that belong to nothing any more.
     pub fn clean(&self, attached: Option<&Record>) -> Result<()> {
         self.state.remove_leftover(RECORD)?;
-        self.originals().clean(attached)?;
-        self.contents.clean(attached)
+        // Without a journal, no exchange is under way.
+        self.forget(EXCHANGE)?;
+        let copies = self.originals().clean(attached);
+        self.contents.clean(attached).and(copies)
     }
 
     /// Put back what the record of the earlier state says.
@@ -309,13 +318,13 @@ impl Disk<'_> {
         let mut leftover = Leftover::default();
         if let Some(to) = way.to {
             for (path, file) in &to.files {
-                self.write_file(path, file, to, way)?;
+                at(path, self.write_file(path, file, to, way))?;
             }
         }
         self.merge_configs(way, &mut leftover)?;
         for (path, file) in way.from.iter().flat_map(|from| &from.files) {
             if way.to.is_none_or(|to| !to.files.contains_key(path)) {
-                self.remove_file(path, file, way, &mut leftover)?;
+                at(path, self.remove_file(path, file, way, &mut leftover))?;
             }
         }
         Ok(leftover)
@@ -325,7 +334,7 @@ impl Disk<'_> {
         let records = way.from.into_iter().chain(way.to);
         let configs: BTreeSet<_> = records.flat_map(|record| record.configs.keys()).collect();
         for path in configs {
-            self.merge_config(path, way, leftover)?;
+            at(path, self.merge_config(path, way, leftover))?;
         }
         Ok(())
     }
@@ -475,7 +484,10 @@ impl Disk<'_> {
         let Some(exchange) = self.load::<Exchange>(EXCHANGE)? else {
             return Ok(());
         };
-        let is = |found: &Found, wanted: &Blake3Digest| matches!(found, Found::File { bytes, .. } if digest(bytes) == *wanted);
+        let is = |found: &Found, wanted: &Blake3Digest| match found {
+            Found::File { bytes, .. } => digest(bytes) == *wanted,
+            _ => false,
+        };
         let is_to = |found: &Found| match &exchange.to {
             Some(to) => is(found, to),
             None => *found == Found::Absent,
@@ -520,6 +532,17 @@ fn disturbed() -> Error {
 
 fn blocked(path: &str, cause: LibraryCause) -> Error {
     failure(&format!("{path} {}", cause.reason()))
+}
+
+/// Say at which file the system refused something. An error of Kleya names what it is about.
+fn at<T>(path: &str, result: Result<T>) -> Result<T> {
+    result.map_err(|error| match error {
+        Error::Io(error) if error.get_ref().is_none() => {
+            let text = format!("{path}: {error}");
+            Error::Io(std::io::Error::new(error.kind(), text))
+        }
+        other => other,
+    })
 }
 
 /// The words of an error without its category.
