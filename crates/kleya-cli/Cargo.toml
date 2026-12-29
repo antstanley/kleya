@@ -62,6 +62,7 @@ security-framework = "3.7"
 async-trait = { workspace = true }
 kleya-daemon = { path = "../kleya-daemon" }
 kleya-net = { path = "../kleya-net" }
+library-store = { path = "../library-store" }
 node-daemon = { path = "../node-daemon" }
 space-daemon = { path = "../space-daemon" }
 space-nfs = { path = "../space-nfs" }

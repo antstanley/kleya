@@ -53,7 +53,7 @@ Guidance for coding agents working in the `kleya` repository. Read the relevant 
 
 ## 2. Workspace Architecture & Hard Boundaries
 
-`kleya` is a 15-crate hexagonal Rust workspace shipping 6 binaries (`kleya`, `kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-aws`, `kleya-enroll-aws`) across two plugin tiers:
+`kleya` is a 16-crate hexagonal Rust workspace shipping 6 binaries (`kleya`, `kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-aws`, `kleya-enroll-aws`) across two plugin tiers:
 
 - **Tier 1 (long-running capability daemons):** `kleya-noded` and `kleya-spaced` communicate with `kleyad` over owner-only `0600` `AF_UNIX` sockets (`kleya-ipc` `v1`).
 - **Tier 2 (short-lived stdio JSON-RPC plugins):** `kleya-node-<provider>` (`node-provider/v1`), `kleya-enroll-<provider>` (`enroll-provider/v1`), and `kleya-auth-<name>` (`describe`/`issue`), discovered only from trusted `bin_dir` paths.
@@ -71,6 +71,7 @@ Guidance for coding agents working in the `kleya` repository. Read the relevant 
 | `crates/kleya-auth-aws` | lib | Lightweight AWS SSO + STS `GetCallerIdentity` session auth for `kleya` | `.specs/11-credentials-and-sso.md` |
 | `crates/kleya-cli` | `kleya` | Thin operator/agent CLI over `kleya-ipc` and Tier 2 stdio plugins | `.specs/cli/`, `.specs/02-cli-surface.md` |
 | `crates/node-core` | lib | `kleya/node/1` frames, readiness probes, `RemoteMachine`/`RemoteJob`, `node-provider/v1` types | `.specs/nodes/` |
+| `crates/library-store` | lib | Applies a Library to a home directory: ownership record, merge, journal, home lock | `.specs/changes/2026-12-26-node_library.md`, `.specs/architecture-principles.md` |
 | `crates/node-daemon` | `kleya-noded` | Remote Node capability daemon: `.config/`, PTY/pipe `exec` & `harness`, resumable BLAKE3 `copy` | `.specs/nodes/specs/01..04` |
 | `crates/kleya-node-aws` | `kleya-node-aws` | Reference `node-provider/v1` plugin (EC2/SSM/IAM/KMS/STS) + Floci & `insta` tests | `.specs/nodes/specs/05-compute-provider-plugins.md` |
 | `crates/space-core` | lib | Spaces domain model, hybrid PQ crypto, FastCDC, `.spack`, leases, `jj`/`git` helpers | `.specs/spaces/specs/01..04` |
@@ -84,6 +85,7 @@ Guidance for coding agents working in the `kleya` repository. Read the relevant 
    - `kleya-core`, `node-core`, and `space-core` import **no** cloud SDKs, `iroh`, or OS mount crates.
    - `kleyad` (`kleya-daemon`) and `kleya-net` import **zero** cloud SDKs; `kleya-net` is the **only** crate that depends on `iroh`.
    - `kleya-cli` links only `kleya-auth-aws` (SSO/STS) and **zero** compute SDKs (`ec2`/`ssm`/`iam`/`kms`), **zero** `iroh`, **zero** `space-nfs`, **zero** `redb`, and **zero** `aws-sdk-s3`.
+   - `library-store` is the only crate that writes a Library into a home directory. It imports **no** network, cloud or OS mount crate, starts no program, and does not know `RemoteMachine`.
    - Spaces crates never depend on `node-core` or any compute provider plugin.
    - Do not reintroduce the retired monolithic `kleya-aws` crate; keep AWS split across `kleya-auth-aws`, `kleya-node-aws`, and `kleya-enroll-aws`.
 2. **Post-quantum & BLAKE3 crypto discipline:**

@@ -87,6 +87,11 @@ impl Disk<'_> {
         Ok(journal)
     }
 
+    /// Whether there is a journal, readable or not.
+    pub fn has_journal(&self) -> Result<bool> {
+        Ok(self.state.read(JOURNAL, 0)? != Found::Absent)
+    }
+
     fn load<T: for<'a> Deserialize<'a>>(&self, path: &str) -> Result<Option<T>> {
         match self.state.read(path, LIBRARY_RECORD_BYTES_MAX)? {
             Found::Absent => Ok(None),

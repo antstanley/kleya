@@ -13,7 +13,6 @@ pub mod codec;
 pub mod copy;
 pub mod credentials;
 pub mod groups;
-pub mod library;
 pub mod process;
 pub mod programs;
 pub mod readiness;

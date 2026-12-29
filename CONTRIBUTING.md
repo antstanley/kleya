@@ -6,7 +6,7 @@ This guide is written for both humans and coding agents. It covers the repo layo
 
 ```text
 kleya/
-├── Cargo.toml                      # workspace (15 crates) + dependency catalog + [workspace.metadata.dist] + [profile.dist]
+├── Cargo.toml                      # workspace (16 crates) + dependency catalog + [workspace.metadata.dist] + [profile.dist]
 ├── package.json                    # root pnpm workspace manifest (infra/downloads checks)
 ├── pnpm-workspace.yaml             # pnpm workspace packages (infra/*)
 ├── install.sh                      # hardened https://dl.kleya.dev installer (BLAKE3 + Sigstore)
@@ -24,6 +24,7 @@ kleya/
 │   ├── kleya-auth-aws/             # lightweight AWS SSO + STS GetCallerIdentity verifier for `kleya`
 │   ├── kleya-enroll-aws/           # `kleya-enroll-aws` binary: enroll-provider/v1 IMDSv2 + KMS Decrypt helper
 │   ├── node-core/                  # Nodes wire protocol, readiness probes, RemoteMachine/RemoteJob, node-provider/v1
+│   ├── library-store/              # applies a Library to a home directory: ownership, merge, journal, lock
 │   ├── node-daemon/                # `kleya-noded` binary: remote Node machine/job/PTY/copy capability daemon
 │   ├── kleya-node-aws/             # `kleya-node-aws` binary: node-provider/v1 EC2/SSM/IAM/KMS plugin + Floci tests
 │   ├── space-core/                 # Spaces domain model, hybrid PQ crypto, FastCDC, .spack, leases, VCS helpers
@@ -291,7 +292,7 @@ jj tag set v$NEW -r main            # or: git tag -a v$NEW main -m "v$NEW"
 git push origin v$NEW               # triggers release.yml
 
 # 5. Wait for release.yml (~30 min — macOS LTO dominates):
-#    - validate: checks tag matches all 15 crates + Cargo.lock
+#    - validate: checks tag matches all 16 crates + Cargo.lock
 #    - build-binaries: checks Cargo.lock, builds & smoke-tests all 6 binaries x 3 targets,
 #      packages `<package>-<target>.tar.xz` archives, checks glibc <= 2.34 on Linux, stages
 #      raw Linux binaries, and attaches SLSA build provenance attestations

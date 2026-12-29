@@ -2,7 +2,6 @@
 
 use super::super::record::{FileRecord, Source};
 use super::*;
-use crate::process::Settings;
 use node_core::library::harness::{FileSource, RenderedFile};
 use std::rc::Rc;
 
@@ -81,33 +80,55 @@ fn a_dry_run_does_not_miss_programs_that_the_library_brings() {
 }
 
 #[test]
-fn a_command_of_mise_is_missing_until_its_shim_has_a_target() {
-    let mut node = Node::new();
-    let shims = ".local/share/mise/shims";
-    let servers = json!({ "issues": { "command": "npx", "args": ["-y", "a@1.2.3"] } });
-    let library = library("team", &[], servers);
-    let is_missing = |node: &Node| {
-        let home = PathBuf::from(node.home("").to_str().unwrap().trim_end_matches('/'));
-        let run_dir = Path::new("/run/kleya");
-        let settings = Settings::resolve(&home, run_dir, &node.machine, None).unwrap();
-        // The system that runs the test can have an `npx` of its own.
-        let directories = settings.search_path().split(':');
-        let own: Vec<_> = directories
-            .filter(|directory| Path::new(directory).starts_with(&home))
-            .collect();
-        !commands::missing(&library, Path::new("/"), &own.join(":")).is_empty()
+fn what_is_attached_and_what_was_going_to_be_are_told_apart() {
+    let node = Node::new();
+    assert_eq!(
+        node.with(|store| store.attached_or_pending().unwrap().len()),
+        0
+    );
+    node.attach(&first());
+    let names = |node: &Node| {
+        node.with(|store| {
+            let attached = store.attached_or_pending().unwrap();
+            let names = attached.iter().map(|attached| attached.name().to_string());
+            names.collect::<Vec<_>>()
+        })
     };
-    assert!(is_missing(&node));
-    fs::create_dir_all(node.home(shims)).unwrap();
-    symlink(node.home("mise"), node.home(shims).join("npx")).unwrap();
-    assert!(is_missing(&node), "the target of the shim is gone");
-    node.write("mise", "#!/bin/sh\n");
-    fs::set_permissions(node.home("mise"), Permissions::from_mode(0o755)).unwrap();
-    assert!(!is_missing(&node));
-    // A `PATH` of the user replaces all of it.
-    let path = node.home("bin").to_str().unwrap().to_owned();
-    node.machine.env.insert("PATH".into(), path);
-    assert!(is_missing(&node));
+    assert_eq!(names(&node), ["team"]);
+    node.with(|store| {
+        let attached = store.attached_or_pending().unwrap();
+        let paths: Vec<_> = attached[0].paths().collect();
+        assert!(
+            paths.contains(&SKILL) && paths.contains(&CODEX),
+            "{paths:?}"
+        );
+        assert_eq!(
+            attached[0].harnesses().unwrap(),
+            first().index().harnesses.clone()
+        );
+    });
+    // Once the contents are gone, it can be any of them.
+    fs::remove_dir_all(node.state().join("library")).unwrap();
+    node.with(|store| {
+        let attached = store.attached_or_pending().unwrap();
+        assert_eq!(attached[0].harnesses().unwrap(), HarnessId::ALL);
+    });
+    assert!(!node.with(|store| store.is_interrupted().unwrap()));
+    let record = fs::read_to_string(node.state().join("library.json")).unwrap();
+    let next = record.replace("\"team\"", "\"next\"");
+    let journal = json!({
+        "version": 1,
+        "next": serde_json::from_str::<Value>(&next).unwrap(),
+        "seen": { "files": {}, "entries": {} },
+    });
+    let path = node.state().join("pending-library.json");
+    fs::write(&path, journal.to_string()).unwrap();
+    assert!(node.with(|store| store.is_interrupted().unwrap()));
+    assert_eq!(names(&node), ["team", "next"]);
+    // A journal that nobody can read counts too, and is an error for who has to know it.
+    fs::write(&path, "x").unwrap();
+    assert!(node.with(|store| store.is_interrupted().unwrap()));
+    node.with(|store| store.attached_or_pending().map(|_| ()).unwrap_err());
 }
 
 #[test]

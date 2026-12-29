@@ -25,7 +25,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - name: Verify tag matches all 15 workspace crates and Cargo.lock
+      - name: Verify tag matches all 16 workspace crates and Cargo.lock
         id: check
         env:
           REF_NAME: ${{ github.ref_name }}
@@ -42,8 +42,8 @@ jobs:
 
           root_toml = tomllib.loads(pathlib.Path("Cargo.toml").read_text())
           members = root_toml["workspace"]["members"]
-          if len(members) != 15:
-              sys.exit(f"error: expected 15 workspace members, found {len(members)}")
+          if len(members) != 16:
+              sys.exit(f"error: expected 16 workspace members, found {len(members)}")
 
           member_names = {}
           errors = []

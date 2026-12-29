@@ -13,24 +13,6 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
-/// Ensure `dir` exists as an owner-only (`0700`) non-symlink directory.
-///
-/// # Errors
-///
-/// Returns I/O or ownership/permission errors if `dir` is not private.
-pub fn private_dir(dir: &Path) -> Result<()> {
-    DirBuilder::new().mode(0o700).recursive(true).create(dir)?;
-    let meta = fs::symlink_metadata(dir)?;
-    if meta.is_symlink()
-        || !meta.is_dir()
-        || meta.mode() & 0o077 != 0
-        || meta.uid() != rustix::process::geteuid().as_raw()
-    {
-        return Err(failure("expected a private Kleya state directory"));
-    }
-    Ok(())
-}
-
 /// Read a bounded regular file without following symlinks or blocking on FIFOs.
 ///
 /// # Errors

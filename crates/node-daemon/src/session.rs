@@ -561,10 +561,21 @@ async fn with_machine_store<T: Send + 'static>(
     ctx: &SessionContext,
     f: impl FnOnce(&MachineStore<'_>) -> Result<T> + Send + 'static,
 ) -> Result<T> {
+    with_locked_store(ctx, |_| Ok(library::HomeAccess::Unlocked), f).await
+}
+
+/// Run `f` with the lock of the machine settings, and take that of the home directory with
+/// `lock_home` before it, so that everybody who takes both does so in this order.
+async fn with_locked_store<T: Send + 'static>(
+    ctx: &SessionContext,
+    lock_home: impl FnOnce(&Path) -> Result<library::HomeAccess> + Send + 'static,
+    f: impl FnOnce(&MachineStore<'_>) -> Result<T> + Send + 'static,
+) -> Result<T> {
     let home = ctx.home_dir.clone();
     let state = ctx.state_dir.clone();
     tokio::task::spawn_blocking(move || {
-        crate::storage::private_dir(&state)?;
+        library_store::private_dir(&state)?;
+        let access = lock_home(&home)?;
         let gate = std::fs::File::options()
             .write(true)
             .create(true)
@@ -573,7 +584,7 @@ async fn with_machine_store<T: Send + 'static>(
             .custom_flags(nix::libc::O_NOFOLLOW)
             .open(state.join("machine.lock"))?;
         gate.lock()?;
-        library::recover(&home, &state);
+        library::recover(&home, &state, &access);
         f(&MachineStore {
             home: &home,
             state: &state,

@@ -85,7 +85,13 @@ enum Way {
     Refused(LibraryCause),
 }
 
-fn io(error: Errno) -> Error {
+/// Open a directory whose own path may contain links.
+pub fn open_root(root: &Path) -> Result<OwnedFd> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    open(root, flags, Mode::empty()).map_err(io)
+}
+
+pub fn io(error: Errno) -> Error {
     Error::Io(error.into())
 }
 
@@ -106,9 +112,8 @@ fn permissions(mode: u32) -> Mode {
 impl Tree {
     /// Open the directory `root`, whose own path may contain links.
     pub fn open(root: &Path) -> Result<Self> {
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
         Ok(Self {
-            root: open(root, flags, Mode::empty()).map_err(io)?,
+            root: open_root(root)?,
             unsynced: RefCell::default(),
             #[cfg(test)]
             hook: None,

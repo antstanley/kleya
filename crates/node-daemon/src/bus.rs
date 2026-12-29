@@ -9,7 +9,6 @@ use crate::{
         close_session_on_bus, sanitize_reason, serve_session, ControlChannel, SessionContext,
         SessionStreams,
     },
-    storage::private_dir,
     LOCAL_REVISION,
 };
 use kleya_core::{AlpnName, CapabilityName, IpcVersion, Result};
@@ -18,6 +17,7 @@ use kleya_ipc::{
     BusClientKind, BusHello, BusRequest, BusResponse, CapabilityAuthPolicy, CapabilityDescriptor,
     PrivateUnixListener, StreamDirection, KLEYAD_SOCKET_NAME, KLEYAD_STREAMS_SOCKET_NAME,
 };
+use library_store::private_dir;
 use node_core::{
     NodeControlReply, NodeControlRequest, NodeReadinessProbe, OpReplayRing, StreamRole, HEALTH_OK,
 };
