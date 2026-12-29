@@ -6,7 +6,9 @@
 
 use super::{
     access::INTERRUPTED,
-    ask_space_on_node, attach_space, check_can_run_on_node, expect_space_ok,
+    ask_space_on_node, attach_space, check_can_run_on_node,
+    checkout::{self, Checkouts},
+    expect_space_ok,
     local_copy::{Asked, Followed},
     now_unix, parse_space_name, parse_ws_name,
     quarantine::Unrestored,
@@ -221,6 +223,7 @@ pub(super) async fn run_attach(
             return Ok(INTERRUPTED);
         }
     }
+    attaching.hint_begin(&options).await;
     output::line(format_args!("attached space '{space}' to node '{node}'"))?;
     Ok(0)
 }
@@ -229,15 +232,16 @@ pub(super) async fn run_attach(
 pub(crate) async fn attach_new_node(
     cfg: &ParsedConfig,
     space: &str,
-    binding: &HostBinding,
+    (node, binding): (&str, &HostBinding),
     options: &AttachOptions,
     cancel: &CancellationToken,
 ) -> Result<()> {
+    let attaching = Attaching::new(cfg, space, node, binding, cancel)?;
     let mut owner = Owner::open(cfg, space, cancel).await?;
     let host = AttachHost::Node(binding);
-    attach_space(cfg, &mut owner, host, options, cancel)
-        .await
-        .map(drop)
+    attach_space(cfg, &mut owner, host, options, cancel).await?;
+    attaching.hint_begin(options).await;
+    Ok(())
 }
 
 /// Have a workspace attached on a Node before a harness starts there.
@@ -256,10 +260,13 @@ pub(crate) async fn enter_on_node(
     let mut owner = Owner::open(cfg, space, cancel).await?;
     if let Some(found) = &found {
         if attaching.keep_grant(&mut owner, options, found).await? {
+            attaching.hint_begin(options).await;
             return Ok(());
         }
     }
-    attaching.replace_grant(&mut owner, options, found).await
+    attaching.replace_grant(&mut owner, options, found).await?;
+    attaching.hint_begin(options).await;
+    Ok(())
 }
 
 impl<'a> Attaching<'a> {
@@ -354,6 +361,26 @@ impl<'a> Attaching<'a> {
             SpaceIpcResponse::Error { reason, .. } => Err(reason),
             _ => Err("the answer cannot be read".to_owned()),
         })
+    }
+
+    /// Say how to begin in the workspace that `options` attach, if it is empty. The attach is done,
+    /// so nothing here makes the command fail.
+    async fn hint_begin(&self, options: &AttachOptions) {
+        let Some(workspace) = options.scope.attached().filter(|_| !options.copy) else {
+            return;
+        };
+        let answer = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => return,
+            answer = ask_space_on_node(self.cfg, self.binding, &self.space, &checkout::REQUEST) => {
+                answer
+            }
+        };
+        if let Ok(NodeAnswer::Space(answer)) = answer {
+            if let Some(found) = Checkouts::read(*answer) {
+                found.hint_begin(checkout::Host::Node(self.node), &self.space, workspace);
+            }
+        }
     }
 
     /// Why nothing is signed without `--ws` and `--shared-write`.

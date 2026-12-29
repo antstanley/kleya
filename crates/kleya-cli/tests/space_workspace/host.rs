@@ -137,9 +137,10 @@ async fn store_manifest(
     store: &InMemoryObjectStore,
     root: &HybridSigningKeyPair,
     keys: &SpaceDomainKeys,
+    vcs: VcsMode,
 ) {
     let (name, now) = (SpaceName::new("demo").unwrap(), SystemClock.now_unix());
-    let manifest = sign_space_manifest(root, keys, name, VcsMode::Git, now, vec![]).unwrap();
+    let manifest = sign_space_manifest(root, keys, name, vcs, now, vec![]).unwrap();
     let (key, aad) = (s3_keys::manifest(), b"kleya-space-manifest-v1");
     let any = PutCondition::Unconditional;
     let stored = put_sealed(store, keys, key, aad, &manifest, any).await;
@@ -149,6 +150,12 @@ async fn store_manifest(
 impl Host {
     /// A host that holds the workspace `agent-1`.
     pub async fn start(author: Option<AuthorIdentity>) -> Self {
+        Self::start_with(author, VcsMode::Git, false).await
+    }
+
+    /// The same in a Space that was made for `vcs`. With `is_live`, the daemon stores and reads by
+    /// itself what hosts share.
+    pub async fn start_with(author: Option<AuthorIdentity>, vcs: VcsMode, is_live: bool) -> Self {
         let home = OpenHome::new();
         let mountpoint = home.path().join("mnt");
         let guard = MountGuard::new(&mountpoint);
@@ -165,7 +172,7 @@ impl Host {
         let root = HybridSigningKeyPair::generate().unwrap();
         let keys = SpaceDomainKeys::derive_from_master(&[7; 32], KeyId::FIRST);
         let store = InMemoryObjectStore::new(Arc::new(SystemClock));
-        store_manifest(&store, &root, &keys).await;
+        store_manifest(&store, &root, &keys, vcs).await;
         let options = DaemonOptions {
             space: SpaceName::new("demo").unwrap(),
             sockets: KleyadSockets::in_run_dir(&run_dir),
@@ -179,8 +186,8 @@ impl Host {
             clock: Arc::new(SystemClock),
             last_write_back_timeout: LAST_WRITE_BACK_TIMEOUT,
             heartbeats_on_request: false,
-            flushes_in_background: false,
-            follows_contributions: false,
+            flushes_in_background: is_live,
+            follows_contributions: is_live,
             cache_home: Some(home.path().join("cache")),
         };
         let daemon = start(options, CancellationToken::new()).unwrap();

@@ -6,6 +6,7 @@
 
 #[cfg(target_os = "linux")]
 mod attributes;
+mod checkouts;
 mod conflicts;
 #[cfg(target_os = "linux")]
 mod copied;
