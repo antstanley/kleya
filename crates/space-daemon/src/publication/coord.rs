@@ -798,4 +798,25 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn a_ref_without_its_commits_is_not_shown() {
+        let none = RefMap::default();
+        let mut merge = merge_refs(&RefMergeInput {
+            endpoint: &IrohEndpointId::from_bytes([7; 32]),
+            bases: &RefBases::default(),
+            local: &none,
+            stored: &none,
+            skipped: &BTreeSet::new(),
+            held: &HeldRefs::default(),
+            ancestry: &Ancestry::default(),
+        });
+        let [main, topic] =
+            ["main", "topic"].map(|name| RefName::new(format!("{SHOWN_REMOTE}/{name}")).unwrap());
+        let oid = Oid::new(&"1".repeat(40)).unwrap();
+        merge.shown = [(main.clone(), oid), (topic.clone(), oid)].into();
+        assert_eq!(complete_shown(&merge, &BTreeSet::new()), merge.shown);
+        let shown = complete_shown(&merge, &BTreeSet::from([topic]));
+        assert_eq!(shown, BTreeMap::from([(main, oid)]));
+    }
 }
