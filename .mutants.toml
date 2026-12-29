@@ -31,6 +31,7 @@ examine_globs = [
     "crates/kleya-cli/src/space/host_env/cargo.rs",
     "crates/kleya-cli/src/space/host_env/settings.rs",
     "crates/kleya-cli/src/space/init/*.rs",
+    "crates/kleya-cli/src/space/jj_config.rs",
     "crates/kleya-cli/src/update/first_boot.rs",
     "crates/kleya-cli/src/status/advice.rs",
     "crates/kleya-cli/src/status/hosts.rs",
