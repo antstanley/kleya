@@ -114,6 +114,10 @@ pub(crate) async fn take(root: &Path) {
     });
     host.attach("agent-1", false).await;
     syncs.abort();
+    // The last step always finds the heads, and the refs that belong to them.
+    let vfs = host.daemon.daemon().vfs().await.unwrap();
+    vfs.store().synced().await.unwrap();
+    space_nfs::crash_point();
     // Nothing else unmounts it if the process gets this far. The files are for the next one.
     let Host {
         _guard: guard,
@@ -154,7 +158,12 @@ fn check_store(lab: &Lab, place: &Path) -> bool {
     if heads.lines().any(|name| name != "lock") {
         let packed = left_at(&store, "repo/.git/packed-refs").unwrap_or_default();
         for name in REFS {
-            assert!(packed.contains(name), "an operation without {name}");
+            // A branch has a file of its own, and the others are in the list.
+            let has_file = left_at(&store, &format!("repo/.git/{name}")).is_some();
+            assert!(
+                has_file || packed.contains(name),
+                "an operation without {name}"
+            );
         }
     }
     left_at(&store, OPERATIONS).is_some()
