@@ -141,8 +141,14 @@ pub(super) fn copy_name<V: PartialEq>(
     value: &V,
 ) -> RefName {
     // No number helps if a ref has the name of a directory of the copy. Without directories of its
-    // own, the copy has none that a ref can have the name of.
-    let tail = if has_parent(refs, &format!("{dir}/{tail}")) {
+    // own, the copy has none that a ref can have the name of. If one has the name of `dir` itself,
+    // the copy is beside it.
+    let (above, last) = dir.rsplit_once('/').unwrap_or(("refs", dir));
+    let is_taken = refs.contains_key(dir) || blocked.contains(dir);
+    let dir = if is_taken { above } else { dir };
+    let tail = if is_taken {
+        format!("{last}-{}", tail.replace('/', "-"))
+    } else if has_parent(refs, &format!("{dir}/{tail}")) {
         tail.replace('/', "-")
     } else {
         tail.to_owned()
@@ -294,6 +300,18 @@ mod tests {
         let copy = name(&format!("refs/heads/space-diverged/x-{AUTHOR}-y-{AUTHOR}"));
         assert_eq!(result.get(&copy), Some(&commit(2)));
         assert_eq!(done.diverged.len(), 1);
+    }
+
+    #[test]
+    fn a_copy_is_beside_a_branch_that_has_the_name_of_their_directory() {
+        let copy = format!("space-diverged-x-y-{AUTHOR}");
+        let mut case = Case::new(&[], &[("x/y", 1)], &[("x/y", 2)]);
+        case.blocked.insert(name(COPIES_OF_BRANCHES));
+        let (result, done) = case.run(&ancestry());
+        assert_eq!(result, branches(&[("x/y", 1), (&copy, 2)]));
+        assert_eq!(done.diverged.len(), 1);
+        case.local = result;
+        assert_eq!(case.run(&ancestry()).1.changes, BTreeMap::new());
     }
 
     #[test]

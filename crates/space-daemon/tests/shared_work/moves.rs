@@ -525,3 +525,38 @@ async fn commits_without_a_name_move_on_with_the_operations_that_know_them() {
     a.stop().await;
     c.stop().await;
 }
+
+/// No copy has a place below a branch of that name. It is kept beside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_branch_in_the_place_of_the_copies_holds_nothing_up() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0x9B);
+    let (a, b) = (lab.host().await, lab.host().await);
+    a.attach("agent-1", false).await;
+    a.sh(GIT_REPOSITORY).await;
+    a.sh("cd repo/.git; git tag v1 main; git branch side main")
+        .await;
+    a.publish("agent-1").await;
+    b.sh("git init -q --bare repo/.git; cd repo/.git
+          other=$(git commit-tree -m other $(git mktree < /dev/null))
+          git branch space-diverged $other; git branch side $other; git tag v1 $other
+          git update-ref refs/space-diverged $other")
+        .await;
+    a.release("agent-1").await;
+    b.attach("agent-1", false).await;
+    assert_eq!(b.shared().await.last_error, None);
+    let side = a.sh("git -C repo/.git rev-parse side").await;
+    let shared = b.shared().await;
+    assert_eq!(shared.diverged_refs.len(), 2, "{shared:?}");
+    for copy in &shared.diverged_refs {
+        b.prints(
+            &format!("git -C repo/.git rev-parse --verify {copy}"),
+            &side,
+        )
+        .await;
+    }
+    a.stop().await;
+    b.stop().await;
+}

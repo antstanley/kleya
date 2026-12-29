@@ -6,7 +6,7 @@
 use super::{
     contribution::is_tag,
     ref_merge::copy_place,
-    refs::{clashes, resolve, COPIES_OF_OTHERS},
+    refs::{clashes, resolve},
     take_over::copy_name,
     Ancestry, AncestryQuestion, Branches, Oid, RefFiles, RefName,
 };
@@ -50,8 +50,6 @@ pub fn take_passed_on(input: PassedOnInput<'_>) -> PassedOn {
     // A ref without an object is a link, or a file that cannot be read. Both stay.
     let mut refs: BTreeMap<RefName, Option<Oid>> = BTreeMap::new();
     let skipped = input.local.skipped.iter();
-    // No name for a copy would be free below a ref in the place of their directory.
-    let skipped = skipped.filter(|name| name.as_str() != COPIES_OF_OTHERS);
     refs.extend(skipped.map(|name| (name.clone(), None)));
     let local = input.local.refs.iter();
     refs.extend(local.map(|(name, value)| (name.clone(), value.oid())));
@@ -264,11 +262,12 @@ mod tests {
         assert_eq!(same, PassedOn::default());
         let done = take(&linked, &[(TAG, 2)], &ancestry());
         assert_eq!(done.changes, branches(&[(COPY, 2)]));
-        // A ref in the place of the directory for copies is no reason to look for a name for ever.
+        // Git finds no ref below one in the place of the directory for copies.
         let dir = name("refs/space-diverged");
         assert_eq!(dir.class(), RefClass::HostLocal);
         local.skipped.insert(dir);
         let done = take(&local, &[(TAG, 1)], &ancestry());
-        assert_eq!(done.changes, branches(&[(COPY, 1)]));
+        let beside = "refs/space-diverged-tags-v1-0a0b0c0d";
+        assert_eq!(done.changes, branches(&[(beside, 1)]));
     }
 }
