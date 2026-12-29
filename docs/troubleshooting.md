@@ -937,6 +937,7 @@ With `--project`, there are more reasons:
 - **`is or was in the repository of the project`:** A commit has a file in this place, perhaps on another branch or an old one. Kleya would hide or replace it. Name the other harnesses with `--harness`, or rename the skill in the Library.
 - **`is hidden by a skill of the user with the same name`:** Claude Code would use your own skill. Rename one of the two, or leave out `claude-code`.
 - **`the history of the repository ... cannot be searched`:** The message ends with the reason. A clone that was made with `--filter=tree:0` lacks what Kleya has to look at: run `git fetch --refetch --filter=blob:none`, or make a full clone. `takes longer than 60 seconds` means that the repository is too large.
+- **`is a repository of its own, such as a submodule`:** Kleya would have to put files into another repository, for example a submodule at `.agents`. Name the harnesses that do not use this directory with `--harness`. If the submodule is not checked out, the message is `is or was in the repository of the project`.
 - **`git is needed` or `jj is needed`:** The project is a repository, and the program is not in your `PATH`.
 - **`is your home directory or above it`,** **`is in the Space`** and **`is in the local copy`:** This directory cannot be a project. Go to another one, or name it with `--project=DIR`.
 

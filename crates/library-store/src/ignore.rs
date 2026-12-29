@@ -75,7 +75,12 @@ pub fn usable(found: &Found) -> Result<&[u8], LibraryCause> {
     if bytes.len() > LIBRARY_GITIGNORE_BYTES_MAX {
         return Err(LibraryCause::Size);
     }
-    let lines = || bytes.split(|byte| *byte == b'\n').map(<[u8]>::trim_ascii);
+    let lines = || {
+        bytes
+            .split(|byte| *byte == b'\n')
+            .map(<[u8]>::trim_ascii_end)
+    };
+    // Git keeps a space at the begin of a line, which then hides something else.
     // A line with `!` could show it again, so nobody has to know the whole syntax of Git here.
     let is_hidden = lines().any(|line| SELF.contains(&line));
     if is_hidden && !lines().any(|line| line.starts_with(b"!")) {
@@ -122,7 +127,7 @@ mod tests {
         for text in ["*", "a\n.gitignore", "/.gitignore\r\nb\n", "a\n/*\n"] {
             assert_eq!(usable(&file(text)), Ok(text.as_bytes()));
         }
-        for text in ["", "a\n", "*\n!a\n", "# *\n", "*.gitignore\n"] {
+        for text in ["", "a\n", "*\n!a\n", "# *\n", " *\n", "*.gitignore\n"] {
             assert_eq!(usable(&file(text)), Err(LibraryCause::Exists), "{text}");
         }
         assert_eq!(usable(&Found::Absent), Ok(&b""[..]));

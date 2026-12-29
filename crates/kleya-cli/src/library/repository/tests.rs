@@ -220,18 +220,25 @@ fn a_search_ends_when_the_operator_wants() {
 }
 
 #[test]
-fn a_path_ends_where_a_name_does() {
-    for (found, is_there) in [
-        ("a/b", true),
-        ("a/b/c", true),
-        ("a/bc", false),
-        ("a", false),
-        ("a/B", IGNORES_CASE),
-    ] {
-        assert_eq!(
-            is_at_or_below(found.as_bytes(), b"a/b"),
-            is_there,
-            "{found}"
-        );
-    }
+fn a_submodule_or_link_in_the_way_is_found() {
+    let repo = Repo::new();
+    let url = repo.top().display().to_string();
+    repo.git(&["submodule", "--quiet", "add", &url, ".agents"]);
+    std::os::unix::fs::symlink("/absent", repo.top().join(".codex")).unwrap();
+    repo.git(&["add", ".codex"]);
+    let wanted = paths(&[SKILL, CONFIG, ".grok/config.toml"]);
+    let found = repo.copy().tracked(&wanted).unwrap();
+    assert_eq!(found, paths(&[SKILL, CONFIG]));
+}
+
+#[test]
+fn a_set_can_have_more_files_than_a_command_line() {
+    let repo = Repo::new();
+    repo.commit(".agents/skills/review/7", "a");
+    let directory = "d".repeat(200);
+    let name = |number: u32| format!("{SKILL}/{directory}/{number}");
+    let mut wanted: BTreeSet<String> = (0..16_384).map(name).collect();
+    wanted.insert(format!("{SKILL}/7"));
+    let found = repo.copy().tracked(&wanted).unwrap();
+    assert_eq!(found, paths(&[".agents/skills/review/7"]));
 }

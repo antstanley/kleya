@@ -119,12 +119,13 @@ Some things you should know:
 
 - **The same name twice.** If a server of the project has the name of one of your own, that of the project counts. Claude Code starts both. For Antigravity CLI, nobody has tried it. If you have a skill of the same name with other contents, Claude Code would use yours, so `use` refuses it as `hidden`.
 - **OMP reads the files of Codex and OpenCode in a project,** and starts their servers too. stderr names them. A value that begins with `!` is refused there, because OMP would run it as a command.
-- **A commit that you fetch later can have a file in the same place.** `status` then shows it as `conflict`, with `is or was in the repository of the project`. Run `kleya library use --none --project`. Git has put the file of the commit there already, and Kleya leaves it alone. With `jj`, also run `jj restore <file>`.
+- **A commit that you fetch later can have a file in the same place.** `status` then shows it as `conflict`, with `is or was in the repository of the project`. Run `kleya library use --none --project`. Git has put the file of the commit there already, and Kleya leaves it alone. With `jj`, also run `jj restore <file>`. If the commit has a `.gitignore` in such a place, `git status` shows files of Kleya, so do this before you run `git add --all`.
 - **`git add --force` and `docker build` do not care about a `.gitignore`.** The files hold no secret, but they name programs on your machine.
 - **`git clean -x` deletes the files.** `kleya library use data --project --force` puts them back.
 - **You moved the project?** Kleya finds the Library again. If you deleted it, `kleya library status --here` still lists it, and `kleya library use --none --project=<old path>` forgets it. A copy of a project has the files, but no Library in use: delete them there.
 - **Not in a Space.** A project in a mounted Space, or in a local copy of one, is refused, because the files would reach hosts that do not have what they refer to. Your home directory is no project either.
 - **Links are not followed.** If `.codex` in the project is a symlink, `use` refuses it.
+- **Submodules get no files.** If `.agents` or another directory of a harness is a submodule or a repository of its own, `use` refuses it. Name the other harnesses with `--harness`.
 
 ## Put it on Nodes
 

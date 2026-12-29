@@ -113,6 +113,33 @@ fn refuse_space(path: &Path, spaces: &[PathBuf]) -> Result<()> {
     })
 }
 
+/// Refuse a directory on the way to one of `paths` that is a Space or a repository of its own, such
+/// as a submodule. Nobody has searched its commits, and the locks of the project do not cover it.
+fn refuse_foreign(root: &Path, paths: &BTreeSet<String>, spaces: &[PathBuf]) -> Result<()> {
+    for path in paths {
+        let path = root.join(path);
+        // First, because a Space whose daemon is gone never answers.
+        refuse_space(&path, spaces)?;
+        let above = path.ancestors().skip(1);
+        let above: Vec<_> = above.take_while(|above| *above != root).collect();
+        for directory in above.into_iter().rev() {
+            let found = directory.symlink_metadata();
+            if !found.is_ok_and(|found| found.is_dir()) {
+                // A link or a file is a conflict, and nothing is looked for behind it.
+                break;
+            }
+            if MARKERS.iter().any(|name| has(directory, name)) {
+                return Err(invalid(format!(
+                    "{} is a repository of its own, such as a submodule, and Kleya puts no files \
+                     there. Name the harnesses that do not use this directory with --harness",
+                    directory.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The path of the project that `directory` is in, for a message.
 pub(super) fn name_of(directory: &Path, machine: &Machine) -> Result<PathBuf> {
     let root = Root::of(directory, machine).map(|root| root.0);
@@ -179,6 +206,7 @@ pub(super) fn install(
 ) -> Result<Done> {
     let root = Root::of(directory, machine)?;
     let paths = ProjectSet::paths_of(wanted.library, wanted.harnesses)?;
+    refuse_foreign(root.path(), &paths, &machine.spaces)?;
     let repository = WorkingCopy::around(root.path(), machine.search_path.as_ref())?;
     // It can take long, so nobody has to wait for a lock meanwhile.
     let ever_tracked = match &repository {
@@ -435,6 +463,37 @@ mod tests {
         for path in ["/home/a", "/home/a/works"] {
             refuse_space(Path::new(path), &spaces).unwrap();
         }
+    }
+
+    #[test]
+    fn a_directory_of_somebody_else_in_a_project_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let paths = BTreeSet::from([".a/skills/s".to_owned(), ".b/c".to_owned()]);
+        let refused = |spaces: &[PathBuf]| {
+            let refused = refuse_foreign(&root, &paths, spaces);
+            refused.map_err(|error| error.to_string())
+        };
+        // The project itself is the repository that is searched.
+        std::fs::create_dir(root.join(".git")).unwrap();
+        refused(&[root.join(".c"), root.join(".b/other")]).unwrap();
+        for space in [".b", ".b/c", ".a/skills"] {
+            let error = refused(&[root.join(space)]).unwrap_err();
+            assert!(error.contains("is in the Space"), "{error}");
+        }
+        for (directory, marker) in [(".a", ".git"), (".a/skills", ".jj")] {
+            let marker = root.join(directory).join(marker);
+            std::fs::create_dir_all(&marker).unwrap();
+            let error = refused(&[]).unwrap_err();
+            let shown = format!("{} is a repository", root.join(directory).display());
+            assert!(error.contains(&shown), "{error}");
+            std::fs::remove_dir(&marker).unwrap();
+        }
+        // What is in the place of a skill is a conflict, which says more.
+        std::fs::create_dir_all(root.join(".a/skills/s/.git")).unwrap();
+        // Nothing is looked for behind a link.
+        std::os::unix::fs::symlink(".a/skills/s", root.join(".b")).unwrap();
+        refused(&[]).unwrap();
     }
 
     #[test]

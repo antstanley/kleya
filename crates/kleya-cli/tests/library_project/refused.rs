@@ -78,6 +78,51 @@ fn a_path_that_only_jj_keeps_is_refused() {
 }
 
 #[test]
+fn a_submodule_gets_no_files() {
+    let machine = Machine::new();
+    let other = machine.repository("other");
+    let root = machine.repository("project");
+    let add = ["-c", "protocol.file.allow=always", "submodule", "--quiet"];
+    let url = other.to_str().unwrap();
+    machine.git(&root, &[&add[..], &["add", url, ".agents"]].concat());
+    machine.git(&root, &["commit", "-q", "-m", "submodule"]);
+    let library = machine.path("team");
+    let args = ["use", library.to_str().unwrap(), "--project"];
+    let (code, out, err) = machine.run(&root, &args);
+    assert_eq!((code, out.as_str()), (2, ""), "{err}");
+    assert!(err.contains(".agents is a repository of its own"), "{err}");
+    // One that is not checked out is an empty directory, which has to stay empty.
+    machine.git(&root, &["submodule", "--quiet", "deinit", ".agents"]);
+    let (rows, _) = machine.refused(&root);
+    assert!(tracked(&rows, SKILL), "{rows}");
+    let (code, _, err) = machine.run(&root, &[&args[..], &["--harness", "kiro"]].concat());
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(fs::read_dir(root.join(".agents")).unwrap().count(), 0);
+}
+
+#[test]
+fn a_set_goes_after_a_link_has_taken_the_place_of_its_directory() {
+    let machine = Machine::new();
+    let root = machine.repository("project");
+    let outside = machine.path("outside");
+    fs::create_dir(&outside).unwrap();
+    machine.git(&root, &["switch", "-q", "-c", "side"]);
+    std::os::unix::fs::symlink(&outside, root.join(".agents")).unwrap();
+    machine.git(&root, &["add", ".agents"]);
+    machine.git(&root, &["commit", "-q", "-m", "link"]);
+    machine.git(&root, &["switch", "-q", "main"]);
+    machine.install(&root, "team");
+    // Git deletes the ignored files for it.
+    machine.git(&root, &["switch", "-q", "side"]);
+    let (code, out, _) = machine.run(&root, &["status"]);
+    assert!(code == 1 && tracked(&out, SKILL), "{out}");
+    machine.remove(&root);
+    git_is_clean(&machine, &root, "after --none");
+    assert_eq!(files(&outside), Files::new());
+    assert!(root.join(".agents").is_symlink() && !machine.state().exists());
+}
+
+#[test]
 fn a_file_that_a_later_commit_brings_belongs_to_the_repository() {
     let machine = Machine::new();
     let root = machine.repository("project");

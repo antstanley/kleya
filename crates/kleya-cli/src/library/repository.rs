@@ -3,6 +3,7 @@
 //! It can come from somebody else, so no program that it names is started and no host is asked.
 
 mod program;
+mod wanted;
 
 use super::invalid;
 use kleya_core::{Error, Result};
@@ -15,8 +16,10 @@ use std::{
     io,
     os::unix::ffi::OsStringExt as _,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
+use wanted::Wanted;
 
 /// Names of the directory that makes another one a repository.
 pub(super) const MARKERS: [&str; 2] = [".jj", ".git"];
@@ -66,6 +69,16 @@ fn path_of(mut items: Vec<Vec<u8>>) -> io::Result<PathBuf> {
         return Err(io::Error::other("it does not say where the repository is"));
     }
     path.canonicalize()
+}
+
+/// A path in a repository as Git takes it: from the top, and with no character that is special.
+fn pathspec(path: &[u8]) -> OsString {
+    let magic = if IGNORES_CASE {
+        ":(top,literal,icase)"
+    } else {
+        ":(top,literal)"
+    };
+    OsString::from_vec([magic.as_bytes(), path].concat())
 }
 
 impl WorkingCopy {
@@ -137,34 +150,13 @@ impl WorkingCopy {
         })
     }
 
-    /// `path` in the project as Git takes it: from the top, and with no character that is special.
-    fn pathspec(&self, path: &str) -> OsString {
-        let magic = if IGNORES_CASE {
-            ":(top,literal,icase)"
-        } else {
-            ":(top,literal)"
-        };
-        let mut spec = magic.as_bytes().to_vec();
-        spec.extend(&self.prefix);
-        spec.extend(path.as_bytes());
-        OsString::from_vec(spec)
-    }
-
     fn pathspecs<'a>(&'a self, paths: &'a BTreeSet<String>) -> impl Iterator<Item = OsString> + 'a {
-        paths.iter().map(|path| self.pathspec(path))
+        let paths = paths.iter().map(|path| path.as_bytes());
+        paths.map(|path| pathspec(&[&self.prefix, path].concat()))
     }
 
-    /// Those of `paths` that one of `found` is, or is below.
-    fn among(&self, paths: &BTreeSet<String>, found: &[Vec<u8>]) -> BTreeSet<String> {
-        let is_found = |path: &&String| {
-            let wanted = self.pathname(path);
-            found.iter().any(|found| is_at_or_below(found, &wanted))
-        };
-        paths.iter().filter(is_found).cloned().collect()
-    }
-
-    fn pathname(&self, path: &str) -> Vec<u8> {
-        [&self.prefix, path.as_bytes()].concat()
+    fn wanted(&self, paths: &BTreeSet<String>) -> Wanted {
+        Wanted::new(&self.prefix, paths, IGNORES_CASE)
     }
 
     /// Those of `paths` that a commit has which this repository has here. Contacts no other host.
@@ -240,10 +232,11 @@ impl WorkingCopy {
             "--no-renames",
             "--no-ext-diff",
             "--no-textconv",
+            "--ignore-submodules=none",
         ]);
         names.args(["--no-show-signature", "--no-notes", "--format=", "-z", "--"]);
         names.args(self.pathspecs(paths));
-        let found = self.among(paths, &self.git.ask(names, limits)?);
+        let found = self.wanted(paths).among(&self.git.ask(names, limits)?);
         if found.is_empty() {
             return Err(io::Error::other(
                 "git does not name the files that it found",
@@ -258,38 +251,29 @@ impl WorkingCopy {
         paths: &BTreeSet<String>,
         limits: &Limits<'_>,
     ) -> io::Result<BTreeSet<String>> {
+        let wanted = Arc::new(self.wanted(paths));
+        let is_wanted = || {
+            let wanted = Arc::clone(&wanted);
+            move |found: &[u8]| wanted.is_concerned(found)
+        };
         let mut found = Vec::new();
         if self.of_git.is_some() {
             let mut index = self.git.git(&self.top);
+            // A set can have more files than fit on a command line, but they are in few places.
+            // This also names a submodule or a link where a directory of the set would be.
             index
                 .args(["ls-files", "-z", "--"])
-                .args(self.pathspecs(paths));
-            found.extend(self.git.ask(index, limits)?);
+                .args(wanted.first_names().into_iter().map(pathspec));
+            found.extend(self.git.ask_for(index, limits, is_wanted())?);
         }
         if let Some((jj, _)) = &self.of_jj {
             let mut list = jj.jj(&self.top);
-            list.args(["file", "list", "-r", "@", "-T", "path ++ \"\\0\""]);
-            let wanted: Vec<_> = paths.iter().map(|path| self.pathname(path)).collect();
-            let is_wanted = move |found: &[u8]| {
-                let mut wanted = wanted.iter();
-                wanted.any(|wanted| is_at_or_below(found, wanted))
-            };
-            found.extend(jj.ask_for(list, limits, is_wanted)?);
+            // No alias in the settings can take the place of a method.
+            list.args(["file", "list", "-r", "@", "-T", "self.path() ++ \"\\0\""]);
+            found.extend(jj.ask_for(list, limits, is_wanted())?);
         }
-        Ok(self.among(paths, &found))
+        Ok(wanted.among(&found))
     }
-}
-
-fn is_at_or_below(found: &[u8], wanted: &[u8]) -> bool {
-    let Some((start, rest)) = found.split_at_checked(wanted.len()) else {
-        return false;
-    };
-    let is_same = if IGNORES_CASE {
-        start.eq_ignore_ascii_case(wanted)
-    } else {
-        start == wanted
-    };
-    is_same && rest.first().is_none_or(|next| *next == b'/')
 }
 
 impl Repository for WorkingCopy {
