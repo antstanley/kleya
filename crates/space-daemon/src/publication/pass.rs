@@ -14,6 +14,7 @@ use super::{
 };
 use crate::{
     contributions::{
+        apply::missing_commits,
         reader::Tips,
         repository::{find, Repository},
         tools::config_entries,
@@ -76,8 +77,11 @@ struct Seen {
 pub struct PassReport {
     /// Whether everything that was captured is stored.
     pub is_published: bool,
-    /// Whether the stored state was applied, apart from what the rest of this names.
+    /// Whether the stored state was applied, apart from what the rest of this names, and with the
+    /// commits of every ref. Without a mount, nobody can tell whether these are here.
     pub is_applied: bool,
+    /// `ETag` of the root of `union-cas` whose files are here.
+    pub objects: Option<String>,
     /// Whether there was anything to publish or to apply.
     pub had_work: bool,
     /// What happened to refs and to paths in `shared/`.
@@ -704,11 +708,14 @@ fn report_of(
     let stopped_at = names.stopped_at.as_ref();
     let problem =
         problem.or_else(|| stopped_at.map(|path| format!("'shared/{path}' has changed meanwhile")));
-    let missing = names.incomplete.first();
-    let missing = missing.map(|name| format!("commits of '{name}' are missing"));
+    let missing = names.incomplete.first().filter(|_| names.lacks_commits);
+    let missing = missing.map(missing_commits);
+    let objects = memory.union.stored.as_ref();
+    let objects = objects.and_then(|stored| stored.root.as_ref());
     PassReport {
         is_published: true,
-        is_applied: true,
+        is_applied: !names.lacks_commits,
+        objects: objects.map(|root| root.etag().to_owned()),
         had_work: had_work || stopped.is_some(),
         left_out,
         problem: problem.or(missing),
