@@ -23,6 +23,7 @@ use crate::{
     bus::resolve_bin_dir,
     caller::Kleya,
     clap_args::CredsCommand,
+    config_loader::shown_file,
     output, plugin, session,
     space::{configured_spaces, load_space_config},
 };
@@ -237,23 +238,40 @@ fn run_remove(name: &str) -> Result<i32> {
     Ok(0)
 }
 
+/// What supplies a secret in place of the stored one.
+struct OtherSource {
+    /// It, and the name that it is used for.
+    what: String,
+    /// What the operator does to have the stored secret used.
+    way_out: String,
+}
+
 /// What is used for `name` in place of the stored secret, wherever that is sent to.
-fn other_source(name: &SecretName, cfg: &ParsedConfig) -> Result<Option<String>> {
-    if std::env::var_os("KLEYA_SESSION_PROVIDER").is_some() {
-        return Ok(Some(format!(
-            "KLEYA_SESSION_PROVIDER is used for {name} in place of the stored secret"
-        )));
+fn other_source(name: &SecretName, cfg: &ParsedConfig) -> Result<Option<OtherSource>> {
+    let used = format!("is used for {name} in place of the stored secret");
+    if let Some(program) = std::env::var_os("KLEYA_SESSION_PROVIDER") {
+        let program = program.to_string_lossy();
+        return Ok(Some(OtherSource {
+            what: format!("the program '{program}' of KLEYA_SESSION_PROVIDER {used}"),
+            way_out: "unset KLEYA_SESSION_PROVIDER".into(),
+        }));
     }
     let bin_dir = resolve_bin_dir(cfg)?;
     if let Some(path) = plugin::discover_auth_plugin(&bin_dir, name.as_str())? {
-        return Ok(Some(format!(
-            "the plugin '{}' is used for {name} in place of the stored secret",
-            path.display()
-        )));
+        return Ok(Some(OtherSource {
+            what: format!("the plugin '{}' {used}", path.display()),
+            way_out: format!(
+                "move that program out of the directory '{}'",
+                bin_dir.display()
+            ),
+        }));
     }
     let is_bound = cfg.credentials.contains_key(name.as_str());
-    Ok(is_bound.then(|| {
-        format!("credentials.{name} of the configuration is used in place of the stored secret")
+    Ok(is_bound.then(|| OtherSource {
+        what: format!(
+            "credentials.{name} of the configuration is used in place of the stored secret"
+        ),
+        way_out: format!("remove credentials.{name} from {}", shown_file(cfg)),
     }))
 }
 
@@ -261,7 +279,9 @@ fn other_source(name: &SecretName, cfg: &ParsedConfig) -> Result<Option<String>>
 fn hint_at_other_sources(name: &SecretName, cfg: &ParsedConfig) {
     match other_source(name, cfg) {
         Ok(None) => {}
-        Ok(Some(other)) => return output::hint(other),
+        Ok(Some(OtherSource { what, way_out })) => {
+            return output::hint(format_args!("{what}. To use the stored one, {way_out}"));
+        }
         Err(error) => output::hint(format_args!(
             "cannot see whether a plugin is used for {name}: {error}"
         )),

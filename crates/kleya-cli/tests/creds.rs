@@ -631,11 +631,24 @@ fn nothing_is_approved_outside_the_rules_or_without_a_terminal() {
         out.stderr.contains("only a stored secret can be"),
         "{out:?}"
     );
+    for part in ["'/bin/false'", "unset KLEYA_SESSION_PROVIDER"] {
+        assert!(out.stderr.contains(part), "{part}: {out:?}");
+    }
     let plugin = home.path("bin/kleya-auth-npm");
     fs::write(&plugin, "#!/bin/sh\nexit 1\n").unwrap();
     set_mode(&plugin, 0o700);
     let out = home.run(&APPROVE, "y\n").exits(2);
-    assert!(out.stderr.contains("the plugin '"), "{out:?}");
+    // Which program it is, where it lies and how the stored secret is used.
+    let bin = home.path("bin");
+    for part in [
+        format!("the plugin '{}' is used for npm", plugin.display()),
+        format!(
+            "To use the stored one, move that program out of the directory '{}', and repeat",
+            bin.display()
+        ),
+    ] {
+        assert!(out.stderr.contains(&part), "{part}: {out:?}");
+    }
     fs::remove_file(&plugin).unwrap();
     let mut config = fs::read_to_string(home.path("config.toml")).unwrap();
     config +=
@@ -643,6 +656,8 @@ fn nothing_is_approved_outside_the_rules_or_without_a_terminal() {
     fs::write(home.path("config.toml"), config).unwrap();
     let out = home.run(&APPROVE, "y\n").exits(2);
     assert!(out.stderr.contains("credentials.npm of the"), "{out:?}");
+    let way_out = "remove credentials.npm from ";
+    assert!(out.stderr.contains(way_out), "{out:?}");
     assert!(!home.path(".config/kleya/creds/approvals").exists());
 }
 
