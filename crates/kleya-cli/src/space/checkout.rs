@@ -656,6 +656,7 @@ fn remove_listed(dir: &Path, listed: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
 
     fn found(vcs: VcsMode, repository: RepositoryContent, branch: Option<&str>) -> Checkouts {
         Checkouts::read(SpaceIpcResponse::Checkouts {
@@ -782,8 +783,17 @@ mod tests {
         fs::write(dir.join("file"), "").unwrap();
         remove_listed(&dir, b"file/below/x\0").unwrap();
         assert!(dir.join("file").exists());
-        let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
-        assert!(unless_gone(Err(denied())).is_err());
+        // Root may do everything.
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let closed = dir.join("closed");
+        fs::create_dir_all(closed.join("below")).unwrap();
+        let mode = |mode| fs::set_permissions(&closed, fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o500);
+        let removed = remove_listed(&dir, b"closed/below/gone\0");
+        mode(0o700);
+        assert!(removed.is_err());
     }
 
     #[test]

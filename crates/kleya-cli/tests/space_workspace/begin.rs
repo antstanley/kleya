@@ -391,13 +391,16 @@ async fn an_unfinished_checkout_goes_without_the_files_of_the_user() {
     let host = live(VcsMode::Both).await;
     host.prints(
         "cd ws/agent-1; git init -q; mkdir -p a/b; echo x > a/b/c; echo y > d; ln -s d e
-         git add .; git commit -qm first; git -C ../../repo fetch -q ../ws/agent-1 HEAD:main",
+         git add .; git commit -qm first; git -C ../../repo fetch -q ../ws/agent-1 HEAD:main
+         rm -rf .git a d e",
     )
     .await;
     let jj = host.prints("command -v jj").await;
     let writes = format!(
         "[ \"$1\" = --version ] && exec {jj} --version
-         ls a/b/c d e > /dev/null && echo mine > a/mine; echo 'Error: no' >&2; exit 1"
+         ls a/b/c d e > /dev/null && echo mine > a/mine
+         git -C ../../repo worktree add -q --detach ../ws/agent-1 main
+         echo 'Error: no' >&2; exit 1"
     );
     let mut command = host.kleya(&[&FROM[..], &["main"]].concat());
     command.env("PATH", host.program("jj", &writes));
@@ -407,7 +410,8 @@ async fn an_unfinished_checkout_goes_without_the_files_of_the_user() {
     assert!(out.stderr.contains(left), "{out:#?}");
     let state =
         "cd ws/agent-2; find . -mindepth 1 ! -name '._*' | sort; cat a/mine; ls ../../repo/.git/worktrees";
-    assert_eq!(host.prints(state).await, "./a\n./a/mine\nmine");
+    // The worktree that somebody has made meanwhile for another workspace stays too.
+    assert_eq!(host.prints(state).await, "./a\n./a/mine\nmine\nagent-1");
     host.prints("rm -r ws/agent-2/a").await;
     let out = host.from("main").await;
     assert_eq!(out.code, Some(0), "{out:#?}");

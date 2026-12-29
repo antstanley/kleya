@@ -52,6 +52,11 @@ async fn a_repository_of_its_own_is_told_from_that_of_the_space() {
             format!("{again} .git; jj git init --quiet --no-colocate"),
             own,
         ),
+        // The worktree is one of the Space, and the repository of `jj` beside it is not.
+        (
+            format!("{pointer} ../../repo/.git/worktrees/agent-1 > .git"),
+            own,
+        ),
         // A second workspace of a repository that has its commits elsewhere.
         (
             "cd ws/agent-2; jj git init --quiet; rm -rf ../agent-1/.jj ../agent-1/.git
@@ -64,12 +69,23 @@ async fn a_repository_of_its_own_is_told_from_that_of_the_space() {
             "printf ../../../repo/.jj/repo > ws/agent-1/.jj/repo".into(),
             None,
         ),
+        // It is that one also if its own pointer is from another host.
+        (
+            "mkdir -p repo/.jj/repo/store
+             printf /else/where/repo/.git > repo/.jj/repo/store/git_target"
+                .into(),
+            None,
+        ),
         (
             "printf /somewhere/.jj/repo > ws/agent-1/.jj/repo".into(),
             own,
         ),
         (
             format!("{again}; echo 'gitdir: ../../repo/.git/modules/x' > .git"),
+            own,
+        ),
+        (
+            format!("{pointer} ../../repo/.git/worktrees/agent-1/x > .git"),
             own,
         ),
         (
@@ -98,6 +114,10 @@ async fn only_a_repository_that_was_read_is_called_empty() {
     host.exchange().await;
     let (repository, branch, _) = asked(&host).await;
     assert_eq!((repository, branch), (Empty, None));
+    // Git makes the lock of a ref before the ref.
+    host.sh("touch repo/.git/refs/heads/main.lock").await;
+    assert_eq!(asked(&host).await.0, Empty);
+    host.sh("rm repo/.git/refs/heads/main.lock").await;
     host.sh(
         "cd repo; git update-ref refs/tags/t \"$(git commit-tree -m t \\
              \"$(git hash-object -w -t tree --stdin < /dev/null)\")\"",
