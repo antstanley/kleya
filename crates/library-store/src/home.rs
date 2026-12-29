@@ -157,3 +157,32 @@ impl Home {
         self.others.iter().try_for_each(|(_, tree)| tree.sync())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tree_begins_at_the_last_directory_that_was_there_before() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        for path in ["home", "there/created"] {
+            std::fs::create_dir_all(root.join(path)).unwrap();
+        }
+        std::os::unix::fs::symlink("there", root.join("link")).unwrap();
+        let text = |path: &str| root.join(path).to_str().unwrap().to_owned();
+        let created = BTreeSet::from([text("there/created")]);
+        for (path, expected) in [
+            (".codex/config.toml".to_owned(), None),
+            (text("there/created/absent/file"), Some(text("there"))),
+            (text("there/file"), Some(text("there"))),
+            // What was a directory is a link now.
+            (text("link/file"), Some(root.to_str().unwrap().to_owned())),
+        ] {
+            let mut home = Home::new(Tree::open(&root.join("home")).unwrap(), true);
+            home.add(&path, &created).unwrap();
+            let roots = home.others.iter().map(|(root, _)| root);
+            assert!(roots.eq(expected.iter()), "{path}");
+        }
+    }
+}

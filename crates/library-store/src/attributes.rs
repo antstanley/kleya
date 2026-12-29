@@ -98,3 +98,21 @@ fn names(file: impl std::os::fd::AsFd) -> Result<Vec<Vec<u8>>> {
         .filter(|name| !name.is_empty());
     Ok(names.map(<[u8]>::to_vec).collect())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_attribute_of_the_system_may_be_lost() {
+        for (name, is_ours) in [
+            ("user.mine", true),
+            ("system.posix_acl_access", true),
+            ("security.selinux", false),
+            ("trusted.x", false),
+        ] {
+            let result = unless_ours(name.as_bytes())(Errno::PERM);
+            assert_eq!(result.is_err(), is_ours, "{name}");
+        }
+    }
+}

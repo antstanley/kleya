@@ -332,23 +332,25 @@ fn a_place_whose_name_cannot_be_shown_has_its_usual_one() {
 /// anywhere. The record then names one place, and the rest of the work is at the other one.
 #[test]
 fn a_move_of_the_files_can_stop_anywhere() {
-    let moved = |machine: &mut Machine, to: Option<&Path>| {
-        machine.variables = to
-            .map(|to| ("CLAUDE_CONFIG_DIR".to_owned(), to.join("new/claude").into()))
-            .into_iter()
-            .chain(to.map(|to| ("CODEX_HOME".to_owned(), to.join("codex").into())))
+    let moved = |machine: &mut Machine, names: &[(&str, &str)], to: Option<&Path>| {
+        machine.variables = names
+            .iter()
+            .filter_map(|(name, below)| Some(((*name).to_owned(), to?.join(below).into())))
             .collect();
     };
-    for is_back in [true, false] {
+    let codex = ("CODEX_HOME", "codex");
+    let both = [("CLAUDE_CONFIG_DIR", "new/claude"), codex];
+    // Codex alone leaves no directory of Kleya there, and only the exchange names the file.
+    for (names, is_back) in [(&both[..], true), (&both, false), (&[codex], true)] {
         for_every_step(|at| {
             let mut machine = Machine::with_settings();
             let there = outside(&machine, "there");
             fs::create_dir(there.join("codex")).unwrap();
             fs::write(there.join("codex/config.toml"), CODEX_TEXT).unwrap();
             let before = machine.snapshot();
-            moved(&mut machine, is_back.then_some(&*there));
+            moved(&mut machine, names, is_back.then_some(&*there));
             machine.install(&one());
-            moved(&mut machine, (!is_back).then_some(&*there));
+            moved(&mut machine, names, (!is_back).then_some(&*there));
             let (count, reached) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(false)));
             let is_reached = Rc::clone(&reached);
             machine.node.hook = Some(Rc::new(move |_, _| {

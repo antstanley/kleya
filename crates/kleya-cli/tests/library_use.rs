@@ -267,6 +267,8 @@ fn what_is_in_the_way_is_named_and_stays() {
     let row = "this machine\tconflict\t.codex/config.toml\tleads through a symlink";
     assert!(out.contains(row), "{out}");
     assert!(err.contains("--follow-links"), "{err}");
+    assert!(!err.contains("a symlink leads to"), "{err}");
+    assert!(!err.contains("--force"), "{err}");
     let real = repository.canonicalize().unwrap();
     assert!(err.contains(real.to_str().unwrap()), "{err}");
     let (code, out, err) = machine.run(&["use", "./team", "--follow-links"]);
@@ -283,8 +285,16 @@ fn what_is_in_the_way_is_named_and_stays() {
     let said = format!("appear in your repository {}", real.display());
     assert!(err.contains(&said), "{err}");
     assert!(repository.join("config.toml").exists());
+    assert!(err.contains("a symlink leads to"), "{err}");
     // The link is known from now on.
     assert_eq!(machine.run(&["use", "./team"]).0, 0);
+    let config = repository.join("config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(&config, text.replace("command", "commands")).unwrap();
+    let (code, _, err) = machine.run(&["use", "--none"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("--force gives up"), "{err}");
+    fs::write(&config, text).unwrap();
     assert_eq!(machine.run(&["use", "--none"]).0, 0);
     assert_eq!(machine.files(), before);
 }

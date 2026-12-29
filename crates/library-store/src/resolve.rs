@@ -267,3 +267,56 @@ fn parts(path: &Path) -> impl Iterator<Item = &OsStr> {
         Component::RootDir | Component::CurDir | Component::Prefix(_) => None,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt as _};
+
+    #[test]
+    fn a_record_has_paths_below_the_home_directory_or_absolute_ones() {
+        let key = |path: &str| key_of(Path::new("/home/a"), Path::new(path));
+        assert_eq!(key("/home/a/.codex"), Some(".codex".into()));
+        assert_eq!(key("/home/ab"), Some("/home/ab".into()));
+        // Neither the home directory itself nor the root of the system.
+        assert_eq!((key("/home/a"), key("/")), (None, None));
+    }
+
+    #[test]
+    fn a_way_ends_at_too_many_links_and_where_nobody_can_look() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let home = HomeDirectory {
+            given: &root.join("home"),
+            real: &root.join("home"),
+        };
+        let walk = |path: &Path| walk(&home, path, &|_| false);
+        symlink("end", root.join("0")).unwrap();
+        for at in 1..=LINKS_MAX {
+            symlink((at - 1).to_string(), root.join(at.to_string())).unwrap();
+        }
+        for (count, is_followed) in [
+            (LINKS_MAX - 1, true),
+            (LINKS_MAX, true),
+            (LINKS_MAX + 1, false),
+        ] {
+            // The first one has the number zero.
+            let path = root.join((count - 1).to_string());
+            let expected = is_followed.then(|| (root.join("end"), Some(path.clone())));
+            assert_eq!(walk(&path).ok(), expected, "{count}");
+        }
+        if !rustix::process::geteuid().is_root() {
+            let closed = root.join("closed");
+            fs::create_dir(&closed).unwrap();
+            fs::set_permissions(&closed, fs::Permissions::from_mode(0)).unwrap();
+            assert!(walk(&closed.join("a")).is_err());
+            fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(walk(&closed.join("a")).is_ok());
+            // A link of the system needs no consent. macOS and most systems with Linux have one.
+            let is_link = |path: &&str| fs::symlink_metadata(path).is_ok_and(|f| f.is_symlink());
+            for link in ["/bin", "/tmp", "/var"].into_iter().filter(is_link) {
+                assert_eq!(walk(Path::new(link)).ok().unwrap().1, None, "{link}");
+            }
+        }
+    }
+}

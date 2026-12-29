@@ -559,6 +559,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_an_error_of_the_system_gets_the_name_of_its_file() {
+        let system = Error::Io(std::io::Error::from_raw_os_error(13));
+        let text = at::<()>("a/b", Err(system)).unwrap_err().to_string();
+        assert!(text.contains("a/b: "), "{text}");
+        let own = at::<()>("a/b", Err(failure("mine"))).unwrap_err();
+        assert_eq!(own.to_string(), failure("mine").to_string());
+    }
+
+    #[test]
     fn the_size_of_a_record_is_bounded() {
         // JSON puts the text in quotation marks.
         for (length, is_valid) in [

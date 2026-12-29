@@ -761,8 +761,9 @@ fn the_rest_of_a_stopped_removal_goes_with_the_next_one() {
         // What somebody else has put there stays.
         fs::create_dir_all(&all).unwrap();
         fs::write(all.join("mine"), "x").unwrap();
+        fs::write(all.join(".gitignore"), "*\n").unwrap();
         machine.try_remove(Options::default()).unwrap();
-        assert!(all.join("mine").exists());
+        assert!(all.join("mine").exists() && all.join(".gitignore").exists());
     }
 }
 
@@ -785,4 +786,109 @@ fn an_error_of_the_system_names_the_file() {
     let mut before = before;
     before.retain(|path, _| path != ".codex");
     assert_eq!(after, before);
+}
+
+#[test]
+fn an_entry_that_somebody_changes_right_after_it_was_written_is_theirs() {
+    let mut machine = Machine::with_settings();
+    let (file, is_changed) = (machine.home(CODEX), Cell::new(false));
+    machine.node.hook = Some(Rc::new(move |step, path| {
+        // The file of Kiro comes after that of Codex.
+        if step == Step::Look && path == KIRO && !is_changed.replace(true) {
+            let text = fs::read_to_string(&file).unwrap();
+            assert!(text.contains("example.com/1"));
+            fs::write(&file, text.replace("example.com/1", "example.com/mine")).unwrap();
+        }
+        Ok(())
+    }));
+    machine.install(&one());
+    machine.node.hook = None;
+    assert!(machine.node.read(CODEX).contains("example.com/mine"));
+    let items = machine.status().report.items;
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0].item, ".codex/config.toml#mcp_servers.docs");
+}
+
+#[test]
+fn a_file_keeps_a_group_that_is_not_the_first_one_of_the_operator() {
+    let machine = Machine::with_settings();
+    let config = machine.home(CODEX);
+    let own = fs::metadata(&config).unwrap().gid();
+    let groups = rustix::process::getgroups().unwrap();
+    let Some(other) = groups.iter().find(|group| group.as_raw() != own) else {
+        eprintln!("skipped: this user is in one group only");
+        return;
+    };
+    rustix::fs::chown(&config, None, Some(*other)).unwrap();
+    machine.install(&one());
+    assert_eq!(fs::metadata(&config).unwrap().gid(), other.as_raw());
+    machine.remove();
+    assert_eq!(fs::metadata(&config).unwrap().gid(), other.as_raw());
+}
+
+/// A directory can give each new file an access list, which would open the settings to others.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_gets_no_access_list_that_it_did_not_have() {
+    use rustix::fs::{getxattr, setxattr, XattrFlags};
+    const VERSION: u32 = 2;
+    const NOBODY: u32 = u32::MAX;
+    let machine = Machine::with_settings();
+    let mut list = VERSION.to_le_bytes().to_vec();
+    // The owner, another user, the group, the mask and the rest.
+    let entries = [
+        (1, 7, NOBODY),
+        (2, 7, 12345),
+        (4, 0, NOBODY),
+        (16, 7, NOBODY),
+        (32, 0, NOBODY),
+    ];
+    for (tag, rights, id) in entries {
+        list.extend(u16::to_le_bytes(tag));
+        list.extend(u16::to_le_bytes(rights));
+        list.extend(u32::to_le_bytes(id));
+    }
+    let directory = machine.home(".codex");
+    let name = "system.posix_acl_default";
+    if let Err(error) = setxattr(&directory, name, &list, XattrFlags::empty()) {
+        assert!(crate::tree::is_unsupported(error), "{error}");
+        eprintln!("skipped: the file system has no access lists");
+        return;
+    }
+    let has_list = |path: &Path| getxattr(path, "system.posix_acl_access", &mut [0; 256]).is_ok();
+    fs::write(directory.join("other"), "x").unwrap();
+    assert!(has_list(&directory.join("other")));
+    machine.install(&one());
+    assert!(!has_list(&machine.home(CODEX)));
+    machine.remove();
+    assert!(!has_list(&machine.home(CODEX)));
+}
+
+#[test]
+fn a_damaged_copy_is_never_written_back() {
+    let machine = Machine::with_settings();
+    machine.install(&one());
+    for copy in fs::read_dir(machine.state().join("originals")).unwrap() {
+        fs::write(copy.unwrap().path(), "damaged").unwrap();
+    }
+    assert_eq!(machine.remove().outdated.len(), 6);
+    assert_eq!(machine.node.read(CODEX), CODEX_TEXT);
+    let value: Value = serde_json::from_str(&machine.node.read(KIRO)).unwrap();
+    assert_eq!(value, serde_json::from_str::<Value>(ONE_LINE).unwrap());
+}
+
+#[test]
+fn no_state_is_kept_in_a_space() {
+    let machine = Machine::new();
+    let home = machine.node.root.path().join("home");
+    let space = home.canonicalize().unwrap().join(".config");
+    let around = Surroundings {
+        variables: &machine.variables,
+        is_in_space: &|path| path.starts_with(&space),
+        search_path: "",
+    };
+    let state = machine.state();
+    let error = UserSet::open(&home, &state, &around).err().unwrap();
+    assert!(error.to_string().contains("Space"), "{error}");
+    assert!(!state.exists());
 }
