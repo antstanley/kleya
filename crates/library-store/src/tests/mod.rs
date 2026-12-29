@@ -4,6 +4,9 @@ mod conflicts;
 mod harnesses;
 mod interrupted;
 mod reports;
+mod user;
+mod user_interrupted;
+mod user_links;
 
 use super::{
     tree::{Hook, Step},
@@ -151,6 +154,18 @@ impl Node {
         names.sort();
         names
     }
+}
+
+/// Call `check` for each step from the first one until it says that there are no more. Most of the
+/// time is spent waiting for the disk, so several run at once.
+fn for_every_step(check: impl Fn(usize) -> bool + Sync) {
+    const WORKERS: usize = 6;
+    std::thread::scope(|scope| {
+        for worker in 0..WORKERS {
+            let check = &check;
+            scope.spawn(move || (worker..).step_by(WORKERS).find(|at| !check(*at)));
+        }
+    });
 }
 
 fn checked(report: LibraryReport) -> LibraryReport {

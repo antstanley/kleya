@@ -209,10 +209,12 @@ impl<'a> UserSet<'a> {
         let has_journal = journal.is_some();
         self.reach(record.as_ref())?;
         self.reach(journal.and_then(|journal| journal.next).as_ref())?;
-        if !has_journal {
-            return self.store.attached();
+        if has_journal {
+            self.store.recover()?;
+        } else if self.is_present {
+            // A change that ended before its journal was there can have left copies.
+            self.store.disk().clean(record.as_ref())?;
         }
-        self.store.recover()?;
         self.store.attached()
     }
 
@@ -261,6 +263,9 @@ impl<'a> UserSet<'a> {
         plan.items.extend(conflicts);
         let outcome = outcome_of(old.as_ref(), &next, &plan, request.options.dry_run);
         let (mut attached, mut outdated) = (old.clone(), BTreeSet::new());
+        if has_moved && outcome == LibraryOutcome::Unchanged {
+            self.store.disk().save(old.as_ref())?;
+        }
         if outcome == LibraryOutcome::Changed {
             begin()?;
             self.create_state()?;
@@ -291,6 +296,9 @@ impl<'a> UserSet<'a> {
     pub fn remove(&mut self, options: Options, begin: &dyn Fn() -> Result<()>) -> Result<Used> {
         let old = self.settled()?;
         let Some(old) = old else {
+            if self.is_present && !options.dry_run {
+                self.remove_state()?;
+            }
             let outcome = if options.dry_run {
                 LibraryOutcome::Planned
             } else {

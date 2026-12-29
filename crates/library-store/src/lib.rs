@@ -304,8 +304,7 @@ impl<'a> LibraryStore<'a> {
     fn clean_after_failure(&self, old: Option<&Record>) {
         // With a journal, the next request may still need them.
         if matches!(self.disk().journal(), Ok(None)) {
-            let cleaned = Originals(&self.state).clean(old);
-            if let Err(error) = cleaned.and_then(|()| self.contents().clean(old)) {
+            if let Err(error) = self.disk().clean(old) {
                 tracing::warn!(%error, "the contents of a Library are not removed");
             }
         }

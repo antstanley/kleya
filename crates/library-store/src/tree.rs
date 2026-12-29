@@ -490,7 +490,7 @@ impl Tree {
             self.step(Step::Sync, &path)?;
             // A directory that was removed since has nothing to keep.
             if let Way::Parent(directory) = self.directory(&path)? {
-                File::from(directory).sync_all()?;
+                sync(&File::from(directory))?;
             }
             // Those after one that fails are for the next call.
             self.unsynced.borrow_mut().remove(&path);
@@ -504,6 +504,20 @@ impl Tree {
 fn beside(name: &str) -> String {
     let digest = blake3::hash(name.as_bytes()).to_hex();
     format!(".kleya-library.{}.tmp", &digest[..16])
+}
+
+/// Wait until a file or directory is on the disk.
+#[cfg(not(test))]
+pub(crate) fn sync(file: &File) -> Result<()> {
+    Ok(file.sync_all()?)
+}
+
+/// No test ends the machine, so none can see a difference. There are thousands of these calls, and
+/// the tests of `kleya-noded` and `kleya` make them.
+#[cfg(test)]
+pub(crate) fn sync(file: &File) -> Result<()> {
+    file.metadata()?;
+    Ok(())
 }
 
 /// Whether a file system says that it does not have a call. Some give two names to one answer.
@@ -631,7 +645,7 @@ fn write_temporary(parent: &OwnedFd, bytes: &[u8], mode: u32) -> Result<()> {
     file.write_all(bytes)?;
     // After the contents, and whatever the umask is.
     fchmod(&file, permissions(mode)).map_err(io)?;
-    Ok(file.sync_all()?)
+    sync(&file)
 }
 
 fn remove_temporary(parent: &OwnedFd, name: &str) -> Result<()> {

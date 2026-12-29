@@ -226,17 +226,25 @@ impl Disk<'_> {
     fn finish(&self, attached: Option<&Record>) {
         // Without the journal gone, the next request finds that nothing is left to do.
         let ended = self.settle_exchange().and_then(|()| self.forget(JOURNAL));
-        let cleaned = ended
-            .and_then(|()| self.originals().clean(attached))
-            .and_then(|()| self.contents.clean(attached));
-        if let Err(error) = cleaned {
+        if let Err(error) = ended.and_then(|()| self.clean(attached)) {
             tracing::warn!(%error, "old contents of a Library are not removed");
         }
+    }
+
+    /// Remove copies and contents that belong to nothing any more.
+    pub fn clean(&self, attached: Option<&Record>) -> Result<()> {
+        self.state.remove_leftover(RECORD)?;
+        self.originals().clean(attached)?;
+        self.contents.clean(attached)
     }
 
     /// Put back what the record of the earlier state says.
     fn undo(&self, old: Option<&Record>, next: Option<&Record>) -> Result<()> {
         self.settle_exchange()?;
+        for path in old.into_iter().chain(next).flat_map(|r| r.configs.keys()) {
+            // New contents that were not exchanged.
+            self.home.remove_leftover(path)?;
+        }
         // First, so that the journal still leads from this state to the other one.
         if self.record()?.as_ref() != old {
             self.save(old)?;

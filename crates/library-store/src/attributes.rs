@@ -1,7 +1,7 @@
 //! Writes a file that takes the place of another one with everything but its contents: mode, group,
 //! extended attributes and access list.
 
-use crate::tree::{create_temporary, io, is_unsupported};
+use crate::tree::{create_temporary, io, is_unsupported, sync};
 use kleya_core::Result;
 use rustix::{
     fs::{fchmod, fstat, Mode, RawMode, Stat},
@@ -16,7 +16,7 @@ pub fn write_like(old: &OwnedFd, parent: &OwnedFd, name: &str, bytes: &[u8]) -> 
     file.write_all(bytes)?;
     // After the contents, because a write can take rights away.
     keep_attributes(old, &found, &file)?;
-    Ok(file.sync_all()?)
+    sync(&file)
 }
 
 fn mode_of(found: &Stat) -> Mode {
