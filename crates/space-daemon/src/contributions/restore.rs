@@ -15,7 +15,7 @@ use super::{
         Offered, GIT_DIR,
     },
     bases_name,
-    carried::{carried_name, Carried},
+    carried::{carried_name, is_carried, last_refs, Carried},
     tools::{Before, RefEdit},
     trial::Trial,
     Copies, Unrestored,
@@ -217,8 +217,11 @@ impl Applier {
         } else {
             Fate::Shown
         };
-        let bases = self.vfs().store().get_meta(&bases_name(workspace))?;
-        let bases = contributed_branches(&read_refs(bases.as_deref(), [])?).branches;
+        let bases = if has_branches {
+            own_bases(self.vfs().store(), workspace)?
+        } else {
+            Branches::new()
+        };
         let peeled = if becomes_own {
             let named = offered.passed_on.values().copied().collect();
             self.tools.peeled(&named).await?
@@ -241,7 +244,7 @@ impl Applier {
             has_worktree,
             author: bundle.header.author_endpoint.short_hex(),
             offered,
-            bases: if has_branches { bases } else { Branches::new() },
+            bases,
             held: others,
             checked_out: worktree_head(bundle, linked)?,
             is_jj: !linked.operation_heads.is_empty(),
@@ -425,6 +428,17 @@ impl Applier {
         }
         Ok(Ok(true))
     }
+}
+
+/// The branches that this host has contributed through `workspace` last, or has taken over with it.
+///
+/// Those that it only repeated were never among its own. That it lacks them now does not say that
+/// somebody has deleted them.
+fn own_bases(store: &EncryptedLocalStore, workspace: &WorkspaceName) -> Result<Branches> {
+    if is_carried(store, workspace)? {
+        return Ok(Branches::new());
+    }
+    Ok(last_refs(store, workspace)?.branches)
 }
 
 impl CompleteRefs {

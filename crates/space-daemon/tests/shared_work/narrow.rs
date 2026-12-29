@@ -277,3 +277,31 @@ async fn a_carried_contribution_outlasts_a_grant_that_leaves_out_its_workspace()
     c.stop().await;
     b.node.kleyad.stop().await;
 }
+
+/// A branch that a host only repeated for the next holder was never its own. That it lacks the
+/// branch does not say that somebody has deleted it there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_carried_branch_stays_when_its_host_is_limited_to_the_workspace() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0xF2);
+    let (a, b, c) = (lab.host().await, lab.publisher().await, lab.host().await);
+    a.attach("agent-1", false).await;
+    a.sh(GIT_REPOSITORY).await;
+    a.sh("git -C repo/.git branch side main").await;
+    let main = a.sh("git -C repo/.git rev-parse main").await;
+    a.release("agent-1").await;
+    b.attach("agent-1", false).await;
+    b.exchange().await;
+    b.grant(&lab, &["agent-1"]).await;
+    b.follow().await;
+    let branches = "git -C repo/.git rev-parse main side";
+    b.prints(branches, &format!("{main}\n{main}")).await;
+    b.release("agent-1").await;
+    c.attach("agent-1", false).await;
+    c.prints(branches, &format!("{main}\n{main}")).await;
+    for host in [a, b, c] {
+        host.stop().await;
+    }
+}
