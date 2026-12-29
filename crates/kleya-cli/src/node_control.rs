@@ -1,7 +1,7 @@
 //! The control stream of a session with a Node, from its request to its end.
 
 use crate::{
-    bus::{is_invalid_reply, name_of_node},
+    bus::is_invalid_reply,
     lost_node,
     memory::{SessionEnd, Unsaid},
     node::{random_digest, read_next_node_frame},
@@ -162,20 +162,11 @@ impl Control {
 
     /// The error of a session that ended without an answer.
     fn lost(&self) -> Error {
-        let node = name_of_node(&self.host_id);
-        let (what, guess) = if self.runs_program {
-            (
-                "before the program did",
-                "kleyad or kleya-noded may have restarted there, and the program was then ended",
-            )
+        if self.runs_program {
+            lost_node::unfinished(&self.host_id)
         } else {
-            (
-                "before it answered",
-                "kleyad or kleya-noded may have restarted there",
-            )
-        };
-        let what = format!("the connection to Node '{node}' ended {what}");
-        lost_node::lost(&self.host_id, what, guess)
+            lost_node::unanswered(&self.host_id)
+        }
     }
 }
 

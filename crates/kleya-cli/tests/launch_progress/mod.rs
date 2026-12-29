@@ -53,7 +53,7 @@ struct Script {
     noded: &'static str,
     /// Whether each request started by `kleya` ignores that the Node is not ready.
     started: Vec<bool>,
-    /// Answers to `Check`. The last one is repeated.
+    /// Answers to `Check`. The last one is repeated. Without any, the stream is closed.
     readiness: VecDeque<NodeFrame>,
     /// Programs that `kleya` has started.
     requests: Vec<NodeRequest>,
@@ -194,6 +194,9 @@ async fn answer_check(mut stream: UnixStream, script: &Mutex<Script>, stdout: &P
     }
     let asked: NodeFrame = read_frame(&mut stream).await.unwrap();
     assert!(matches!(asked, NodeFrame::Check));
+    if script.lock().unwrap().readiness.is_empty() {
+        return;
+    }
     let (answer, was_ready) = {
         let mut script = script.lock().unwrap();
         let only_one_left = script.readiness.len() == 1;

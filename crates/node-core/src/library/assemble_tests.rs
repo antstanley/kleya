@@ -257,7 +257,8 @@ fn unsupported_parts_need_omit() {
 fn a_directory_that_only_lists_plugins_is_left_out_without_omit() {
     let list = |entry: Value| json!({ "name": "p", "plugins": [entry] }).to_string();
     let source = json!({ "source": "local", "path": "./" });
-    let listed = list(json!({ "name": "p", "source": source, "category": "Coding" }));
+    let listed = list(json!({ "name": "p", "source": source, "category": "Coding",
+        "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" } }));
     for path in [
         ".agents/plugins/marketplace.json",
         ".claude-plugin/marketplace.json",
@@ -271,11 +272,14 @@ fn a_directory_that_only_lists_plugins_is_left_out_without_omit() {
         }
     }
     let marketplace = (".agents/plugins/marketplace.json", listed.as_str());
-    let adds = list(json!({ "name": "p", "source": "./", "hooks": {} }));
+    let adds = |field: &str| list(json!({ "name": "p", "source": "./", field: {} }));
+    let (hooks, themes, unknown) = (adds("hooks"), adds("themes"), adds("newParts"));
     for (path, text) in [
         (".agents/skills/a/SKILL.md", "text"),
         (".agents/plugins/other.json", listed.as_str()),
-        (".agents/x/marketplace.json", adds.as_str()),
+        (".agents/x/marketplace.json", hooks.as_str()),
+        (".agents/x/marketplace.json", themes.as_str()),
+        (".agents/x/marketplace.json", unknown.as_str()),
         (".agents/x/marketplace.json", "{}"),
         (".agents/x/marketplace.json", "no JSON"),
     ] {

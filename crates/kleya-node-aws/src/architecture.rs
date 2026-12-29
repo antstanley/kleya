@@ -74,10 +74,25 @@ impl Architecture {
         if !letters.chars().all(|c| c.is_ascii_lowercase()) {
             return None;
         }
-        // After the generation, `g` stands for Graviton. `a1` is older than that rule, and the
-        // CPU beside the GPU of a `-gb200` is an Arm one too.
-        let is_arm = letters.contains('g') || family == "a1" || suffix.starts_with("gb");
-        Some(if is_arm { Self::Arm64 } else { Self::X86_64 })
+        // After the generation, `g` stands for Graviton. `a1` is older than that rule.
+        if letters.contains('g') || family == "a1" {
+            return Some(Self::Arm64);
+        }
+        Self::of_suffix(suffix)
+    }
+
+    /// The architecture of a type whose name ends with `suffix` and has no `g` for Graviton. A new
+    /// suffix can stand for a CPU of any kind, so only known ones count.
+    fn of_suffix(suffix: &str) -> Option<Self> {
+        let is_number = |text: &str| text.bytes().all(|b| b.is_ascii_digit());
+        // NVIDIA Grace and Vera are Arm CPUs beside a GPU.
+        if suffix == "verarubin" || suffix.strip_prefix("gb").is_some_and(is_number) {
+            return Some(Self::Arm64);
+        }
+        let is_x86 = matches!(suffix, "" | "flex" | "rubin")
+            || suffix.strip_prefix('b').is_some_and(is_number)
+            || suffix.strip_suffix("tb").is_some_and(is_number);
+        is_x86.then_some(Self::X86_64)
     }
 }
 
@@ -143,6 +158,8 @@ mod tests {
             "g5g.xlarge",
             "hpc7g.4xlarge",
             "p6e-gb200.36xlarge",
+            "p7-verarubin.88xlarge",
+            "p7n-verarubin.88xlarge",
         ] {
             let found = Architecture::of_instance_type(arm);
             assert_eq!(found, Some(Architecture::Arm64), "{arm}");
@@ -156,6 +173,7 @@ mod tests {
             "g6.xlarge",
             "gr6.4xlarge",
             "p6-b200.48xlarge",
+            "p7-rubin.48xlarge",
             "x2iedn.xlarge",
             "trn1.2xlarge",
             "u-6tb1.metal",
@@ -174,6 +192,10 @@ mod tests {
             "m8G.large",
             "mac2.metal",
             "mac2-m2.metal",
+            "p9-newcpu.48xlarge",
+            "p9-gbx.48xlarge",
+            "p9-bx.48xlarge",
+            "u9i-xtb.metal",
         ] {
             assert_eq!(Architecture::of_instance_type(unknown), None, "{unknown}");
         }

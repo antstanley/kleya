@@ -634,6 +634,10 @@ impl AwsEc2Provider {
         let purchase = Purchase::resolve(spec.market, cfg)?;
         let disk_gib = check_disk_gib(spec.disk_gib.unwrap_or(cfg.disk_gib))?;
         let instance_type = spec.instance_type.as_deref().unwrap_or(&cfg.instance_type);
+        // First, because whoever has set the wrong image may need no other binaries.
+        if cfg.ami_id.is_none() {
+            architecture::image_for(instance_type, cfg)?;
+        }
         check_binaries(spec, cfg, instance_type)?;
         let user_data_b64 = render_encoded_user_data(spec, cfg)?;
         self.known_scope()?;

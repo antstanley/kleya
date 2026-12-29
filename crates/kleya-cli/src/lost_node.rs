@@ -4,6 +4,7 @@
 
 use crate::{
     bindings::{is_manual, BindingStore},
+    bus::name_of_node,
     plugin::{build_provider_config, resolve_node_provider_binary, Described, NodeProviderClient},
 };
 use kleya_core::{limits::LOST_NODE_ASKED_SECONDS, Error, ParsedConfig, Result};
@@ -33,13 +34,31 @@ fn eof(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Error {
     Error::Io(io::Error::new(io::ErrorKind::UnexpectedEof, error))
 }
 
-/// The error of a session with the Node `host_id` that ended without an answer.
-pub(crate) fn lost(host_id: &str, what: String, guess: &'static str) -> Error {
+/// The error of a session with the Node `host_id` whose program had not ended.
+pub(crate) fn unfinished(host_id: &str) -> Error {
+    let node = name_of_node(host_id);
+    let what = format!("the connection to Node '{node}' ended before the program did");
+    let guess = "kleyad or kleya-noded may have restarted there, and the program was then ended";
+    lost(host_id, what, guess)
+}
+
+fn lost(host_id: &str, what: String, guess: &'static str) -> Error {
     eof(Lost {
         host_id: host_id.to_owned(),
         what,
         guess,
     })
+}
+
+/// The error of a session with the Node `host_id` that ended while a request had no answer.
+pub(crate) fn unanswered(host_id: &str) -> Error {
+    let node = name_of_node(host_id);
+    let what = format!("the connection to Node '{node}' ended before it answered");
+    lost(
+        host_id,
+        what,
+        "kleyad or kleya-noded may have restarted there",
+    )
 }
 
 /// Add what the provider says to an `error` that a lost session has caused. Every other one, and

@@ -99,5 +99,10 @@ async fn a_type_without_binaries_for_it_makes_no_call() {
     assert_eq!(err.code(), ProviderErrorCode::ConfigInvalid);
     let text = err.sanitized_message();
     assert!(text.contains("[providers.aws.artifacts.x86_64]"), "{text}");
+    // An alias that does not fit either is the first thing to change.
+    cfg.ami_alias = Some("amazon-linux-2023-arm64".into());
+    let err = launch(&fake, &wanted, &cfg).await.unwrap_err();
+    let text = err.sanitized_message();
+    assert!(text.contains("remove ami_alias"), "{text}");
     assert_eq!(fake.calls(), [] as [Call; 0]);
 }

@@ -5,6 +5,7 @@ use crate::{
     bus::{direct_addrs_from_env, resolve_runtime_paths, KleyadBus, LOCAL_REVISION},
     caller::Kleya,
     cap::map_core_error,
+    lost_node::unanswered,
     node::read_node_frame,
     output,
 };
@@ -313,7 +314,11 @@ async fn open_node_session(mut bus: KleyadBus, binding: &HostBinding) -> Result<
         Ok(mismatch) => mismatch,
         Err(e) => {
             let _ = bus.close_session(&session.session_id).await;
-            return Err(e);
+            return Err(if is_hang_up(&e) {
+                unanswered(host_id)
+            } else {
+                e
+            });
         }
     };
     match ask_readiness(&mut ctrl).await {
@@ -323,8 +328,11 @@ async fn open_node_session(mut bus: KleyadBus, binding: &HostBinding) -> Result<
         }),
         Err(e) => {
             let _ = bus.close_session(&session.session_id).await;
+            if !is_hang_up(&e) {
+                return Err(e);
+            }
             // This end admitted the other revision, and the Node may not have.
-            Err(mismatch.filter(|_| is_hang_up(&e)).unwrap_or(e))
+            Err(mismatch.unwrap_or_else(|| unanswered(host_id)))
         }
     }
 }

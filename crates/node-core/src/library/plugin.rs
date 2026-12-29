@@ -34,17 +34,29 @@ const MANIFEST_FIELDS: [&str; 13] = [
 /// `.agents/plugins/marketplace.json`.
 const MARKETPLACE_FILE: &str = "marketplace.json";
 
-/// Fields with which an entry of a marketplace adds something to its plugin.
-const COMPONENT_FIELDS: [&str; 9] = [
-    "agents",
-    "commands",
-    "extensions",
-    "hooks",
-    "lspServers",
-    "mcpServers",
-    "monitors",
-    "outputStyles",
-    "skills",
+/// Fields with which an entry of a marketplace only describes its plugin and says where it is. Any
+/// other can add something, such as `hooks` or `themes`, that a harness would have to support.
+const LISTING_FIELDS: [&str; 20] = [
+    "$schema",
+    "author",
+    "category",
+    "defaultEnabled",
+    "description",
+    "displayName",
+    "engines",
+    "homepage",
+    "interface",
+    "keywords",
+    "license",
+    "metadata",
+    "name",
+    "policy",
+    "relevance",
+    "repository",
+    "source",
+    "strict",
+    "tags",
+    "version",
 ];
 
 /// A plugin without the parts that its entry omits.
@@ -220,7 +232,7 @@ fn lists_plugins(path: &str, file: &LibraryFile) -> bool {
     }
     parse_json::<Marketplace>(file, MARKETPLACE_FILE).is_ok_and(|marketplace| {
         let mut fields = marketplace.plugins.iter().flat_map(serde_json::Map::keys);
-        fields.all(|field| !COMPONENT_FIELDS.contains(&field.as_str()))
+        fields.all(|field| LISTING_FIELDS.contains(&field.as_str()))
     })
 }
 
