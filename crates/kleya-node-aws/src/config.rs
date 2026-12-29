@@ -1,6 +1,7 @@
 //! Provider configuration parsed from `[providers.aws]` (`provider_config`).
 
 use crate::{
+    architecture::Architecture,
     backend::Backend,
     client::load_sdk_config,
     identity::check_account,
@@ -19,8 +20,6 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_REGION: &str = "eu-west-1";
 /// Default EC2 instance type when omitted from `[providers.aws]`.
 pub const DEFAULT_INSTANCE_TYPE: &str = "m8g.xlarge";
-/// Default Amazon Linux 2023 AMI alias.
-pub const DEFAULT_AMI_ALIAS: &str = "amazon-linux-2023-arm64";
 /// Default Node.js major version installed in bootstrap.
 pub const DEFAULT_NODE_MAJOR: u8 = 24;
 /// Default Python minor version installed in bootstrap.
@@ -132,10 +131,6 @@ pub fn check_disk_gib(gib: u32) -> Result<u32> {
     Ok(gib)
 }
 
-fn default_ami_alias() -> String {
-    DEFAULT_AMI_ALIAS.into()
-}
-
 const fn default_true() -> bool {
     true
 }
@@ -186,9 +181,10 @@ pub struct AwsProviderConfig {
     /// has no meaning for `on-demand`.
     #[serde(default)]
     pub spot_type: Option<SpotType>,
-    /// AL2023 AMI alias (`amazon-linux-2023-arm64` or `amazon-linux-2023-x86_64`).
-    #[serde(default = "default_ami_alias")]
-    pub ami_alias: String,
+    /// AL2023 AMI alias (`amazon-linux-2023-arm64` or `amazon-linux-2023-x86_64`). The one for
+    /// the architecture of the instance type if it is not set.
+    #[serde(default)]
+    pub ami_alias: Option<String>,
     /// Optional explicit AMI ID overriding `ami_alias`.
     #[serde(default)]
     pub ami_id: Option<String>,
@@ -226,7 +222,7 @@ impl Default for AwsProviderConfig {
             market: default_market(),
             disk_gib: default_disk_gib(),
             spot_type: None,
-            ami_alias: default_ami_alias(),
+            ami_alias: None,
             ami_id: None,
             subnet_id: None,
             install_ghostty_terminfo: true,
@@ -285,14 +281,12 @@ impl AwsProviderConfig {
         }
         if let Some(ami) = &self.ami_id {
             AmiId::new(ami)?;
-        } else if !matches!(
-            self.ami_alias.as_str(),
-            "amazon-linux-2023-arm64" | "amazon-linux-2023-x86_64"
-        ) {
-            return Err(AwsPluginError::ConfigInvalid(format!(
-                "unknown ami_alias '{}'",
-                self.ami_alias
-            )));
+        } else if let Some(alias) = &self.ami_alias {
+            if Architecture::of_alias(alias).is_none() {
+                return Err(AwsPluginError::ConfigInvalid(format!(
+                    "unknown ami_alias '{alias}'"
+                )));
+            }
         }
         if let Some(subnet) = &self.subnet_id {
             SubnetId::new(subnet)?;
@@ -344,7 +338,7 @@ mod tests {
         assert_eq!(cfg.market, MarketKind::Spot);
         assert_eq!(cfg.spot_type, None);
         assert_eq!(cfg.disk_gib, 100);
-        assert_eq!(cfg.ami_alias, "amazon-linux-2023-arm64");
+        assert_eq!(cfg.ami_alias, None);
         assert!(cfg.install_ghostty_terminfo);
     }
 

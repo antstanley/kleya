@@ -5,8 +5,9 @@
 //! launches, and zero legacy SSH keypairs or launch templates.
 
 use crate::{
+    architecture,
     backend::{Backend, ComputeBackend, LaunchOutcome, Verified},
-    bootstrap::render_encoded_user_data,
+    bootstrap::{check_binaries, render_encoded_user_data},
     client::asks_aws_itself,
     config::{check_disk_gib, AwsProviderConfig},
     enrollment::{self, SealRequest},
@@ -413,28 +414,17 @@ impl AwsEc2Provider {
         }
     }
 
-    /// Resolve an AMI ID from explicit `ami_id` or SSM parameter alias.
+    /// Resolve the AMI ID for `instance_type` from explicit `ami_id` or SSM parameter alias.
     ///
     /// # Errors
     ///
-    /// Returns [`AwsPluginError::ConfigInvalid`] for unknown aliases or SDK/SSM errors.
-    pub async fn resolve_ami(&self, cfg: &AwsProviderConfig) -> Result<AmiId> {
+    /// Returns [`AwsPluginError::ConfigInvalid`] for an unknown alias or one that does not fit the
+    /// type, or SDK/SSM errors.
+    pub async fn resolve_ami(&self, cfg: &AwsProviderConfig, instance_type: &str) -> Result<AmiId> {
         if let Some(explicit) = &cfg.ami_id {
             return Ok(AmiId::new(explicit)?);
         }
-        let param = match cfg.ami_alias.as_str() {
-            "amazon-linux-2023-arm64" => {
-                "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64"
-            }
-            "amazon-linux-2023-x86_64" => {
-                "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64"
-            }
-            other => {
-                return Err(AwsPluginError::ConfigInvalid(format!(
-                    "unknown ami alias: {other}"
-                )));
-            }
-        };
+        let param = architecture::image_for(instance_type, cfg)?.ami_parameter();
         let out = self
             .ssm
             .get_parameter()
@@ -453,10 +443,12 @@ impl AwsEc2Provider {
     ///
     /// # Errors
     ///
-    /// Returns [`AwsPluginError::NotFound`] if the AMI does not exist, or SDK errors.
+    /// Returns [`AwsPluginError::NotFound`] if the AMI does not exist,
+    /// [`AwsPluginError::ConfigInvalid`] if `instance_type` cannot run it, or SDK errors.
     pub async fn resolve_encrypted_root_mapping(
         &self,
         ami_id: &AmiId,
+        instance_type: &str,
         disk_gib: u32,
     ) -> Result<e::BlockDeviceMapping> {
         let out = self
@@ -478,6 +470,9 @@ impl AwsEc2Provider {
             .images()
             .first()
             .ok_or_else(|| AwsPluginError::NotFound(format!("AMI {ami_id} not found")))?;
+        if let Some(found) = image.architecture() {
+            architecture::check_image(instance_type, ami_id.as_str(), found.as_str())?;
+        }
         build_encrypted_root_block_device_mapping(image, disk_gib)
     }
 
@@ -638,14 +633,19 @@ impl AwsEc2Provider {
         cfg.validate()?;
         let purchase = Purchase::resolve(spec.market, cfg)?;
         let disk_gib = check_disk_gib(spec.disk_gib.unwrap_or(cfg.disk_gib))?;
+        let instance_type = spec.instance_type.as_deref().unwrap_or(&cfg.instance_type);
+        // First, because whoever has set the wrong image may need no other binaries.
+        if cfg.ami_id.is_none() {
+            architecture::image_for(instance_type, cfg)?;
+        }
+        check_binaries(spec, cfg, instance_type)?;
         let user_data_b64 = render_encoded_user_data(spec, cfg)?;
         self.known_scope()?;
-        let ami_id = self.resolve_ami(cfg).await?;
+        let ami_id = self.resolve_ami(cfg, instance_type).await?;
         let root_mapping = self
-            .resolve_encrypted_root_mapping(&ami_id, disk_gib)
+            .resolve_encrypted_root_mapping(&ami_id, instance_type, disk_gib)
             .await?;
         let placement = self.resolve_placement(cfg).await?;
-        let instance_type = spec.instance_type.as_deref().unwrap_or(&cfg.instance_type);
         let profile_arn = self.enrollment_profile(spec.enrollment, cfg).await?;
 
         if spec.dry_run {

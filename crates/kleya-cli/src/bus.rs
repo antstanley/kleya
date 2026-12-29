@@ -2,10 +2,15 @@
 //!
 //! `kleya` links zero `iroh` crates and delegates all mesh transport to `kleyad`.
 
-use crate::{bindings::BindingStore, caller::Kleya, output, plugin::build_provider_config};
+use crate::{
+    bindings::{is_manual, BindingStore},
+    caller::Kleya,
+    output,
+    plugin::build_provider_config,
+};
 use kleya_core::{
     limits::NODE_WAIT_HINT_SECONDS, remote::Enrollment, AlpnName, Blake3Digest, Error, IpcVersion,
-    IrohEndpointId, ParsedConfig, Result,
+    IrohEndpointId, ParsedConfig, PluginName, Result,
 };
 use kleya_ipc::{
     claim_stream, connect_verified, is_system_runtime_dir, resolve_runtime_dir,
@@ -608,7 +613,7 @@ impl KleyadBus {
         if options.provider_config.is_none() {
             options.provider_config = self.config_to_pair(&binding);
         }
-        let node = binding.host_id.clone();
+        let (node, provider) = (binding.host_id.clone(), binding.provider.clone());
         // A binary takes its time. Its Node has answered before.
         let hints = self.announces_waits && !frame.carries_binary();
         let request = BusRequest::RemoteCoreRequest {
@@ -635,7 +640,7 @@ impl KleyadBus {
             })),
             Err(mut failure) => {
                 if named && failure.code == BusErrorCode::NoAnswer {
-                    failure.reason = no_answer(&name_of_node(&node), asked.elapsed());
+                    failure.reason = no_answer(&name_of_node(&node), &provider, asked.elapsed());
                 }
                 Ok(Err(failure))
             }
@@ -666,12 +671,22 @@ pub(crate) fn name_of_node(host_id: &str) -> String {
     name.ok().flatten().unwrap_or_else(|| host_id.to_owned())
 }
 
-fn no_answer(node: &str, waited: Duration) -> String {
+fn no_answer(node: &str, provider: &PluginName, waited: Duration) -> String {
     let seconds = waited.as_secs();
-    format!(
+    let text = format!(
         "Node '{node}' did not answer within {seconds} s. It may be starting, stopped or without \
-         a network. '{Kleya} list' shows its state"
-    )
+         a network"
+    );
+    // No provider lists a Node that was enrolled by hand.
+    if is_manual(provider) {
+        return text;
+    }
+    format!("{text}. {}", state_at(provider))
+}
+
+/// Where the state of a Node of `provider` can be seen.
+pub(crate) fn state_at(provider: &PluginName) -> String {
+    format!("'{Kleya} list --provider {provider}' shows its state")
 }
 
 /// Send one framed request to the control socket of a Space on this host.
@@ -790,6 +805,17 @@ mod tests {
     use super::*;
     use kleya_ipc::read_frame;
     use kleya_ipc::PrivateUnixListener;
+
+    #[test]
+    fn a_node_without_an_answer_is_looked_up_at_its_own_provider() {
+        let told = |provider| {
+            let provider = PluginName::new(provider).unwrap();
+            no_answer("dev", &provider, Duration::from_secs(30))
+        };
+        assert!(told("hetzner").ends_with(". 'kleya list --provider hetzner' shows its state"));
+        let by_hand = told("manual");
+        assert!(by_hand.ends_with("or without a network"), "{by_hand}");
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_slow_answer_gets_one_hint() {

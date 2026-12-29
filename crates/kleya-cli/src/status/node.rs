@@ -1,7 +1,7 @@
 //! What a paired Node says of itself, over `kleya/core/1` and through the local `kleyad`.
 
 use super::{
-    advice::{about_absent, state_at, Place},
+    advice::{about_absent, Place},
     hosts::{Machine, Paired},
     limited,
     report::{cut, HostStatus, ProblemKind, SpaceReport},
@@ -9,7 +9,7 @@ use super::{
     ASKED,
 };
 use crate::{
-    bus::{BusFailure, KleyadBus, RemoteAnswer, RuntimePaths, LOCAL_REVISION},
+    bus::{state_at, BusFailure, KleyadBus, RemoteAnswer, RuntimePaths, LOCAL_REVISION},
     caller::Kleya,
     space::read_space_reply,
 };
