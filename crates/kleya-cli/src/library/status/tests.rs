@@ -232,6 +232,45 @@ fn json_has_the_fields_of_the_schema() {
 }
 
 #[test]
+fn this_machine_has_a_path_and_words_of_its_own() {
+    let ours = library("team");
+    let done = report(LibraryOutcome::Changed, Some(&ours));
+    let here = LibraryNodeStatus::changed(At::Machine("/home/me"), done.clone());
+    let json = serde_json::to_value(&here).unwrap();
+    assert_eq!(
+        (&json["place"], &json["path"]),
+        (&json!("machine"), &json!("/home/me"))
+    );
+    assert!(json["node"].is_null());
+    let node = LibraryNodeStatus::changed(At::Node("dev"), done);
+    let json = serde_json::to_value(&node).unwrap();
+    assert_eq!(
+        (&json["place"], &json["node"]),
+        (&json!("node"), &json!("dev"))
+    );
+    assert!(json["path"].is_null());
+    assert_eq!((here.name(), node.name()), ("this machine", "dev"));
+    // The text for a Node would name its machine settings, which nobody has here.
+    for cause in [LibraryCause::Path, LibraryCause::Machine] {
+        assert_ne!(here.cause(cause), node.cause(cause));
+        assert_eq!(node.cause(cause), cause.reason());
+    }
+    assert_eq!(
+        here.cause(LibraryCause::Exists),
+        LibraryCause::Exists.reason()
+    );
+    let without = LibraryNodeStatus::reported(
+        At::Machine("/home/me"),
+        report(LibraryOutcome::Status, None),
+        Here::Unknown,
+    );
+    assert_eq!(
+        (without.code_of_status(false), without.code_of_status(true)),
+        (0, 1)
+    );
+}
+
+#[test]
 fn items_that_are_not_named_are_counted() {
     let whole = with_item(
         report(LibraryOutcome::Refused, None),
