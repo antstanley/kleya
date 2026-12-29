@@ -147,13 +147,23 @@ pub struct Offered {
     pub lacks_large: bool,
 }
 
-/// How much of a contribution is shown.
+/// How much of a contribution is shown or taken over.
 #[derive(Default)]
 pub struct Shown {
     /// Why a part of it is not.
     pub problem: Option<String>,
+    /// Whether the reason is that commits are missing.
+    pub lacks_commits: bool,
     /// Whether large objects have to be fetched for that.
     pub lacks_large: bool,
+}
+
+/// What to say of the ref `name`, whose commits are not here after everything was applied.
+pub(crate) fn missing_commits(name: &RefName) -> String {
+    format!(
+        "commits of '{name}' are missing here and in the shared data. Update kleya on a host \
+         that has them, and mount the Space there: it publishes them"
+    )
 }
 
 /// How a file of a snapshot is stored.
@@ -669,9 +679,11 @@ impl Applier {
             // Git may have deleted objects that were here.
             self.held_packs.forget(linked);
         }
+        // A ref that waits for a large object is not one whose commits nobody has.
+        let lacks_commits = offered.problem.is_none() && !incomplete.is_empty();
         let problem = offered.problem.or_else(|| {
             let first = incomplete.first()?;
-            Some(format!("commits of '{first}' are missing"))
+            Some(missing_commits(first))
         });
         let note = note.filter(|_| problem.is_none());
         let place = place.to_owned();
@@ -699,6 +711,7 @@ impl Applier {
         }
         Ok(Shown {
             problem,
+            lacks_commits,
             lacks_large,
         })
     }

@@ -206,8 +206,10 @@ async fn a_large_object_holds_up_no_other_commit() {
     Box::pin(daemon.apply_contributions()).await;
     b.prints(&MAIN.replace("main", "next"), &second).await;
     b.prints(MAIN, &first).await;
-    let problem = b.shared().await.last_error.expect("it is not complete");
+    let shared = b.shared().await;
+    let problem = shared.last_error.expect("it is not complete");
     assert!(problem.contains("still being fetched"), "{problem}");
+    assert_eq!(shared.state, SharedPublicationState::Clean);
 
     Box::pin(daemon.fetch_large_objects()).await;
     b.follow().await;

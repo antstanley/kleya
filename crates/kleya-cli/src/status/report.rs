@@ -16,7 +16,8 @@ pub(super) enum ProblemKind {
     Memory,
     /// Access to a Space ends soon, or has ended.
     AccessEnds,
-    /// A Space has taken in nothing from its bucket for a while.
+    /// A Space has taken in nothing complete from its bucket for a while, or the bucket lacks
+    /// commits.
     Bucket,
     /// Edits are not stored, or need a decision.
     Edits,
