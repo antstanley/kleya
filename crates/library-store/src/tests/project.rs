@@ -100,6 +100,7 @@ impl Project {
 
     fn state(&self, home: &Path, root: &Path) -> PathBuf {
         let projects = Projects::new(home, self.all());
+        projects.tidy().unwrap();
         let found = projects.find(root).unwrap();
         let count = projects.list().unwrap().len();
         found.unwrap_or_else(|| projects.new_state(&format!("ab{count}")).unwrap())

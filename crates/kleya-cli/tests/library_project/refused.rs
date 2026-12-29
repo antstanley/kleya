@@ -1,0 +1,197 @@
+//! What a project cannot have, and what its repository has already.
+
+use super::*;
+use nix::{
+    sys::signal::{kill, Signal},
+    unistd::Pid,
+};
+use std::time::{Duration, Instant};
+
+const SKILL: &str = ".agents/skills/team";
+
+fn tracked(rows: &str, path: &str) -> bool {
+    rows.lines()
+        .any(|row| row.contains(&format!("\tconflict\t{path}\tis or was in the repository")))
+}
+
+#[test]
+fn a_path_that_git_has_or_had_is_refused() {
+    let machine = Machine::new();
+    let indexed = machine.repository("indexed");
+    put(&indexed, ".agents/skills/team/other.md", "a");
+    machine.git(&indexed, &["add", "-f", ".agents"]);
+    fs::remove_dir_all(indexed.join(".agents")).unwrap();
+    let (rows, said) = machine.refused(&indexed);
+    assert!(tracked(&rows, SKILL), "{rows}");
+    assert!(said.contains("a commit of the repository"), "{said}");
+
+    let branch = machine.repository("branch");
+    machine.git(&branch, &["switch", "-q", "-c", "side"]);
+    machine.commit(&branch, ".codex/config.toml", "a = 1\n");
+    machine.git(&branch, &["switch", "-q", "main"]);
+    assert!(!branch.join(".codex").exists());
+    assert!(tracked(&machine.refused(&branch).0, ".codex/config.toml"));
+    // Another harness is not concerned.
+    let library = machine.path("team");
+    let args = [
+        "use",
+        library.to_str().unwrap(),
+        "--project",
+        "--harness",
+        "kiro",
+    ];
+    assert_eq!(machine.run(&branch, &args).0, 0);
+    assert!(!machine.home().join(".agents").exists());
+}
+
+#[test]
+fn a_path_that_only_jj_keeps_is_refused() {
+    let machine = Machine::new();
+    for (name, option) in [("both", "--colocate"), ("alone", "--no-colocate")] {
+        let root = machine.home().join(name);
+        fs::create_dir(&root).unwrap();
+        machine.jj(&root, &["git", "init", "--quiet", option]);
+        put(&root, ".kiro/settings/mcp.json", "{}");
+        let (rows, _) = machine.refused(&root);
+        assert!(
+            rows.contains("\tconflict\t.kiro/settings/mcp.json\t"),
+            "{rows}"
+        );
+        machine.jj(&root, &["status"]);
+        assert!(tracked(
+            &machine.refused(&root).0,
+            ".kiro/settings/mcp.json"
+        ));
+        machine.jj(&root, &["new", "--quiet", "root()"]);
+        assert!(!root.join(".kiro").exists());
+        assert!(tracked(
+            &machine.refused(&root).0,
+            ".kiro/settings/mcp.json"
+        ));
+        machine.jj(&root, &["abandon", "--quiet", "all() ~ @ ~ root()"]);
+        assert!(tracked(
+            &machine.refused(&root).0,
+            ".kiro/settings/mcp.json"
+        ));
+    }
+    assert!(!machine.state().exists());
+}
+
+#[test]
+fn a_file_that_a_later_commit_brings_belongs_to_the_repository() {
+    let machine = Machine::new();
+    let root = machine.repository("project");
+    machine.install(&root, "team");
+    machine.git(&root, &["switch", "-q", "-c", "side"]);
+    // Somebody else has it in a commit, which is fetched now.
+    let theirs = machine.path("theirs");
+    machine.git(
+        &machine.path(""),
+        &["clone", "-q", root.to_str().unwrap(), "theirs"],
+    );
+    machine.commit(&theirs, ".codex/config.toml", "a = 1\n");
+    machine.git(&root, &["pull", "-q", theirs.to_str().unwrap(), "side"]);
+    let config = root.join(".codex/config.toml");
+    assert_eq!(fs::read_to_string(&config).unwrap(), "a = 1\n");
+    let (code, out, _) = machine.run(&root, &["status"]);
+    assert!(code == 1 && out.contains("\tdrifted\tteam\t"), "{out}");
+    assert!(tracked(&out, ".codex/config.toml"), "{out}");
+    assert!(tracked(&machine.refused(&root).0, ".codex/config.toml"));
+    let (code, out, err) = machine.run(&root, &["use", "--none", "--project", "--force"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(err.contains("belongs to the repository now"), "{err}");
+    assert_eq!(fs::read_to_string(&config).unwrap(), "a = 1\n");
+    git_is_clean(&machine, &root, "after --none");
+    assert!(!root.join(".agents").exists() && !machine.state().exists());
+}
+
+#[test]
+fn a_directory_that_is_no_project_is_refused() {
+    let machine = Machine::new();
+    let copy = machine.home().join("copy");
+    put(&copy, ".kleya/copy-id", "");
+    put(&copy, "ws/dev/readme", "");
+    put(&machine.home(), "file", "");
+    let library = machine.path("team");
+    let library = library.to_str().unwrap();
+    for (project, why) in [
+        (machine.home(), "is your home directory or above it"),
+        (machine.path(""), "is your home directory or above it"),
+        ("/".into(), "is your home directory or above it"),
+        (copy.join("ws/dev"), "is in the local copy"),
+        (machine.home().join("file"), "is no directory"),
+        (machine.home().join("absent"), "cannot be opened"),
+    ] {
+        let option = format!("--project={}", project.display());
+        let (code, out, err) = machine.run(&machine.home(), &["use", library, &option]);
+        assert_eq!((code, out.as_str()), (2, ""), "{project:?}: {err}");
+        assert!(err.contains(why), "{err}");
+    }
+    let project = machine.repository("project");
+    for args in [
+        &["use", library, "--project", "--follow-links"][..],
+        &["use", library, "--project="],
+        &["use", library, "--project", "--harness", "vim"],
+    ] {
+        let (code, out, err) = machine.run(&project, args);
+        assert_eq!((code, out.as_str()), (2, ""), "{args:?}: {err}");
+    }
+    assert!(!machine.state().exists());
+}
+
+#[test]
+fn a_link_in_a_project_is_never_followed() {
+    let machine = Machine::new();
+    let root = machine.repository("project");
+    let outside = machine.path("outside");
+    fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join(".codex")).unwrap();
+    let (rows, said) = machine.refused(&root);
+    let row = "\tconflict\t.codex/config.toml\tleads through a symlink";
+    assert!(rows.contains(row), "{rows}");
+    assert!(!said.contains("--follow-links"), "{said}");
+    assert_eq!(files(&outside), Files::new());
+}
+
+/// Put a program in the place of Git that never answers a search.
+fn with_slow_git(machine: &mut Machine) {
+    let programs = machine.path("bin");
+    let script = "#!/bin/sh\ncase \"$*\" in *rev-list*) exec sleep 100;; esac\n\
+                  exec /usr/bin/git \"$@\"\n";
+    put(&programs, "git", script);
+    fs::set_permissions(programs.join("git"), Permissions::from_mode(0o700)).unwrap();
+    machine.search_path = format!("{}:{}", programs.display(), machine.search_path);
+}
+
+#[test]
+fn a_search_without_an_end_can_be_interrupted() {
+    let mut machine = Machine::new();
+    let root = machine.repository("project");
+    with_slow_git(&mut machine);
+    let library = machine.path("team");
+    let args = ["use", library.to_str().unwrap(), "--project"];
+    let running = machine.kleya(&root, &args).spawn().unwrap();
+    let begun = Instant::now();
+    std::thread::sleep(Duration::from_secs(1));
+    kill(
+        Pid::from_raw(i32::try_from(running.id()).unwrap()),
+        Signal::SIGINT,
+    )
+    .unwrap();
+    let (code, out, err) = answer(running.wait_with_output().unwrap());
+    assert_eq!((code, out.as_str()), (130, ""), "{err}");
+    assert!(begun.elapsed() < Duration::from_secs(20));
+    assert!(!machine.state().exists());
+}
+
+#[test]
+fn without_git_a_repository_is_refused() {
+    let mut machine = Machine::new();
+    let root = machine.repository("project");
+    machine.search_path = machine.path("bin").display().to_string();
+    let library = machine.path("team");
+    let args = ["use", library.to_str().unwrap(), "--project"];
+    let (code, out, err) = machine.run(&root, &args);
+    assert_eq!((code, out.as_str()), (2, ""), "{err}");
+    assert!(err.contains("git is needed"), "{err}");
+}

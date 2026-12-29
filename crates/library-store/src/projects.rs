@@ -4,13 +4,13 @@
 //! That file is there before anything is written into the project.
 
 use crate::{
-    contents::remove_all,
     failure, invalid,
     plan::is_ignore_file,
     record::{parse, Record},
     state::State,
     tree::{Found, Tree, TEMPORARY},
-    Home, LibraryStore, FILE_MODE,
+    user::refuse_state_in_space,
+    Home, LibraryStore, Surroundings, FILE_MODE,
 };
 use kleya_core::Result;
 use node_core::library::limits::{
@@ -19,6 +19,7 @@ use node_core::library::limits::{
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
+    io::ErrorKind,
     os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
@@ -84,7 +85,7 @@ enum Presence {
     Everything,
 }
 
-/// All sets of projects, in a home directory whose lock the caller holds.
+/// All sets of projects of a home directory. Only what changes something needs its lock.
 pub struct Projects<'a> {
     home: &'a Path,
     /// The directory for all sets, also that of the user.
@@ -93,33 +94,58 @@ pub struct Projects<'a> {
 
 impl<'a> Projects<'a> {
     /// The sets below `all`, which is the directory for all sets of the operator with this home.
-    #[must_use]
-    pub fn new(home: &'a Path, all: PathBuf) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kleya_core::Error::ConfigInvalid`] if they would be in a mounted Space.
+    pub fn open(home: &'a Path, all: PathBuf, around: &Surroundings<'_>) -> Result<Self> {
+        refuse_state_in_space(home, &home.canonicalize()?, &all, around)?;
+        Ok(Self::new(home, all))
+    }
+
+    pub(crate) fn new(home: &'a Path, all: PathBuf) -> Self {
         Self { home, all }
+    }
+
+    /// Whether there can be a set. If not, nobody needs a lock to know that.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the directory with the sets cannot be read.
+    pub fn is_begun(&self) -> Result<bool> {
+        Ok(self.directory().try_exists()?)
     }
 
     fn directory(&self) -> PathBuf {
         self.all.join("projects")
     }
 
-    /// Every set, by its path. Removes what a process that ended has only begun.
+    /// Every directory for a set, with what it says about its project.
+    fn directories(&self) -> Result<Vec<(PathBuf, Result<Option<ProjectRecord>>)>> {
+        let mut found = Vec::new();
+        let entries = match fs::read_dir(self.directory()) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(found),
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
+            let state = entry?.path();
+            let record = read_record(&state);
+            found.push((state, record));
+        }
+        Ok(found)
+    }
+
+    /// Every set, by the path of its project.
     ///
     /// # Errors
     ///
     /// Returns an I/O error if the directory with the sets cannot be read.
     pub fn list(&self) -> Result<Vec<KnownProject>> {
         let mut found = Vec::new();
-        let entries = match fs::read_dir(self.directory()) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(found),
-            Err(error) => return Err(error.into()),
-        };
-        for entry in entries {
-            let state = entry?.path();
-            let record = read_record(&state);
-            if matches!(record, Ok(None)) && is_unused(&state)? {
-                // The process that began it ended before it wrote anything into a project.
-                remove_all(&state)?;
+        for (state, record) in self.directories()? {
+            // Another process can have begun it just now, or have removed it.
+            if !state.try_exists()? || (matches!(record, Ok(None)) && is_unused(&state)) {
                 continue;
             }
             let path = record.ok().flatten().map(|record| record.path);
@@ -127,6 +153,40 @@ impl<'a> Projects<'a> {
         }
         found.sort_by(|one, two| (&one.path, &one.state).cmp(&(&two.path, &two.state)));
         Ok(found)
+    }
+
+    /// Remove what a process has only begun that ended before it wrote anything into a project.
+    /// The caller holds the lock of the home directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if something cannot be read or removed.
+    pub fn tidy(&self) -> Result<()> {
+        for (state, record) in self.directories()? {
+            if matches!(record, Ok(None)) && is_unused(&state) {
+                self.forget(&state)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the set in `state` is for the directory `root`, which has the path that it names.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if `root` cannot be read.
+    pub fn is_at(&self, state: &Path, root: &Path) -> Result<bool> {
+        let now = ProjectRecord::of(root)?;
+        let record = read_record(state).ok().flatten();
+        Ok(record.is_some_and(|record| self.is_for(state, &record, &now)))
+    }
+
+    /// The same, for the project as it is `now`.
+    fn is_for(&self, state: &Path, record: &ProjectRecord, now: &ProjectRecord) -> bool {
+        // A backup that was put back is another directory with the same files.
+        record.path == now.path
+            && (record.is_same_directory(now)
+                || self.presence(state, &now.path) > Presence::Nothing)
     }
 
     /// The state directory of the set that belongs to the project at `root`, whose path has no
@@ -138,21 +198,19 @@ impl<'a> Projects<'a> {
     pub fn find(&self, root: &Path) -> Result<Option<PathBuf>> {
         let now = ProjectRecord::of(root)?;
         let mut moved = None;
-        for known in self.list()? {
-            let Some(record) = read_record(&known.state).ok().flatten() else {
+        for (state, record) in self.directories()? {
+            let Some(record) = record.ok().flatten() else {
                 continue;
             };
-            let is_same = record.is_same_directory(&now);
-            if record.path == root {
-                // A backup that was put back is another directory with the same files.
-                if is_same || self.presence(&known.state, root) > Presence::Nothing {
-                    return Ok(Some(known.state));
-                }
-            } else if is_same
+            if self.is_for(&state, &record, &now) {
+                return Ok(Some(state));
+            }
+            if record.path != root
+                && record.is_same_directory(&now)
                 && !record.path.try_exists().unwrap_or(true)
-                && self.presence(&known.state, root) == Presence::Everything
+                && self.presence(&state, root) == Presence::Everything
             {
-                moved = Some(known.state);
+                moved = Some(state);
             }
         }
         Ok(moved)
@@ -250,10 +308,10 @@ fn presence_of(record: &Record, home: &Home) -> Result<Presence> {
     })
 }
 
-/// Whether nothing complete is in a state directory.
-fn is_unused(state: &Path) -> Result<bool> {
-    let names = Tree::open(state)?.names("")?;
-    Ok(names.iter().all(|name| name == TEMPORARY))
+/// Whether nothing complete is in a state directory. What cannot be read is not known to be.
+fn is_unused(state: &Path) -> bool {
+    let names = Tree::open(state).and_then(|tree| tree.names(""));
+    names.is_ok_and(|names| names.iter().all(|name| name == TEMPORARY))
 }
 
 /// Which project a state directory is for, or none if it is a new one.

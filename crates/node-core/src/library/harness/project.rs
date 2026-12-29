@@ -27,7 +27,7 @@ pub const IGNORE_FILE: &str = ".gitignore";
 /// The ignore file in a directory that belongs to Kleya as a whole.
 pub const IGNORE_ALL: &str = "*\n";
 /// First line of what Kleya adds to an ignore file.
-const IGNORE_BEGIN: &str = "# Kleya library, begin";
+pub const IGNORE_BEGIN: &str = "# Kleya library, begin";
 const IGNORE_END: &str = "# Kleya library, end";
 
 const OPENCODE_DIRECTORY: &str = ".opencode";

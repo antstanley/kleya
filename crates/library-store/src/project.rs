@@ -347,6 +347,8 @@ impl<'a> ProjectSet<'a> {
     /// can tell what the repository has.
     pub fn status(&self, around: &Surroundings<'_>) -> Result<Used> {
         let Some(mut record) = self.settled()? else {
+            // Left by a first use that was stopped and is undone now.
+            self.remove_state()?;
             return Ok(Used::none());
         };
         let Some(set) = record.set.clone() else {

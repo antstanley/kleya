@@ -90,13 +90,24 @@ impl Used {
     }
 
     /// The answer to a request to remove a set that is not there.
-    pub(crate) fn nothing_to_remove(options: Options) -> Self {
+    #[must_use]
+    pub fn nothing_to_remove(options: Options) -> Self {
         let outcome = if options.dry_run {
             LibraryOutcome::Planned
         } else {
             LibraryOutcome::Unchanged
         };
         Self::new(report(outcome, None, &Items::default()))
+    }
+
+    /// The answer to a request to remove a set whose project is gone.
+    #[must_use]
+    pub fn forgotten(options: Options) -> Self {
+        let mut used = Self::nothing_to_remove(options);
+        if !options.dry_run {
+            used.report.outcome = LibraryOutcome::Changed;
+        }
+        used
     }
 
     pub(crate) fn new(report: LibraryReport) -> Self {
@@ -543,7 +554,7 @@ pub(crate) fn text(path: &Path) -> Result<String> {
 }
 
 /// Every host of a Space would get the record and the copies of configuration files.
-fn refuse_state_in_space(
+pub(crate) fn refuse_state_in_space(
     home: &Path,
     real_home: &Path,
     state: &Path,
