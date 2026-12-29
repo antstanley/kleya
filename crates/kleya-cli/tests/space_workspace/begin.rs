@@ -140,6 +140,46 @@ async fn the_guide_can_be_typed_line_by_line() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_guide_can_be_typed_with_git_alone() {
+    if !can_mount() {
+        return;
+    }
+    let blocks = typed(GUIDE, "### Begin with `jj`");
+    let instead = "git add .\ngit commit -m \"docs: begin\"";
+    for part in instead.lines() {
+        assert!(GUIDE.contains(&format!("`{part}`")), "{part}");
+    }
+    let without_jj = |block: &str| {
+        let lines = block.lines().filter(|line| !line.starts_with("jj "));
+        format!("{}\n{instead}", lines.collect::<Vec<_>>().join("\n"))
+    };
+    let host = live(VcsMode::Git).await;
+    for block in &blocks[..2] {
+        host.prints(&here(&host, &without_jj(block))).await;
+    }
+    let log = "git -C repo log --format=%s agent-2; git -C repo log --format=%s main";
+    let said = "docs: begin\ndocs: begin\ndocs: begin";
+    assert_eq!(host.prints(log).await, said);
+    host.end().await;
+
+    // Without `jj`, a Space that was made for it names the command to use, and that works.
+    let host = live(VcsMode::Both).await;
+    host.prints(COMMIT).await;
+    let mut command = host.kleya(&[&FROM[..], &["main"]].concat());
+    let git = host.prints("command -v git").await;
+    let path = host.program("git", &format!("exec {git} \"$@\""));
+    command.env("PATH", path.split(':').next().unwrap());
+    let out = ended(command).await;
+    assert_eq!(out.code, Some(74), "{out:#?}");
+    assert!(out.stderr.contains("jj is not installed"), "{out:#?}");
+    let (_, run) = out.stderr.split_once("With Git alone, run: ").unwrap();
+    host.prints(run).await;
+    let head = "git -C ws/agent-2 log --format=%s";
+    assert_eq!(host.prints(head).await, "first");
+    host.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_empty_workspace_gets_the_command_that_fills_it() {
     if !can_mount() {
         return;
@@ -296,6 +336,77 @@ async fn a_checkout_that_fails_or_is_interrupted_leaves_nothing() {
     host.end().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_checkout_keeps_what_others_have_made_meanwhile() {
+    if !can_mount() {
+        return;
+    }
+    let host = live(VcsMode::Git).await;
+    host.prints(COMMIT).await;
+    let git = host.prints("command -v git").await;
+    let mount = host.mountpoint.display();
+    // The last question before `worktree add` is the one for the branch of the workspace.
+    let asks = "[[ \"$*\" = *refs/heads/agent-2^* ]]";
+    let commit = "GIT_AUTHOR_NAME=T GIT_AUTHOR_EMAIL=t@example.com GIT_COMMITTER_NAME=T \
+                  GIT_COMMITTER_EMAIL=t@example.com";
+    for (meanwhile, left) in [
+        // A program writes the first file.
+        (
+            format!("echo mine > {mount}/ws/agent-2/notes.md"),
+            "cat ws/agent-2/notes.md; rm ws/agent-2/notes.md",
+        ),
+        // A branch of that name arrives from another host.
+        (
+            format!(
+                "new=$({commit} {git} -C {mount}/repo commit-tree -m mine main^{{tree}})
+                 {git} -C {mount}/repo update-ref refs/heads/agent-2 $new"
+            ),
+            "git -C repo log --format=%s agent-2; git -C repo update-ref -d refs/heads/agent-2",
+        ),
+    ] {
+        let script = format!("{git} \"$@\"; code=$?; if {asks}; then {meanwhile}; fi; exit $code");
+        let mut command = host.kleya(&[&FROM[..], &["main"]].concat());
+        command.env("PATH", host.program("git", &script));
+        let out = ended(command).await;
+        assert_ne!(out.code, Some(0), "{out:#?}");
+        assert!(out.stderr.contains("already exists"), "{out:#?}");
+        assert_eq!(host.prints(left).await, "mine", "{out:#?}");
+        assert!(host.is_clean().await);
+    }
+    host.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unfinished_checkout_goes_without_the_files_of_the_user() {
+    if !can_mount() {
+        return;
+    }
+    let host = live(VcsMode::Both).await;
+    host.prints(
+        "cd ws/agent-1; git init -q; mkdir -p a/b; echo x > a/b/c; echo y > d; ln -s d e
+         git add .; git commit -qm first; git -C ../../repo fetch -q ../ws/agent-1 HEAD:main",
+    )
+    .await;
+    let jj = host.prints("command -v jj").await;
+    let writes = format!(
+        "[ \"$1\" = --version ] && exec {jj} --version
+         ls a/b/c d e > /dev/null && echo mine > a/mine; echo 'Error: no' >&2; exit 1"
+    );
+    let mut command = host.kleya(&[&FROM[..], &["main"]].concat());
+    command.env("PATH", host.program("jj", &writes));
+    let out = ended(command).await;
+    assert_eq!(out.code, Some(74), "{out:#?}");
+    let left = "workspace 'agent-2' has files that the checkout did not make, and they stay there";
+    assert!(out.stderr.contains(left), "{out:#?}");
+    let state =
+        "cd ws/agent-2; find . -mindepth 1 ! -name '._*' | sort; cat a/mine; ls ../../repo/.git/worktrees";
+    assert_eq!(host.prints(state).await, "./a\n./a/mine\nmine");
+    host.prints("rm -r ws/agent-2/a").await;
+    let out = host.from("main").await;
+    assert_eq!(out.code, Some(0), "{out:#?}");
+    host.end().await;
+}
+
 async fn wait_for(file: &Path) {
     for _ in 0..600 {
         if file.exists() {
@@ -333,6 +444,36 @@ async fn the_status_warns_of_a_repository_that_is_not_the_one_of_the_space() {
         assert!(!out.stderr.contains(warning));
         host.prints("rm -rf ws/agent-1/.git ws/agent-1/.jj").await;
     }
+    host.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_commits_of_a_jj_repository_without_git_files_can_be_brought_over() {
+    if !can_mount() {
+        return;
+    }
+    let (_, says) = PROBLEMS
+        .split_once("is not colocated. Run `")
+        .expect("the guide has the commands");
+    let mut commands = says.split('`').step_by(2);
+    let (export, fetch) = (commands.next().unwrap(), commands.next().unwrap());
+    let host = live(VcsMode::Both).await;
+    let make = "cd ws/agent-1; jj git init --no-colocate; echo a > a; jj commit -m one
+                jj bookmark create rescued -r @-";
+    host.prints(make).await;
+    let plain = host
+        .types("git -C repo fetch ../ws/agent-1 rescued:rescued")
+        .await;
+    assert!(
+        plain
+            .stderr
+            .contains("does not appear to be a git repository"),
+        "{plain:#?}"
+    );
+    host.prints(&format!("cd ws/agent-1; {export}; cd ../../repo; {fetch}"))
+        .await;
+    let log = "git -C repo log --format=%s rescued";
+    assert_eq!(host.prints(log).await, "one");
     host.end().await;
 }
 

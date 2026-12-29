@@ -244,9 +244,9 @@ For a Node, the line begins with `on node 'dev', `, and its command with `kleya 
 1. It attaches the workspace. One that this host holds already stays as it is.
 2. The workspace must be empty. If the revision is not there and the shared slices were not read since the attach, it waits for them, for at most `SHARED_READ_WAIT_SECONDS` (60).
 3. `jj` must be 0.48.0 or newer (`JJ_CHECKOUT_VERSION`), if the Space was made for it. An older one was not tested beside a Git worktree.
-4. It runs the commands of the table, with the commit that `REVISION` names, and then makes the [managed setting](02-namespace-and-vcs.md#jujutsu-jj-workspace-mechanics) of `jj`, because the daemon does so only at its next look.
+4. It runs the commands of the table, with the commit that `REVISION` names. A new branch is made by a `git branch` before them. With `jj`, it then makes the [managed setting](02-namespace-and-vcs.md#jujutsu-jj-workspace-mechanics) of `jj`, because the daemon does so only at its next look.
 
-stdout gets `checked out 'main' in workspace 'agent-1', at 8d481df2c1a0`, or for a new branch `checked out the new branch 'agent-1' in workspace 'agent-1', at 8d481df2c1a0`. If a step fails, or an interrupt ends it, what it has made is removed again. The workspace stays attached and is empty.
+stdout gets `checked out 'main' in workspace 'agent-1', at 8d481df2c1a0`, or for a new branch `checked out the new branch 'agent-1' in workspace 'agent-1', at 8d481df2c1a0`. If a step fails, or an interrupt ends it, what it has made is removed again: the files of the commit, `.jj`, the worktree, and the new branch if it is still at that commit. The workspace stays attached and is empty. Anything else that appeared in it meanwhile is not touched, and stderr says that it is there: `workspace 'agent-1' has files that the checkout did not make, and they stay there`. If Git has made no worktree, no file is removed.
 
 | Failure | Exit |
 |---|---|

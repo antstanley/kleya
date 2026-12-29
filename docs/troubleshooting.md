@@ -628,6 +628,7 @@ Do not run `jj git init` in `repo/`, or in an empty workspace. In a new Space th
 - **`no revision '...'`:** the Space has no such branch, tag or commit. `git -C ~/space/<SPACE>/repo branch -a` lists the branches.
 - **`could not be read within 60 seconds`:** this host cannot reach the bucket, or is still reading. Look at `last_error` in the `shared` line of `kleya space status <SPACE>`, and repeat the command.
 - **`is attached and has files`:** `--from` never writes over files. Move them away first, including those whose names begin with a dot.
+- **`has files that the checkout did not make`:** the checkout has failed and is removed, and somebody has written files into the workspace meanwhile. They are still there. Move them away before you repeat the command.
 - **`is not jj 0.48.0 or newer`, or `jj is not installed`:** install a newer `jj`, or use the Git command in the message.
 - **`is a missing but already registered worktree`:** somebody has deleted the files of the workspace together with its `.git`. Run `git -C ~/space/<SPACE>/repo worktree prune`, and repeat the command.
 
@@ -648,7 +649,7 @@ kleya space ws attach work agent-1 --from rescued
 ```
 
 - **Without `jj`**, commit everything, and run `git branch rescued` in place of the line with `jj`.
-- **If `git fetch` says that `../ws/agent-1` is no repository**, the repository of `jj` is not colocated. Fetch from `../ws/agent-1/.jj/repo/store/git`.
+- **If `git fetch` says that `../ws/agent-1` does not appear to be a git repository**, the repository of `jj` is not colocated. Run `jj git export` in the workspace, and then `git fetch ../ws/agent-1/.jj/repo/store/git rescued:rescued` in `repo/`.
 - **Other branches** come over in the same way, each with its name in place of `rescued`.
 - Delete `~/agent-1-old` once you have everything. It also has the files that Git ignores.
 

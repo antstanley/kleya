@@ -22,8 +22,10 @@ use space_core::{
 };
 use std::{
     collections::BTreeSet,
+    ffi::OsStr,
     fs, io,
-    path::{Path, PathBuf},
+    os::unix::ffi::OsStrExt as _,
+    path::{Component, Path, PathBuf},
     process::{Output, Stdio},
     time::Duration,
 };
@@ -281,8 +283,10 @@ impl<'a> From<'a> {
     /// Check the revision out in the workspace, which is attached, or leave it empty.
     pub(super) async fn check_out(&self) -> Result<()> {
         let workspace = self.workspace;
-        let found = self.empty_workspace().await?;
+        self.empty_workspace().await?;
         let commit = self.commit().await?;
+        // That can have taken a minute.
+        let found = self.empty_workspace().await?;
         let has_jj = found.vcs != VcsMode::Git;
         if has_jj {
             self.check_jj(&found).await?;
@@ -296,9 +300,12 @@ impl<'a> From<'a> {
             add.extend([path.as_str(), workspace.as_str()]);
         } else {
             new_branch = Some(workspace.as_str());
-            add.extend(["--no-track", "-b", workspace.as_str(), &path, &commit]);
+            add.extend([path.as_str(), workspace.as_str()]);
         }
         let before = self.worktrees()?;
+        if let Some(branch) = new_branch {
+            self.make_branch(branch, &commit).await?;
+        }
         let made = async {
             self.run("git", &self.repo(), &add).await?;
             if has_jj {
@@ -307,7 +314,7 @@ impl<'a> From<'a> {
             Ok(())
         };
         if let Err(err) = made.await {
-            self.remove(&before, new_branch).await;
+            self.remove(&before, &commit, new_branch).await;
             return Err(err);
         }
         let shown = &commit[..SHOWN_DIGITS.min(commit.len())];
@@ -504,25 +511,53 @@ impl<'a> From<'a> {
         }
     }
 
-    /// Remove what a checkout has made that did not come to its end. The workspace was empty, and
-    /// `git worktree remove` would fail, because the directory of a workspace cannot be deleted.
-    async fn remove(&self, before: &BTreeSet<PathBuf>, new_branch: Option<&str>) {
-        let removed = self.remove_files(before);
-        // An interrupt has done its work. Nothing may end this too.
-        let goes_on = CancellationToken::new();
-        let undisturbed = From {
-            cancel: &goes_on,
+    /// Make the branch of the workspace, in a step of its own: one of the same name that arrives
+    /// meanwhile makes it fail, and is not removed.
+    async fn make_branch(&self, branch: &str, commit: &str) -> Result<()> {
+        let make = ["branch", "--no-track", branch, commit];
+        let made = self.run("git", &self.repo(), &make).await.map(drop);
+        if matches!(made, Err(Error::UserAborted)) {
+            let goes_on = CancellationToken::new();
+            let undisturbed = self.undisturbed(&goes_on);
+            let removed = undisturbed.remove_branch(branch, commit).await;
+            self.name_problem(removed.err());
+        }
+        made
+    }
+
+    /// The same checkout after an interrupt, which has done its work and may not end this too.
+    fn undisturbed<'b>(&self, goes_on: &'b CancellationToken) -> From<'b>
+    where
+        'a: 'b,
+    {
+        From {
+            cancel: goes_on,
             mount: self.mount.clone(),
             ..*self
-        };
-        let mut problem = removed.err().map(|err| err.to_string());
-        if let Some(branch) = new_branch {
-            let name = format!("refs/heads/{branch}");
-            let (repo, delete) = (self.repo(), ["update-ref", "-d", &name]);
-            if let Err(err) = undisturbed.run("git", &repo, &delete).await {
-                problem.get_or_insert(err.to_string());
-            }
         }
+    }
+
+    /// Remove what a checkout has made that did not come to its end. `git worktree remove` would
+    /// fail, because the directory of a workspace cannot be deleted.
+    async fn remove(&self, before: &BTreeSet<PathBuf>, commit: &str, new_branch: Option<&str>) {
+        let goes_on = CancellationToken::new();
+        let undisturbed = self.undisturbed(&goes_on);
+        let mut problem = undisturbed.remove_files(before, commit).await.err();
+        if let Some(branch) = new_branch {
+            let removed = undisturbed.remove_branch(branch, commit).await;
+            problem = problem.or(removed.err());
+        }
+        self.name_problem(problem);
+        let left = Checkouts::here(self.space, &goes_on).await;
+        if left.is_some_and(|left| left.state(self.workspace) != Some(CheckoutState::Empty)) {
+            output::hint(format_args!(
+                "workspace '{}' has files that the checkout did not make, and they stay there",
+                self.workspace
+            ));
+        }
+    }
+
+    fn name_problem(&self, problem: Option<Error>) {
         if let Some(problem) = problem {
             output::hint(format_args!(
                 "parts of the unfinished checkout are left in workspace '{}': {problem}",
@@ -531,24 +566,86 @@ impl<'a> From<'a> {
         }
     }
 
-    fn remove_files(&self, before: &BTreeSet<PathBuf>) -> Result<()> {
-        for entry in fs::read_dir(self.dir())? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                fs::remove_dir_all(entry.path())?;
-            } else {
-                fs::remove_file(entry.path())?;
-            }
+    /// Remove the branch that was made at `commit`, unless somebody has moved it.
+    async fn remove_branch(&self, branch: &str, commit: &str) -> Result<()> {
+        let name = format!("refs/heads/{branch}");
+        if self.resolve(&name).await?.as_deref() != Some(commit) {
+            return Ok(());
         }
-        for made in self.worktrees()?.difference(before) {
+        let delete = ["update-ref", "-d", &name, commit];
+        self.run("git", &self.repo(), &delete).await.map(drop)
+    }
+
+    /// Remove the worktree and its files, and nothing if Git has made none: whatever is in the
+    /// workspace is then of somebody else.
+    async fn remove_files(&self, before: &BTreeSet<PathBuf>, commit: &str) -> Result<()> {
+        let mut made = self.worktrees()?;
+        made.retain(|worktree| {
             // Another command can have made one for another workspace meanwhile.
-            let gitdir = fs::read_to_string(made.join("gitdir")).unwrap_or_default();
-            if Path::new(gitdir.trim()).ends_with(format!("ws/{}/.git", self.workspace)) {
-                fs::remove_dir_all(made)?;
-            }
+            let gitdir = fs::read_to_string(worktree.join("gitdir")).unwrap_or_default();
+            let is_here = Path::new(gitdir.trim()).ends_with(format!("ws/{}/.git", self.workspace));
+            is_here && !before.contains(worktree)
+        });
+        if made.is_empty() {
+            return Ok(());
+        }
+        let list = ["ls-tree", "-r", "-z", "--name-only", "--full-tree", commit];
+        let listed = self.output("git", &self.repo(), &list).await?;
+        if !listed.status.success() {
+            return Err(failed("git cannot list the files of the commit"));
+        }
+        let dir = self.dir();
+        remove_listed(&dir, &listed.stdout)?;
+        unless_gone(fs::remove_dir_all(dir.join(".jj")))?;
+        unless_gone(fs::remove_file(dir.join(".git")))?;
+        for worktree in made {
+            fs::remove_dir_all(worktree)?;
         }
         Ok(())
     }
+}
+
+fn unless_gone(removed: io::Result<()>) -> io::Result<()> {
+    match removed {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        removed => removed,
+    }
+}
+
+/// Remove the files below `dir` that `listed` names, each with a zero byte after it, and the
+/// directories that are empty then. Other files stay.
+fn remove_listed(dir: &Path, listed: &[u8]) -> io::Result<()> {
+    assert!(dir.is_absolute());
+    let names = listed.split(|byte| *byte == 0);
+    let paths = names.map(|name| Path::new(OsStr::from_bytes(name)));
+    let is_inside = |path: &&Path| {
+        let mut parts = path.components();
+        parts.all(|part| matches!(part, Component::Normal(_)))
+    };
+    let mut dirs = BTreeSet::new();
+    for path in paths.filter(|path| !path.as_os_str().is_empty()) {
+        // Git checks such a path out nowhere.
+        if !is_inside(&path) {
+            continue;
+        }
+        let parents = path.ancestors().skip(1);
+        dirs.extend(parents.filter(|parent| !parent.as_os_str().is_empty()));
+        let file = dir.join(path);
+        // A submodule is an empty directory.
+        if fs::symlink_metadata(&file).is_ok_and(|found| found.is_dir()) {
+            dirs.insert(path);
+        } else {
+            unless_gone(fs::remove_file(file))?;
+        }
+    }
+    // Those further down come first.
+    for made in dirs.into_iter().rev() {
+        match unless_gone(fs::remove_dir(dir.join(made))) {
+            Err(err) if err.kind() == io::ErrorKind::DirectoryNotEmpty => {}
+            removed => removed?,
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -641,6 +738,44 @@ mod tests {
         ] {
             assert_eq!(reason(printed), told, "{printed}");
         }
+    }
+
+    #[test]
+    fn only_listed_files_and_directories_without_others_are_removed() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("ws");
+        for made in ["a/b", "kept", "module", "full"] {
+            fs::create_dir_all(dir.join(made)).unwrap();
+        }
+        for file in [
+            "a/b/c",
+            "top",
+            "kept/listed",
+            "kept/mine",
+            "full/mine",
+            "../out",
+        ] {
+            fs::write(dir.join(file), "").unwrap();
+        }
+        std::os::unix::fs::symlink("kept", dir.join("link")).unwrap();
+        let out = dir.join("../out").display().to_string();
+        let listed =
+            format!("a/b/c\0top\0kept/listed\0module\0full\0link\0gone/x\0../out\0{out}\0");
+        remove_listed(&dir, listed.as_bytes()).unwrap();
+        let names = |dir: &Path| {
+            let names = fs::read_dir(dir).unwrap();
+            let names = names.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+            names.collect::<BTreeSet<_>>()
+        };
+        assert_eq!(names(&dir), BTreeSet::from(["full".into(), "kept".into()]));
+        for left in ["full", "kept"] {
+            assert_eq!(names(&dir.join(left)), BTreeSet::from(["mine".into()]));
+        }
+        assert!(temp.path().join("out").exists());
+        remove_listed(&dir, b"").unwrap();
+        // What cannot be removed is an error.
+        fs::write(dir.join("file"), "").unwrap();
+        assert!(remove_listed(&dir, b"file/below\0").is_err());
     }
 
     #[test]

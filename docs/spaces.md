@@ -366,7 +366,7 @@ jj log
 - **The bookmark makes your work a branch.** Hosts with access to the whole Space [share it](#branches-that-all-hosts-share), and the work of a limited one appears [below the name of its workspace](#commits-of-other-hosts). Move it with `jj bookmark set main -r @-` after more commits.
 - **`jj` warns that it is `inside a Git worktree`** and proposes `jj workspace add`. Ignore that here.
 - **Do not run `jj git init` in an empty workspace.** It would make a new repository, and no other host sees its commits. `kleya space status` [warns about that](troubleshooting.md#a-workspace-has-a-repository-of-its-own). In `repo/` it fails with [`The target repo already exists`](troubleshooting.md#the-target-repo-already-exists-or-not-a-git-repository).
-- **With Git alone**, leave out the lines with `jj`. In a Space made with `--vcs git`, `--from` makes a new branch with the name of the workspace.
+- **With Git alone**, leave out the lines with `jj`, and commit with `git add .` and `git commit -m "docs: begin"`. In a Space made with `--vcs git`, `--from` makes a new branch with the name of the workspace. In any other, `--from` needs `jj`, and without it prints the Git command to use instead.
 - **To have your commits signed**, work in [`kleya space exec`](#signing-with-jj).
 
 ### Using `jj` in a Space
