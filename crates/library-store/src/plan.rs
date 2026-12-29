@@ -10,15 +10,12 @@ use super::{
     tree::{Found, Tree},
 };
 use kleya_core::{Error, Result};
-use node_core::{
-    library::{
-        config::{is_strict_json, ConfigFile, Edited, Entry, Fields},
-        harness::{config_names, rival_keys, second_file, ConfigTable, FileSource, Rendered},
-        limits::{LIBRARY_BUNDLE_BYTES_MAX, LIBRARY_CONFIG_BYTES_MAX},
-        machine::{directories_to, managed, moved},
-        Library, LibraryCause, LibraryServerName,
-    },
-    RemoteMachine,
+use node_core::library::{
+    config::{is_strict_json, ConfigFile, Edited, Entry, Fields},
+    harness::{config_names, rival_keys, second_file, ConfigTable, FileSource, Rendered},
+    limits::{LIBRARY_BUNDLE_BYTES_MAX, LIBRARY_CONFIG_BYTES_MAX},
+    machine::{directories_to, managed, moved, Managed},
+    Library, LibraryCause, LibraryServerName,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -342,8 +339,8 @@ impl Plan {
         Ok(())
     }
 
-    /// Add what the machine settings of the Node keep from working.
-    pub fn compare_machine(&mut self, library: &Library, next: &Record, machine: &RemoteMachine) {
+    /// Add what the settings of the machine keep from working.
+    pub fn compare_machine(&mut self, library: &Library, next: &Record, machine: &Managed) {
         for variable in moved(&library.index().harnesses, machine) {
             let conflict = Finding::Conflict(LibraryCause::Machine);
             self.items.add(variable.to_owned(), conflict);

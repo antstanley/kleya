@@ -39,7 +39,7 @@ kleya CLI ── stdio JSON-RPC (node-provider/v1) ──▶      kleyad (0 clou
   │                                                     node-daemon (kleya-noded)
   └── 0600 AF_UNIX ──▶ local kleyad ══ kleya/node/1 ══▶   bus_client ─ readiness
                                                           storage ─ process ─ copy
-                                                          (links node-core + kleya-ipc)
+                                                          (links node-core, library-store, kleya-ipc)
 ```
 
 ---

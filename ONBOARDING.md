@@ -4,7 +4,7 @@ You are an agent picking up an implementation. Read this top-to-bottom before to
 
 ## What this repo is
 
-A 15-crate Rust workspace shipping six modular binaries (`kleya`, `kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-aws`, `kleya-enroll-aws`) over an owner-only `AF_UNIX` capability bus (`kleya-ipc` `v1`) and versioned stdio JSON-RPC plugins (`node-provider/v1`, `enroll-provider/v1`, `kleya-auth-<name>`). All peer networking runs over post-quantum-authenticated `iroh` QUIC tunnels owned exclusively by `kleyad`.
+A 16-crate Rust workspace shipping six modular binaries (`kleya`, `kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-aws`, `kleya-enroll-aws`) over an owner-only `AF_UNIX` capability bus (`kleya-ipc` `v1`) and versioned stdio JSON-RPC plugins (`node-provider/v1`, `enroll-provider/v1`, `kleya-auth-<name>`). All peer networking runs over post-quantum-authenticated `iroh` QUIC tunnels owned exclusively by `kleyad`.
 
 Read the [specification index](.specs/README.md) and the package/global pages for the area you are changing (`core`, `cli`, `nodes`, `spaces`). Check [change specs](.specs/README.md#change-specs) for any active proposals. For end-user workflows, see [`docs/README.md`](docs/README.md).
 
