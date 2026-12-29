@@ -59,6 +59,7 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 
 ### Merged
 
+- [Check with a logged-in Kiro CLI that it understands a Library](changes/merged/2026-12-28-library_kiro_checks.md)
 - [New Nodes get Node.js from mise](changes/merged/2026-12-28-node_mise.md)
 - [One name, one Node, and an end for the record of a machine that is gone](changes/merged/2026-12-27-node_names.md)
 - [Choose where the local store of a Space lies, and move it](changes/merged/2026-12-26-local_store_location.md)

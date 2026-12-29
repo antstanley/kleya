@@ -70,7 +70,9 @@ After that paragraph and its explanation:
 >
 > The literals in `env` include `PLUGIN_ROOT` and `PLUGIN_DATA` of a plugin's server. They show in the process list, like `args`.
 >
-> **Kiro** gets its own copy of the skills, because only Kiro CLI 3.7.1 and later read `~/.agents/skills/`, and only for its V3 engine is this known. Where it finds a skill in both places, it uses the one in `~/.kiro/skills/`. A running session of Kiro picks up a changed `mcp.json` between two turns. It then starts a new server with the environment that the session already has, so without a credential that is delivered later.
+> **Kiro** has two engines, V3 and V2, and a run without a terminal uses V2 unless it says `--v3`. Kiro gets its own copy of the skills, because V2 does not read `~/.agents/skills/`, and V3 only since Kiro CLI 3.7.1. Where V3 finds a skill in both places, it loads the one in `~/.kiro/skills/`. A running session of Kiro picks up a changed `mcp.json` by itself. It then starts a new server with the environment that the session already has, so without a credential that is delivered later.
+>
+> V2 and `kiro-cli mcp` ignore all of `mcp.json` for a comment, a trailing comma or a byte order mark, and a run with V2 does not say so. V3 reads such a file, so an attach does not refuse it, and `docs/library.md` names the difference.
 >
 > `kleya library check` names each server that OMP may leave out by itself. It applies the rules to what the adapter writes, because OMP also looks at the arguments of the launcher. Such a server is not refused, since the settings of OMP decide:
 >
@@ -87,8 +89,10 @@ After that paragraph and its explanation:
 > | Harness | Without an approval | How the operator allows the server `docs` |
 > |---|---|---|
 > | `antigravity` | The call is denied, the run goes on and exits `0` | `"permissions": {"allow": ["mcp(docs/*)"]}` in `~/.gemini/antigravity-cli/settings.json` |
-> | `kiro` | The call is denied | `--trust-tools=@docs` with `--no-interactive`, or with `--v3` also a rule with `capability: mcp`, `match: ["docs/*"]` and `effect: allow` in `~/.kiro/settings/permissions.yaml` |
+> | `kiro` | The call is denied, the run goes on and exits `0` | `--trust-tools=@docs`, or for V3 also a rule with `capability: mcp`, `match: ["docs/*"]` and `effect: allow` in `~/.kiro/settings/permissions.yaml`. V2 does not read that file, and with a custom agent takes `allowedTools` in its file in place of the option |
 > | `omp` | The call runs, because the default mode approves all tools | Nothing. In the modes `always-ask` and `always-ask-cached`, the call fails |
+>
+> Kiro also denies reading a skill in such a session. V3 takes a rule with `capability: skill`. V2 reads a skill with its tool `read`, which a custom agent can allow for `~/.kiro/skills` with `toolsSettings.read.allowedPaths`.
 
 ### `.specs/nodes/specs/06-library.md` → Attach → Conflicts (Modify)
 
@@ -208,17 +212,19 @@ All three follow pull request 107. PR 2 builds on PR 1. PR 3 changes the check a
 | Harness | Without a login | Only with a login |
 |---|---|---|
 | OMP | `omp read mcp://` waits for all configured servers, and `omp read skill://<name>` loads a skill. By its source, neither needs a model | A tool call in `omp -p` |
-| Kiro | Only that the files are removed again and that no value runs. The program is taken from its archive, because the installer edits the startup files of the shell | `kiro-cli mcp list global`, which shows that the file is read. Values that servers get, skills, both engines: `kiro-cli chat --no-interactive --require-mcp-startup` with `--v3` and with `--v2` |
+| Kiro | Only that the files are removed again and that no value runs. The program is taken from its archive, because the installer edits the startup files of the shell | `kiro-cli mcp list`, which shows that the file is read. Values that servers get, skills, both engines: `kiro-cli chat --no-interactive --require-mcp-startup` with `--v3` and with `--v2` |
 | Antigravity | As today: `agy mcp list` and `agy -p`, which starts the servers | Skills, and a tool call with and without a permission rule |
 
-`--login NAME` lets one harness keep the variable of its login from the environment of the script, and then its points must be `ok`. It exists for `kiro` (V3) and `kiro-v2`, which start every server and ask a model for a word in each skill. A person runs it on a throwaway Node in a shell of `kleya connect --preset kiro`, so that the key is never in a file. The [README](../../tools/library-harness-check/README.md#kiro-cli-with-a-login) has the steps. Nobody has run it with an account yet. For Antigravity it is still to be written, and will also write `"modelProvider": "gemini"` to the settings of the test.
+Kiro has two ways to log in for the check, `--login` with a key and `--stored-login` with the login of the machine. [Check with a logged-in Kiro CLI that it understands a Library](merged/2026-12-28-library_kiro_checks.md) describes both, and what they showed. For Antigravity, a login is still to be written, and will also write `"modelProvider": "gemini"` to the settings of the test.
 
 Results of 2026-12-27, on a throwaway Node with Amazon Linux 2023 on arm64, with the pinned programs and without a login:
 
 | Harness | Result |
 |---|---|
 | OMP 19.8.14 | Every point is `ok`: hostile values over stdio, stdio of a plugin, literal headers, credentials in headers, both skills, the settings after the detach, and no value ran as shell text. A tool call by a model is not checked |
-| Kiro CLI 3.14.0 | The settings after the detach are `ok`, and no value ran as shell text. `kiro-cli mcp list global` answers `error: You are not logged in, please log in with kiro-cli login`. **So nothing shows yet that Kiro reads what Kleya writes.** The check now says `not checked, needs a login` for this answer, and counts only another reason as a failure |
+| Kiro CLI 3.14.0 | The settings after the detach are `ok`, and no value ran as shell text. `kiro-cli mcp list global` answers `error: You are not logged in, please log in with kiro-cli login`. The check says `not checked, needs a login` for this answer, and counts only another reason as a failure |
+
+Results of 2026-12-28 for Kiro CLI 3.14.0 with a login, on macOS 27 with arm64, with V3 and V2: Kiro reads what Kleya writes, and every value arrives as it was written. The [table of statements](merged/2026-12-28-library_kiro_checks.md#results) has the details and the differences between the engines.
 
 ### Behaviour of the harnesses
 
@@ -226,19 +232,19 @@ Read on 2026-12-27, for the current versions: OMP 19.8.14 (24 December 2026), Ki
 
 | Subject | OMP | Kiro CLI | Antigravity CLI |
 |---|---|---|---|
-| Skills | `~/.agents/skills` with priority 70, after `~/.omp/agent/skills` with 100. `~/.claude/skills` in the home directory is not read ([skills][omp-skills]) | `~/.kiro/skills`, which wins, and from 3.7.1 `~/.agents/skills`. `~/.claude/skills` is not named ([skills, 22 December][kiro-skills]) | `~/.gemini/config/skills`, which wins, `~/.agents/skills`, `~/.gemini/skills` and `~/.gemini/antigravity-cli/skills` ([discovery][agy-discovery]) |
+| Skills | `~/.agents/skills` with priority 70, after `~/.omp/agent/skills` with 100. `~/.claude/skills` in the home directory is not read ([skills][omp-skills]) | `~/.kiro/skills`, which wins, and from 3.7.1 `~/.agents/skills`. Seen: V2 reads only the first. `~/.claude/skills` is not named ([skills, 22 December][kiro-skills]) | `~/.gemini/config/skills`, which wins, `~/.agents/skills`, `~/.gemini/skills` and `~/.gemini/antigravity-cli/skills` ([discovery][agy-discovery]) |
 | `SKILL.md` | `name` defaults to the directory, `description` is not required there | `name` (64 characters, that of the directory) and `description` (1,024) are required. The CLI replaces `$ARGUMENTS`, `${@}` and `${1}` to `${10}` in the text | `description` is required ([skills][agy-skills]) |
-| MCP file | JSON without comments, also `~/.omp/agent/.mcp.json`, where `mcp.json` wins ([MCP][omp-mcp]) | JSON ([MCP, 25 December][kiro-mcp]). Package: the V3 engine accepts comments | JSON ([MCP][agy-mcp]) |
+| MCP file | JSON without comments, also `~/.omp/agent/.mcp.json`, where `mcp.json` wins ([MCP][omp-mcp]) | JSON ([MCP, 25 December][kiro-mcp]). Seen: V3 accepts comments, trailing commas and a byte order mark. V2 ignores the whole file for each of them | JSON ([MCP][agy-mcp]) |
 | Transports | stdio, Streamable HTTP, SSE | stdio, HTTP | stdio, Streamable HTTP |
-| Placeholders | `${V}` and `${V:-default}` in every string. An unset `${V}` stays. Then, for `env` and `headers`, the second resolution above ([resolve-config-value.ts][omp-resolve], [helpers.ts][omp-helpers]) | `${V}`, documented for `env` and `headers`. Package: V3 replaces it in every string, once, and leaves it if `V` is unset. V2 also knows `${env:V}` | None in this file. In a plugin, `${V}` for values asked for in a dialog ([build plugins][agy-build]) |
-| Environment of a stdio server | That of the session that started the shared process, with `env` on top ([MCP][omp-mcp]) | Package, V3: that of the session, with `env` on top | That of the session (check of 27 December 2026) |
-| Names | Up to 100 characters | A tool is `mcp_<server>_<tool>` with `_` for `-`, cut at 64 characters (package) | A plugin's server is `<plugin>_<server>` ([plugins][agy-plugins]) |
+| Placeholders | `${V}` and `${V:-default}` in every string. An unset `${V}` stays. Then, for `env` and `headers`, the second resolution above ([resolve-config-value.ts][omp-resolve], [helpers.ts][omp-helpers]) | `${V}`, documented for `env` and `headers`. Seen for both engines in headers: replaced once, and left if `V` is unset. V3 also leaves it for a value that begins with `()`. Package: V2 also knows `${env:V}` | None in this file. In a plugin, `${V}` for values asked for in a dialog ([build plugins][agy-build]) |
+| Environment of a stdio server | That of the session that started the shared process, with `env` on top ([MCP][omp-mcp]) | Seen for both engines: that of the session, with `env` on top. V3 drops a variable whose value begins with `()` | That of the session (check of 27 December 2026) |
+| Names | Up to 100 characters | A tool is `mcp_<server>_<tool>` with `_` for `-`, cut at 64 characters (package). Seen: of several tools with one name, V2 offers only one | A plugin's server is `<plugin>_<server>` ([plugins][agy-plugins]) |
 | Servers of other harnesses | Only those of a project, by name once | None found | Only when the user runs an import |
 | Plugins | Agent Plugins, Claude's format, and extensions in TypeScript | Powers: Agent Plugins with keywords, hooks and steering ([powers, 8 December][kiro-powers]) | Own format and Agent Plugins |
 | Moves the directory | `PI_CODING_AGENT_DIR`, `PI_CONFIG_DIR`, `OMP_PROFILE`, `PI_PROFILE` ([environment][omp-env]) | `KIRO_HOME` ([configuration, 12 November][kiro-config]) | None documented |
 | Installation on Linux, arm64 and x86_64 | `curl -fsSL https://omp.sh/install \| sh` ([script](https://omp.sh/install)) | `curl -fsSL https://cli.kiro.dev/install \| bash`, or the RPM repository for Amazon Linux 2023 ([installation, 3 December][kiro-install]) | `curl -fsSL https://antigravity.google/cli/install.sh \| bash`, glibc only ([quickstart][agy-start]) |
 | Login without a browser | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and others | `KIRO_API_KEY` for `--no-interactive`; `kiro-cli login --use-device-flow` for the terminal ([authentication, 16 December][kiro-auth]) | `GEMINI_API_KEY`, only with `"modelProvider": "gemini"` in its settings; `agy login --no-browser` ([authentication][agy-auth]) |
-| Approval | Default `yolo` ([approval][omp-approval]) | Every question is a denial without a terminal ([permissions, 25 December][kiro-permissions]). User-level servers do not wait for workspace trust in the CLI | "Ask", a soft denial with `-p` ([headless][agy-headless]) |
+| Approval | Default `yolo` ([approval][omp-approval]) | Every question is a denial without a terminal ([permissions, 25 December][kiro-permissions]), seen for tools of a server and for skills. User-level servers do not wait for workspace trust in the CLI | "Ask", a soft denial with `-p` ([headless][agy-headless]) |
 
 A plugin of the Library maps to skills and servers in all three. Hooks, keywords and steering of a power, extensions of OMP, and agents and rules of an Antigravity plugin have no counterpart in it.
 
@@ -276,7 +282,7 @@ A login comes from a [stored secret](../11-credentials-and-sso.md), for example 
 
 The changes to `08-testing.md` and to the Nodes schema are applied to their pages with the pull request for each harness. The other blocks wait for `06-library.md`. That a Library from the release before gets no credentials until the next `attach` can be tested only when `creds sync` exists.
 
-Of the third pull request, the message for Antigravity CLI and the sessions without a terminal in `docs/library.md` came with the second one. So did `--login` in `library-harness-check` for Kiro. Left are `--login` for Antigravity CLI, and a run of both with a login.
+Of the third pull request, the message for Antigravity CLI and the sessions without a terminal in `docs/library.md` came with the second one. So did `--login` in `library-harness-check` for Kiro. A run of Kiro with a login followed on 2026-12-28. Left is a login for Antigravity CLI, and a run with it.
 
 1. Merge [Attach a Library of skills, MCP servers and plugins to Nodes](2026-12-26-node_library.md) first. It creates `06-library.md`.
 2. Apply each block to its page and set the date of the page to the merge date.
@@ -299,13 +305,10 @@ Of the third pull request, the message for Antigravity CLI and the sessions with
 
 - *One document for three harnesses.* **Yes.** They share the type, the rule on checks and the table of what happens without a terminal.
 - *No bridge for Antigravity.* **Kleya ships no program that turns stdio into HTTP.** The Library spec already decided against a Kleya process between a harness and its servers. An operator can declare one as a server of their own, limited to `antigravity`.
-- *Read the package of Kiro.* **Its files are a source beside the documentation.** The documentation does not say whether a server gets the environment, and the launcher depends on that. The check has to confirm it.
+- *Read the package of Kiro.* **Its files are a source beside the documentation.** The documentation does not say whether a server gets the environment, and the launcher depends on that. The check with a login has confirmed it.
+- *Comments in the `mcp.json` of Kiro.* **An attach does not refuse them.** V3 reads such a file, and the comments are the user's. V2 ignores the file for the user's own servers too. `docs/library.md` says so.
 
 **Open questions**
 
-- Does Kiro read what Kleya writes, with V3 and with V2? The adapter follows the documentation and the package. *Recommendation:* run the check with `--login` before a release names Kiro as checked.
-- Does Kiro's V2 engine pass its environment to a stdio server, and what does it send for an unset variable? *Recommendation:* find out with the check. If it does not pass it on, `docs/library.md` says that credentials need `--v3`. Until then, it lists this as not checked.
-- Does Kiro's V2 engine accept `http://` for `127.0.0.1`? The documentation names only `localhost`. By its package, V3 accepts `localhost`, `127.0.0.1` and `::1`, but no other loopback address, such as `127.0.0.2`. *Recommendation:* `docs/library.md` says to use `localhost`. Find out with the check whether that can go.
-- Does Kiro's V2 engine read an `mcp.json` with comments? V3 does, so Kleya does not refuse such a file. *Recommendation:* find out with the check, and add it to `docs/library.md` if not.
 - Does Antigravity CLI read `GEMINI_HOME`? Its changelog uses the name for the directory, and no page describes a variable. *Recommendation:* find out with the check, and add it to the variables that conflict if so.
-- Does an empty `~/.omp` or `~/.kiro` with only Kleya's files change the first start of the harness? *Recommendation:* look at it in the check before the release.
+- Does an `~/.omp` with only Kleya's files change the first start of OMP? For Kiro it does not. *Recommendation:* look at it in the check before the release.

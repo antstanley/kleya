@@ -909,7 +909,7 @@ PRs 3 and 4 depend on 2 and not on each other. Until PR 4, `attach` works for a 
 | Grok Build | 1.0.116 | Values unchanged | Received | Received | Found |
 | Antigravity CLI | 1.6.4 | Values unchanged | Refused by the adapter | Received | Not checked: it lists its skills only after a login |
 | OMP | 19.8.14 | Values unchanged | Received | Received | Found |
-| Kiro CLI | 3.14.0 | Not checked: even its list of servers needs a login | Not checked | Not checked | Not checked |
+| Kiro CLI | 3.14.0, V3 and V2, with a login on macOS arm64 on 2026-12-28 | Values unchanged | Received | Received | Found |
 
 What the documentation does not say, or says elsewhere:
 

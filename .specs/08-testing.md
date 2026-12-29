@@ -1,6 +1,6 @@
 # 08 — Testing
 
-**Status:** Draft · **Date:** 2026-12-27 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-28 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 [Workspace CI](../.github/workflows/ci.yml) runs `cargo llvm-cov nextest` across all workspace crates. Default suites use local fixtures and loopback daemons; the [manual AWS procedure](../docs/e2e-aws.md) is separate from automated CI.
 
@@ -130,6 +130,30 @@ The separate `floci` job in [ci.yml](../.github/workflows/ci.yml) starts Floci a
 - Verify that `kleya launch` attaches the Library between machine settings and the job, and that a missing or invalid one, or one that conflicts with `--machine`, ends the launch before the provider is called, also with `--dry-run` and for `default_library`, which does not stop a launch that attaches none. stderr says why the default is used. The Node gets the Library that was checked although its files change meanwhile. A refusal, a failure and an interrupt keep the Node and name the commands that go on, with their `--preset`. A launch that does not wait or ends earlier names the command of each step that is left, once. Every such command has the `--config`, `--profile` and `--region` of the launch, and a shell and `kleya` read from it what the launch was given.
 - Verify the start of the daemon of a Space: a mount right after an unmount succeeds while the old daemon still has the lock, the control socket and the registration with `kleyad` are gone once an unmount is answered, an unmount is answered also while every connection is in use, beside another unmount and during a shutdown, one daemon at most serves the Space, a daemon that cannot start is started once and its own reason is printed at once, a lock that stays taken is named after the limit, an interrupt ends the wait, and `kleyad` starts a unit again that was still ending.
 - Verify the place of a local store: a setting that differs from the record stops a mount with both places and changes nothing, also if the line was removed; a missing place, an empty mountpoint and a foreign marker are refused by every command, and nothing is created anywhere; every program finds the same store with and without `XDG_STATE_HOME` and with any configuration; a store of an earlier version is taken over once the setting names it; two stores are refused with both paths, and the steps in the message end with the edits of both. Verify the move: after a crash at each step, a full disk and a damaged copy, exactly one whole store counts, every edit that is not in the bucket is in it, and the repeated command completes; no old store is deleted while the new place is missing, or after an older version has used it.
+
+## Checks with real harnesses
+
+[`tools/library-harness-check`](../tools/library-harness-check/README.md) attaches a Library to a home directory of its own, starts real harnesses and compares what two recording MCP servers got with what the Library defines. A person runs it after a change to an adapter. CI does not, because it would have to download the harnesses and log in.
+
+Kiro CLI shows nothing without a login. The check can use one in two ways:
+
+| Option | Login | `HOME` | Files of the Library |
+|---|---|---|---|
+| `--login kiro` | The key in `KIRO_API_KEY` | A directory of the run | `$HOME/.kiro` |
+| `--stored-login kiro` | That of `kiro-cli login` on this machine | The real one, because Kiro finds its login there | `KIRO_HOME`, a directory of the run |
+
+With a stored login, these rules hold:
+
+- The check reads, copies and moves no file of the login. Kiro finds it by itself. It may copy sign-ins to MCP servers into `KIRO_HOME`, so the check removes each `KIRO_HOME` at the end.
+- The check writes only below the directory of the run. It compares `~/.kiro/settings`, `~/.kiro/skills`, `~/.kiro/agents` and `~/.agents/skills` before and after by their digests, and a difference is a failure.
+- Kiro keeps its own state beside its login, as in every session. The check removes only the empty directories that V2 makes there for the agents of the check. It switches off updates, telemetry and memory, because Kiro does not see the user's settings.
+- It never passes `--trust-all-tools`. A run approves only the tools of the servers of the check and reading its skills.
+- It says how many questions it will ask a model before it starts. An interrupt ends the run at once, and no further question is asked.
+- It ends only processes that it has started, or that carry the mark of the run in their environment. `HOME` is no such mark here, because every process of the user has the same.
+
+A point is `ok`, `FAIL`, `not seen` or `not checked`. `FAIL` and `not seen` make the run fail. `not checked` does not, but it proves nothing, and says what is missing. A point about something that does not happen is `ok` only if the same session shows that it works. A point about a refusal is `ok` only if the harness tried the call and the server got none.
+
+---
 
 ## Snapshot tests (`insta`)
 

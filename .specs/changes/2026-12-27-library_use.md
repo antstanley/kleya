@@ -235,7 +235,7 @@ The page `06-library.md` does not exist yet. Its text is a block of [Attach a Li
 > | `opencode` | Restart | Restart. For version 2, `opencode service restart` |
 > | `grok` | Restart | `/mcps`, then `r` |
 > | `antigravity` | Restart | Open `/mcp`, which reads the configuration again |
-> | `kiro` | Restart | Between two turns |
+> | `kiro` | Restart | At once, by itself |
 > | `omp` | Restart | `/mcp reload` |
 >
 > The table follows the documentation of the harnesses. Restart stands where it says nothing, and is right for all of them.
