@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Nodes
+
+- **`kleya launch --instance-type c7i.large` works without a setting for the image.** If you have set neither `ami_alias` nor `ami_id`, the image is the one for the architecture of the instance type. If you have set one that does not fit, the launch exits `2`, says which setting it is, and starts nothing. Before, AWS refused it with exit `70`. The same holds for `--dry-run`, and for a launch without binaries for the architecture.
+
 ### Library
 
 - **Kiro CLI is checked with a login.** Kiro CLI 3.14.0 on macOS, with both of its engines, reads the servers and skills of a Library, gets every value as you wrote it, and leaves your settings as they were. Nothing changes in what Kleya writes.

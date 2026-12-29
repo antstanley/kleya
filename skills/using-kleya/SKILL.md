@@ -341,7 +341,6 @@ instance_type = "m8g.xlarge"
 disk_gib = 100
 market = "spot"
 spot_type = "one-time"
-ami_alias = "amazon-linux-2023-arm64"
 install_ghostty_terminfo = true
 ```
 
@@ -351,7 +350,7 @@ Use `kleya config show` and `kleya config path` to inspect effective settings. N
 
 ### Picking AWS instance types
 
-AL2023 ARM (`amazon-linux-2023-arm64`) is the default AMI alias, so pick Graviton types unless x86 is needed (when switching to x86, set `ami_alias = "amazon-linux-2023-x86_64"`):
+Pick Graviton types (ARM) unless x86 is needed. Leave `ami_alias` out of the config: `kleya launch` then takes the Amazon Linux 2023 image that fits the type, so `--instance-type c7i.large` is enough for x86. If `ami_alias` or `ami_id` is set for the other architecture, the launch exits `2` and starts nothing:
 - Light editing / cheap: `t4g.medium` or `t4g.large`
 - General-purpose dev: `m7g.xlarge` or `m8g.xlarge` (default)
 - CPU-heavy builds/tests: `c7g.2xlarge`, `c7g.4xlarge`, or `c7g.8xlarge`

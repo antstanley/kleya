@@ -360,7 +360,7 @@ A record that names only a region was made without an answer about the account, 
   - `the Node is not ready: ...` comes from the Node. Read the log of its bootstrap with the command that `kleya` prints, `kleya node exec <HANDLE> --ignore-readiness -- sudo tail -n 50 /var/log/cloud-init-output.log`. `cloud-init failed in stage ...` does not pass by itself: fix the cause, terminate the Node and launch another. `SSH is not off: ...` means that `kleya-noded` refuses to work beside an SSH server.
   - `the Node did not connect within 15 min: ...` means that `kleyad` on the Node was never reached, so `kleya node exec` cannot reach it either. The log of the bootstrap is in the console output of the instance: `aws ec2 get-console-output --latest --output text --region <REGION> --instance-id <ID>`, which needs `ec2:GetConsoleOutput`. If your binaries have `s3://` URLs, look for `fatal error: An error occurred (403) when calling the HeadObject operation`. Then the role of the instance profile lacks [`s3:GetObject`](nodes.md#2-automatic-workload-enrollment---enrollment-secret-default) for them.
 
-  Check that the instance has outbound internet/S3 access to download its binaries from `https://dl.kleya.dev`, and that the instance's architecture (`arm64` vs `x86_64`) matches `ami_alias` and `instance_type`. If you name binaries in `[providers.aws.artifacts.*]`, also check that every `sha256` matches its file.
+  Check that the instance has outbound internet/S3 access to download its binaries from `https://dl.kleya.dev`, and, if you name binaries in `[providers.aws.artifacts.*]`, that every `sha256` matches its file.
 
 ### A launch did not attach the Library (exit `2` or `74`)
 
