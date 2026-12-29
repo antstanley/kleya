@@ -320,11 +320,18 @@ impl Judge<'_> {
         if silent < STATUS_BUCKET_SILENT_SECONDS {
             return;
         }
-        let what = format!(
-            "nothing complete from its bucket since {} ({})",
-            utc(since),
-            duration(silent)
-        );
+        let since = format!("since {} ({})", utc(since), duration(silent));
+        if shared.state == SharedPublicationState::Incomplete {
+            // It does hear from the bucket.
+            let text = format!(
+                "it cannot show all shared branches {since}{}{}",
+                self.because(shared.last_error.as_deref()),
+                self.look("status")
+            );
+            self.problem(ProblemKind::Bucket, &text);
+            return;
+        }
+        let what = format!("nothing complete from its bucket {since}");
         let Some(error) = shared.last_error.as_deref() else {
             // It may be busy with much data, or the machine has just woken up.
             let is_storing = shared.state == SharedPublicationState::Publishing;
@@ -751,6 +758,27 @@ mod tests {
         ] {
             let text = text(error, None);
             assert!(text.contains(help) && !text.contains("aws sso"), "{text}");
+        }
+    }
+
+    #[test]
+    fn missing_commits_are_a_problem_of_the_bucket_and_not_of_the_network() {
+        for (silent, expected) in [(299, &[][..]), (300, &[ProblemKind::Bucket])] {
+            let mut facts = well();
+            let shared = shared(&mut facts);
+            shared.state = SharedPublicationState::Incomplete;
+            shared.last_applied_at = Some(NOW - silent);
+            shared.last_error = Some("commits of 'refs/heads/main' are missing".into());
+            let host = report(facts);
+            assert_eq!(kinds(&host), expected, "{silent}");
+            for problem in &host.problems {
+                let text = &problem.text;
+                assert!(
+                    text.contains("(5m): commits of 'refs/heads/main'"),
+                    "{text}"
+                );
+                assert!(!text.contains("network"), "{text}");
+            }
         }
     }
 

@@ -10,6 +10,7 @@ mod checkouts;
 mod conflicts;
 #[cfg(target_os = "linux")]
 mod copied;
+mod divided;
 mod following;
 mod jj_files;
 mod jj_setting;
