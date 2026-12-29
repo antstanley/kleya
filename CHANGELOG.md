@@ -2,8 +2,13 @@
 
 ## Unreleased
 
+### Breaking changes
+
+- **`kleya library status` also shows this machine,** as its first row. In `--json`, each item now has `place` (`machine` or `node`) and `path`, and `node` is `null` for this machine. A script that expects a Node in every item has to look at `place`, or name its Nodes with `--node`.
+
 ### Library
 
+- **Use a Library on your own machine.** `kleya library use team` gives its skills and MCP servers to the coding agents on the machine where you run it, without a Node, a daemon or a cloud account. `kleya library use --none` takes them away and puts your configuration files back byte for byte. `--harness` picks some of the agents, `--follow-links` allows settings that are linked into a repository, and `kleya library status --here` shows what is in use. Servers that need a credential are left out for now. See [Use it on this machine](docs/library.md#use-it-on-this-machine).
 - **Kiro CLI is checked with a login.** Kiro CLI 3.14.0 on macOS, with both of its engines, reads the servers and skills of a Library, gets every value as you wrote it, and leaves your settings as they were. Nothing changes in what Kleya writes.
 - **The Library Guide says what to look out for.** In a run without a terminal, Kiro also asks before it reads a skill, so allow the skills as well as the servers. Its V2 engine, which such a run uses by default, ignores all of `mcp.json` for one comment or trailing comma. `127.0.0.1` works in a `url` like `localhost`. See [Kiro](docs/library.md#kiro) and [Sessions without a terminal](docs/library.md#sessions-without-a-terminal).
 
