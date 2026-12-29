@@ -16,6 +16,10 @@
 - `kleya space quarantine delete --yes` stops if a tag of the quarantine would be lost, and names it with its object. Before, a commit that only a tag led to was deleted without a word.
 - Taking over a workspace no longer hangs or fails if a branch, such as `space-diverged`, has the name of the directory in which a second value of a branch is kept.
 
+### Fixed: Nodes
+
+- **Two `kleya-noded` with the same home directory no longer change its Library at the same time.** `kleya-noded` now locks the home directory for `kleya library attach`, `detach` and `status`, and waits up to five seconds for others. Other commands do not wait. If it cannot get the lock, [repeat the command](docs/troubleshooting.md#kleya-library-attach-or-detach-is-refused-exit-2).
+
 ## v0.1.0-rc.9
 
 This release brings the [Library](docs/library.md): skills and MCP servers for all your coding agents, written down once. It also prepares your AWS account with one command, gives programs on Nodes your stored secrets, and makes installs and builds in a Space faster.

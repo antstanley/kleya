@@ -1,9 +1,0 @@
-{
-  "app": "node bin/app.ts",
-  "context": {
-    "account": "",
-    "hostedZoneId": "",
-    "zoneName": "kleya.dev",
-    "createOidcProvider": false
-  }
-}
