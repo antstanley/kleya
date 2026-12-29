@@ -162,9 +162,10 @@ impl<'a> ProjectSet<'a> {
     }
 
     /// Give up each file that the repository has now and that is not the one that Kleya wrote.
-    fn give_up(&self, record: &mut Record) -> Result<BTreeSet<String>> {
+    /// Returns those, and the others that the repository has.
+    fn give_up(&self, record: &mut Record) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
         let paths = record.paths().map(str::to_owned).collect();
-        let mut given_up = BTreeSet::new();
+        let (mut given_up, mut ours) = (BTreeSet::new(), BTreeSet::new());
         for path in self.tracked(&paths)? {
             let found = self.store.home.read(&path, LIBRARY_BUNDLE_BYTES_MAX)?;
             let is_ours = match (record.files.get(&path), record.ignore(&path), &found) {
@@ -172,16 +173,16 @@ impl<'a> ProjectSet<'a> {
                 (_, Some(lines), Found::File { bytes, .. }) => lines.is_in(bytes),
                 _ => false,
             };
-            if !is_ours {
-                given_up.insert(path);
-            }
+            let list = if is_ours { &mut ours } else { &mut given_up };
+            list.insert(path);
         }
         record.files.retain(|path, _| !given_up.contains(path));
         if let Some(set) = &mut record.set {
             set.ignores.retain(|path, _| !given_up.contains(path));
             set.given_up.extend(given_up.iter().cloned());
         }
-        Ok(given_up)
+        debug_assert!(given_up.is_disjoint(&ours));
+        Ok((given_up, ours))
     }
 
     /// The lines for each ignore file, as they fit to what is there now.
@@ -228,7 +229,7 @@ impl<'a> ProjectSet<'a> {
         let rendered = render_project(library, &self.store.node_paths()?, &harnesses)?;
         let mut old = self.settled()?;
         let given_up = match &mut old {
-            Some(old) => self.give_up(old)?,
+            Some(old) => self.give_up(old)?.0,
             None => BTreeSet::new(),
         };
         let set = SetRecord {
@@ -314,11 +315,12 @@ impl<'a> ProjectSet<'a> {
             return Ok(Used::nothing_to_remove(options));
         };
         let store = &self.store;
-        let given_up = self.give_up(&mut old)?;
+        let (given_up, tracked) = self.give_up(&mut old)?;
         let mut plan = plan::Plan::new(&store.home, Some(&old), None, options.force)?;
         store.add_data(&mut plan, &old)?;
         let outcome = outcome_of_removal(&plan, options.dry_run);
         let (mut attached, mut told) = (Some(&old), Told::default());
+        let mut left = BTreeSet::new();
         if outcome == LibraryOutcome::Changed {
             begin()?;
             if !given_up.is_empty() {
@@ -328,6 +330,7 @@ impl<'a> ProjectSet<'a> {
                 .disk()
                 .change(Some(&old), None, plan.seen, &|| Ok(()))?;
             attached = None;
+            left = tracked;
             if let Err(error) = self.remove_state() {
                 tracing::warn!(%error, "the state directory of the set is not removed");
             }
@@ -335,6 +338,7 @@ impl<'a> ProjectSet<'a> {
         let mut used = Used::new(report(outcome, attached, &plan.items));
         used.harnesses = old.set.map_or_default(|set| set.harnesses);
         self.tell(&mut used, &told, &given_up);
+        used.removed_from_commit = left.iter().map(|path| self.root.join(path)).collect();
         Ok(used)
     }
 

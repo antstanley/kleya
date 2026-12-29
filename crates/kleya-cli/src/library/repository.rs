@@ -151,7 +151,7 @@ impl WorkingCopy {
     }
 
     fn pathspecs<'a>(&'a self, paths: &'a BTreeSet<String>) -> impl Iterator<Item = OsString> + 'a {
-        let paths = paths.iter().map(|path| path.as_bytes());
+        let paths = paths.iter().map(String::as_bytes);
         paths.map(|path| pathspec(&[&self.prefix, path].concat()))
     }
 

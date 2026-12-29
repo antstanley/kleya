@@ -80,6 +80,9 @@ pub struct Used {
     pub kept_ignores: Vec<PathBuf>,
     /// Files that Kleya leaves to the repository of the project, which has them now.
     pub given_up: Vec<PathBuf>,
+    /// Files of Kleya that were removed, although a commit of the repository has one there. The
+    /// next commit would delete that.
+    pub removed_from_commit: Vec<PathBuf>,
 }
 
 impl Used {
@@ -123,6 +126,7 @@ impl Used {
             left_out: Vec::new(),
             kept_ignores: Vec::new(),
             given_up: Vec::new(),
+            removed_from_commit: Vec::new(),
         }
     }
 }

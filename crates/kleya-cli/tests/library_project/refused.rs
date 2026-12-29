@@ -151,6 +151,34 @@ fn a_file_that_a_later_commit_brings_belongs_to_the_repository() {
 }
 
 #[test]
+fn a_file_that_jj_did_not_replace_is_named_when_it_goes() {
+    let machine = Machine::new();
+    let root = machine.home().join("project");
+    fs::create_dir(&root).unwrap();
+    machine.jj(&root, &["git", "init", "--quiet", "--no-colocate"]);
+    machine.install(&root, "team");
+    let second = machine.home().join("second");
+    let add = ["workspace", "add", "--quiet", second.to_str().unwrap()];
+    machine.jj(&root, &add);
+    put(&second, ".codex/config.toml", "a = 1\n");
+    machine.jj(&second, &["commit", "--quiet", "-m", "theirs"]);
+    machine.jj(&root, &["new", "--quiet", "subject('theirs')"]);
+    let (_, out, _) = machine.run(&root, &["status"]);
+    assert!(tracked(&out, ".codex/config.toml"), "{out}");
+    let said = |args: &[&str]| {
+        let (code, _, err) = machine.run(&root, args);
+        assert_eq!(code, 0, "{err}");
+        err.contains("config.toml is in the repository too, and would be deleted")
+    };
+    assert!(!said(&["use", "--none", "--project", "--dry-run"]));
+    assert!(said(&["use", "--none", "--project"]));
+    machine.jj(&root, &["restore", "--quiet", ".codex/config.toml"]);
+    let config = fs::read_to_string(root.join(".codex/config.toml"));
+    assert_eq!(config.unwrap(), "a = 1\n");
+    jj_is_clean(&machine, &root, "after jj restore");
+}
+
+#[test]
 fn a_directory_that_is_no_project_is_refused() {
     let machine = Machine::new();
     let copy = machine.home().join("copy");

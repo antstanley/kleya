@@ -61,6 +61,13 @@ fn tell_what_stays(used: &Used) {
             path.display()
         ));
     }
+    for path in &used.removed_from_commit {
+        output::hint(format_args!(
+            "{} is in the repository too, and would be deleted by the next commit. To bring back \
+             the one of the repository, run 'jj restore' or 'git restore' with this path",
+            path.display()
+        ));
+    }
     for directory in &used.kept_ignores {
         output::hint(format_args!(
             "the {IGNORE_FILE} in {} stays, because it hides files there that Kleya did not write",
