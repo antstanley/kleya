@@ -228,6 +228,17 @@ async fn without_a_jj_that_can_be_asked_the_variable_stays() {
     assert_eq!(lines(&made), ["unset"]);
     assert!(made.stderr.contains("Permission denied"), "{made:?}");
 
+    // One that does not answer holds the program up for a limited time only.
+    fs::write(bin.join("jj"), "#!/bin/sh\nexec /bin/sleep 60\n").unwrap();
+    fs::set_permissions(bin.join("jj"), fs::Permissions::from_mode(0o700)).unwrap();
+    let mut command = host.exec_with(&["--no-host-files"], show);
+    command.env("PATH", &bin);
+    let began = std::time::Instant::now();
+    let made = ended(command).await;
+    assert_eq!(lines(&made), ["unset"]);
+    assert!(made.stderr.contains("has not answered"), "{made:?}");
+    assert!(began.elapsed().as_secs() < 30, "{:?}", began.elapsed());
+
     // A user who has broken the settings is told, and the program starts all the same.
     let asked = host.exec(PATHS).await;
     let user = Path::new(lines(&asked)[0]);
