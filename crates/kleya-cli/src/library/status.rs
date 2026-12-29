@@ -61,7 +61,8 @@ pub(super) enum At<'a> {
     Node(&'a str),
 }
 
-/// This machine, a project or one Node in `kleya library use`, `attach`, `detach` and `status --json`.
+/// This machine, a project or one Node in the JSON of `kleya library use`, `attach`, `detach` and
+/// `status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(super) struct LibraryNodeStatus {
     pub place: Place,

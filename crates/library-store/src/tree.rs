@@ -367,7 +367,7 @@ impl Tree {
         let Way::Parent(from) = nursery.directory("")? else {
             return Err(blocked());
         };
-        if !above.is_empty() && !self.has_directory(above)? {
+        if !self.has_directory(above)? {
             if name == IGNORE_FILE && self.create_directory_with(&from, above, bytes)? {
                 return Ok(true);
             }
@@ -937,6 +937,7 @@ mod tests {
         }
         std::fs::create_dir(&new).unwrap();
         from.clear().unwrap();
+        assert!(!new.exists());
         // A directory that another program creates meanwhile is not replaced.
         std::fs::create_dir(root.path().join("g")).unwrap();
         for directory in ["a", "g"] {
