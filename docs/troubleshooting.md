@@ -374,7 +374,7 @@ Unless nothing was started, the Node runs, so do not launch again.
 
 ### `Node '...' did not answer within 30 s` (exit `74`)
 
-`kleyad` could not reach the Node. It may still be starting, for example shortly after a reboot, or it is stopped or has no network. `kleya list` shows its state. After 3 seconds the command says `waiting for Node '...' to answer`. Repeat it when the Node runs; only `kleya launch` waits for longer.
+`kleyad` could not reach the Node. It may still be starting, for example shortly after a reboot, or it is stopped or has no network. The `kleya list` command in the message shows its state. After 3 seconds the command says `waiting for Node '...' to answer`. Repeat it when the Node runs; only `kleya launch` waits for longer.
 
 ### `the connection to Node '...' ended before the program did` (exit `74`)
 

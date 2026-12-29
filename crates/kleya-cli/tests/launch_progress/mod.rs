@@ -820,6 +820,10 @@ fn a_store_that_cannot_be_read_does_not_break_a_list() {
 /// Run `kleya cap list` for a paired Node whose `kleyad` gives `answer` after `delay`.
 async fn list_after(delay: u64, answer: BusResponse) -> (Option<i32>, String, Duration) {
     let host = Host::new();
+    let store = BindingStore::open_at(host.tmp.path().join("bindings")).unwrap();
+    let mut binding = store.resolve(UPDATED_NODE).unwrap().unwrap();
+    binding.provider = PluginName::new("mock").unwrap();
+    store.save(&binding, None).unwrap();
     let listener = PrivateUnixListener::bind(host.run_dir.join(KLEYAD_SOCKET_NAME)).unwrap();
     let kleyad = tokio::spawn(async move {
         let mut stream = listener.accept().await;
@@ -859,7 +863,7 @@ async fn a_node_that_answers_late_or_never_is_named() {
     let (code, stderr, waited) = never;
     assert_eq!(code, Some(74), "{stderr}");
     assert!(stderr.starts_with(&hint), "{stderr}");
-    let text = "It may be starting, stopped or without a network. 'kleya list' shows its state";
+    let text = "It may be starting, stopped or without a network. 'kleya list --provider mock' shows its state";
     let within = (4..=waited.as_secs())
         .map(|s| format!("Node '{UPDATED_NODE}' did not answer within {s} s. {text}"))
         .any(|expected| stderr.contains(&expected));

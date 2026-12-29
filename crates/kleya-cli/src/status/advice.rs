@@ -1,6 +1,7 @@
 //! Which command helps. It has only names that this host knows itself, never one that a Node says.
 
 use crate::bindings::is_manual;
+use crate::bus::state_at;
 use crate::caller::Kleya;
 use kleya_core::{util::shell_word, PluginName};
 use space_core::model::SpaceName;
@@ -97,11 +98,6 @@ pub(super) fn about_absent(node: &str, provider: &PluginName, is_listed: bool) -
          {provider}' with the --region and --profile of its launch removes the record if it is \
          gone, and asks before it ends one that is not"
     )
-}
-
-/// Where the state of a Node of `provider` can be seen.
-pub(super) fn state_at(provider: &PluginName) -> String {
-    format!("'{Kleya} list --provider {provider}' shows its state")
 }
 
 #[cfg(test)]

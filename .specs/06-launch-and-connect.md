@@ -168,10 +168,10 @@ The name on this host is the one that was asked for, whatever name the plugin re
 If the Node has not answered after `NODE_WAIT_HINT_SECONDS` (3), the command prints `waiting for Node 'dev' to answer` on stderr. A request that carries a binary gets no such line, because the transfer itself can take minutes, and neither does a wait that says itself what it waits for. If the Node does not answer in time, the command fails with `Io` (74) and:
 
 ```text
-Node 'dev' did not answer within 30 s. It may be starting, stopped or without a network. 'kleya list' shows its state
+Node 'dev' did not answer within 30 s. It may be starting, stopped or without a network. 'kleya list --provider aws' shows its state
 ```
 
-The time is the one that the command has waited: `kleyad` dials the Node for up to 15 seconds and then waits 15 seconds for the Node to dial. The command does not wait for longer: only `kleya launch` knows that a Node is about to come up.
+The provider is that of the Node, so the command works without a `default_provider`, and it repeats the global options of the caller. For a Node that was enrolled by hand it is left out, because no provider lists that. The time is the one that the command has waited: `kleyad` dials the Node for up to 15 seconds and then waits 15 seconds for the Node to dial. The command does not wait for longer: only `kleya launch` knows that a Node is about to come up.
 
 ---
 
