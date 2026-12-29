@@ -652,14 +652,14 @@
       }
     },
     "LibraryItem": {
-      "description": "item is the directory of a skill or the configuration file, below the home directory, or absolute if it lies outside, and for an entry also # and its key. It can also be a variable of the machine settings or of the environment, or the stored contents. cause says why it is in conflict.",
+      "description": "item is the directory of a skill or the configuration file, below the home directory or the root of a project, or absolute if it lies outside, and for an entry also # and its key. It can also be a variable of the machine settings or of the environment, or the stored contents. cause says why it is in conflict. A Node never sends tracked or hidden.",
       "type": "object",
       "additionalProperties": false,
       "required": ["item", "state"],
       "properties": {
         "item": {"type": "string", "minLength": 1, "maxLength": 160, "pattern": "^[ -~]+$"},
         "state": {"enum": ["create", "update", "remove", "modified", "missing", "conflict"]},
-        "cause": {"enum": ["exists", "path", "owner", "syntax", "layout", "shape", "size", "ambiguous", "machine"]}
+        "cause": {"enum": ["exists", "path", "owner", "syntax", "layout", "shape", "size", "ambiguous", "machine", "tracked", "hidden"]}
       },
       "if": {"properties": {"state": {"const": "conflict"}}},
       "then": {"required": ["cause"]},

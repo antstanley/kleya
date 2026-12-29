@@ -305,10 +305,12 @@ kleya library check ./team --json   # a path contains a /
 kleya library use team --dry-run    # this machine: what would change
 kleya library use team              # this machine, without any Node
 kleya library use --none            # this machine: as it was before
+kleya library use data --project    # only the project of the current directory
+kleya library use --none --project
 kleya library attach team --node dev --node ci --dry-run
 kleya library attach team --node dev --node ci
-kleya library status --json         # this machine and every paired Node
-kleya library status --here         # only this machine
+kleya library status --json         # this machine, this project and every paired Node
+kleya library status --here         # this machine and all of its projects
 kleya library detach --node dev
 kleya launch --name dev --library team   # checked before anything is started
 ```
@@ -316,6 +318,7 @@ kleya launch --name dev --library team   # checked before anything is started
 - Exit `2` names the first rule that is broken. Fix the Library; do not set `floating = true` or an `omit` entry without telling the user what it accepts or leaves out.
 - Exit `1` of `attach` means that the Library is attached and a command or credential is missing on the Node. Exit `2` with a `refused` row means that nothing was changed there. Show the user the `conflict`, `modified` and `missing` rows.
 - `use` changes the settings of the user's own harnesses, perhaps also yours. Show the `--dry-run` first, and run it only if the user asked for this machine. A Library in use is replaced. Exit `1` means that it is in use and a program is missing or a server that needs a credential was left out, which stderr names. Before `--none`, the user should end the harnesses that run.
+- `--project` adds files for one project and hides them from Git and `jj`. Never commit them, for example with `git add --force`, and do not delete their `.gitignore`. If the reason is `is or was in the repository of the project`, the repository has a file in that place: do not remove it to get past the conflict, but name the other harnesses with `--harness`. The user has to answer when a harness asks whether the folder is trusted.
 - Never edit or delete `~/.config/kleya/in-use/`: it has the record and the copies that bring the settings of the user back. If `kleya` says that the record cannot be read, change nothing and point the user to the Troubleshooting guide.
 - If `use` is refused because of a symlink, stderr shows where it leads. Ask before you add `--follow-links`: the files then appear in that repository. To leave out a harness that is in the way, name the others with `--harness`.
 - `default_library = "team"` in `config.toml` makes every launch attach that Library, and stderr says so. `--no-library` leaves it out. Set it only if the user asks for it.
@@ -463,8 +466,8 @@ kleya space creds sync <s> --preset <name[=V]>... [--ttl-hours <h>] [--persist-s
 kleya library check <name-or-path> [--json]
 kleya library attach <name-or-path> --node <handle>... [--dry-run] [--force] [--json]
 kleya library detach --node <handle>... [--dry-run] [--force] [--json]
-kleya library use <name-or-path> [--harness <h>]... [--follow-links] [--dry-run] [--force] [--json]
-kleya library use --none [--dry-run] [--force] [--json]
+kleya library use <name-or-path> [--project[=<dir>]] [--harness <h>]... [--follow-links] [--dry-run] [--force] [--json]
+kleya library use --none [--project[=<dir>]] [--dry-run] [--force] [--json]
 kleya library status [<name-or-path>] [--here] [--node <handle>...] [--json]
 
 # Config, completions, updates
