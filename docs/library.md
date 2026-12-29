@@ -2,7 +2,7 @@
 
 A **Library** is one definition of the skills, MCP servers and plugins that your coding agents should have. Without it, you repeat the same setup for each agent on every machine, because each one has its own place and format for MCP servers.
 
-It works for Claude Code, Codex, OpenCode, Grok Build, Antigravity CLI, Kiro CLI and OMP. This page calls these programs **harnesses**: a harness is the program in which an agent runs. **Kiro CLI has not been checked with a login yet**: see [what is not checked](#what-is-not-checked-yet).
+It works for Claude Code, Codex, OpenCode, Grok Build, Antigravity CLI, Kiro CLI and OMP. This page calls these programs **harnesses**: a harness is the program in which an agent runs. Not everything is checked with every harness: see [what is not checked](#what-is-not-checked-yet).
 
 You write a Library once, check it with `kleya library check`, and put it on your Nodes with `kleya library attach` or while you [launch](#attach-it-at-launch) them. Kleya sets a Library up only on Nodes, and not on the machine on which you run `kleya`.
 
@@ -227,12 +227,14 @@ OMP (`omp`) gets its servers in `~/.omp/agent/mcp.json` and reads the skills in 
 
 ### Kiro
 
-Kiro CLI (`kiro`) gets its servers in `~/.kiro/settings/mcp.json`, and its own copy of the skills in `~/.kiro/skills/`. Versions before 3.7.1 do not read `~/.agents/skills/`.
+Kiro CLI (`kiro`) gets its servers in `~/.kiro/settings/mcp.json`, and its own copy of the skills in `~/.kiro/skills/`. Kiro has two engines, and they differ in what follows. Without `--v3` or `--v2`, a session in a terminal uses V3, and a run with `--no-interactive` uses V2, if you have not set `chat.agentEngine`.
 
-- **A running session picks up a change** of `mcp.json` between two turns. It then starts a new server with the environment that the session already has. A credential that is delivered later needs a new session.
+- **Keep `mcp.json` free of comments and trailing commas.** V3 reads such a file. V2 and the command `kiro-cli mcp` ignore all of it, and your own servers with it. A run with V2 does not say so. The same goes for a byte order mark. Kleya writes none of these and leaves yours in place.
+- **See what Kiro has** with `kiro-cli mcp list`, without a scope. `kiro-cli mcp list global` shows only the servers of your custom agents.
+- **V2 offers only one of several tools with the same name.** If two servers have a tool `search`, you cannot tell which one it takes. V3 offers both.
+- **A running session picks up a change** of `mcp.json` by itself. It then starts a new server with the environment that the session already has. A credential that is delivered later needs a new session.
 - **Without its credential, a header has the text `${KLEYA_MCP_…}`,** which is no secret. The server answers that you are not allowed in.
-- **`http://` is documented only for `localhost`.** Write `localhost` instead of `127.0.0.1` in the `url` of a local server.
-- **A custom agent of Kiro** gets the servers only with `"includeMcpJson": true`, and the skills only if its `resources` name them, for example `skill://~/.kiro/skills/*/SKILL.md`.
+- **A custom agent of Kiro** knows the skills. It gets the servers only with `"includeMcpJson": true`. V3 also starts all servers for an agent with `"tools": ["*"]`, even if it says `"includeMcpJson": false`. With V2, the `tools` of the agent must name the server too, for example `"@docs"`, or be `["*"]`.
 - **An organization can limit Kiro** to the servers of its own registry. Kleya cannot see that.
 
 ### Sessions without a terminal
@@ -242,19 +244,52 @@ Kleya installs a server and never approves its tools. In a session that nobody c
 | Harness | Without an approval | How you allow the server `docs` |
 |---|---|---|
 | Antigravity CLI | The call is denied, the run goes on and exits `0` | `"permissions": {"allow": ["mcp(docs/*)"]}` in `~/.gemini/antigravity-cli/settings.json` |
-| Kiro CLI | The call is denied | `--trust-tools=@docs` with `--no-interactive`, or with `--v3` also a rule with `capability: mcp`, `match: ["docs/*"]` and `effect: allow` in `~/.kiro/settings/permissions.yaml` |
+| Kiro CLI | The call is denied, the run goes on and exits `0` | `--trust-tools=@docs`, or with `--v3` a rule in `~/.kiro/settings/permissions.yaml`, see below. V2 does not read that file |
 | OMP | The call runs, because the default mode approves all tools | Nothing. In the modes `always-ask` and `always-ask-cached`, the call fails |
 
-This table follows the documentation of the harnesses. Kiro CLI uses its V2 engine for such a run unless you pass `--v3`, and documents `permissions.yaml` only for V3.
+The row of Kiro CLI is checked with the real program. The others follow the documentation of the harnesses.
+
+**Kiro CLI also asks before it reads a skill,** so in such a run it knows your skills and cannot use them. With `--v3`, these rules allow all tools of the server `docs` and the skill `review`:
+
+```yaml
+# ~/.kiro/settings/permissions.yaml
+rules:
+  - capability: mcp
+    match: ["docs/*"]
+    effect: allow
+  - capability: skill
+    match: ["review"]
+    effect: allow
+```
+
+V2 reads a skill with its tool `read`. Allow that for the directory of the skills in a custom agent, `~/.kiro/agents/worker.json`. `--trust-tools=@docs` has no effect with such an agent, so allow the server there too:
+
+```json
+{
+  "name": "worker",
+  "tools": ["read", "@docs"],
+  "allowedTools": ["@docs"],
+  "includeMcpJson": true,
+  "toolsSettings": { "read": { "allowedPaths": ["~/.kiro/skills"] } }
+}
+```
+
+Then start a run with this agent:
+
+```sh
+kiro-cli chat --v2 --agent worker --no-interactive "What does the skill review ask for?"
+```
+
+If you later run Kiro with V3, it adds fields of its own to `worker.json` and keeps a copy as `worker.json.bak`. The fields above stay.
 
 ### What is not checked yet
 
-Kleya's output for a harness is checked with the real program, as far as that works without a login. What a harness shows only after a login is listed here until somebody has checked it:
+Kleya's output for a harness is checked with the real program, as far as that works without a login. Kiro CLI 3.14.0 was also checked with a login, on macOS with Apple silicon, with both engines. What nobody has seen yet is listed here:
 
 | Harness | Not checked |
 |---|---|
 | Antigravity CLI | That it finds the skills, and a call of a tool with and without a permission |
-| Kiro CLI | Everything that it does with the files of Kleya, because even `kiro-cli mcp list` needs a login: that it reads its servers, starts them and passes the credentials on, that it finds the skills, and a call of a tool, each with `--v3` and with `--v2`. Checked is only what Kleya writes and removes |
+| Kiro CLI | A run with a login on Linux, and a login with an API key |
 | OMP | A call of a tool by a model |
 
 ## Files

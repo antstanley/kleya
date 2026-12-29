@@ -4,11 +4,15 @@
 Each harness gets a home directory with settings of a user, into which `attach_library` attaches a
 Library as `kleya-noded` does, and a clean environment. At the end the Library is removed again.
 Two servers record how they are started and called. Nothing logs in, unless --login gives a harness
-the key of an account, and nothing outside the directory of --work is changed. See README.md.
+the key of an account or --stored-login lets it use the login of this machine. The check writes only
+into the directory of --work. With --stored-login, Kiro itself keeps its state where its login is.
+See README.md.
 """
 
 import argparse
 import concurrent.futures
+import contextlib
+import hashlib
 import json
 import os
 import pathlib
@@ -21,6 +25,7 @@ import threading
 import time
 
 sys.dont_write_bytecode = True  # Keeps the repository clean.
+import kiro as kiro_cli  # noqa: E402
 import server  # noqa: E402
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -43,14 +48,23 @@ LITERAL_HEADERS = {
 }
 ARGUMENT = "x 'y' \"z\" $(touch pwned) `touch pwned` $1 *"
 WAIT_SECONDS = 45
-LOGIN_WAIT_SECONDS = 180  # A model answers.
 LOGIN_NEEDED = "not checked, needs a login"
 # Harnesses that show a point only after a login.
 LOGIN_SKILLS = ("antigravity", "kiro", "kiro-v2")
 LOGIN_SERVERS = ("kiro", "kiro-v2")
 # The variable with the key of an account, for each harness that --login supports.
 LOGIN_VARIABLES = {"kiro": "KIRO_API_KEY", "kiro-v2": "KIRO_API_KEY"}
-KIRO_NOT_LOGGED_IN = "You are not logged in"
+# Harnesses that find the login of this machine although their configuration is elsewhere.
+STORED_LOGINS = ("kiro", "kiro-v2")
+# Kiro does not see the settings of the user here. Without these, it could update its program, send
+# telemetry and remember the questions, even if the user has switched that off.
+QUIET_KIRO = {
+    "app.disableAutoupdates": True, "telemetry.enabled": False, "memory.mode": "disabled",
+}
+# In the environment of every process of a run, so that the script ends no other one.
+MARK = "KLEYA_LIBRARY_CHECK"
+# What stops the check: Ctrl-C, the end of the terminal, and `kill`.
+SIGNALS = (signal.SIGINT, signal.SIGHUP, signal.SIGTERM)
 # Only the text of a skill has its word, so a harness that knows the word has read the skill.
 SKILL_WORDS = {"check-skill": "marzipan", "plugin-skill": "periscope"}
 # Settings that a user had before, with comments and layout that must survive.
@@ -70,6 +84,8 @@ SETTINGS = {
 VARIABLES = {
     "KLEYA_MCP_CHECK_STDIO__CHECK_TOKEN": SECRET,
     "KLEYA_MCP_CHECK_PLUGIN__CHECK_TOKEN": SECRET,
+    # Its other credential, CHECK_LATER, is missing in every session.
+    "KLEYA_MCP_CHECK_LATE__CHECK_TOKEN": SECRET,
     "KLEYA_MCP_CHECK_HTTP__AUTHORIZATION": "Bearer " + HEADER_SECRET,
     "KLEYA_MCP_CHECK_HTTP__X_CHECK_KEY": HEADER_SECRET,
 }
@@ -85,8 +101,8 @@ def inline_table(values):
     return ", ".join(f"{name} = {json.dumps(value)}" for name, value in values.items())
 
 
-def write_library(root, log, port):
-    """A Library with a skill, a neutral plugin and servers of every kind."""
+def write_library(root, log, port, late=False):
+    """A Library with skills, a neutral plugin and servers of every kind. `late` adds a server."""
     token = '{ credential = "check" }'
     script = json.dumps(str(HERE / "server.py"))
     python = json.dumps(sys.executable)
@@ -113,12 +129,21 @@ harnesses = ["claude-code", "codex", "opencode", "grok", "kiro", "omp"]
 url = "http://127.0.0.1:{port}/literal"
 headers = {{ {inline_table(LITERAL_HEADERS)} }}
 
+[mcp.check-localhost]
+url = "http://localhost:{port}/localhost"
+harnesses = ["kiro"]
+
 [plugins.check]
 path = "plugins/check"
 
 [plugins.check.mcp.check-plugin]
 env = {{ CHECK_TOKEN = {token} }}
-""")
+""" + (f"""
+[mcp.check-late]
+command = {python}
+args = [{script}, {json.dumps(str(log))}, "check-late"]
+env = {{ CHECK_TOKEN = {token}, CHECK_LATER = {token} }}
+""" if late else ""))
     skill = (
         "---\nname: {0}\ndescription: Checks that a harness finds {0}.\n---\n\n"
         "Say hello from {0}.\n\nThe word of this skill is {1}.\n"
@@ -142,6 +167,47 @@ env = {{ CHECK_TOKEN = {token} }}
     write(plugin / "bin/serve", script, 0o700)
 
 
+def marked_processes(mark):
+    """Processes of this user with `mark` in their environment."""
+    found = []
+    if sys.platform == "darwin":
+        # Prints the environment behind the command, separated by spaces. macOS hides that of its
+        # own programs, such as /bin/sleep.
+        command = ["/bin/ps", "-xwwE", "-o", "pid=,command="]
+        text = subprocess.run(command, stdout=subprocess.PIPE, check=True).stdout
+        for line in text.splitlines():
+            pid, _, rest = line.strip().partition(b" ")
+            if mark.encode() + b" " in rest + b" ":
+                found.append(int(pid))
+        return found
+    for directory in pathlib.Path("/proc").glob("[0-9]*"):
+        try:
+            if mark.encode() in (directory / "environ").read_bytes().split(b"\0"):
+                found.append(int(directory.name))
+        except OSError:
+            continue  # Another user's process, or one that has just ended.
+    return found
+
+
+def real_configuration():
+    """Digest of each file of the user's own configuration of Kiro, which no run may change."""
+    digests = {}
+    for place in kiro_cli.REAL:
+        for path in sorted((pathlib.Path.home() / place).rglob("*")):
+            try:
+                if path.is_symlink():
+                    digests[str(path)] = os.readlink(path)
+                elif path.is_file():
+                    digests[str(path)] = hashlib.sha256(path.read_bytes()).hexdigest()
+            except OSError as error:
+                digests[str(path)] = type(error).__name__  # Not readable, or just removed.
+    return digests
+
+
+class Stopped(Exception):
+    """The user has stopped the check."""
+
+
 class Run:
     """One harness with its own home directory, server and log."""
 
@@ -157,15 +223,32 @@ class Run:
         self.log = self.root / "servers.jsonl"
         self.output = self.root / "output.txt"
         self.extra = {}  # Points that only this harness has.
+        self.compared = None  # How many records `verify` compares, or None for all.
+        self.questions = 0  # To a model.
+        self.credits = 0.0
+        self.stop = options.stop
+        self.processes = []  # What `start` has started.
+        options.runs.append(self)
+        self.model = options.model
+        self.no_model = options.no_model
+        self.words = SKILL_WORDS
+        self.secret = SECRET
+        self.python = sys.executable
         self.http = server.http_server(self.log)
         threading.Thread(target=self.http.serve_forever, daemon=True).start()
-        write_library(self.root / "library", self.log, self.http.server_address[1])
+        self.write_library("library")
         self.state = self.root / "state"
         self.settings, self.before = SETTINGS.get(name, (None, None))
         if self.settings:
             write(self.home / self.settings, self.before)
-        self.store = [options.attach, self.home, self.state]
-        subprocess.run([*self.store, self.root / "library"], check=True)
+        self.stored = name in options.stored_login
+        self.homes = [self.home]
+        if self.stored:
+            write(self.home / kiro_cli.OPTIONS, json.dumps(QUIET_KIRO))
+        self.program = options.attach
+        self.attach(self.home, self.state, "library")
+        # A later Library of the run has contents of its own beside these.
+        self.contents = next(self.state.glob("library/*/plugins/check"), None)
         path = [str(pathlib.Path(self.binary).parent), options.path, "/usr/bin", "/bin"]
         self.env = {
             "HOME": str(self.home),
@@ -175,24 +258,60 @@ class Run:
             "NO_COLOR": "1",
             "DISABLE_AUTOUPDATER": "1",
             "OPENCODE_DISABLE_AUTOUPDATE": "1",
+            MARK: str(self.root),
             **VARIABLES,
         }
+        if self.stored:
+            # Kiro finds its login by the real home directory, and all else by KIRO_HOME.
+            self.env |= {k: os.environ[k] for k in ("HOME", "USER", "TMPDIR") if k in os.environ}
+            self.env["KIRO_HOME"] = str(self.home / ".kiro")
         self.login = None  # The key of an account, only with --login.
         if name in options.login:
             self.login = os.environ[LOGIN_VARIABLES[name]]
             self.env[LOGIN_VARIABLES[name]] = self.login
 
+    def write_library(self, directory, late=False):
+        write_library(self.root / directory, self.log, self.http.server_address[1], late)
+
+    def attach(self, home, state, library=None):
+        """Attach the Library in this directory of the run, or remove the attached one."""
+        arguments = [self.root / library] if library else []
+        subprocess.run([self.program, home, state, *arguments], check=True)
+
+    def second_home(self, name, files):
+        """Another home directory with these files of the user and the Library."""
+        home = self.root / name
+        self.homes.append(home)
+        (home / "my work").mkdir(parents=True)
+        for path, text in {kiro_cli.OPTIONS: json.dumps(QUIET_KIRO), **files}.items():
+            write(home / path, text)
+        self.attach(home, self.root / f"{name}-state", "library")
+        return home
+
+    def start(self, *args, **options):
+        """Start the harness in its own process group, unless the user has stopped the check."""
+        if self.stop.is_set():
+            raise Stopped
+        process = subprocess.Popen(
+            [self.binary, *args], cwd=self.project, start_new_session=True,
+            **{"env": self.env, "stdout": subprocess.PIPE, **options},
+        )
+        self.processes.append(process)
+        return process
+
+    def end(self):
+        """End what `start` has started, and what that left behind, known by the mark."""
+        for process in self.processes:
+            if process.poll() is None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+        for pid in marked_processes(f"{MARK}={self.root}"):
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+
     def call(self, *args, timeout=WAIT_SECONDS):
         """Run the harness without a terminal and return what it printed."""
-        with subprocess.Popen(
-            [self.binary, *args],
-            cwd=self.project,
-            env=self.env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        ) as process:
+        with self.start(*args, stdin=subprocess.DEVNULL, stderr=subprocess.STDOUT) as process:
             try:
                 text = process.communicate(timeout=timeout)[0]
             except subprocess.TimeoutExpired:
@@ -205,15 +324,15 @@ class Run:
             output.write(f"$ {self.name} {' '.join(args)}\n{text}\n")
         return text
 
-    def stop_leftovers(self):
-        """End background processes of the harness, known by the home directory of this run."""
-        home = f"HOME={self.home}".encode()
-        for directory in pathlib.Path("/proc").glob("[0-9]*"):
-            try:
-                if home in (directory / "environ").read_bytes().split(b"\0"):
-                    os.kill(int(directory.name), signal.SIGKILL)
-            except OSError:
-                continue  # Another user's process, or one that has just ended.
+    def close(self):
+        """End what the harness left in the background, and remove what a login left here."""
+        try:
+            self.end()
+        finally:
+            self.http.shutdown()
+            # Kiro puts sessions, memories and copies of sign-ins to MCP servers into KIRO_HOME.
+            for home in self.homes if self.stored else ():
+                shutil.rmtree(home / ".kiro", ignore_errors=True)
 
     def records(self):
         if not self.log.exists():
@@ -223,7 +342,7 @@ class Run:
     def wait_for(self, *servers, seconds=15):
         """Wait until each server was started or called."""
         deadline = time.monotonic() + seconds
-        while time.monotonic() < deadline:
+        while time.monotonic() < deadline and not self.stop.is_set():
             seen = {record["server"] for record in self.records()}
             if seen.issuperset(servers):
                 return True
@@ -240,15 +359,7 @@ def claude_code(run):
 
 def codex(run):
     """Ask the app server, which starts every configured server."""
-    process = subprocess.Popen(
-        [run.binary, "app-server"],
-        cwd=run.project,
-        env=run.env,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
+    process = run.start("app-server", stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
     client = {"name": "kleya-check", "title": "check", "version": "1"}
     requests = [
         {"id": 1, "method": "initialize", "params": {"clientInfo": client}},
@@ -311,21 +422,19 @@ def antigravity(run):
 
 def kiro(run):
     """Without a login, Kiro shows nothing: even its list of servers asks for one."""
-    text = run.call("mcp", "list", "global")
-    names = ("check-stdio", "check-http", "check-literal", "check-plugin")
-    missing = [name for name in names if name not in text]
-    result = f"not seen: {', '.join(missing)}" if missing else "ok"
-    if missing and KIRO_NOT_LOGGED_IN in text:
-        result = LOGIN_NEEDED
-    run.extra["configuration is read"] = result
-    if not run.login:
+    listed = kiro_cli.listed(run)
+    run.extra["configuration is read"] = listed or LOGIN_NEEDED
+    if run.stored and not listed:
+        run.extra["configuration is read"] = "FAIL nobody is logged in: run `kiro-cli login`"
         return []
-    # Starts every server before the question, which goes to a model.
-    engine = "--v2" if run.name == "kiro-v2" else "--v3"
-    question = f"Load the skills {' and '.join(SKILL_WORDS)}. Answer with the word that each names."
-    options = ("--no-interactive", "--require-mcp-startup")
-    text = run.call("chat", engine, *options, question, timeout=LOGIN_WAIT_SECONDS)
-    return [name for name, word in SKILL_WORDS.items() if word in text.lower()]
+    if not run.login and not run.stored:
+        return []
+    run.skills = []
+    if run.stored:
+        kiro_cli.free_points(run, run.extra)
+    if not run.no_model:
+        kiro_cli.model_points(run, run.extra)
+    return run.skills
 
 
 def omp(run):
@@ -353,7 +462,7 @@ HARNESSES = {
 
 def detach(run):
     """Remove the Library. What the harness wrote beside it is not Kleya's to judge."""
-    done = subprocess.run(run.store, stderr=subprocess.PIPE, text=True)
+    done = subprocess.run([run.program, run.home, run.state], stderr=subprocess.PIPE, text=True)
     if done.returncode:
         return f"FAIL {done.stderr.strip()}"
     left = [str(p) for p in run.home.rglob("SKILL.md") if p.parent.name.endswith("-skill")]
@@ -361,6 +470,8 @@ def detach(run):
         return f"FAIL {left}"
     if not run.settings:
         return "ok"
+    if not (run.home / run.settings).exists():
+        return "FAIL the file of the user is gone"
     text = (run.home / run.settings).read_text()
     if text == run.before:
         return "ok"
@@ -372,16 +483,16 @@ def detach(run):
 
 def verify(run, skills):
     """The outcome of each point: ok, FAIL with a reason, or 'not seen'."""
-    records = run.records()
+    records = run.records()[:run.compared]
+    logged_in = run.login or run.stored
 
     def outcome(server, expected):
         found = [r for r in records if r["server"] == server]
         if not found:
-            return LOGIN_NEEDED if run.name in LOGIN_SERVERS and not run.login else "not seen"
+            return LOGIN_NEEDED if run.name in LOGIN_SERVERS and not logged_in else "not seen"
         wrong = [r for r in found if any(r[key] != value for key, value in expected.items())]
         return f"FAIL {json.dumps(wrong[0])}" if wrong else "ok"
 
-    contents = next(run.state.glob("library/*/plugins/check"), None)
     data = run.state / "library/data/check"
     results = {
         "stdio, hostile value": outcome("check-stdio", {
@@ -390,9 +501,11 @@ def verify(run, skills):
             "env": {"CHECK_TOKEN": SECRET, **LITERALS},
         }),
         "stdio of a plugin": outcome("check-plugin", {
-            "args": [f"{contents}/x", f"{data}/y"],
-            "cwd": str(contents),
-            "env": {"CHECK_TOKEN": SECRET, "PLUGIN_ROOT": str(contents), "PLUGIN_DATA": str(data)},
+            "args": [f"{run.contents}/x", f"{data}/y"],
+            "cwd": str(run.contents),
+            "env": {
+                "CHECK_TOKEN": SECRET, "PLUGIN_ROOT": str(run.contents), "PLUGIN_DATA": str(data),
+            },
         }),
         "http, literal headers": outcome("/literal", {"headers": LITERAL_HEADERS}),
     }
@@ -404,7 +517,7 @@ def verify(run, skills):
         }})
     for skill in ("check-skill", "plugin-skill"):
         found = "ok" if skill in skills else "not seen"
-        login_needed = run.name in LOGIN_SKILLS and not run.login
+        login_needed = run.name in LOGIN_SKILLS and not logged_in
         results[f"skill {skill}"] = LOGIN_NEEDED if login_needed else found
     results.update(run.extra)
     results["settings after detach"] = detach(run)
@@ -418,10 +531,43 @@ def check(name, binary, options):
     try:
         version = run.call("--version").strip().splitlines()
         skills = HARNESSES[name](run)
-        return version[-1] if version else "?", verify(run, skills)
+        version = version[-1] if version else "?"
+        if run.questions:
+            version += f", {run.questions} questions to a model, {run.credits:.2f} credits shown"
+        return version, verify(run, skills)
     finally:
-        run.stop_leftovers()
-        run.http.shutdown()
+        run.close()
+
+
+def wait(runs, options):
+    """Wait for all runs. After an interrupt, end them at once: no more questions to a model."""
+    try:
+        concurrent.futures.wait(runs.values())
+        return
+    except KeyboardInterrupt:
+        for number in SIGNALS:
+            signal.signal(number, signal.SIG_IGN)
+        options.stop.set()
+        print("stopping, please wait", file=sys.stderr)
+    while concurrent.futures.wait(runs.values(), timeout=0.5).not_done:
+        for run in options.runs:
+            run.end()
+
+
+def report(runs):
+    """Print the points of each run, and return whether one has failed."""
+    failed = False
+    for name, run in runs.items():
+        if run.exception():
+            failed = True
+            print(f"{name}\n  FAIL {type(run.exception()).__name__}: {run.exception()}")
+            continue
+        version, results = run.result()
+        print(f"{name} ({version})")
+        for point, result in results.items():
+            failed |= result != "ok" and not result.startswith("not checked")
+            print(f"  {point}: {result}")
+    return failed
 
 
 def main():
@@ -431,6 +577,11 @@ def main():
     parser.add_argument("--path", default="", help="directory of node, if needed")
     parser.add_argument("--login", action="append", default=[], choices=LOGIN_VARIABLES,
                         help="give this harness its key from the environment, and ask a model")
+    parser.add_argument("--stored-login", action="append", default=[], choices=STORED_LOGINS,
+                        help="let this harness use the login that this machine has")
+    parser.add_argument("--no-model", action="store_true",
+                        help="with --stored-login: ask no model, which costs credits")
+    parser.add_argument("--model", default="auto", help="the model of Kiro for the questions")
     parser.add_argument("harness", nargs="+", metavar="NAME=BINARY", help=", ".join(HARNESSES))
     options = parser.parse_args()
     options.attach = shutil.which(options.attach) or parser.error("--attach is not executable")
@@ -439,21 +590,41 @@ def main():
     unknown = chosen.keys() - HARNESSES.keys()
     if unknown:
         parser.error(f"unknown: {', '.join(unknown)}")
-    for name in options.login:
+    for name in options.login + options.stored_login:
         if name not in chosen:
-            parser.error(f"--login {name} needs {name}=BINARY")
+            parser.error(f"a login for {name} needs {name}=BINARY")
+    if set(options.login) & set(options.stored_login):
+        parser.error("give a harness either --login or --stored-login")
+    if options.login and options.no_model:
+        parser.error("--no-model needs --stored-login: with a key, all points need a model")
+    for name in options.login:
         if not os.environ.get(LOGIN_VARIABLES[name]):
             parser.error(f"--login {name} needs {LOGIN_VARIABLES[name]} in the environment")
     pathlib.Path(options.work).mkdir(mode=0o700)
+    options.stop = threading.Event()
+    options.runs = []
+    for number in SIGNALS:
+        if signal.getsignal(number) != signal.SIG_IGN:  # As with nohup.
+            signal.signal(number, signal.default_int_handler)
+    asked = [] if options.no_model else options.login + options.stored_login
+    if asked:
+        count = len(asked) * kiro_cli.QUESTIONS
+        print(f"asks {options.model} {count} questions, which cost credits of the account",
+              file=sys.stderr)
+    before = real_configuration() if options.stored_login else {}
+    bases = kiro_cli.knowledge_bases()
     with concurrent.futures.ThreadPoolExecutor() as pool:
         runs = {name: pool.submit(check, name, path, options) for name, path in chosen.items()}
-    failed = False
-    for name, run in runs.items():
-        version, results = run.result()
-        print(f"{name} ({version})")
-        for point, result in results.items():
-            failed |= result not in ("ok", LOGIN_NEEDED)
-            print(f"  {point}: {result}")
+        wait(runs, options)
+    if options.stop.is_set():
+        print("stopped, so no point is shown")
+    failed = options.stop.is_set() or report(runs)
+    if options.stored_login:
+        kiro_cli.remove_empty(kiro_cli.knowledge_bases() - bases)
+        after = real_configuration()
+        changed = sorted(p for p in before | after if before.get(p) != after.get(p))
+        failed |= bool(changed)
+        print(f"your own configuration of Kiro: {f'FAIL {changed}' if changed else 'unchanged'}")
     return 1 if failed else 0
 
 
