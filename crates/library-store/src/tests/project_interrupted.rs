@@ -69,7 +69,10 @@ fn end_everywhere(change: Change, is_used: bool) {
             assert!(ends.contains(&now), "{context}: {:?}", now.keys());
             let left = fs::read_dir(project.root.join(".git")).unwrap();
             let mut left = left.map(|entry| entry.unwrap().file_name());
-            assert!(left.all(|name| name != crate::tree::TEMPORARY), "{context}");
+            assert!(
+                left.all(|name| !name.to_string_lossy().starts_with(".kleya")),
+                "{context}"
+            );
             project.try_remove(Options::default()).unwrap();
             assert_eq!(project.snapshot(), first, "{context}");
             let left = project.machine.home(".config/kleya/in-use");

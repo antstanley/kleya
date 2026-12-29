@@ -292,11 +292,14 @@ impl Repository for WorkingCopy {
         &self.private
     }
 
-    fn command_to_untrack(&self) -> &'static str {
+    fn way_to_untrack(&self, paths: &str) -> String {
         if self.of_jj.is_some() {
-            "jj file untrack"
+            // It keeps every state that it has recorded, and `use` would find the files there.
+            "'jj op abandon ..@-' and then 'jj util gc --expire=now', which also give up what \
+             'jj undo' could bring back,"
+                .to_owned()
         } else {
-            "git rm --cached -r --"
+            format!("'git rm --cached -r -- {paths}'")
         }
     }
 }

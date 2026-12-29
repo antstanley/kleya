@@ -110,7 +110,10 @@ fn a_path_that_any_commit_has_is_found() {
         repo.copy().tracked(&paths(&[CONFIG])).unwrap(),
         paths(&[CONFIG])
     );
-    assert_eq!(repo.copy().command_to_untrack(), "git rm --cached -r --");
+    assert_eq!(
+        repo.copy().way_to_untrack("a b"),
+        "'git rm --cached -r -- a b'"
+    );
 }
 
 #[test]

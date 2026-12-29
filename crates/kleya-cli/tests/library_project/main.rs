@@ -11,6 +11,7 @@ use std::{
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
 };
 use tempfile::TempDir;
 
@@ -303,17 +304,26 @@ fn a_directory_without_a_repository_can_have_a_set() {
     );
 }
 
+/// Ends the loop of another thread, also if the test fails.
+struct SetAtEnd<'a>(&'a AtomicBool);
+
+impl Drop for SetAtEnd<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
 #[test]
 fn jj_that_runs_at_the_same_time_records_no_file() {
     let machine = Machine::new();
     let root = machine.home().join("project");
     fs::create_dir(&root).unwrap();
     machine.jj(&root, &["git", "init", "--quiet", "--colocate"]);
-    let is_done = std::sync::atomic::AtomicBool::new(false);
-    let order = std::sync::atomic::Ordering::SeqCst;
+    let is_done = AtomicBool::new(false);
     std::thread::scope(|scope| {
+        let _end = SetAtEnd(&is_done);
         scope.spawn(|| {
-            while !is_done.load(order) {
+            while !is_done.load(Ordering::SeqCst) {
                 let status = machine.command("jj", &root).arg("status").output();
                 let (code, _, err) = answer(status.unwrap());
                 // It gives up if a directory goes while it reads it, whoever removes that.
@@ -325,13 +335,9 @@ fn jj_that_runs_at_the_same_time_records_no_file() {
             let library = machine.path("team");
             let args = ["use", library.to_str().unwrap(), "--project"];
             let (code, out, err) = machine.run(&root, &args);
-            // If it was seen, the change is undone.
-            assert!(
-                code == 0 || err.contains("jj file untrack") || out.contains("jj file untrack")
-            );
+            assert_eq!(code, 0, "{out}{err}");
             machine.remove(&root);
         }
-        is_done.store(true, order);
     });
     jj_is_clean(&machine, &root, "at the end");
 }

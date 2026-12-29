@@ -40,8 +40,9 @@ pub trait Repository {
     fn tracked(&self, paths: &BTreeSet<String>) -> Result<BTreeSet<String>>;
     /// A directory of the repository that is never part of a commit.
     fn private_directory(&self) -> &Path;
-    /// The command that ends the tracking of a path.
-    fn command_to_untrack(&self) -> &'static str;
+    /// What to do, in the root of the project, so that `paths` are in no commit any more after they
+    /// were tracked and are gone again.
+    fn way_to_untrack(&self, paths: &str) -> String;
 }
 
 /// The set of a project. The caller holds the locks of the home directory and of the project.
@@ -285,10 +286,9 @@ impl<'a> ProjectSet<'a> {
             return Ok(());
         };
         Err(failure(&format!(
-            "another program has added {first} to the repository meanwhile. To end that, run \
-             '{} {}' in the root of the project",
-            repository.command_to_untrack(),
-            tracked.iter().cloned().collect::<Vec<_>>().join(" ")
+            "another program has added {first} to the repository meanwhile. To end that, run {} in \
+             the root of the project",
+            repository.way_to_untrack(&tracked.iter().cloned().collect::<Vec<_>>().join(" "))
         )))
     }
 

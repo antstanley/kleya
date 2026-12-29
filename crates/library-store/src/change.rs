@@ -229,7 +229,7 @@ impl Disk<'_> {
             self.home.remove_leftover(path)?;
         }
         if let Some(nursery) = self.nursery {
-            nursery.remove_leftover(TEMPORARY)?;
+            nursery.clear()?;
         }
         let way = Way {
             from: old.as_ref(),

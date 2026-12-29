@@ -276,7 +276,7 @@ pub(super) fn remove(
     } else {
         former_path(directory)?
     };
-    if !projects(machine)?.is_begun()? {
+    if !machine.sets().try_exists()? {
         return Ok(Done::in_project(&path, Used::nothing_to_remove(options)));
     }
     let _home = machine.lock(cancel)?;

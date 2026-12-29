@@ -941,7 +941,7 @@ With `--project`, there are more reasons:
 - **`git is needed` or `jj is needed`:** The project is a repository, and the program is not in your `PATH`.
 - **`is your home directory or above it`,** **`is in the Space`** and **`is in the local copy`:** This directory cannot be a project. Go to another one, or name it with `--project=DIR`.
 
-If it exits `74` with `another program has added ... to the repository meanwhile`, a program such as `jj` has recorded a file while Kleya wrote it. The files are gone again. Run the command in the message, which ends the tracking, and repeat yours.
+If it exits `74` with `another program has added ... to the repository meanwhile`, a program such as `jj` has recorded a file while Kleya wrote it. The files are gone again. Do what the message says, and repeat your command. `jj` also keeps the files in its history of operations, and `use` refuses them as long as they are there. The two commands in the message delete that history, so you cannot `jj undo` anything from before. Your commits stay.
 
 If a command exits `74` with `another program is changing a Library in this home directory`, nothing was changed. Wait for the other `kleya` and repeat it. If the reason is `the file system of the home directory has no locks`, Kleya cannot work there, because two commands at once could damage your settings.
 

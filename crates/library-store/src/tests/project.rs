@@ -45,8 +45,8 @@ impl Repository for Git {
         &self.private
     }
 
-    fn command_to_untrack(&self) -> &'static str {
-        "git rm --cached -r"
+    fn way_to_untrack(&self, paths: &str) -> String {
+        format!("git rm --cached -r {paths}")
     }
 }
 
@@ -244,13 +244,23 @@ fn a_project_is_as_before_and_git_never_sees_a_file() {
     let mut project = Project::new();
     let before = project.snapshot();
     let (root, seen) = (project.root.clone(), Rc::new(RefCell::new(0)));
-    let count = Rc::clone(&seen);
+    let (count, is_first) = (Rc::clone(&seen), Rc::new(RefCell::new(true)));
+    let is_new = Rc::clone(&is_first);
     project.machine.node.hook = Some(Rc::new(move |step, path| {
         assert_eq!(
             Git::run(&root, &["status", "--porcelain", "-uall"]),
             "",
             "{step:?} {path}"
         );
+        // `jj` would record an ignore file that comes after its directory.
+        for directory in [".codex", ".agents", ".grok/skills/gone", ".omp"] {
+            let directory = root.join(directory);
+            let is_hidden = directory.join(".gitignore").exists();
+            assert!(
+                is_hidden || !directory.exists() || !*is_new.borrow(),
+                "{step:?} {path}: {directory:?}"
+            );
+        }
         *count.borrow_mut() += 1;
         Ok(())
     }));
@@ -260,6 +270,7 @@ fn a_project_is_as_before_and_git_never_sees_a_file() {
     project.assert_no_state();
 
     let used = project.install(&one());
+    is_first.replace(false);
     let created = |path: &str| {
         let mut items = used.report.items.iter();
         items.any(|item| item.item == path && item.state == State::Create)

@@ -167,7 +167,8 @@ impl<'a> Projects<'a> {
                 self.forget(&state)?;
             }
         }
-        Ok(())
+        // One that ended even earlier has left only the directory for all sets.
+        self.state(&self.directory()).remove()
     }
 
     /// Whether the set in `state` with this `record` is for the project as it is `now`.
@@ -378,6 +379,12 @@ mod tests {
         }
         assert!(projects.is_begun().unwrap());
         // One with a file of a set is damaged, and not for Kleya to throw away.
+        // Nothing else is there.
+        let other = home.join("other");
+        private_dir(&other).unwrap();
+        fs::write(other.join(TEMPORARY), "*").unwrap();
+        Projects::new(&home, other.clone()).tidy().unwrap();
+        assert!(!other.exists());
         let known = KnownProject {
             state: home.join("in-use/projects/c"),
             path: None,
