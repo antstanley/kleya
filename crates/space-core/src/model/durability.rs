@@ -506,6 +506,9 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(shared.is_pending(), is_pending, "{state}");
+            // People and programs read the same names.
+            let name = serde_json::to_value(state).unwrap();
+            assert_eq!(name, state.to_string());
         }
     }
 }

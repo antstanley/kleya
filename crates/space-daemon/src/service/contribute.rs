@@ -827,4 +827,44 @@ mod tests {
         let mut report = ApplyReport::default();
         assert!(!report.try_incomplete_again());
     }
+
+    #[test]
+    fn missing_commits_count_once_the_shared_data_was_read() {
+        use crate::service::publish::SharedReports;
+        use space_core::model::SharedPublicationState::{Clean, Incomplete};
+
+        // Whether a shared ref and a contribution lack commits, and the last pass over the shared
+        // data that applied all and that failed.
+        for (shared, contributed, last_applied_at, last_error, state) in [
+            (false, false, Some(1), None, Clean),
+            (true, false, None, None, Incomplete),
+            (true, false, Some(1), None, Incomplete),
+            (false, true, Some(1), None, Incomplete),
+            (true, true, None, None, Incomplete),
+            // Nothing is known about the shared commits that it relies on.
+            (false, true, None, None, Clean),
+            (
+                true,
+                true,
+                Some(1),
+                Some("the store cannot be reached"),
+                Clean,
+            ),
+        ] {
+            let mut reports = SharedReports::default();
+            reports.published.lacks_commits = shared;
+            reports.published.last_applied_at = last_applied_at;
+            reports.published.last_error = last_error.map(str::to_owned);
+            for (what, lacks_commits) in [("leases/1", contributed), ("leases/2", false)] {
+                let reason = "it is not complete".to_owned();
+                let unapplied = Unapplied {
+                    reason,
+                    lacks_commits,
+                };
+                reports.applied.errors.insert(what.to_owned(), unapplied);
+            }
+            let case = (shared, contributed, last_applied_at, last_error);
+            assert_eq!(reports.stored_state(), state, "{case:?}");
+        }
+    }
 }
