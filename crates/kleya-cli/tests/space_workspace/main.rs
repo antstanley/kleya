@@ -8,6 +8,9 @@
 mod author;
 mod host;
 mod host_files;
+mod jj_signing;
 #[path = "../../../space-nfs/tests/support/mod.rs"]
 mod nfs_client;
+#[path = "../open_home/mod.rs"]
+mod open_home;
 mod signing;

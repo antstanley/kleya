@@ -1,7 +1,7 @@
 //! `kleya space exec`: run a command in a workspace for as long as this host may write to it.
 
 use super::{
-    author, enter, host_env, map_space_ipc_error, parse_space_name, parse_ws_name,
+    author, enter, host_env, jj_config, map_space_ipc_error, parse_space_name, parse_ws_name,
     send_local_space_ipc, sign_commit, start::is_absent,
 };
 use crate::caller::Kleya;
@@ -233,6 +233,7 @@ impl Target {
             };
         }
         command.current_dir(&dir).env("PWD", &dir);
+        jj_config::set(&mut command, &env, (&self.space, &self.workspace)).await;
         Ok((command, builds))
     }
 
