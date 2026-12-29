@@ -517,8 +517,8 @@ impl<'a> From<'a> {
     /// Make the branch of the workspace, in a step of its own: one of the same name that arrives
     /// meanwhile makes it fail, and is not removed.
     async fn make_branch(&self, branch: &str, commit: &str) -> Result<()> {
-        let make = ["branch", "--no-track", branch, commit];
-        let made = self.run("git", &self.repo(), &make).await.map(drop);
+        let arguments = ["branch", "--no-track", branch, commit];
+        let made = self.run("git", &self.repo(), &arguments).await.map(drop);
         if matches!(made, Err(Error::UserAborted)) {
             let goes_on = CancellationToken::new();
             let undisturbed = self.undisturbed(&goes_on);
@@ -608,9 +608,11 @@ impl<'a> From<'a> {
     }
 }
 
+/// Also if somebody has put a file in the place of a directory above it.
 fn unless_gone(removed: io::Result<()>) -> io::Result<()> {
+    use io::ErrorKind::{NotADirectory, NotFound};
     match removed {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) if matches!(err.kind(), NotFound | NotADirectory) => Ok(()),
         removed => removed,
     }
 }
@@ -776,9 +778,12 @@ mod tests {
         }
         assert!(temp.path().join("out").exists());
         remove_listed(&dir, b"").unwrap();
-        // What cannot be removed is an error.
+        // Somebody has put a file in the place of a directory.
         fs::write(dir.join("file"), "").unwrap();
-        assert!(remove_listed(&dir, b"file/below\0").is_err());
+        remove_listed(&dir, b"file/below/x\0").unwrap();
+        assert!(dir.join("file").exists());
+        let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
+        assert!(unless_gone(Err(denied())).is_err());
     }
 
     #[test]
