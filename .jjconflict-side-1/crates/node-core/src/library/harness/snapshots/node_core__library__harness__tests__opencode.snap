@@ -1,0 +1,93 @@
+---
+source: crates/node-core/src/library/harness/tests.rs
+expression: text
+---
+[".config/opencode/opencode.json", ".config/opencode/opencode.jsonc"] Jsonc ["mcp", "servers"]
+{
+  "deploy-api": {
+    "command": [
+      "/bin/sh",
+      "-c",
+      "if printenv KLEYA_MCP_DEPLOY_API__API_TOKEN >/dev/null; then export API_TOKEN=\"$(printenv KLEYA_MCP_DEPLOY_API__API_TOKEN)\"; fi; cd \"$1\" && shift && exec \"$@\"",
+      "sh",
+      "/home/dev/.local/state/kleya/nodes/library/data/deploy/work",
+      "/home/dev/.local/state/kleya/nodes/library/<digest>/plugins/deploy/bin/serve",
+      "--root",
+      "/home/dev/.local/state/kleya/nodes/library/<digest>/plugins/deploy/x",
+      "--data=/home/dev/.local/state/kleya/nodes/library/data/deploy"
+    ],
+    "environment": {
+      "CACHE": "/home/dev/.local/state/kleya/nodes/library/data/deploy/cache",
+      "PLUGIN_DATA": "/home/dev/.local/state/kleya/nodes/library/data/deploy",
+      "PLUGIN_ROOT": "/home/dev/.local/state/kleya/nodes/library/<digest>/plugins/deploy"
+    },
+    "type": "local"
+  },
+  "deploy-log": {
+    "command": [
+      "/bin/sh",
+      "-c",
+      "cd \"$1\" && shift && exec \"$@\"",
+      "sh",
+      "/home/dev/.local/state/kleya/nodes/library/<digest>/plugins/deploy",
+      "deploy-log"
+    ],
+    "environment": {
+      "PLUGIN_DATA": "/home/dev/.local/state/kleya/nodes/library/data/deploy",
+      "PLUGIN_ROOT": "/home/dev/.local/state/kleya/nodes/library/<digest>/plugins/deploy"
+    },
+    "type": "local"
+  },
+  "docs": {
+    "headers": {
+      "Authorization": "{env:KLEYA_MCP_DOCS__AUTHORIZATION}",
+      "X-Api-Key": "{env:KLEYA_MCP_DOCS__X_API_KEY}",
+      "X-Tenant": "public"
+    },
+    "oauth": false,
+    "type": "remote",
+    "url": "https://mcp.example.com/docs"
+  },
+  "issues": {
+    "command": [
+      "/bin/sh",
+      "-c",
+      "if printenv KLEYA_MCP_ISSUES__ISSUES_TOKEN >/dev/null; then export ISSUES_TOKEN=\"$(printenv KLEYA_MCP_ISSUES__ISSUES_TOKEN)\"; fi; exec \"$@\"",
+      "sh",
+      "npx",
+      "-y",
+      "@example/issues-mcp@2.1.0",
+      "a 'b' \"c\" $(d) `e` $1"
+    ],
+    "environment": {
+      "LOG_LEVEL": "warn"
+    },
+    "type": "local"
+  },
+  "local": {
+    "headers": {
+      "X-Tenant": "public"
+    },
+    "type": "remote",
+    "url": "http://localhost:8080/mcp"
+  },
+  "notes": {
+    "command": [
+      "/bin/sh",
+      "-c",
+      "cd \"$1\" && shift && exec \"$@\"",
+      "sh",
+      "/home/dev/my notes",
+      "/opt/notes"
+    ],
+    "environment": {},
+    "type": "local"
+  },
+  "plain": {
+    "command": [
+      "plain-mcp"
+    ],
+    "environment": {},
+    "type": "local"
+  }
+}

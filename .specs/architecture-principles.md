@@ -37,6 +37,7 @@ kleya/
 │   ├── kleya-auth-aws/              # lightweight AWS SSO + STS GetCallerIdentity verifier for `kleya`
 │   ├── kleya-enroll-aws/            # `kleya-enroll-aws` binary: enroll-provider/v1 IMDSv2 + KMS Decrypt helper
 │   ├── node-core/                   # Nodes protocol frames, readiness probes, and node-provider/v1 RPC schema
+│   ├── library-store/               # applies a Library to a home directory: ownership, merge, journal, lock
 │   ├── node-daemon/                 # `kleya-noded` binary: remote Node machine/job/PTY/copy capability daemon
 │   ├── kleya-node-aws/              # `kleya-node-aws` binary: node-provider/v1 EC2/SSM/IAM/KMS plugin + Floci tests
 │   ├── space-core/                  # Spaces domain model, hybrid PQ crypto, FastCDC, .spack, leases, VCS helpers
@@ -114,7 +115,8 @@ kleya-daemon (kleyad)        -> kleya-net, kleya-ipc, kleya-core
 kleya-auth-aws               -> kleya-core                                   (aws-config SSO + aws-sdk-sts only)
 kleya-enroll-aws             -> kleya-core                                   (IMDSv2 + aws-sdk-kms Decrypt only)
 node-core                    -> kleya-core
-node-daemon (kleya-noded)    -> node-core, kleya-ipc, kleya-core
+library-store                -> node-core, kleya-core                        (local files only)
+node-daemon (kleya-noded)    -> library-store, node-core, kleya-ipc, kleya-core
 kleya-node-aws               -> node-core, kleya-core, kleya-bootstrap-assets (EC2/SSM/IAM/KMS/STS)
 space-core                   -> kleya-core
 space-nfs                    -> space-core
@@ -130,6 +132,7 @@ Workspace dependency rules (dev-dependencies for in-process integration harnesse
 3. `kleya-cli` links only `kleya-auth-aws` (SSO + STS session auth) and zero compute provisioning SDKs (`aws-sdk-ec2`, `aws-sdk-ssm`, `aws-sdk-iam`, `aws-sdk-kms`), zero `iroh`, zero `space-nfs`, zero `redb`, and zero `aws-sdk-s3`.
 4. `kleya-node-aws` isolates AWS EC2/SSM/IAM/KMS/S3 provisioning and AL2023 bootstrap rendering as an out-of-process `node-provider/v1` plugin, whose use of S3 is limited to creating and configuring the bucket for Spaces and never touches an object of a Space; `kleya-enroll-aws` isolates remote EC2 IMDSv2 + KMS decryption as a tiny `enroll-provider/v1` helper.
 5. `node-core` and `space-core` depend only on `kleya-core` and import zero network, cloud, or OS-mount crates. `node_core::health` reads the disk, memory and load of its own host, with `rustix` and, on macOS only, `sysinfo`. Spaces never depends on `node-core` or any compute provider plugin.
+6. `library-store` is the only crate that writes a Library into a home directory. The adapters in `node-core` stay pure. It imports no network, cloud or OS-mount crate, starts no program, and does not know `RemoteMachine`: `kleya-noded` passes in the variables and paths that its machine settings manage.
 
 ---
 
@@ -149,7 +152,7 @@ Workspace dependency rules (dev-dependencies for in-process integration harnesse
   │                       Remote Compute Node                               │
   │  kleyad (kleya-daemon + kleya-net) ── one-shot ──▶ kleya-enroll-<p>     │
   │         │ AF_UNIX (kleya-ipc v1)                                        │
-  │         ├──▶ kleya-noded (node-daemon + node-core)                      │
+  │         ├──▶ kleya-noded (node-daemon + node-core + library-store)      │
   │         └──▶ kleya-spaced (space-daemon + space-core/s3/nfs, opt.)      │
   └─────────────────────────────────────────────────────────────────────────┘
 ```
@@ -157,7 +160,7 @@ Workspace dependency rules (dev-dependencies for in-process integration harnesse
 Each binary crate (`kleya-cli`, `kleya-daemon`, `node-daemon`, `space-daemon`, `kleya-node-aws`, `kleya-enroll-aws`) wires only the adapters required by its role, communicating across Tier 1 capability boundaries via `kleya-ipc` (`AF_UNIX`) and across Tier 2 provider/auth/enrollment plugin boundaries via versioned stdio JSON-RPC:
 
 - **Shared and capability domain crates** (`kleya-core`, `node-core`, `space-core`) stay SDK-free, and pure and deterministic apart from `node_core::health` and local files, so unit and state-machine tests run with in-memory fakes.
-- **Adapter crates** (`kleya-net`, `kleya-auth-aws`, `space-s3`, `space-nfs`) isolate networking, session auth, S3 HTTP, and ONC-RPC/NFSv3 I/O behind typed ports.
+- **Adapter crates** (`kleya-net`, `kleya-auth-aws`, `library-store`, `space-s3`, `space-nfs`) isolate networking, session auth, the files of harnesses, S3 HTTP, and ONC-RPC/NFSv3 I/O behind typed ports.
 - **Executable crates** (`kleya-cli`, `kleya-daemon`, `node-daemon`, `space-daemon`, `kleya-node-aws`, `kleya-enroll-aws`) compose only the adapters needed for their trust boundary.
 
 ---

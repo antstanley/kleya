@@ -1,0 +1,83 @@
+# Packages the agent skill (skills/using-kleya/) and its installer for a
+# release, as the `artifacts-release-skill` workflow artifact.
+#
+# Two callers:
+#
+# - release.yml, on a tag push. The `release-skill` job calls this workflow,
+#   and `sign-artifacts` collects `artifacts-release-skill`, adds the files
+#   to `blake3.sum` and `SHA256SUMS`, signs them with Sigstore, publishes them
+#   to https://dl.kleya.dev, and attaches them to the GitHub Release.
+# - release-skill-backfill.yml, by hand, with the tag of a release that was
+#   published without the files.
+#
+# Keep every job here at `contents: read`. release.yml grants its calling job
+# no more, and GitHub checks that when it loads release.yml, before any `if:`.
+# A job asking for more would stop a release from starting at the tag push.
+# CI's `skill-package` job fails if this file asks for a write permission.
+name: release-skill
+
+on:
+  workflow_call:
+    inputs:
+      # Retained for caller compatibility; unused here.
+      plan:
+        required: false
+        type: string
+        default: ""
+      # Set by release-skill-backfill.yml. Empty when release.yml calls, and
+      # the tag is then the one whose push started release.yml.
+      tag:
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    env:
+      # The github context is the caller's.
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - name: Check the tag
+        run: |
+          # Accepts release tags carrying x.y.z (e.g. v0.1.0, v0.1.0-rc.7),
+          # rejecting characters unsafe in sed expressions, URLs, or argv.
+          case "$TAG" in
+            -*|*[!A-Za-z0-9._+/-]*)
+              echo "error: '$TAG' has a character a release tag here may not have" >&2; exit 1 ;;
+          esac
+          if ! grep -Eq '[0-9]+\.[0-9]+\.[0-9]+' <<< "$TAG"; then
+            echo "error: '$TAG' is not a release tag: it has no x.y.z version" >&2; exit 1
+          fi
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
+          persist-credentials: false
+      - name: Package the skill
+        run: python3 scripts/package_skill.py skills/using-kleya -o target/skill-dist
+      - name: Prepare versioned installer
+        run: |
+          # Substitute the release tag into the installer so `curl ... | sh`
+          # pulls the .skill from the same release on dl.kleya.dev rather than
+          # resolving latest.json, which never points at a prerelease.
+          sed "s|^VERSION_DEFAULT=\"__VERSION__\"\$|VERSION_DEFAULT=\"${TAG}\"|" \
+            scripts/install-skill.sh > target/skill-dist/install-skill.sh
+          chmod +x target/skill-dist/install-skill.sh
+          # Check what the published installer would download.
+          out=$(HOME="$RUNNER_TEMP" sh target/skill-dist/install-skill.sh --dry-run --target=claude 2>&1)
+          echo "$out"
+          case "$out" in
+            *"https://dl.kleya.dev/releases/${TAG}/using-kleya.skill"*) ;;
+            *) echo "error: the installer does not fetch the skill from https://dl.kleya.dev/releases/${TAG}/" >&2; exit 1 ;;
+          esac
+      - name: Upload skill files
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: artifacts-release-skill
+          if-no-files-found: error
+          path: |
+            target/skill-dist/using-kleya.skill
+            target/skill-dist/install-skill.sh

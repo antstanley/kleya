@@ -1,0 +1,52 @@
+---
+source: crates/kleya-node-aws/tests/ec2_requests/launch.rs
+expression: one_time
+---
+Action = RunInstances
+BlockDeviceMapping.1.DeviceName = /dev/xvda
+BlockDeviceMapping.1.Ebs.DeleteOnTermination = true
+BlockDeviceMapping.1.Ebs.Encrypted = true
+BlockDeviceMapping.1.Ebs.VolumeSize = 100
+BlockDeviceMapping.1.Ebs.VolumeType = gp3
+ClientToken = 1111111111111111111111111111111111111111111111111111111111111111
+ImageId = ami-0123456789abcdef0
+InstanceInitiatedShutdownBehavior = terminate
+InstanceMarketOptions.MarketType = spot
+InstanceMarketOptions.SpotOptions.SpotInstanceType = one-time
+InstanceType = m8g.xlarge
+MaxCount = 1
+MetadataOptions.HttpEndpoint = enabled
+MetadataOptions.HttpTokens = required
+MinCount = 1
+SecurityGroupId.1 = sg-0123456789abcdef0
+SubnetId = subnet-0123456789abcdef0
+TagSpecification.1.ResourceType = instance
+TagSpecification.1.Tag.1.Key = Name
+TagSpecification.1.Tag.1.Value = devbox
+TagSpecification.1.Tag.2.Key = kleya:managed
+TagSpecification.1.Tag.2.Value = true
+TagSpecification.1.Tag.3.Key = kleya:transport
+TagSpecification.1.Tag.3.Value = iroh
+TagSpecification.2.ResourceType = volume
+TagSpecification.2.Tag.1.Key = Name
+TagSpecification.2.Tag.1.Value = devbox
+TagSpecification.2.Tag.2.Key = kleya:managed
+TagSpecification.2.Tag.2.Value = true
+TagSpecification.2.Tag.3.Key = kleya:transport
+TagSpecification.2.Tag.3.Value = iroh
+TagSpecification.3.ResourceType = network-interface
+TagSpecification.3.Tag.1.Key = Name
+TagSpecification.3.Tag.1.Value = devbox
+TagSpecification.3.Tag.2.Key = kleya:managed
+TagSpecification.3.Tag.2.Value = true
+TagSpecification.3.Tag.3.Key = kleya:transport
+TagSpecification.3.Tag.3.Value = iroh
+TagSpecification.4.ResourceType = spot-instances-request
+TagSpecification.4.Tag.1.Key = Name
+TagSpecification.4.Tag.1.Value = devbox
+TagSpecification.4.Tag.2.Key = kleya:managed
+TagSpecification.4.Tag.2.Value = true
+TagSpecification.4.Tag.3.Key = kleya:transport
+TagSpecification.4.Tag.3.Value = iroh
+UserData = <script>
+Version = 2016-11-15

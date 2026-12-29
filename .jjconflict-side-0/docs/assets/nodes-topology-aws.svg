@@ -1,0 +1,151 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 264" width="860" height="264" class="kleya-svg" role="img" aria-label="Workstation and ephemeral AWS EC2 burst Node topology: kleya CLI invokes kleya-node-aws to launch a zero-ingress EC2 spot instance and seal an enrollment secret via AWS EC2 and KMS APIs; on first boot kleya-enroll-aws decrypts the secret via IMDSv2 and KMS while kleyad connects outbound over iroh QUIC (kleya/core/1 and kleya/node/1) to run commands on kleya-noded with SSH masked.">
+  <defs>
+    <style>
+      .kleya-svg {
+        --kd-bg: #ffffff;
+        --kd-surface: #ffffff;
+        --kd-ink: #0f172a;
+        --kd-muted: #475569;
+        --kd-line: #64748b;
+        --kd-stroke: #94a3b8;
+        --kd-hairline: #d5ddd9;
+        --kd-node-stroke: #2563eb;
+        --kd-node-fill: rgba(37, 99, 235, 0.08);
+        --kd-node-text: #1d4ed8;
+        --kd-space-stroke: #16a34a;
+        --kd-space-fill: rgba(22, 163, 74, 0.08);
+        --kd-space-text: #15803d;
+        --kd-core-stroke: #ea580c;
+        --kd-core-fill: rgba(234, 88, 12, 0.08);
+        --kd-core-text: #c2410c;
+      }
+      @media (prefers-color-scheme: dark) {
+        .kleya-svg {
+          --kd-bg: #0b0f12;
+          --kd-surface: #131a21;
+          --kd-ink: #eef3f7;
+          --kd-muted: #94a3b8;
+          --kd-line: #5b6d7c;
+          --kd-stroke: #3c4c59;
+          --kd-hairline: #232f39;
+          --kd-node-stroke: #60a5fa;
+          --kd-node-fill: rgba(59, 130, 246, 0.12);
+          --kd-node-text: #93c5fd;
+          --kd-space-stroke: #4ade80;
+          --kd-space-fill: rgba(34, 197, 94, 0.12);
+          --kd-space-text: #86efac;
+          --kd-core-stroke: #fb923c;
+          --kd-core-fill: rgba(249, 115, 22, 0.11);
+          --kd-core-text: #fdba74;
+        }
+      }
+      .k-mono { font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace; }
+      .k-sans { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }
+      .k-ink { fill: var(--kd-ink); }
+      .k-muted { fill: var(--kd-muted); }
+      .k-node-text { fill: var(--kd-node-text); }
+      .k-core-text { fill: var(--kd-core-text); }
+      .k-surface { fill: var(--kd-surface); stroke: var(--kd-stroke); }
+      .k-node { fill: var(--kd-node-fill); stroke: var(--kd-node-stroke); }
+      .k-core { fill: var(--kd-core-fill); stroke: var(--kd-core-stroke); }
+      .k-line { fill: none; stroke: var(--kd-line); }
+      .k-line-node { fill: none; stroke: var(--kd-node-stroke); }
+      .k-line-core { fill: none; stroke: var(--kd-core-stroke); }
+      .k-hairline { fill: none; stroke: var(--kd-hairline); }
+      .k-halo { paint-order: stroke; stroke: var(--kd-bg); stroke-width: 5px; stroke-linejoin: round; }
+      .k-arrow-line { fill: var(--kd-line); }
+      .k-arrow-node { fill: var(--kd-node-stroke); }
+      .k-arrow-core { fill: var(--kd-core-stroke); }
+    </style>
+
+    <marker id="na-arr-end" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 Z" class="k-arrow-line"/>
+    </marker>
+    <marker id="na-arr-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 9 1.5 L 1.5 5 L 9 8.5 Z" class="k-arrow-line"/>
+    </marker>
+    <marker id="na-node-end" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 Z" class="k-arrow-node"/>
+    </marker>
+    <marker id="na-node-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 9 1.5 L 1.5 5 L 9 8.5 Z" class="k-arrow-node"/>
+    </marker>
+    <marker id="na-core-end" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 Z" class="k-arrow-core"/>
+    </marker>
+    <marker id="na-core-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 9 1.5 L 1.5 5 L 9 8.5 Z" class="k-arrow-core"/>
+    </marker>
+  </defs>
+
+  <!-- Subtle column anchors -->
+  <text x="16" y="18" class="k-mono k-muted" font-size="11" font-weight="600" letter-spacing="0.06em">WORKSTATION</text>
+  <line x1="16" y1="26" x2="278" y2="26" class="k-hairline" stroke-width="1"/>
+
+  <text x="582" y="18" class="k-mono k-node-text" font-size="11" font-weight="600" letter-spacing="0.06em">AWS EC2 SPOT NODE</text>
+  <text x="844" y="18" text-anchor="end" class="k-sans k-muted" font-size="10.5">0 inbound · SSH masked</text>
+  <line x1="582" y1="26" x2="844" y2="26" class="k-hairline" stroke-width="1"/>
+
+  <!-- Top row: Tier 2 provisioning & enrollment plugins + AWS APIs cloud -->
+  <polygon points="104,46 266,46 278,58 278,86 266,98 104,98" class="k-node" stroke-width="1.4" stroke-dasharray="4 3" stroke-linejoin="round"/>
+  <text x="118" y="69" class="k-mono k-node-text" font-size="12" font-weight="600">kleya-node-aws</text>
+  <text x="118" y="86" class="k-sans k-muted" font-size="10.5">Provision EC2 · KMS seal</text>
+
+  <path d="M 368,100 C 349,100 346,74 363,65 C 359,45 381,35 400,45 C 412,30 446,30 458,45 C 478,36 501,47 497,65 C 514,74 511,100 492,100 Z"
+        class="k-surface" stroke-width="1.5" stroke-linejoin="round"/>
+  <text x="430" y="68" text-anchor="middle" class="k-sans k-ink" font-size="12" font-weight="600">AWS APIs</text>
+  <text x="430" y="85" text-anchor="middle" class="k-mono k-muted" font-size="10">EC2 · IAM · KMS</text>
+
+  <polygon points="582,46 734,46 746,58 746,86 734,98 582,98" class="k-core" stroke-width="1.4" stroke-dasharray="4 3" stroke-linejoin="round"/>
+  <text x="596" y="69" class="k-mono k-core-text" font-size="12" font-weight="600">kleya-enroll-aws</text>
+  <text x="596" y="86" class="k-sans k-muted" font-size="10.5">Boot IMDSv2 + decrypt</text>
+
+  <!-- Bottom row: CLI, Core daemons, and kleya-noded -->
+  <rect x="16" y="168" width="104" height="72" rx="4" class="k-surface" stroke-width="1.5"/>
+  <path d="M 28,187 L 34,191.5 L 28,196 M 37,196 L 44,196" class="k-line" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="51" y="196" class="k-mono k-ink" font-size="13" font-weight="700">kleya</text>
+  <text x="28" y="218" class="k-sans k-muted" font-size="10.5">launch · exec</text>
+  <text x="28" y="232" class="k-sans k-muted" font-size="10">connect</text>
+
+  <polygon points="166,162 268,162 278,172 278,236 268,246 166,246 156,236 156,172"
+           class="k-core" stroke-width="1.6" stroke-linejoin="round"/>
+  <text x="217" y="192" text-anchor="middle" class="k-mono k-core-text" font-size="13.5" font-weight="700">kleyad</text>
+  <text x="217" y="211" text-anchor="middle" class="k-sans k-ink" font-size="10.5">iroh 1.7</text>
+  <text x="217" y="228" text-anchor="middle" class="k-sans k-muted" font-size="9.5">Controller</text>
+
+  <polygon points="592,162 690,162 700,172 700,236 690,246 592,246 582,236 582,172"
+           class="k-core" stroke-width="1.6" stroke-linejoin="round"/>
+  <text x="641" y="192" text-anchor="middle" class="k-mono k-core-text" font-size="13.5" font-weight="700">kleyad</text>
+  <text x="641" y="211" text-anchor="middle" class="k-sans k-ink" font-size="10.5">iroh 1.7</text>
+  <text x="641" y="228" text-anchor="middle" class="k-mono k-muted" font-size="9.5">systemd</text>
+
+  <rect x="730" y="168" width="114" height="72" rx="10" class="k-node" stroke-width="1.6"/>
+  <text x="787" y="194" text-anchor="middle" class="k-mono k-node-text" font-size="13" font-weight="700">kleya-noded</text>
+  <text x="787" y="213" text-anchor="middle" class="k-sans k-ink" font-size="10.5">PTY · exec · copy</text>
+  <text x="787" y="229" text-anchor="middle" class="k-mono k-muted" font-size="9.5">m8g / c7g spot</text>
+
+  <!-- Flows -->
+  <path d="M 68,166 L 68,72 L 101,72" class="k-line-node" stroke-width="1.4" stroke-dasharray="4 3" stroke-linejoin="round" marker-start="url(#na-node-start)" marker-end="url(#na-node-end)"/>
+  <text x="68" y="128" text-anchor="middle" class="k-mono k-node-text k-halo" font-size="9.5">stdio RPC</text>
+
+  <line x1="281" y1="72" x2="352" y2="72" class="k-line-node" stroke-width="1.5" marker-end="url(#na-node-end)"/>
+  <text x="316" y="65" text-anchor="middle" class="k-sans k-muted k-halo" font-size="9.5">launch</text>
+
+  <line x1="579" y1="72" x2="508" y2="72" class="k-line-core" stroke-width="1.5" marker-end="url(#na-core-end)"/>
+  <text x="544" y="65" text-anchor="middle" class="k-sans k-muted k-halo" font-size="9.5">decrypt</text>
+
+  <line x1="641" y1="160" x2="641" y2="101" class="k-line-core" stroke-width="1.4" stroke-dasharray="4 3" marker-start="url(#na-core-start)" marker-end="url(#na-core-end)"/>
+  <text x="641" y="135" text-anchor="middle" class="k-sans k-muted k-halo" font-size="9.5">boot once</text>
+
+  <line x1="123" y1="204" x2="153" y2="204" class="k-line" stroke-width="1.5" marker-start="url(#na-arr-start)" marker-end="url(#na-arr-end)"/>
+  <line x1="703" y1="204" x2="727" y2="204" class="k-line" stroke-width="1.5" marker-start="url(#na-arr-start)" marker-end="url(#na-arr-end)"/>
+
+  <!-- Outbound QUIC tunnels -->
+  <text x="430" y="160" text-anchor="middle" class="k-sans k-muted" font-size="10.5">Outbound iroh QUIC · direct UDP or relay</text>
+
+  <line x1="281" y1="186" x2="579" y2="186" class="k-line-core" stroke-width="1.8" marker-start="url(#na-core-start)" marker-end="url(#na-core-end)"/>
+  <text x="430" y="181" text-anchor="middle" class="k-mono k-core-text k-halo" font-size="10.5" font-weight="600">kleya/core/1 · secret pairing &amp; control</text>
+
+  <line x1="281" y1="222" x2="579" y2="222" class="k-line-node" stroke-width="1.8" marker-start="url(#na-node-start)" marker-end="url(#na-node-end)"/>
+  <text x="430" y="217" text-anchor="middle" class="k-mono k-node-text k-halo" font-size="10.5" font-weight="600">kleya/node/1 · exec, harness &amp; copy</text>
+</svg>

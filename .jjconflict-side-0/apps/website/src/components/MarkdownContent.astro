@@ -1,0 +1,49 @@
+---
+import DefaultMarkdownContent from "@astrojs/starlight/components/MarkdownContent.astro";
+import { inlineDiagramSvgs } from "../lib/inline-diagrams.mjs";
+
+const svgModules = import.meta.glob<string>("../../../../docs/assets/*.svg", {
+  query: "?raw",
+  import: "default",
+  eager: true,
+});
+const svgSources = Object.fromEntries(
+  Object.entries(svgModules).map(([path, source]) => [path.split("/").at(-1), source]),
+);
+
+const renderedHtml = await Astro.slots.render("default");
+const htmlWithInlineDiagrams = inlineDiagramSvgs(renderedHtml, svgSources);
+---
+
+<DefaultMarkdownContent>
+  <Fragment set:html={htmlWithInlineDiagrams} />
+</DefaultMarkdownContent>
+
+<script>
+  // Overflowing code blocks and reference tables need a keyboard entry point
+  // so users can scroll off-screen content without a pointer device.
+  function labelScrollableRegions() {
+    document.querySelectorAll<HTMLElement>(".sl-markdown-content pre").forEach((block) => {
+      block.tabIndex = 0;
+      if (!block.hasAttribute("aria-label")) {
+        block.setAttribute("aria-label", "Code example");
+      }
+    });
+    document.querySelectorAll<HTMLTableElement>(".sl-markdown-content table").forEach((table) => {
+      table.tabIndex = 0;
+      if (!table.caption && !table.hasAttribute("aria-label")) {
+        const headers = Array.from(table.querySelectorAll("thead th"), (cell) =>
+          cell.textContent?.trim(),
+        )
+          .filter(Boolean)
+          .join(", ");
+        table.setAttribute(
+          "aria-label",
+          headers ? `Reference table: ${headers}` : "Reference table",
+        );
+      }
+    });
+  }
+  labelScrollableRegions();
+  document.addEventListener("astro:page-load", labelScrollableRegions);
+</script>

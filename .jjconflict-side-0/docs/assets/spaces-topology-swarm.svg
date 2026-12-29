@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 236" width="860" height="236" class="kleya-svg" role="img" aria-label="Multi-agent parallel swarm on one Space: one shared Space repository fans out into three exclusively leased workspaces — ws/agent-1 at epoch 1 on Node A, ws/agent-2 at epoch 1 on Node B, and ws/main at epoch 4 on your laptop — preventing working-tree collisions while all three publish immutable outputs into artifacts/ and coordinated files into shared/.">
+  <defs>
+    <style>
+      .kleya-svg {
+        --kd-bg: #ffffff;
+        --kd-surface: #ffffff;
+        --kd-ink: #0f172a;
+        --kd-muted: #475569;
+        --kd-line: #64748b;
+        --kd-stroke: #94a3b8;
+        --kd-node-stroke: #2563eb;
+        --kd-node-fill: rgba(37, 99, 235, 0.08);
+        --kd-node-text: #1d4ed8;
+        --kd-space-stroke: #16a34a;
+        --kd-space-fill: rgba(22, 163, 74, 0.08);
+        --kd-space-text: #15803d;
+      }
+      @media (prefers-color-scheme: dark) {
+        .kleya-svg {
+          --kd-bg: #0b0f12;
+          --kd-surface: #131a21;
+          --kd-ink: #eef3f7;
+          --kd-muted: #94a3b8;
+          --kd-line: #5b6d7c;
+          --kd-stroke: #3c4c59;
+          --kd-node-stroke: #60a5fa;
+          --kd-node-fill: rgba(59, 130, 246, 0.12);
+          --kd-node-text: #93c5fd;
+          --kd-space-stroke: #4ade80;
+          --kd-space-fill: rgba(34, 197, 94, 0.12);
+          --kd-space-text: #86efac;
+        }
+      }
+      .k-mono { font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace; }
+      .k-sans { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }
+      .k-ink { fill: var(--kd-ink); }
+      .k-muted { fill: var(--kd-muted); }
+      .k-node-text { fill: var(--kd-node-text); }
+      .k-space-text { fill: var(--kd-space-text); }
+      .k-node { fill: var(--kd-node-fill); stroke: var(--kd-node-stroke); }
+      .k-space { fill: var(--kd-space-fill); stroke: var(--kd-space-stroke); }
+      .k-line-space { fill: none; stroke: var(--kd-space-stroke); }
+      .k-halo { paint-order: stroke; stroke: var(--kd-bg); stroke-width: 5px; stroke-linejoin: round; }
+      .k-arrow-space { fill: var(--kd-space-stroke); }
+    </style>
+
+    <marker id="ss-space-end" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 Z" class="k-arrow-space"/>
+    </marker>
+  </defs>
+
+  <!-- Left: Shared Space repo folder-tab silhouette (Green) -->
+  <path d="M 16,86 L 16,74 Q 16,68 22,68 L 78,68 Q 84,68 88,74 L 94,82 L 176,82 Q 184,82 184,90 L 184,158 Q 184,166 176,166 L 24,166 Q 16,166 16,158 Z"
+        class="k-space" stroke-width="1.6" stroke-linejoin="round"/>
+  <text x="100" y="114" text-anchor="middle" class="k-sans k-space-text" font-size="13" font-weight="700">Shared Space</text>
+  <text x="100" y="133" text-anchor="middle" class="k-mono k-ink" font-size="11.5">repo/</text>
+  <text x="100" y="150" text-anchor="middle" class="k-sans k-muted" font-size="10">Encrypted VCS base</text>
+
+  <!-- Center: Three exclusively leased workspaces -->
+  <!-- ws/agent-1 (Node A) -->
+  <rect x="266" y="20" width="310" height="54" rx="27" class="k-space" stroke-width="1.5"/>
+  <text x="292" y="43" class="k-mono k-space-text" font-size="12.5" font-weight="700">ws/agent-1</text>
+  <text x="550" y="43" text-anchor="end" class="k-sans k-node-text" font-size="11.5" font-weight="700">Node A</text>
+  <text x="292" y="61" class="k-sans k-muted" font-size="10.5">epoch 1 · exclusive lease · PQ signed</text>
+
+  <!-- ws/agent-2 (Node B) -->
+  <rect x="266" y="92" width="310" height="54" rx="27" class="k-space" stroke-width="1.5"/>
+  <text x="292" y="115" class="k-mono k-space-text" font-size="12.5" font-weight="700">ws/agent-2</text>
+  <text x="550" y="115" text-anchor="end" class="k-sans k-node-text" font-size="11.5" font-weight="700">Node B</text>
+  <text x="292" y="133" class="k-sans k-muted" font-size="10.5">epoch 1 · exclusive lease · PQ signed</text>
+
+  <!-- ws/main (Laptop) -->
+  <rect x="266" y="164" width="310" height="54" rx="27" class="k-space" stroke-width="1.5"/>
+  <text x="292" y="187" class="k-mono k-space-text" font-size="12.5" font-weight="700">ws/main</text>
+  <text x="550" y="187" text-anchor="end" class="k-sans k-ink" font-size="11.5" font-weight="600">Laptop</text>
+  <text x="292" y="205" class="k-sans k-muted" font-size="10.5">epoch 4 · exclusive lease · PQ signed</text>
+
+  <!-- Right: Shared outputs (artifacts/ and shared/ folder-tab shapes) -->
+  <path d="M 672,50 L 672,40 Q 672,34 678,34 L 730,34 Q 736,34 740,40 L 745,46 L 836,46 Q 844,46 844,54 L 844,102 Q 844,110 836,110 L 680,110 Q 672,110 672,102 Z"
+        class="k-space" stroke-width="1.5" stroke-linejoin="round"/>
+  <text x="758" y="75" text-anchor="middle" class="k-mono k-space-text" font-size="12.5" font-weight="700">artifacts/</text>
+  <text x="758" y="94" text-anchor="middle" class="k-sans k-muted" font-size="10">Immutable build outputs</text>
+
+  <path d="M 672,144 L 672,134 Q 672,128 678,128 L 730,128 Q 736,128 740,134 L 745,140 L 836,140 Q 844,140 844,148 L 844,196 Q 844,204 836,204 L 680,204 Q 672,204 672,196 Z"
+        class="k-space" stroke-width="1.5" stroke-linejoin="round"/>
+  <text x="758" y="169" text-anchor="middle" class="k-mono k-space-text" font-size="12.5" font-weight="700">shared/</text>
+  <text x="758" y="188" text-anchor="middle" class="k-sans k-muted" font-size="10">Coordinated files</text>
+
+  <!-- Fan-out from Shared Space -> 3 workspaces -->
+  <path d="M 187,112 C 228,112 228,47 263,47" class="k-line-space" stroke-width="1.6" marker-end="url(#ss-space-end)"/>
+  <line x1="187" y1="119" x2="263" y2="119" class="k-line-space" stroke-width="1.6" marker-end="url(#ss-space-end)"/>
+  <path d="M 187,126 C 228,126 228,191 263,191" class="k-line-space" stroke-width="1.6" marker-end="url(#ss-space-end)"/>
+
+  <!-- Fan-in from 3 workspaces -> artifacts/ and shared/ -->
+  <path d="M 579,47 C 622,47 628,70 669,70" class="k-line-space" stroke-width="1.6" marker-end="url(#ss-space-end)"/>
+  <path d="M 579,119 C 620,119 628,80 669,80" class="k-line-space" stroke-width="1.6" marker-end="url(#ss-space-end)"/>
+  <path d="M 579,119 C 620,119 628,164 669,164" class="k-line-space" stroke-width="1.6" marker-end="url(#ss-space-end)"/>
+  <path d="M 579,191 C 622,191 628,174 669,174" class="k-line-space" stroke-width="1.6" marker-end="url(#ss-space-end)"/>
+</svg>

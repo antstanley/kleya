@@ -1,0 +1,110 @@
+name: docs-ci
+
+on:
+  push:
+    branches: [main]
+    paths: &docs-paths
+      - "docs/**"
+      - "apps/website/**"
+      - "config/**"
+      - "scripts/check-blogwright-config.mjs"
+      - ".github/workflows/docs-*.yml"
+      - ".github/workflows/actions.lock"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+  pull_request:
+    paths: *docs-paths
+
+concurrency:
+  group: docs-ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6.1.1
+        with:
+          version: 12.29.0
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Validate blogwright configs and analytics plugin
+        run: |
+          node scripts/check-blogwright-config.mjs
+          pnpm exec blogwright plugin list | grep -q analytics
+      - name: Test docs sync script
+        run: pnpm --dir apps/website test
+      - name: Lint website
+        run: pnpm --dir apps/website lint
+      - name: Check formatting
+        run: pnpm --dir apps/website format:check
+      - name: Typecheck website
+        run: pnpm --dir apps/website typecheck
+      - name: Build Astro Starlight site
+        run: pnpm --dir apps/website build
+      - name: Verify expected static outputs exist
+        run: |
+          set -eu
+          for f in \
+            apps/website/dist/index.html \
+            apps/website/dist/getting-started/index.html \
+            apps/website/dist/architecture/index.html \
+            apps/website/dist/guides/nodes/index.html \
+            apps/website/dist/guides/spaces/index.html \
+            apps/website/dist/guides/capabilities/index.html \
+            apps/website/dist/guides/networking/index.html \
+            apps/website/dist/guides/credentials/index.html \
+            apps/website/dist/reference/configuration/index.html \
+            apps/website/dist/reference/cli/index.html \
+            apps/website/dist/reference/troubleshooting/index.html \
+            apps/website/dist/reference/e2e-aws/index.html \
+            apps/website/dist/llms.txt \
+            apps/website/dist/getting-started.md \
+            apps/website/dist/guides/capabilities.md \
+            apps/website/dist/guides/networking.md \
+            apps/website/dist/favicon.svg \
+            apps/website/dist/assets/architecture.svg \
+            apps/website/dist/fonts/NordwandMono-Regular.woff2 \
+            apps/website/dist/fonts/NordwandMono-SemiBold.woff2 \
+            apps/website/dist/fonts/NordwandMono-Bold.woff2 \
+            apps/website/dist/fonts/NordwandMono-LICENSE.txt; do
+            if [ ! -s "$f" ]; then
+              echo "error: expected non-empty build artifact missing: $f" >&2
+              exit 1
+            fi
+          done
+      - name: Install pinned chrome-headless-shell
+        env:
+          # Update the version and checksum together.
+          SHELL_VERSION: 152.0.7977.75
+          SHELL_SHA256: 66ffefd34dc6af6c7d8e6933546c40ed5278fa3d495c3e836895241ba3a3a19f
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/chrome-headless-shell.zip"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$archive" \
+            "https://storage.googleapis.com/chrome-for-testing-public/${SHELL_VERSION}/linux64/chrome-headless-shell-linux64.zip"
+          echo "${SHELL_SHA256}  ${archive}" | sha256sum -c -
+          unzip -q "$archive" -d "$RUNNER_TEMP/chrome"
+          echo "CHROME_BIN=$RUNNER_TEMP/chrome/chrome-headless-shell-linux64/chrome-headless-shell" >> "$GITHUB_ENV"
+      - name: Run headless Chrome UI tests
+        run: pnpm --dir apps/website test:ui
+
+  actions-lock:
+    name: Actions lockfile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/gh-actions-lock@verify/v0.5.1

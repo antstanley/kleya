@@ -1,0 +1,228 @@
+name: ci
+# The Rust jobs. They are skipped when every changed file is one that no
+# Rust build, test or `cargo deny` reads: documentation, the agent skill and
+# its scripts, and the other workflows. Anything else runs them, including
+# tools/windows-session/, whose script and signature kleya-cli embeds.
+# skill-package.yml and windows-session.yml cover what is ignored here.
+on:
+  push:
+    branches: [main]
+    paths-ignore: &not-rust
+      - "**.md"
+      - "docs/**"
+      - ".specs/**"
+      - "skills/**"
+      - "scripts/**"
+      - "apps/website/**"
+      - "config/**"
+      - "infra/**"
+      - "install.sh"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+      - ".github/workflows/release.yml"
+      - ".github/workflows/release-skill.yml"
+      - ".github/workflows/release-skill-backfill.yml"
+      - ".github/workflows/skill-package.yml"
+      - ".github/workflows/windows-session.yml"
+      - ".github/workflows/downloads-ci.yml"
+      - ".github/workflows/docs-ci.yml"
+      - ".github/workflows/docs-staging.yml"
+      - ".github/workflows/docs-release.yml"
+      - ".github/workflows/actions.lock"
+  pull_request:
+    branches: [main]
+    paths-ignore: *not-rust
+  # Runs every job. On main, this also renews the caches after a change of dependencies.
+  workflow_dispatch:
+# A new push to a pull request cancels the run for the push before it. Runs
+# on main each get a group of their own, so none is cancelled or left
+# pending: the jobs that run there save the caches pull requests start from.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  # Lists the jobs that need not run on main, because they passed on the pull
+  # request with the same files. Commits differ after a squash merge, so this
+  # compares their trees. If main had moved on, the trees differ and every job
+  # runs, as it does if the lookup fails.
+  passed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      jobs: ${{ steps.find.outputs.jobs }}
+    steps:
+      - name: Find the jobs that passed on the pull request
+        id: find
+        if: github.event_name == 'push'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          API: repos/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tree=$(gh api "$API/git/commits/$GITHUB_SHA" --jq .tree.sha)
+          head=$(gh api "$API/commits/$GITHUB_SHA/pulls" \
+            --jq 'map(select(.merge_commit_sha == env.GITHUB_SHA))[0].head.sha // empty')
+          [ -n "$head" ] || { echo "No pull request was merged as $GITHUB_SHA."; exit 0; }
+          tested=$(gh api "$API/git/commits/$head" --jq .tree.sha)
+          [ "$tree" = "$tested" ] || { echo "The files differ from those of $head."; exit 0; }
+          run=$(gh api "$API/actions/workflows/ci.yml/runs?head_sha=$head&event=pull_request&status=success" \
+            --jq '.workflow_runs[0].id // empty')
+          [ -n "$run" ] || { echo "No run passed for $head."; exit 0; }
+          jobs=$(gh api "$API/actions/runs/$run/jobs?per_page=100" \
+            --jq '[.jobs[] | select(.conclusion == "success") | .name] | tojson')
+          echo "Passed in run $run with the same files: $jobs"
+          echo "jobs=$jobs" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: passed
+    if: ${{ !cancelled() && !contains(fromJSON(needs.passed.outputs.jobs || '[]'), 'test') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+      # First, because any unlocked Cargo command repairs a stale file.
+      - name: Check Cargo.lock
+        run: cargo metadata --locked --format-version 1 > /dev/null
+      - uses: Swatinem/rust-cache@v2.9.3
+      - run: cargo install cargo-nextest --locked
+      - run: cargo install cargo-deny --locked
+      - run: cargo install cargo-llvm-cov --locked
+      # Tests that mount a Space through the kernel fail in CI if one of the two is missing.
+      - run: cargo install jj-cli --locked --bin jj
+      - name: Install the NFS client
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends nfs-common
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      # The version is `cargo-dist-version` in Cargo.toml. The tests compare
+      # the archives listed here with the ones `kleya update` looks for.
+      - name: List what dist would publish
+        shell: bash
+        run: |
+          curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v0.34.0/cargo-dist-installer.sh | sh
+          dist manifest --artifacts=all --no-local-paths --output-format=json > "$RUNNER_TEMP/dist-manifest.json"
+      # The Spaces tests keep their files in /tmp and wait for each of them to
+      # reach the disk. In memory, the suite takes about a quarter less time.
+      - name: Keep /tmp in memory
+        run: sudo mount -t tmpfs -o size=6g,mode=1777 tmpfs /tmp
+      # One run of the suite, under nextest and its .config/nextest.toml,
+      # that also measures coverage.
+      - run: cargo llvm-cov nextest --workspace --fail-under-lines 50
+        env:
+          KLEYA_DIST_MANIFEST: ${{ runner.temp }}/dist-manifest.json
+      - run: cargo deny check
+
+  # Apple's NFS client and terminals differ from those of Linux, so what depends
+  # on them runs on every supported macOS release that has an arm64 image, but on
+  # a pull request only on macOS 26, to keep its run short. A fault that only macOS
+  # 15 or 27 has therefore shows on main, after the merge. The image `xcode-27` runs macOS 27.
+  # Main leaves out macOS 26 if it passed on the pull request.
+  # No test skips anything on macOS.
+  macos:
+    needs: passed
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image: >-
+          ${{ fromJSON(
+            github.event_name == 'pull_request' && '["macos-26"]'
+            || contains(fromJSON(needs.passed.outputs.jobs || '[]'), 'macos (macos-26)')
+              && '["macos-15", "xcode-27"]'
+            || '["macos-15", "macos-26", "xcode-27"]'
+          ) }}
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@v1
+        with: { toolchain: 1.100.1, components: clippy }
+      - uses: Swatinem/rust-cache@v2.9.3
+        # Caches from before the lint do not have what it needs, and would not be replaced.
+        with: { key: with-lint }
+      # Building nextest takes six minutes here. The digest is that of the release.
+      - name: Install nextest
+        env:
+          ARCHIVE: cargo-nextest-0.9.154-universal-apple-darwin.tar.gz
+          SHA256: 0418664e66de28e13d9e2cf8c3e0db947b2f59c6d5133c593538aef4e23f4ca8
+        run: |
+          curl --proto '=https' --tlsv1.2 -LsSf -o "$RUNNER_TEMP/$ARCHIVE" \
+            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/$ARCHIVE"
+          echo "$SHA256  $RUNNER_TEMP/$ARCHIVE" | shasum -a 256 -c -
+          bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+          mkdir -p "$bin"
+          tar -xzf "$RUNNER_TEMP/$ARCHIVE" -C "$bin" cargo-nextest
+          cargo nextest --version
+      - name: Install jj
+        run: HOMEBREW_NO_AUTO_UPDATE=1 brew install jj
+      - name: Show the system
+        run: sw_vers && uname -a && id && git --version && jj --version
+      # The output of the mount tests is kept if they pass, too: it tells what
+      # Apple's client sends.
+      - name: Test mounts, their server and terminal prompts
+        run: |
+          cargo nextest run --locked --no-fail-fast --success-output final \
+            -p space-nfs -p space-daemon -p kleya-cli \
+            -E 'package(space-nfs) | package(space-daemon) | test(/^terminate::/)
+                | binary(space_artifact) | binary(space_workspace) | test(/^space::artifact::/)'
+      # Linux does not compile the code for macOS, so only this sees its lints. The features are
+      # those of the tests, whose build scripts then need no second run. It runs on every image,
+      # because they share one cache: main mostly leaves out macOS 26, and a pull request would
+      # otherwise check every dependency again.
+      - name: Lint what only macOS compiles
+        if: ${{ !cancelled() }}
+        run: |
+          cargo clippy --locked --all-targets \
+            -p space-nfs -p space-daemon -p kleya-cli -- -D warnings
+      - name: Show what the system says about its mounts
+        if: failure()
+        run: |
+          mount
+          nfsstat -m || true
+          sudo dmesg | grep -i nfs | tail -n 100 || true
+
+  # Keep emulator coverage advisory. Exercises the kleya-node-aws plugin
+  # against Floci without requiring live AWS credentials.
+  floci:
+    needs: passed
+    if: ${{ !cancelled() && !contains(fromJSON(needs.passed.outputs.jobs || '[]'), 'floci') }}
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    services:
+      floci:
+        # Pinned to the same digest as CONTRIBUTING.md's local-dev recipe.
+        image: floci/floci@sha256:a1e100040c3930a17ac3cf475a26688bd9c11b87ddfed37a3064259312338687
+        ports: ["4566:4566"]
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@v1
+        with: { toolchain: 1.100.1 }
+      - uses: Swatinem/rust-cache@v2.9.3
+      - run: cargo install cargo-nextest --locked
+      - name: Wait for floci to be ready
+        run: |
+          for i in $(seq 1 40); do
+            if curl -fsS http://localhost:4566/_floci/health > /dev/null; then
+              echo "floci ready after $i checks"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "floci did not become ready within 80s" >&2
+          curl -v http://localhost:4566/_floci/health || true
+          exit 1
+      - run: |
+          KLEYA_TEST_FLOCI=1 KLEYA_TEST_FLOCI_ENDPOINT=http://localhost:4566 \
+          AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_SESSION_TOKEN=test \
+          AWS_REGION=eu-west-1 \
+            cargo nextest run -p kleya-node-aws --run-ignored all

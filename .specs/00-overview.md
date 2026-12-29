@@ -91,7 +91,7 @@ Operators who drive agentic coding sessions across disposable cloud boxes, bare-
 | [canonical-types.schema.json](canonical-types.schema.json) | JSON Schema for shared domain primitives, config, session grants, and error variants |
 | [`core/README.md`](core/README.md) | Per-package specification for `kleyad` (`kleya-ipc`, `kleya-net`, `kleya-daemon`, `kleya-enroll-aws`) |
 | [`cli/README.md`](cli/README.md) | Per-package specification for `kleya` (`kleya-cli`, `kleya-auth-aws`) |
-| [`nodes/README.md`](nodes/README.md) | Per-package specification for `kleya-noded` (`node-core`, `node-daemon`) and `kleya-node-aws` |
+| [`nodes/README.md`](nodes/README.md) | Per-package specification for `kleya-noded` (`node-core`, `library-store`, `node-daemon`) and `kleya-node-aws` |
 | [`spaces/README.md`](spaces/README.md) | Per-package specification for `kleya-spaced` (`space-core`, `space-nfs`, `space-s3`, `space-daemon`) |
 
 ---

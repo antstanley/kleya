@@ -33,6 +33,10 @@ pub const LIBRARY_RECORD_BYTES_MAX: usize = 67_108_864;
 pub const LIBRARY_STATUS_NODES_MAX: usize = 8;
 /// Limit for each Node in `kleya library status`, in seconds.
 pub const LIBRARY_STATUS_TIMEOUT_SECONDS: u64 = 10;
+/// Longest wait for another program that changes a Library in the same home directory, in seconds.
+pub const LIBRARY_LOCK_WAIT_SECONDS: u64 = 5;
+/// Time between two attempts to get the lock of a home directory, in milliseconds.
+pub const LIBRARY_LOCK_RETRY_MILLISECONDS: u64 = 20;
 /// Longest wait for a Node to install or remove a Library, in seconds.
 pub const LIBRARY_CHANGE_TIMEOUT_SECONDS: u64 = 300;
 /// Items named in one report.
@@ -74,6 +78,9 @@ const _: () = assert!(LIBRARY_BUNDLE_BYTES_MAX < LIBRARY_RECORD_BYTES_MAX);
 const _: () = assert!(LIBRARY_CONFIG_BYTES_MAX < LIBRARY_RECORD_BYTES_MAX);
 const _: () = assert!(LIBRARY_MERGE_ATTEMPTS_MAX > 0 && LIBRARY_STATUS_NODES_MAX > 0);
 const _: () = assert!(LIBRARY_STATUS_TIMEOUT_SECONDS < LIBRARY_CHANGE_TIMEOUT_SECONDS);
+// So that a Node can still say in its answer to `status` that the lock was taken.
+const _: () = assert!(LIBRARY_LOCK_WAIT_SECONDS < LIBRARY_STATUS_TIMEOUT_SECONDS);
+const _: () = assert!(LIBRARY_LOCK_RETRY_MILLISECONDS < LIBRARY_LOCK_WAIT_SECONDS * 1_000);
 const _: () = assert!(LIBRARY_SKILLS_MAX <= LIBRARY_FILES_MAX);
 // `KLEYA_MCP_<SERVER>__<NAME>` holds the longest name of a server and of a variable.
 const _: () = assert!(

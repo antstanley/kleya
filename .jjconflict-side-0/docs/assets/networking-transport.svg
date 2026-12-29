@@ -1,0 +1,144 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 280" width="860" height="280" class="kleya-svg" role="img" aria-label="Kleya transport layer with per-ALPN QUIC connection isolation: workstation kleyad and remote Node kleyad each bind a single iroh 1.7 Endpoint on one UDP socket, bridging local kleyad.sock and kleyad-streams.sock to three separate QUIC connections over direct UDP hole-punching or an encrypted iroh relay — kleya/core/1 for pairing and control, kleya/node/1 for interactive PTYs and jobs, and kleya/space/1 for bulk Space chunk sync.">
+  <defs>
+    <style>
+      .kleya-svg {
+        --kd-bg: #ffffff;
+        --kd-surface: #ffffff;
+        --kd-ink: #0f172a;
+        --kd-muted: #475569;
+        --kd-line: #64748b;
+        --kd-stroke: #94a3b8;
+        --kd-hairline: #d5ddd9;
+        --kd-node-stroke: #2563eb;
+        --kd-node-fill: rgba(37, 99, 235, 0.08);
+        --kd-node-text: #1d4ed8;
+        --kd-space-stroke: #16a34a;
+        --kd-space-fill: rgba(22, 163, 74, 0.08);
+        --kd-space-text: #15803d;
+        --kd-core-stroke: #ea580c;
+        --kd-core-fill: rgba(234, 88, 12, 0.08);
+        --kd-core-text: #c2410c;
+      }
+      @media (prefers-color-scheme: dark) {
+        .kleya-svg {
+          --kd-bg: #0b0f12;
+          --kd-surface: #131a21;
+          --kd-ink: #eef3f7;
+          --kd-muted: #94a3b8;
+          --kd-line: #5b6d7c;
+          --kd-stroke: #3c4c59;
+          --kd-hairline: #232f39;
+          --kd-node-stroke: #60a5fa;
+          --kd-node-fill: rgba(59, 130, 246, 0.12);
+          --kd-node-text: #93c5fd;
+          --kd-space-stroke: #4ade80;
+          --kd-space-fill: rgba(34, 197, 94, 0.12);
+          --kd-space-text: #86efac;
+          --kd-core-stroke: #fb923c;
+          --kd-core-fill: rgba(249, 115, 22, 0.11);
+          --kd-core-text: #fdba74;
+        }
+      }
+      .k-mono { font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace; }
+      .k-sans { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }
+      .k-ink { fill: var(--kd-ink); }
+      .k-muted { fill: var(--kd-muted); }
+      .k-node-text { fill: var(--kd-node-text); }
+      .k-space-text { fill: var(--kd-space-text); }
+      .k-core-text { fill: var(--kd-core-text); }
+      .k-surface { fill: var(--kd-surface); stroke: var(--kd-stroke); }
+      .k-core { fill: var(--kd-core-fill); stroke: var(--kd-core-stroke); }
+      .k-line { fill: none; stroke: var(--kd-line); }
+      .k-line-core { fill: none; stroke: var(--kd-core-stroke); }
+      .k-line-node { fill: none; stroke: var(--kd-node-stroke); }
+      .k-line-space { fill: none; stroke: var(--kd-space-stroke); }
+      .k-hairline { fill: none; stroke: var(--kd-hairline); }
+      .k-halo { paint-order: stroke; stroke: var(--kd-bg); stroke-width: 5px; stroke-linejoin: round; }
+      .k-arrow-line { fill: var(--kd-line); }
+      .k-arrow-core { fill: var(--kd-core-stroke); }
+      .k-arrow-node { fill: var(--kd-node-stroke); }
+      .k-arrow-space { fill: var(--kd-space-stroke); }
+    </style>
+
+    <marker id="nt-arr-end" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 Z" class="k-arrow-line"/>
+    </marker>
+    <marker id="nt-arr-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 9 1.5 L 1.5 5 L 9 8.5 Z" class="k-arrow-line"/>
+    </marker>
+    <marker id="nt-core-end" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 Z" class="k-arrow-core"/>
+    </marker>
+    <marker id="nt-core-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 9 1.5 L 1.5 5 L 9 8.5 Z" class="k-arrow-core"/>
+    </marker>
+    <marker id="nt-node-end" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 Z" class="k-arrow-node"/>
+    </marker>
+    <marker id="nt-node-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 9 1.5 L 1.5 5 L 9 8.5 Z" class="k-arrow-node"/>
+    </marker>
+    <marker id="nt-space-end" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 Z" class="k-arrow-space"/>
+    </marker>
+    <marker id="nt-space-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 9 1.5 L 1.5 5 L 9 8.5 Z" class="k-arrow-space"/>
+    </marker>
+  </defs>
+
+  <!-- Subtle column anchors -->
+  <text x="16" y="18" class="k-mono k-muted" font-size="11" font-weight="600" letter-spacing="0.06em">WORKSTATION</text>
+  <line x1="16" y1="26" x2="264" y2="26" class="k-hairline" stroke-width="1"/>
+
+  <text x="596" y="18" class="k-mono k-muted" font-size="11" font-weight="600" letter-spacing="0.06em">REMOTE NODE</text>
+  <line x1="596" y1="26" x2="844" y2="26" class="k-hairline" stroke-width="1"/>
+
+  <!-- Left kleyad Core octagon -->
+  <polygon points="30,48 250,48 264,62 264,174 250,188 30,188 16,174 16,62"
+           class="k-core" stroke-width="1.6" stroke-linejoin="round"/>
+  <text x="140" y="96" text-anchor="middle" class="k-mono k-core-text" font-size="15" font-weight="700">kleyad</text>
+  <text x="140" y="117" text-anchor="middle" class="k-sans k-ink" font-size="11.5">Single iroh 1.7 Endpoint</text>
+  <text x="140" y="136" text-anchor="middle" class="k-sans k-muted" font-size="10.5">1 UDP socket · shared NAT map</text>
+  <text x="140" y="156" text-anchor="middle" class="k-mono k-muted" font-size="9.5">kleya-net</text>
+
+  <!-- Right kleyad Core octagon -->
+  <polygon points="610,48 830,48 844,62 844,174 830,188 610,188 596,174 596,62"
+           class="k-core" stroke-width="1.6" stroke-linejoin="round"/>
+  <text x="720" y="96" text-anchor="middle" class="k-mono k-core-text" font-size="15" font-weight="700">kleyad</text>
+  <text x="720" y="117" text-anchor="middle" class="k-sans k-ink" font-size="11.5">Single iroh 1.7 Endpoint</text>
+  <text x="720" y="136" text-anchor="middle" class="k-sans k-muted" font-size="10.5">1 UDP socket · ALPN router</text>
+  <text x="720" y="156" text-anchor="middle" class="k-mono k-muted" font-size="9.5">kleya-net</text>
+
+  <!-- Center: 3 isolated per-ALPN QUIC connections -->
+  <text x="430" y="42" text-anchor="middle" class="k-sans k-muted" font-size="10.5">Direct UDP hole-punched or encrypted iroh relay</text>
+
+  <line x1="268" y1="78" x2="592" y2="78" class="k-line-core" stroke-width="1.9" marker-start="url(#nt-core-start)" marker-end="url(#nt-core-end)"/>
+  <text x="430" y="72" text-anchor="middle" class="k-mono k-core-text k-halo" font-size="11" font-weight="600">kleya/core/1 · pairing &amp; control</text>
+
+  <line x1="268" y1="118" x2="592" y2="118" class="k-line-node" stroke-width="1.9" marker-start="url(#nt-node-start)" marker-end="url(#nt-node-end)"/>
+  <text x="430" y="112" text-anchor="middle" class="k-mono k-node-text k-halo" font-size="11" font-weight="600">kleya/node/1 · interactive PTYs &amp; exec</text>
+
+  <line x1="268" y1="158" x2="592" y2="158" class="k-line-space" stroke-width="1.9" marker-start="url(#nt-space-start)" marker-end="url(#nt-space-end)"/>
+  <text x="430" y="152" text-anchor="middle" class="k-mono k-space-text k-halo" font-size="11" font-weight="600">kleya/space/1 · bulk .spack &amp; sync</text>
+
+  <text x="430" y="192" text-anchor="middle" class="k-sans k-muted" font-size="10">Separate 136 MiB QUIC window per ALPN</text>
+
+  <!-- Local AF_UNIX sockets below each kleyad -->
+  <rect x="16" y="232" width="112" height="34" rx="17" class="k-surface" stroke-width="1.4"/>
+  <text x="72" y="253" text-anchor="middle" class="k-mono k-ink" font-size="10.5">kleyad.sock</text>
+
+  <rect x="138" y="232" width="136" height="34" rx="17" class="k-surface" stroke-width="1.4"/>
+  <text x="206" y="253" text-anchor="middle" class="k-mono k-ink" font-size="10.5">kleyad-streams.sock</text>
+
+  <rect x="586" y="232" width="112" height="34" rx="17" class="k-surface" stroke-width="1.4"/>
+  <text x="642" y="253" text-anchor="middle" class="k-mono k-ink" font-size="10.5">kleyad.sock</text>
+
+  <rect x="708" y="232" width="136" height="34" rx="17" class="k-surface" stroke-width="1.4"/>
+  <text x="776" y="253" text-anchor="middle" class="k-mono k-ink" font-size="10.5">kleyad-streams.sock</text>
+
+  <!-- Vertical socket arrows -->
+  <line x1="72" y1="229" x2="72" y2="191" class="k-line" stroke-width="1.4" marker-start="url(#nt-arr-start)" marker-end="url(#nt-arr-end)"/>
+  <line x1="206" y1="229" x2="206" y2="191" class="k-line" stroke-width="1.4" marker-start="url(#nt-arr-start)" marker-end="url(#nt-arr-end)"/>
+  <line x1="642" y1="229" x2="642" y2="191" class="k-line" stroke-width="1.4" marker-start="url(#nt-arr-start)" marker-end="url(#nt-arr-end)"/>
+  <line x1="776" y1="229" x2="776" y2="191" class="k-line" stroke-width="1.4" marker-start="url(#nt-arr-start)" marker-end="url(#nt-arr-end)"/>
+</svg>

@@ -1,0 +1,24 @@
+[package]
+name = "library-store"
+version = "0.1.0-rc.9"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+kleya-core = { path = "../kleya-core" }
+node-core = { path = "../node-core" }
+blake3 = "1"
+rustix = { version = "1", features = ["fs", "process"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+nix = { version = "0.31", features = ["fs"] }
+tempfile = "3"

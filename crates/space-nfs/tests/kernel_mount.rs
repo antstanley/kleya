@@ -598,6 +598,9 @@ async fn a_program_on_the_mount_is_complete_and_runs() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn files_and_directories_work_as_usual() {
     const FILES: usize = 600;
+    /// Files that are made in one step. Beside tests that keep the disk busy, all of them took
+    /// longer than a step may.
+    const BATCH: usize = 100;
     const LARGE: usize = 20 * 1024 * 1024 + 7;
     let Some(space) = Served::mounted(false).await else {
         return;
@@ -624,16 +627,18 @@ async fn files_and_directories_work_as_usual() {
 
     let many = space.workspace.join("many");
     let made = many.clone();
+    blocking(move || fs::create_dir(made).unwrap()).await;
+    for first in (0..FILES).step_by(BATCH) {
+        let many = many.clone();
+        blocking(move || {
+            for index in first..first + BATCH {
+                fs::write(many.join(format!("file-{index}")), index.to_string()).unwrap();
+            }
+        })
+        .await;
+    }
     blocking(move || {
-        let many = made;
-        fs::create_dir(&many).unwrap();
-        for index in 0..FILES {
-            fs::write(many.join(format!("file-{index}")), index.to_string()).unwrap();
-        }
         assert_eq!(names_without_attributes(&many).len(), FILES);
-    })
-    .await;
-    blocking(move || {
         fs::remove_dir_all(&many).unwrap();
         assert!(!many.exists());
     })

@@ -9,6 +9,25 @@ use crate::RemoteMachine;
 use kleya_core::Result;
 use std::collections::BTreeSet;
 
+/// What the settings of a machine manage there: variables by their name, and files by their path
+/// below the home directory.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Managed {
+    /// Names of environment variables that have a value.
+    pub variables: BTreeSet<String>,
+    /// Paths as they were written, which can have more than one spelling.
+    pub files: BTreeSet<String>,
+}
+
+impl From<&RemoteMachine> for Managed {
+    fn from(machine: &RemoteMachine) -> Self {
+        Self {
+            variables: machine.env.keys().cloned().collect(),
+            files: machine.files.keys().cloned().collect(),
+        }
+    }
+}
+
 /// Every directory that leads to `path`, without the home directory.
 pub fn directories_to(path: &str) -> impl Iterator<Item = &str> {
     path.match_indices('/').map(|(at, _)| &path[..at])
@@ -17,25 +36,25 @@ pub fn directories_to(path: &str) -> impl Iterator<Item = &str> {
 /// Variables of the machine settings that move the files of one of `harnesses`.
 pub fn moved<'a>(
     harnesses: &'a [HarnessId],
-    machine: &'a RemoteMachine,
+    machine: &'a Managed,
 ) -> impl Iterator<Item = &'static str> + 'a {
     let variables = harnesses
         .iter()
         .flat_map(|harness| harness.directory_variables().iter().copied());
     let all = ["HOME"].into_iter().chain(variables);
-    all.filter(|name| machine.env.contains_key(*name))
+    all.filter(|name| machine.variables.contains(*name))
 }
 
 /// Files of the machine settings that are, or stand in the way of, one of `paths`. Names that
 /// differ only by case are one file on most Macs, and count as one everywhere.
-pub fn managed<'a>(paths: impl Iterator<Item = &'a str>, machine: &RemoteMachine) -> Vec<String> {
+pub fn managed<'a>(paths: impl Iterator<Item = &'a str>, machine: &Managed) -> Vec<String> {
     let mut names: BTreeSet<&str> = BTreeSet::new();
     for path in paths {
         names.insert(path);
         names.extend(config_names(path).unwrap_or_default());
     }
     let ways: BTreeSet<&str> = names.iter().copied().flat_map(directories_to).collect();
-    let managed = machine.files.keys().filter(|file| {
+    let managed = machine.files.iter().filter(|file| {
         // Written as in the document, which can have more than one spelling of a path.
         let file: Vec<_> = file
             .split('/')
@@ -56,13 +75,14 @@ pub fn conflicts_with(library: &Library, machine: &RemoteMachine) -> Result<Vec<
     // Only the text of entries depends on these, and not where a file is.
     let anywhere = NodePaths::new("/home/node", "/home/node/state")?;
     let rendered = render(library, &anywhere)?;
+    let machine = Managed::from(machine);
     let files = rendered.files.keys().map(String::as_str);
     let configs = rendered.tables.iter().map(|table| table.files[0]);
-    let mut found: Vec<String> = moved(&library.index().harnesses, machine)
+    let mut found: Vec<String> = moved(&library.index().harnesses, &machine)
         .map(str::to_owned)
         .collect();
-    found.extend(managed(files.chain(configs), machine));
-    debug_assert!(found.len() <= machine.env.len() + machine.files.len());
+    found.extend(managed(files.chain(configs), &machine));
+    debug_assert!(found.len() <= machine.variables.len() + machine.files.len());
     Ok(found)
 }
 
@@ -90,6 +110,7 @@ mod tests {
                 count += 1;
                 let text = serde_json::json!({ "version": 1, "env": { *name: "x" } });
                 let machine = RemoteMachine::parse(text.to_string().as_bytes()).unwrap();
+                let machine = Managed::from(&machine);
                 let others = HarnessId::ALL.into_iter().filter(|other| *other != harness);
                 let others: Vec<_> = others.collect();
                 assert_eq!(moved(&[harness], &machine).collect::<Vec<_>>(), [*name]);

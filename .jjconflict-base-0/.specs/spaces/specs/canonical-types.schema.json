@@ -1,0 +1,2736 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kleya.dev/schemas/spaces-canonical-types.schema.json",
+  "title": "kleya-spaced canonical types",
+  "description": "Authoritative configuration, S3 object, kleya/space/1 wire-frame, and local IPC definitions for kleya-spaced.",
+  "$defs": {
+    "SpaceName": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+      "maxLength": 63
+    },
+    "WorkspaceName": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$",
+      "maxLength": 63,
+      "not": {
+        "enum": ["repo", "artifacts", "shared"]
+      }
+    },
+    "SpaceId": {
+      "type": "string",
+      "description": "Lowercase hexadecimal encoding of the 32-byte BLAKE3 digest of the canonical root HybridSigningPublicKey.",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "HybridSigningPublicKey": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["alg", "mldsa65_pub_b64", "ed25519_pub_b64"],
+      "properties": {
+        "alg": { "const": "mldsa65-ed25519" },
+        "mldsa65_pub_b64": { "type": "string", "minLength": 2604, "maxLength": 2604 },
+        "ed25519_pub_b64": { "type": "string", "minLength": 44, "maxLength": 44 }
+      }
+    },
+    "HybridSignature": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["alg", "mldsa65_sig_b64", "ed25519_sig_b64"],
+      "properties": {
+        "alg": { "const": "mldsa65-ed25519" },
+        "mldsa65_sig_b64": { "type": "string", "minLength": 4412, "maxLength": 4412 },
+        "ed25519_sig_b64": { "type": "string", "minLength": 88, "maxLength": 88 }
+      }
+    },
+    "SliceKind": {
+      "type": "string",
+      "enum": ["union-cas", "coord", "leased-workspace", "local-scratch"]
+    },
+    "LeaseMode": {
+      "type": "string",
+      "enum": ["optimistic", "strict"]
+    },
+    "WorkspaceLeaseState": {
+      "type": "string",
+      "enum": ["held", "paused", "fenced", "absent"],
+      "description": "Whether programs may go on in a workspace on this host: it is held and writable; a strict one is read-only until its lease could be checked; another host has taken it; or the daemon does not hold it."
+    },
+    "MountSupport": {
+      "type": "object",
+      "description": "Whether the host of a daemon can mount a Space. A daemon that does not send it is an earlier one.",
+      "additionalProperties": false,
+      "required": ["result"],
+      "properties": {
+        "result": { "enum": ["yes", "impossible", "failed"] },
+        "reason": { "type": "string", "minLength": 1, "maxLength": 1024 }
+      },
+      "if": { "properties": { "result": { "const": "yes" } } },
+      "else": { "required": ["reason"] }
+    },
+    "LocalCopyRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "space_id",
+        "path",
+        "copy_id",
+        "boot_id"
+      ],
+      "properties": {
+        "version": {
+          "const": 1
+        },
+        "space_id": {
+          "$ref": "#/$defs/SpaceId"
+        },
+        "path": {
+          "type": "string",
+          "pattern": "^/",
+          "maxLength": 4096
+        },
+        "copy_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "boot_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$",
+          "description": "/proc/sys/kernel/random/boot_id when the files of the copy were written. It is renewed when they are copied in anew after a restart of the host."
+        }
+      }
+    },
+    "CopyProblem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "reason"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "description": "Below the root of the copy. Bytes that are not UTF-8 are replaced."
+        },
+        "reason": {
+          "enum": [
+            "no-content",
+            "unsupported-name",
+            "too-large",
+            "unreadable",
+            "other-mount",
+            "jj",
+            "changing",
+            "not-stored-here",
+            "kept"
+          ]
+        }
+      }
+    },
+    "LocalCopyStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "state",
+        "copying",
+        "files",
+        "bytes",
+        "files_total",
+        "bytes_total",
+        "problem_count",
+        "problems"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "pattern": "^/",
+          "maxLength": 4096
+        },
+        "state": {
+          "enum": [
+            "copying",
+            "ready",
+            "failing",
+            "failed",
+            "ending",
+            "kept",
+            "left"
+          ]
+        },
+        "copying": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WorkspaceName"
+          }
+        },
+        "failed": {
+          "type": "array",
+          "description": "Workspaces that could not be copied in. last_error says why.",
+          "items": {
+            "$ref": "#/$defs/WorkspaceName"
+          }
+        },
+        "files": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "files_total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "bytes_total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "last_pass_at": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "last_pass_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "problem_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "problems": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "$ref": "#/$defs/CopyProblem"
+          }
+        },
+        "last_error": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 1024
+        }
+      }
+    },
+    "VcsMode": {
+      "type": "string",
+      "enum": ["jj", "git", "both"]
+    },
+    "AuthorIdentity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["author_name", "author_email"],
+      "properties": {
+        "author_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "not": { "pattern": "[\\u0000-\\u001f\\u007f]" }
+        },
+        "author_email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 256,
+          "not": { "pattern": "[\\u0000-\\u001f\\u007f\\s]" }
+        }
+      }
+    },
+    "SiteLabel": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+      "maxLength": 63,
+      "not": { "const": "s3" }
+    },
+    "HydrationStrategy": { "enum": ["adaptive", "prefer", "fallback", "never"] },
+    "HydrationReader": {
+      "anyOf": [
+        { "const": "*" },
+        { "$ref": "#/$defs/SiteLabel" },
+        { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" }
+      ]
+    },
+    "HydrationSource": { "anyOf": [{ "const": "s3" }, { "$ref": "#/$defs/HydrationReader" }] },
+    "HydrationRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reader", "source", "strategy"],
+      "properties": {
+        "reader": { "$ref": "#/$defs/HydrationReader" },
+        "source": { "$ref": "#/$defs/HydrationSource" },
+        "strategy": { "$ref": "#/$defs/HydrationStrategy" },
+        "max_concurrency": { "type": "integer", "minimum": 1, "maximum": 64, "default": 16 }
+      },
+      "if": { "required": ["strategy"], "properties": { "strategy": { "const": "never" } } },
+      "then": { "not": { "required": ["max_concurrency"] } }
+    },
+    "HostFilesTool": { "enum": ["pnpm", "uv", "cargo"] },
+    "HostFilesConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "disabled": {
+          "type": "array",
+          "uniqueItems": true,
+          "maxItems": 3,
+          "default": [],
+          "items": { "$ref": "#/$defs/HostFilesTool" },
+          "description": "Tools that keep their files in the mount."
+        }
+      }
+    },
+    "HostFilesStatus": {
+      "type": "object",
+      "description": "What one workspace has outside the mount.",
+      "additionalProperties": false,
+      "required": ["workspace", "path", "bytes", "complete"],
+      "properties": {
+        "workspace": { "$ref": "#/$defs/WorkspaceName" },
+        "path": { "type": "string", "pattern": "^/", "maxLength": 4096 },
+        "left": {
+          "type": "boolean",
+          "default": false,
+          "description": "Whether this is what a deletion could not remove."
+        },
+        "bytes": {
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/HostFilesTool" },
+          "additionalProperties": { "type": "integer", "minimum": 0 }
+        },
+        "complete": { "type": "boolean", "description": "False if the sizes are lower bounds." }
+      }
+    },
+    "HostFilesPlace": {
+      "type": "object",
+      "description": "The directory for the host files of a workspace, or why it cannot be used.",
+      "additionalProperties": false,
+      "required": ["tools"],
+      "properties": {
+        "path": { "type": "string", "pattern": "^/", "maxLength": 4096 },
+        "created": {
+          "type": "boolean",
+          "default": false,
+          "description": "Whether this request has created the directory."
+        },
+        "error": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "tools": {
+          "type": "array",
+          "uniqueItems": true,
+          "description": "The tools that the Space has not disabled. Empty with an error.",
+          "items": { "$ref": "#/$defs/HostFilesTool" }
+        }
+      },
+      "oneOf": [{ "required": ["path"] }, { "required": ["error"] }]
+    },
+    "HydrationPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "local_site": { "$ref": "#/$defs/SiteLabel" },
+        "rules": {
+          "type": "array",
+          "maxItems": 64,
+          "default": [],
+          "items": { "$ref": "#/$defs/HydrationRule" },
+          "description": "The first rule whose reader and source both match applies. Without one a source is adaptive."
+        }
+      }
+    },
+    "HydrationSourceStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source", "strategy", "inflight", "hits", "misses", "failures", "hedge_wins"],
+      "properties": {
+        "source": {
+          "anyOf": [
+            { "const": "s3" },
+            {
+              "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId"
+            }
+          ]
+        },
+        "site": { "$ref": "#/$defs/SiteLabel" },
+        "strategy": { "$ref": "#/$defs/HydrationStrategy" },
+        "inflight": { "type": "integer", "minimum": 0 },
+        "hits": { "type": "integer", "minimum": 0 },
+        "misses": { "type": "integer", "minimum": 0 },
+        "failures": { "type": "integer", "minimum": 0 },
+        "hedge_wins": { "type": "integer", "minimum": 0 },
+        "latency_p50_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Absent below HYDRATION_SAMPLES_MIN recent outcomes, like latency_p95_ms."
+        },
+        "latency_p95_ms": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "CacheStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["used_bytes", "limit_bytes", "evicted_chunks", "uncached_chunks"],
+      "properties": {
+        "used_bytes": { "type": "integer", "minimum": 0 },
+        "limit_bytes": { "type": "integer", "minimum": 1 },
+        "evicted_chunks": { "type": "integer", "minimum": 0 },
+        "uncached_chunks": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "HydrationStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sources", "policy_blocked_reads", "cache"],
+      "properties": {
+        "cache": { "$ref": "#/$defs/CacheStatus" },
+        "site": { "$ref": "#/$defs/SiteLabel" },
+        "sources": { "type": "array", "items": { "$ref": "#/$defs/HydrationSourceStatus" } },
+        "policy_blocked_reads": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "SpaceConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["space_name", "space_id", "bucket", "prefix", "key_store"],
+      "properties": {
+        "space_name": { "$ref": "#/$defs/SpaceName" },
+        "space_id": { "$ref": "#/$defs/SpaceId" },
+        "bucket": {
+          "type": "string",
+          "minLength": 1,
+          "not": { "pattern": "--xa?-s3$" }
+        },
+        "prefix": { "type": "string" },
+        "endpoint_url": { "type": ["string", "null"], "format": "uri" },
+        "region": { "type": ["string", "null"], "minLength": 1 },
+        "key_store": {
+          "enum": ["macos-keychain", "windows-credential-manager", "op", "file"]
+        },
+        "key_selector": { "type": ["string", "null"], "minLength": 1 },
+        "cache_max_gib": { "type": "integer", "minimum": 1, "maximum": 16384, "default": 20 },
+        "commit_signing": { "type": "boolean", "default": true },
+        "credential_sources": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/SessionSources"
+        },
+        "author_template": {
+          "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/AuthorIdentity" }]
+        },
+        "hydration": { "$ref": "#/$defs/HydrationPolicy" },
+        "host_files": { "$ref": "#/$defs/HostFilesConfig" }
+      },
+      "if": {
+        "required": ["key_store"],
+        "properties": { "key_store": { "const": "op" } }
+      },
+      "then": {
+        "required": ["key_selector"],
+        "properties": {
+          "key_selector": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "KeyEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "space_id", "mldsa65_seed_b64", "ed25519_seed_b64", "master_aead_key_b64"],
+      "properties": {
+        "version": { "const": 1 },
+        "space_id": { "$ref": "#/$defs/SpaceId" },
+        "mldsa65_seed_b64": {
+          "type": "string",
+          "description": "Base64 encoding of the 32-byte FIPS 204 ML-DSA-65 seed reconstructed via PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &seed).",
+          "minLength": 44,
+          "maxLength": 44
+        },
+        "ed25519_seed_b64": { "type": "string", "minLength": 44, "maxLength": 44 },
+        "master_aead_key_b64": { "type": "string", "minLength": 44, "maxLength": 44 }
+      }
+    },
+    "SealedEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "salt_b64", "nonce_b64", "ciphertext_b64", "key_id"],
+      "properties": {
+        "version": { "const": 1 },
+        "salt_b64": { "type": "string", "minLength": 44, "maxLength": 44 },
+        "nonce_b64": { "type": "string", "minLength": 16, "maxLength": 16 },
+        "ciphertext_b64": { "type": "string", "minLength": 1 },
+        "key_id": { "$ref": "#/$defs/KeyId" }
+      }
+    },
+    "StoreCopyWindow": {
+      "type": "object",
+      "description": "Objects stored from copied_after to copied_before (Unix seconds, inclusive) were copied from another bucket. copied_after <= copied_before, and the span is at most 604800 seconds.",
+      "additionalProperties": false,
+      "required": ["copied_after", "copied_before"],
+      "properties": {
+        "copied_after": { "type": "integer", "minimum": 0 },
+        "copied_before": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "SpaceManifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "space_id",
+        "space_name",
+        "root_public_key",
+        "vcs",
+        "created_at",
+        "key_check_b64",
+        "default_ignore",
+        "store_copies",
+        "signature"
+      ],
+      "properties": {
+        "version": { "const": 1 },
+        "space_id": { "$ref": "#/$defs/SpaceId" },
+        "space_name": { "$ref": "#/$defs/SpaceName" },
+        "root_public_key": { "$ref": "#/$defs/HybridSigningPublicKey" },
+        "vcs": { "$ref": "#/$defs/VcsMode" },
+        "created_at": { "type": "integer", "minimum": 0 },
+        "key_check_b64": { "type": "string", "minLength": 1 },
+        "default_ignore": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "store_copies": {
+          "type": "array",
+          "maxItems": 16,
+          "items": { "$ref": "#/$defs/StoreCopyWindow" }
+        },
+        "signature": { "$ref": "#/$defs/HybridSignature" }
+      }
+    },
+    "SpaceGrant": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "space_id", "member", "member_public_key", "role", "workspaces", "issued_at", "expires_at", "signature", "key_id", "revocations"],
+      "properties": {
+        "version": { "const": 1 },
+        "space_id": { "$ref": "#/$defs/SpaceId" },
+        "member": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId"
+        },
+        "member_public_key": { "$ref": "#/$defs/HybridSigningPublicKey" },
+        "role": { "enum": ["writer", "reader"] },
+        "workspaces": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/WorkspaceName" }
+        },
+        "site": {
+          "$ref": "#/$defs/SiteLabel",
+          "description": "Network location of member, for hydration rules only. Left out of the signed CBOR body when unset."
+        },
+        "issued_at": { "type": "integer", "minimum": 0 },
+        "expires_at": { "type": "integer", "minimum": 0 },
+        "signature": { "$ref": "#/$defs/HybridSignature" },
+        "key_id": { "$ref": "#/$defs/KeyId" },
+        "revocations": {
+          "description": "key_id of each MemberRevocation of member or of everybody in the access record that key_id names. Every other one ends the grant.",
+          "type": "array",
+          "maxItems": 255,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/KeyId" }
+        }
+      }
+    },
+    "KeyId": {
+      "description": "Names one key generation. 32 zeros for the first, otherwise random. IDs have no order; SpaceAccess.replaces gives it.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "BranchKey": {
+      "type": "object",
+      "description": "k_obj_root of one generation, for a worker request.",
+      "additionalProperties": false,
+      "required": ["key_id", "k_obj_root_b64"],
+      "properties": {
+        "key_id": { "$ref": "#/$defs/KeyId" },
+        "k_obj_root_b64": { "type": "string", "minLength": 44, "maxLength": 44 }
+      }
+    },
+    "EndpointToken": {
+      "type": "string",
+      "description": "<endpoint_mac>: keyed hash of an IrohEndpointId under k_name.",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "MemberRevocation": {
+      "type": "object",
+      "description": "Ends every SpaceGrant of member, or of everybody if member is null, that does not list key_id in revocations. key_id is that of the record that added the entry. Each pair of key_id and member occurs once, and a key_id more than once only if one of its entries is for everybody.",
+      "additionalProperties": false,
+      "required": ["member", "key_id", "revoked_at"],
+      "properties": {
+        "member": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/EndpointToken" }] },
+        "key_id": { "$ref": "#/$defs/KeyId" },
+        "revoked_at": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "KeyDelivery": {
+      "type": "object",
+      "description": "k_obj_root || k_wire_psk of SpaceAccess.key_id, encapsulated for one member. 'Access record and key generations' gives the associated data.",
+      "additionalProperties": false,
+      "required": ["member", "member_keys_digest", "mlkem768_ciphertext_b64", "sealed_keys_b64"],
+      "properties": {
+        "member": { "$ref": "#/$defs/EndpointToken" },
+        "member_keys_digest": {
+          "description": "BLAKE3 of the canonical CBOR array of the member's HybridSigningPublicKey and its ML-KEM-768 key.",
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+        },
+        "mlkem768_ciphertext_b64": { "type": "string", "minLength": 1452, "maxLength": 1452 },
+        "sealed_keys_b64": {
+          "description": "12-byte nonce, 64 bytes of ciphertext and 16-byte tag.",
+          "type": "string",
+          "minLength": 124,
+          "maxLength": 124
+        }
+      }
+    },
+    "AccessLease": {
+      "type": "object",
+      "description": "Mark of the last good lease of a workspace that a revoked member held.",
+      "additionalProperties": false,
+      "required": ["workspace", "mark"],
+      "properties": {
+        "workspace": { "$ref": "#/$defs/WorkspaceName" },
+        "mark": { "$ref": "#/$defs/LeaseMark" }
+      }
+    },
+    "AccessDetails": {
+      "type": "object",
+      "description": "Plaintext of SpaceAccess.details.",
+      "additionalProperties": false,
+      "required": ["older_keys_b64", "leases"],
+      "properties": {
+        "older_keys_b64": {
+          "description": "k_obj_root of each generation in SpaceAccess.replaces, 32 bytes each, in the same order and number.",
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 255,
+          "items": { "type": "string", "minLength": 44, "maxLength": 44 }
+        },
+        "leases": {
+          "description": "At most one entry for each workspace.",
+          "type": "array",
+          "maxItems": 256,
+          "items": { "$ref": "#/$defs/AccessLease" }
+        }
+      }
+    },
+    "SpaceAccess": {
+      "type": "object",
+      "description": "Root-signed access.signed, record tag space-access. Generation 1 has no record.",
+      "additionalProperties": false,
+      "required": ["version", "space_id", "key_id", "replaces", "issued_at", "revocations", "deliveries", "details", "signature"],
+      "properties": {
+        "version": { "const": 1 },
+        "space_id": { "$ref": "#/$defs/SpaceId" },
+        "key_id": { "description": "Never the ID of the first generation.", "$ref": "#/$defs/KeyId" },
+        "replaces": {
+          "description": "IDs of all generations before this one, each after those that its own record replaces. The first item is the ID of the first generation.",
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 255,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/KeyId" }
+        },
+        "issued_at": { "type": "integer", "minimum": 0 },
+        "revocations": {
+          "type": "array",
+          "description": "Every entry of every known record in replaces, then the new ones, if any. Entries are never removed. At most ACCESS_REVOCATIONS_MAX.",
+          "maxItems": 512,
+          "items": { "$ref": "#/$defs/MemberRevocation" }
+        },
+        "deliveries": {
+          "type": "array",
+          "maxItems": 256,
+          "items": { "$ref": "#/$defs/KeyDelivery" }
+        },
+        "details": {
+          "description": "AccessDetails, sealed under key_id of this record.",
+          "$ref": "#/$defs/SealedEnvelope"
+        },
+        "signature": { "$ref": "#/$defs/HybridSignature" }
+      }
+    },
+    "RemovedMember": {
+      "type": "object",
+      "description": "A lost revocation that the owner restates with kleya space recover --lost-record --revoked.",
+      "additionalProperties": false,
+      "required": ["endpoint_id", "revoked_at"],
+      "properties": {
+        "endpoint_id": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" },
+        "revoked_at": { "description": "Not later than the store's time.", "type": "integer", "minimum": 0 }
+      }
+    },
+    "UnlistedGeneration": {
+      "type": "object",
+      "description": "A generation that stored objects name and no known access record lists. Only proof = opens shows that it was in use. example is the key of the object that opened, or of the oldest one.",
+      "additionalProperties": false,
+      "required": ["key_id", "proof", "objects", "first_stored_at", "last_stored_at", "example"],
+      "properties": {
+        "key_id": { "$ref": "#/$defs/KeyId" },
+        "proof": { "enum": ["untested", "opens", "fails"] },
+        "objects": { "type": "integer", "minimum": 1 },
+        "first_stored_at": { "type": "integer", "minimum": 0 },
+        "last_stored_at": { "type": "integer", "minimum": 0 },
+        "example": { "type": "string", "minLength": 1 }
+      }
+    },
+    "StoredWriting": {
+      "type": "object",
+      "description": "A stored lease or shared root, judged as it will be once every earlier grant has ended. All but key are null as far as they cannot be read or verified; workspace is null for a shared root, and epoch is its seq.",
+      "additionalProperties": false,
+      "required": ["key", "workspace", "writer", "by_owner", "stored_at", "epoch", "snapshot", "reason", "overtaken"],
+      "properties": {
+        "key": { "type": "string", "minLength": 1 },
+        "workspace": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/WorkspaceName" }] },
+        "writer": { "anyOf": [{ "type": "null" }, { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" }] },
+        "by_owner": {
+          "description": "Whether a command on a machine with the root key wrote it. writer is null then.",
+          "type": "boolean"
+        },
+        "stored_at": { "type": ["integer", "null"], "minimum": 0 },
+        "epoch": { "type": ["integer", "null"], "minimum": 0 },
+        "snapshot": { "anyOf": [{ "type": "null" }, { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }] },
+        "reason": {
+          "description": "Null if it will count.",
+          "enum": [null, "missing", "time", "multipart", "grant", "invalid", "rolled-back", "revoked"]
+        },
+        "overtaken": {
+          "description": "The newest generation that was in use when the object was stored, if the object is of an older one, and the store's time of its first object.",
+          "anyOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["key_id", "since"],
+              "properties": {
+                "key_id": { "$ref": "#/$defs/KeyId" },
+                "since": { "type": "integer", "minimum": 0 }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "UnprovenWriter": {
+      "type": "object",
+      "description": "A host whose stored records will count although nothing shows that it had access when it stored them. objects is their number, and example is the key of the newest.",
+      "additionalProperties": false,
+      "required": ["endpoint_id", "objects", "last_stored_at", "example"],
+      "properties": {
+        "endpoint_id": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" },
+        "objects": { "type": "integer", "minimum": 1 },
+        "last_stored_at": { "type": "integer", "minimum": 0 },
+        "example": { "type": "string", "minLength": 1 }
+      }
+    },
+    "UndeliveredMember": {
+      "type": "object",
+      "description": "A live member without a delivery, or a record that may belong to one. key is the object key of the presence or lease. endpoint_id is null when the record could not be read.",
+      "additionalProperties": false,
+      "required": ["key", "endpoint_id", "reason"],
+      "properties": {
+        "key": { "type": "string", "minLength": 1 },
+        "endpoint_id": {
+          "anyOf": [
+            { "type": "null" },
+            { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" }
+          ]
+        },
+        "reason": { "enum": ["unreadable", "unknown-key", "no-presence", "over-limit", "not-in-record"] }
+      }
+    },
+    "SpaceMember": {
+      "type": "object",
+      "description": "One live member, as listed by kleya space members --json. node is the host ID of this host's binding for the endpoint, or null.",
+      "additionalProperties": false,
+      "required": ["endpoint_id", "node", "role", "workspaces", "shared_write", "expires_at", "current_keys"],
+      "properties": {
+        "endpoint_id": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" },
+        "node": { "type": ["string", "null"], "minLength": 1 },
+        "role": { "enum": ["writer", "reader"] },
+        "workspaces": { "type": "array", "items": { "$ref": "#/$defs/WorkspaceName" } },
+        "shared_write": { "type": "boolean", "description": "Whether the grant is a writer grant that is not limited to workspaces." },
+        "expires_at": { "type": "integer", "minimum": 0 },
+        "current_keys": { "type": "boolean" }
+      }
+    },
+    "PeerPresence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["space_id", "endpoint_id", "member_public_key", "leased_workspaces", "updated_at", "signature", "key_id", "mlkem768_encaps_key_b64"],
+      "properties": {
+        "space_id": { "$ref": "#/$defs/SpaceId" },
+        "endpoint_id": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId"
+        },
+        "member_public_key": { "$ref": "#/$defs/HybridSigningPublicKey" },
+        "grant": {
+          "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/SpaceGrant" }]
+        },
+        "relay_url": { "type": ["string", "null"], "format": "uri" },
+        "direct_addrs": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "leased_workspaces": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/WorkspaceName" }
+        },
+        "updated_at": { "type": "integer", "minimum": 0 },
+        "signature": { "$ref": "#/$defs/HybridSignature" },
+        "key_id": { "$ref": "#/$defs/KeyId" },
+        "mlkem768_encaps_key_b64": { "type": "string", "minLength": 1580, "maxLength": 1580 }
+      }
+    },
+    "WorkspaceLease": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["space_id", "workspace", "holder", "holder_public_key", "epoch", "mode", "vcs", "root_snapshot", "updated_at", "signer_public_key", "signature"],
+      "properties": {
+        "space_id": { "$ref": "#/$defs/SpaceId" },
+        "workspace": { "$ref": "#/$defs/WorkspaceName" },
+        "holder": {
+          "anyOf": [
+            { "type": "null" },
+            { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" }
+          ]
+        },
+        "holder_public_key": {
+          "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/HybridSigningPublicKey" }]
+        },
+        "epoch": { "type": "integer", "minimum": 1 },
+        "mode": { "$ref": "#/$defs/LeaseMode" },
+        "vcs": { "$ref": "#/$defs/VcsMode" },
+        "root_snapshot": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+        },
+        "updated_at": { "type": "integer", "minimum": 0 },
+        "signer_public_key": { "$ref": "#/$defs/HybridSigningPublicKey" },
+        "grant": {
+          "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/SpaceGrant" }]
+        },
+        "signature": { "$ref": "#/$defs/HybridSignature" }
+      },
+      "if": {
+        "required": ["holder"],
+        "properties": { "holder": { "type": "null" } }
+      },
+      "then": { "properties": { "holder_public_key": { "type": "null" } } },
+      "else": { "properties": { "holder_public_key": { "$ref": "#/$defs/HybridSigningPublicKey" } } }
+    },
+    "LeaseMark": {
+      "type": "object",
+      "description": "updated_at is the value of WorkspaceLease.updated_at, in Unix seconds. 'Lease marks' gives the order and the written form.",
+      "additionalProperties": false,
+      "required": ["epoch", "updated_at", "root_snapshot"],
+      "properties": {
+        "epoch": { "type": "integer", "minimum": 1 },
+        "updated_at": { "type": "integer", "minimum": 0 },
+        "root_snapshot": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+        }
+      }
+    },
+    "LeaseMarks": {
+      "type": "object",
+      "description": "Host-local lease-marks.json. Keys of marks are <ws_mac> tokens.",
+      "additionalProperties": false,
+      "required": ["version", "space_id", "marks"],
+      "properties": {
+        "version": { "const": 1 },
+        "space_id": { "$ref": "#/$defs/SpaceId" },
+        "marks": {
+          "type": "object",
+          "maxProperties": 4096,
+          "propertyNames": { "pattern": "^[0-9a-f]{64}$" },
+          "additionalProperties": { "$ref": "#/$defs/LeaseMark" }
+        },
+        "roots": { "$ref": "#/$defs/RootMarks" }
+      }
+    },
+    "RootMark": {
+      "type": "object",
+      "description": "Mark of one SliceRoot. 'Lease marks' gives the order, with seq in place of epoch.",
+      "additionalProperties": false,
+      "required": ["seq", "updated_at", "root_snapshot"],
+      "properties": {
+        "seq": { "type": "integer", "minimum": 1 },
+        "updated_at": { "type": "integer", "minimum": 0 },
+        "root_snapshot": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
+      }
+    },
+    "RootMarks": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "union-cas": { "$ref": "#/$defs/RootMark" },
+        "coord": { "$ref": "#/$defs/RootMark" }
+      }
+    },
+    "RootPlan": {
+      "type": "object",
+      "description": "Repair of one root. base_snapshot is null when the slice becomes empty or cannot be restored under the request; base_seq, base_created_at and base_author come from its header. lost_from is the snapshot that lost_files, lost_parts and lost_digest are about.",
+      "additionalProperties": false,
+      "required": [
+        "slice", "reason", "source", "mark", "base_snapshot", "base_seq", "base_created_at",
+        "base_author", "newer", "lost_from", "lost_files", "lost_files_total", "lost_parts",
+        "lost_digest", "root_etag"
+      ],
+      "properties": {
+        "slice": { "enum": ["union-cas", "coord"] },
+        "reason": {
+          "description": "older-objects: the root passes, but union-cas goes back behind it.",
+          "enum": [
+            "missing", "time", "multipart", "grant", "invalid", "rolled-back", "incomplete",
+            "revoked", "older-objects"
+          ]
+        },
+        "source": { "enum": ["mark", "store", "other", "empty", "none"] },
+        "mark": {
+          "description": "Newest mark by which the root was judged, or null if neither the host nor the operator has one.",
+          "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/RootMark" }]
+        },
+        "base_snapshot": {
+          "anyOf": [
+            { "type": "null" },
+            { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
+          ]
+        },
+        "base_seq": { "type": ["integer", "null"], "minimum": 1 },
+        "base_created_at": { "type": ["integer", "null"], "minimum": 0 },
+        "base_author": {
+          "anyOf": [
+            { "type": "null" },
+            { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" }
+          ]
+        },
+        "newer": {
+          "description": "Newest complete snapshot, if it is newer than base_snapshot. mark is the value for --mark that selects it.",
+          "anyOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["created_at", "author", "mark"],
+              "properties": {
+                "created_at": { "type": "integer", "minimum": 0 },
+                "author": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" },
+                "mark": { "$ref": "#/$defs/RootMark" }
+              }
+            }
+          ]
+        },
+        "lost_from": {
+          "anyOf": [
+            { "type": "null" },
+            { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
+          ]
+        },
+        "lost_files": {
+          "description": "Paths in the mount.",
+          "type": "array",
+          "maxItems": 10000,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "lost_files_total": { "type": "integer", "minimum": 0 },
+        "lost_parts": {
+          "description": "Parts of the listing that are gone. The files that they listed are not known.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "lost_digest": {
+          "description": "BLAKE3 digest of the canonical CBOR array of all lost paths in byte order, including those over the limit of lost_files, or null when nothing is lost.",
+          "anyOf": [
+            { "type": "null" },
+            { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
+          ]
+        },
+        "root_etag": { "type": ["string", "null"], "minLength": 1 }
+      }
+    },
+    "SliceRoot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["space_id", "slice", "seq", "root_snapshot", "previous", "updated_at", "author_endpoint", "signer_public_key", "signature"],
+      "properties": {
+        "space_id": { "$ref": "#/$defs/SpaceId" },
+        "slice": {
+          "type": "string",
+          "enum": ["union-cas", "coord"]
+        },
+        "seq": { "type": "integer", "minimum": 1 },
+        "root_snapshot": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+        },
+        "repaired_seq": {
+          "description": "seq of the newest root in this slice's history that replaced a missing or refused one.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "previous": {
+          "description": "Snapshots of the roots directly before this one, the latest first, and none from before repaired_seq.",
+          "type": "array",
+          "maxItems": 64,
+          "items": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
+        },
+        "updated_at": { "type": "integer", "minimum": 0 },
+        "author_endpoint": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId"
+        },
+        "signer_public_key": { "$ref": "#/$defs/HybridSigningPublicKey" },
+        "grant": {
+          "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/SpaceGrant" }]
+        },
+        "signature": { "$ref": "#/$defs/HybridSignature" }
+      }
+    },
+    "OpHeadRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["space_id", "op_id", "workspace", "created_at", "signer_public_key", "signature"],
+      "properties": {
+        "space_id": { "$ref": "#/$defs/SpaceId" },
+        "op_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64,128}$"
+        },
+        "workspace": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/WorkspaceName" }] },
+        "created_at": { "type": "integer", "minimum": 0 },
+        "signer_public_key": { "$ref": "#/$defs/HybridSigningPublicKey" },
+        "grant": {
+          "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/SpaceGrant" }]
+        },
+        "signature": { "$ref": "#/$defs/HybridSignature" }
+      }
+    },
+    "ClaimName": { "type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$" },
+    "ClaimRecord": {
+      "type": "object",
+      "description": "Record of one file in shared/claims/.",
+      "additionalProperties": false,
+      "required": [
+        "space_id", "name", "workspace", "state", "content_b64", "claimed_at",
+        "author_endpoint", "signer_public_key", "grant", "signature"
+      ],
+      "properties": {
+        "space_id": { "$ref": "#/$defs/SpaceId" },
+        "name": { "$ref": "#/$defs/ClaimName" },
+        "workspace": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/WorkspaceName" }] },
+        "state": { "enum": ["held", "released"] },
+        "content_b64": { "type": "string", "maxLength": 5464 },
+        "claimed_at": { "type": "integer", "minimum": 0 },
+        "author_endpoint": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId"
+        },
+        "signer_public_key": { "$ref": "#/$defs/HybridSigningPublicKey" },
+        "grant": { "$ref": "#/$defs/SpaceGrant" },
+        "signature": { "$ref": "#/$defs/HybridSignature" }
+      }
+    },
+    "ChunkRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["offset", "len", "blake3"],
+      "properties": {
+        "offset": { "type": "integer", "minimum": 0 },
+        "len": { "type": "integer", "minimum": 1, "maximum": 262144 },
+        "blake3": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+        }
+      }
+    },
+    "InodeEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "mode", "size", "mtime_ns", "payload"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "not": { "pattern": "[/\\u0000]" } },
+        "mode": { "type": "integer", "minimum": 0 },
+        "size": { "type": "integer", "minimum": 0, "maximum": 17179869184 },
+        "mtime_ns": { "type": "integer", "minimum": 0 },
+        "payload": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "data_b64"],
+              "properties": {
+                "kind": { "const": "inline" },
+                "data_b64": { "type": "string", "maxLength": 1368 }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "blake3"],
+              "properties": {
+                "kind": { "const": "single-chunk" },
+                "blake3": {
+                  "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "manifest_blake3"],
+              "properties": {
+                "kind": { "const": "chunked" },
+                "manifest_blake3": {
+                  "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "target"],
+              "properties": {
+                "kind": { "const": "symlink" },
+                "target": { "type": "string", "minLength": 1 }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "children_blake3"],
+              "properties": {
+                "kind": { "const": "dir" },
+                "children_blake3": {
+                  "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "SnapshotHeader": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["space_id", "slice", "epoch", "seq", "root_tree", "created_at", "author_endpoint", "signer_public_key", "signature"],
+      "properties": {
+        "space_id": { "$ref": "#/$defs/SpaceId" },
+        "slice": {
+          "type": "string",
+          "enum": ["union-cas", "coord", "leased-workspace"]
+        },
+        "workspace": {
+          "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/WorkspaceName" }]
+        },
+        "epoch": { "type": "integer", "minimum": 0 },
+        "seq": { "type": "integer", "minimum": 1 },
+        "parent_snapshot": {
+          "anyOf": [
+            { "type": "null" },
+            { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
+          ]
+        },
+        "root_tree": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+        },
+        "linked_tree": {
+          "description": "Digest of the whole contribution of the writer of a workspace, in whichever parts it is listed. Only a leased-workspace snapshot that is no part has one, exactly if it has a listed_tree or parts.",
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+        },
+        "worktree_tree": {
+          "description": "Digest of the directory with the Git worktree state of the workspace, which files_part lists. Only a leased-workspace snapshot has one.",
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+        },
+        "lacks_contribution": {
+          "description": "Present if there is a contribution that this snapshot of a workspace does not have, because it could neither be stored nor be taken from the snapshot before. Such a snapshot has no linked_tree or worktree_tree. Readers must not take that for an empty contribution.",
+          "const": true
+        },
+        "listed_tree": {
+          "description": "Digest of the directory with those files of the contribution that this snapshot lists itself. Only a leased-workspace snapshot that is no part has one.",
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+        },
+        "files_part": {
+          "description": "Snapshot that lists root_tree and worktree_tree. It is none of the parts. Every leased-workspace snapshot that is no part has one, and no other snapshot.",
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+        },
+        "parts": {
+          "description": "Snapshots, in ascending order, whose files belong to this one as well: to the slice for union-cas, to the contribution for leased-workspace. A coord snapshot and a part have none.",
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1024,
+          "uniqueItems": true,
+          "items": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
+        },
+        "is_part": {
+          "description": "Present on a union-cas or leased-workspace snapshot that only other ones name, in parts or files_part, and no record.",
+          "const": true
+        },
+        "created_at": { "type": "integer", "minimum": 0 },
+        "author_endpoint": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId"
+        },
+        "signer_public_key": { "$ref": "#/$defs/HybridSigningPublicKey" },
+        "grant": {
+          "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/SpaceGrant" }]
+        },
+        "signature": { "$ref": "#/$defs/HybridSignature" }
+      },
+      "if": {
+        "required": ["slice"],
+        "properties": { "slice": { "const": "leased-workspace" } }
+      },
+      "then": {
+        "required": ["workspace"],
+        "properties": {
+          "workspace": { "$ref": "#/$defs/WorkspaceName" },
+          "epoch": { "type": "integer", "minimum": 1 }
+        }
+      },
+      "else": {
+        "properties": {
+          "workspace": { "type": "null" },
+          "epoch": { "const": 0 }
+        }
+      }
+    },
+    "PackletIndexEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["chunk", "frame_offset", "frame_len", "uncompressed_len"],
+      "properties": {
+        "chunk": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+        },
+        "frame_offset": { "type": "integer", "minimum": 56 },
+        "frame_len": { "type": "integer", "minimum": 17 },
+        "uncompressed_len": { "type": "integer", "minimum": 1, "maximum": 262144 }
+      }
+    },
+    "PackletHeader": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "packlet_blake3", "entries"],
+      "properties": {
+        "version": { "const": 1 },
+        "packlet_blake3": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+        },
+        "entries": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/PackletIndexEntry" }
+        }
+      }
+    },
+    "SealedCredentials": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "space_id", "generation", "expires", "salt_b64", "nonce_b64", "ciphertext_b64", "signature", "key_id"],
+      "properties": {
+        "version": { "const": 1 },
+        "space_id": { "$ref": "#/$defs/SpaceId" },
+        "generation": { "type": "integer", "minimum": 0 },
+        "expires": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/SessionGrant/properties/expires"
+        },
+        "salt_b64": { "type": "string", "minLength": 44, "maxLength": 44 },
+        "nonce_b64": { "type": "string", "minLength": 16, "maxLength": 16 },
+        "ciphertext_b64": { "type": "string", "minLength": 1 },
+        "signature": { "$ref": "#/$defs/HybridSignature" },
+        "key_id": { "$ref": "#/$defs/KeyId" }
+      }
+    },
+    "CommitSigningCert": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "cert_id",
+        "space_id",
+        "workspace",
+        "epoch",
+        "holder",
+        "author",
+        "commit_public_key",
+        "issued_at",
+        "expires_at",
+        "signer_public_key",
+        "signature"
+      ],
+      "properties": {
+        "version": { "const": 1 },
+        "cert_id": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+        },
+        "space_id": { "$ref": "#/$defs/SpaceId" },
+        "workspace": { "$ref": "#/$defs/WorkspaceName" },
+        "epoch": { "type": "integer", "minimum": 1 },
+        "holder": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId"
+        },
+        "author": { "$ref": "#/$defs/AuthorIdentity" },
+        "commit_public_key": { "$ref": "#/$defs/HybridSigningPublicKey" },
+        "issued_at": { "type": "integer", "minimum": 0 },
+        "expires_at": { "type": "integer", "minimum": 0 },
+        "signer_public_key": { "$ref": "#/$defs/HybridSigningPublicKey" },
+        "grant": {
+          "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/SpaceGrant" }]
+        },
+        "signature": { "$ref": "#/$defs/HybridSignature" }
+      }
+    },
+    "CommitAttestation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "space_id",
+        "workspace",
+        "epoch",
+        "cert_id",
+        "vcs",
+        "payload_blake3",
+        "sshsig_blake3",
+        "created_at",
+        "signature"
+      ],
+      "properties": {
+        "version": { "const": 1 },
+        "space_id": { "$ref": "#/$defs/SpaceId" },
+        "workspace": { "$ref": "#/$defs/WorkspaceName" },
+        "epoch": { "type": "integer", "minimum": 1 },
+        "cert_id": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+        },
+        "vcs": {
+          "type": "string",
+          "enum": ["jj", "git"]
+        },
+        "payload_blake3": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+        },
+        "sshsig_blake3": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+        },
+        "commit_id": {
+          "anyOf": [
+            { "type": "null" },
+            { "type": "string", "pattern": "^[0-9a-f]{40,128}$" }
+          ]
+        },
+        "created_at": { "type": "integer", "minimum": 0 },
+        "signature": { "$ref": "#/$defs/HybridSignature" }
+      }
+    },
+    "GitRefLock": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["space_id", "holder", "workspace", "acquired_at", "expires_at", "signer_public_key", "signature"],
+      "properties": {
+        "space_id": { "$ref": "#/$defs/SpaceId" },
+        "holder": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId"
+        },
+        "workspace": { "$ref": "#/$defs/WorkspaceName" },
+        "acquired_at": { "type": "integer", "minimum": 0 },
+        "expires_at": { "type": "integer", "minimum": 0 },
+        "signer_public_key": { "$ref": "#/$defs/HybridSigningPublicKey" },
+        "grant": {
+          "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/SpaceGrant" }]
+        },
+        "signature": { "$ref": "#/$defs/HybridSignature" }
+      }
+    },
+    "QuarantineRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["space_id", "workspace", "fenced_epoch", "winning_epoch", "holder", "orphaned_snapshot", "created_at", "signer_public_key", "signature"],
+      "properties": {
+        "space_id": { "$ref": "#/$defs/SpaceId" },
+        "workspace": { "$ref": "#/$defs/WorkspaceName" },
+        "fenced_epoch": { "type": "integer", "minimum": 1 },
+        "winning_epoch": { "type": "integer", "minimum": 2 },
+        "holder": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId"
+        },
+        "orphaned_snapshot": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+        },
+        "created_at": { "type": "integer", "minimum": 0 },
+        "signer_public_key": { "$ref": "#/$defs/HybridSigningPublicKey" },
+        "grant": {
+          "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/SpaceGrant" }]
+        },
+        "signature": { "$ref": "#/$defs/HybridSignature" }
+      }
+    },
+    "ControlFrame": {
+      "description": "Encrypted length-prefixed CBOR control message on protocol kleya/space/1.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "slice", "workspace", "epoch", "seq", "snapshot_b3"],
+          "properties": {
+            "kind": { "const": "announce-snapshot" },
+            "slice": {
+              "type": "string",
+              "enum": ["union-cas", "coord", "leased-workspace"]
+            },
+            "workspace": {
+              "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/WorkspaceName" }]
+            },
+            "epoch": { "type": "integer", "minimum": 0 },
+            "seq": { "type": "integer", "minimum": 1 },
+            "snapshot_b3": {
+              "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+            },
+            "inline_small_tree": {
+              "type": ["string", "null"],
+              "description": "Optional base64-encoded sealed .snap payload when small enough to ride inline."
+            }
+          },
+          "if": {
+            "required": ["slice"],
+            "properties": { "slice": { "const": "leased-workspace" } }
+          },
+          "then": {
+            "properties": {
+              "workspace": { "$ref": "#/$defs/WorkspaceName" },
+              "epoch": { "type": "integer", "minimum": 1 }
+            }
+          },
+          "else": {
+            "properties": {
+              "workspace": { "type": "null" },
+              "epoch": { "const": 0 }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "added", "removed"],
+          "properties": {
+            "kind": { "const": "announce-op-heads" },
+            "added": {
+              "type": "array",
+              "items": { "type": "string", "pattern": "^[0-9a-f]{64,128}$" }
+            },
+            "removed": {
+              "type": "array",
+              "items": { "type": "string", "pattern": "^[0-9a-f]{64,128}$" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "generation", "expires", "sealed_b3"],
+          "properties": {
+            "kind": { "const": "announce-credentials" },
+            "generation": { "type": "integer", "minimum": 0 },
+            "expires": {
+              "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/SessionGrant/properties/expires"
+            },
+            "sealed_b3": {
+              "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "generation"],
+          "properties": {
+            "kind": { "const": "revoke-credentials" },
+            "generation": { "type": "integer", "minimum": 0 }
+          }
+        }
+      ]
+    },
+    "ArtifactKey": {
+      "description": "Path in artifacts/ without empty, '.' and '..' names, of at most 4096 bytes.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "ArtifactEntry": {
+      "description": "A file in artifacts/.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key", "published"],
+      "properties": {
+        "key": { "$ref": "#/$defs/ArtifactKey" },
+        "published": {
+          "type": "boolean",
+          "description": "Whether it was renamed into place. A file that was written there is not an artifact."
+        }
+      }
+    },
+    "QuarantineName": {
+      "description": "<ws>@epoch-<E>: the workspace, and the epoch of the lease by which the fenced host had it. Name of the tree in ws/.quarantine/.",
+      "type": "string",
+      "pattern": "^(?!(repo|artifacts|shared)@)[a-z0-9][a-z0-9_-]{0,62}@epoch-[1-9][0-9]{0,19}$",
+      "maxLength": 90
+    },
+    "QuarantineId": {
+      "description": "One quarantine: its name and the host that made the edits.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "host"],
+      "properties": {
+        "name": { "$ref": "#/$defs/QuarantineName" },
+        "host": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" }
+      }
+    },
+    "UnrestoredQuarantines": {
+      "description": "Quarantines of one host whose edits no restore there has brought back completely.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["names", "count"],
+      "properties": {
+        "names": {
+          "type": "array",
+          "maxItems": 16,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/QuarantineName" },
+          "description": "The first of them, in order."
+        },
+        "count": { "type": "integer", "minimum": 0, "description": "How many there are." }
+      }
+    },
+    "QuarantineInfo": {
+      "description": "One quarantine, as kleya space quarantine list shows it.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "is_own", "is_local", "stored", "files", "bytes", "edited", "has_contribution", "content", "problem"],
+      "properties": {
+        "id": { "$ref": "#/$defs/QuarantineId" },
+        "is_own": { "type": "boolean", "description": "Whether the host that answers made the edits." },
+        "is_local": { "type": "boolean", "description": "Whether its tree is in ws/.quarantine/ of that host." },
+        "stored": {
+          "description": "What the QuarantineRecord says. Null if the bucket has none: the edits are in the local tree only.",
+          "anyOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["snapshot", "winning_epoch", "created_at"],
+              "properties": {
+                "snapshot": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" },
+                "winning_epoch": { "type": "integer", "minimum": 2 },
+                "created_at": { "type": "integer", "minimum": 0 }
+              }
+            }
+          ]
+        },
+        "files": { "type": ["integer", "null"], "minimum": 0, "description": "Files and symbolic links. Null if they cannot be listed." },
+        "bytes": { "type": ["integer", "null"], "minimum": 0 },
+        "edited": { "type": ["integer", "null"], "minimum": 0, "description": "Files changed, created or deleted since the last snapshot that the host had confirmed. Null if that cannot be read." },
+        "has_contribution": { "type": "boolean", "description": "Whether it has commits, branches or artifacts of the host." },
+        "content": {
+          "enum": ["complete", "edits", "incomplete", "unknown"],
+          "description": "Whether the bucket has every file, every edited file, or not even these. unknown: this could not be found out."
+        },
+        "problem": { "type": ["string", "null"], "maxLength": 256, "description": "Why something above is not known." }
+      }
+    },
+    "RestoreReport": {
+      "description": "What kleya space quarantine restore has done with the edited files, or would do.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["missing", "written", "beside", "kept", "unchanged", "files", "knows_base", "snapshot", "not_stored", "commits"],
+      "properties": {
+        "missing": { "type": "integer", "minimum": 0, "description": "Files whose content is gone." },
+        "written": { "type": "integer", "minimum": 0, "description": "Files that have their path." },
+        "beside": { "type": "integer", "minimum": 0, "description": "Files beside another version, which stays." },
+        "kept": { "type": "integer", "minimum": 0, "description": "Files that the fenced host had deleted and the workspace keeps." },
+        "unchanged": { "type": "integer", "minimum": 0, "description": "Files that the workspace has already." },
+        "files": {
+          "type": "array",
+          "description": "The files that are not unchanged, as many as fit in 32768 bytes of JSON, sorted by outcome and path.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["result", "path"],
+            "properties": {
+              "result": {
+                "oneOf": [
+                  { "type": "object", "additionalProperties": false, "required": ["outcome"], "properties": { "outcome": { "enum": ["missing", "kept", "written"] } } },
+                  { "type": "object", "additionalProperties": false, "required": ["outcome", "copy"], "properties": { "outcome": { "const": "beside" }, "copy": { "type": "string", "minLength": 1, "description": "Path of the restored file in the workspace." } } }
+                ]
+              },
+              "path": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        "knows_base": { "type": "boolean", "description": "Whether the snapshot could be read from which the edits started. Without it, every file counts as edited." },
+        "snapshot": { "anyOf": [{ "type": "null" }, { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }], "description": "The stored snapshot of the workspace that has the files. Null if nothing was to be stored, or that has failed." },
+        "not_stored": { "type": ["string", "null"], "description": "Why the restored files are on this host only." },
+        "commits": {
+          "description": "Null if the quarantine has no contribution.",
+          "anyOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["refs", "problem"],
+              "properties": {
+                "refs": { "type": "string", "minLength": 1, "description": "Beginning of the names of their refs." },
+                "problem": { "type": ["string", "null"], "description": "Why some or all of them are not there." }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "SpaceIpcRequest": {
+      "description": "Local 0600 Unix-socket control requests from kleya CLI (or forwarded via kleyad CoreFrame::CapabilityControl) to kleya-spaced.",
+      "oneOf": [
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "enroll-info" } } },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["ipc_version", "kind", "config", "grant", "mlkem768_ciphertext_b64", "sealed_subkeys_b64"],
+          "properties": {
+            "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" },
+            "kind": { "const": "attach-grant" },
+            "config": { "$ref": "#/$defs/SpaceConfig" },
+            "grant": { "$ref": "#/$defs/SpaceGrant" },
+            "mlkem768_ciphertext_b64": { "type": "string", "minLength": 1452, "maxLength": 1452 },
+            "sealed_subkeys_b64": { "type": "string", "minLength": 1 },
+            "mountpoint": { "type": ["string", "null"], "minLength": 1, "description": "Without it and without headless, the Space is mounted where it was before on this host, or else at ~/space/<name> of the user who runs the daemon." },
+            "headless": { "type": "boolean", "default": false, "description": "Attach without a mount. True together with a mountpoint is invalid." },
+            "copy": { "type": "boolean", "default": false, "description": "Keep the Space as a local copy at mountpoint. Needs a workspace, and a grant that is limited to workspaces. True together with headless is invalid." },
+            "workspace": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/WorkspaceName" }] },
+            "lease_mode": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/LeaseMode" }] }
+          }
+        },
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "status" } } },
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "force", "offline", "discard"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "unmount" }, "force": { "type": "boolean" }, "offline": { "type": "boolean" }, "discard": { "type": "boolean" } } },
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "workspace"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "ws-attach" }, "workspace": { "$ref": "#/$defs/WorkspaceName" }, "mode": { "$ref": "#/$defs/LeaseMode", "description": "Without it, the mode with which the Space was last mounted or attached on this host." }, "takeover": { "type": "boolean", "default": false } } },
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "workspace"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "ws-lease" }, "workspace": { "$ref": "#/$defs/WorkspaceName" } } },
+        {
+          "type": "object",
+          "description": "Compare the setting with the record, and use the place that it names if no store has to be moved for that.",
+          "required": ["ipc_version", "kind", "dir"],
+          "additionalProperties": false,
+          "properties": {
+            "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" },
+            "kind": { "const": "use-store-dir" },
+            "dir": {
+              "type": ["string", "null"],
+              "pattern": "^/[^\\u0000-\\u001f\\u007f]*$",
+              "maxLength": 768,
+              "description": "store_dir of the configuration for this Space, with ~/ expanded. null without a setting, which means the default place."
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Begin, follow or cancel a move of the local store.",
+          "required": ["ipc_version", "kind", "dir"],
+          "additionalProperties": false,
+          "properties": {
+            "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" },
+            "kind": { "const": "move-store" },
+            "dir": {
+              "type": ["string", "null"],
+              "pattern": "^/[^\\u0000-\\u001f\\u007f]*$",
+              "maxLength": 768,
+              "description": "store_dir of the configuration for this Space, with ~/ expanded. null without a setting, which means the default place."
+            },
+            "cancel": { "type": "boolean", "default": false }
+          }
+        },
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "workspace"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "ws-flush" }, "workspace": { "$ref": "#/$defs/WorkspaceName" } } },
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "workspace"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "ws-release" }, "workspace": { "$ref": "#/$defs/WorkspaceName" } } },
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "list-artifacts" }, "after": { "$ref": "#/$defs/ArtifactKey", "description": "Key of the last file that the client knows. Without it, the listing begins." } } },
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "list-quarantines" }, "name": { "$ref": "#/$defs/QuarantineName", "description": "Only those with this name." }, "after": { "$ref": "#/$defs/QuarantineId", "description": "The last one that the client knows. Without it, the listing begins." } } },
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "id", "snapshot", "workspace"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "restore-quarantine" }, "id": { "$ref": "#/$defs/QuarantineId" }, "snapshot": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }, "workspace": { "$ref": "#/$defs/WorkspaceName" }, "dry_run": { "type": "boolean", "default": false } } },
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "id", "workspace"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "restore-progress" }, "id": { "$ref": "#/$defs/QuarantineId", "description": "The quarantine that another request restores." }, "workspace": { "$ref": "#/$defs/WorkspaceName", "description": "The workspace that gets the files." } } },
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "id"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "delete-quarantine" }, "id": { "$ref": "#/$defs/QuarantineId" }, "snapshot": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest", "description": "The snapshot that its record names, as the user was told. Absent if there was no record." }, "discard_commits": { "type": "boolean", "default": false, "description": "Delete it also if it has commits, branches or artifacts that the host has nowhere else." } } },
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "workspace", "sign_program"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "exec-env" }, "workspace": { "$ref": "#/$defs/WorkspaceName" }, "sign_program": { "type": "string", "pattern": "^/", "maxLength": 4096 }, "host_files": { "type": "boolean", "default": false, "description": "Whether to create the directory for host files, and to answer with it." } } },
+        { "type": "object", "description": "Delete the host files of every workspace of the Space on this host. Answered with ok, or with error and code io if something is left.", "additionalProperties": false, "required": ["ipc_version", "kind"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "clean-host-files" } } },
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "workspace", "vcs", "payload_b64"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "sign-commit" }, "workspace": { "$ref": "#/$defs/WorkspaceName" }, "vcs": { "enum": ["jj", "git"] }, "payload_b64": { "type": "string", "minLength": 1 } } },
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "rev"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "verify-commit" }, "rev": { "type": "string", "minLength": 1 } } },
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "sealed", "persist_s3"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "install-creds" }, "sealed": { "$ref": "#/$defs/SealedCredentials" }, "persist_s3": { "type": "boolean" } } },
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "revoke-creds" } } },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["ipc_version", "kind", "key_id"],
+          "properties": {
+            "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" },
+            "kind": { "const": "refresh-access" },
+            "key_id": { "$ref": "#/$defs/KeyId" }
+          }
+        }
+      ]
+    },
+    "StorePlace": {
+      "description": "A place for the local store of one Space: the default one, or one that the user has chosen.",
+      "oneOf": [
+        { "const": "default" },
+        {
+          "type": "object",
+          "required": ["path", "place_id"],
+          "additionalProperties": false,
+          "properties": {
+            "path": {
+              "type": "string",
+              "pattern": "^/[^\\u0000-\\u001f\\u007f]*$",
+              "maxLength": 768,
+              "description": "Absolute path of <dir>/<space> in UTF-8, without symbolic links. At most 768 bytes."
+            },
+            "place_id": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
+          }
+        }
+      ]
+    },
+    "StoreLocation": {
+      "description": "Plaintext store-location.json in the state directory of a Space.",
+      "type": "object",
+      "required": ["version", "current"],
+      "additionalProperties": false,
+      "properties": {
+        "version": { "const": 1 },
+        "current": { "$ref": "#/$defs/StorePlace" },
+        "leftover": {
+          "$ref": "#/$defs/StorePlace",
+          "description": "A place where nothing counts and that is to be deleted. Absent if there is none."
+        },
+        "takeover": {
+          "$ref": "#/$defs/StorePlace",
+          "description": "A place of an earlier version that is being taken over. It is never deleted. Absent if there is none."
+        }
+      }
+    },
+    "StorePlaceMarker": {
+      "description": "Plaintext place.json in a chosen place.",
+      "type": "object",
+      "required": ["version", "place_id"],
+      "additionalProperties": false,
+      "properties": {
+        "version": { "const": 1 },
+        "place_id": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
+      }
+    },
+    "StoreVolume": {
+      "type": "object",
+      "description": "The volume on which a place lies.",
+      "required": ["mountpoint", "file_system", "available_bytes", "ignores_owners"],
+      "additionalProperties": false,
+      "properties": {
+        "mountpoint": { "type": "string", "minLength": 1 },
+        "file_system": { "type": "string", "minLength": 1 },
+        "available_bytes": { "type": "integer", "minimum": 0 },
+        "ignores_owners": { "type": "boolean" }
+      }
+    },
+    "LocalStoreRecord": {
+      "description": "Plaintext store.json of the local store of a Space on one host.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "space_id", "local_disk_salt_b64", "flushed"],
+      "properties": {
+        "version": { "const": 1 },
+        "space_id": { "$ref": "#/$defs/SpaceId" },
+        "local_disk_salt_b64": { "type": "string", "minLength": 44, "maxLength": 44 },
+        "flushed": {
+          "type": "boolean",
+          "description": "Whether every workspace edit and commit attestation in the store is in the bucket too, and no edit is in quarantine. True only while the store is closed or locked."
+        }
+      }
+    },
+    "UnpublishedArea": { "enum": ["repo", "artifacts", "shared", "quarantine"] },
+    "WorkspaceDurability": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["workspace", "state", "unflushed_files", "unflushed_bytes"],
+      "properties": {
+        "workspace": { "$ref": "#/$defs/WorkspaceName" },
+        "state": {
+          "enum": ["clean", "pending", "flushing", "failing", "paused", "fenced", "suspended"]
+        },
+        "unflushed_files": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Files whose content is in no confirmed snapshot. Deletions, renames and changed metadata do not count."
+        },
+        "unflushed_bytes": { "type": "integer", "minimum": 0 },
+        "last_flush_at": { "type": "integer", "minimum": 0 },
+        "last_error": { "type": "string", "minLength": 1 }
+      }
+    },
+    "SharedPublicationStatus": {
+      "description": "What is known about repo/, artifacts/ and shared/ on one host.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["state", "scope", "diverged_refs", "conflict_paths", "unpublished"],
+      "properties": {
+        "state": { "enum": ["clean", "pending", "publishing", "failing"] },
+        "scope": { "enum": ["shared", "contribution"] },
+        "last_published_at": { "type": "integer", "minimum": 0 },
+        "last_applied_at": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "When this host last looked for changes of others and had applied all of them. With a mount and a grant that may only contribute, the earlier of the time for the shared data and that for the contributions of others."
+        },
+        "last_error": { "type": "string", "minLength": 1 },
+        "diverged_refs": {
+          "description": "Copies of branches and other refs of which this host had another value than the store or a workspace that it took over.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "conflict_paths": {
+          "description": "Copies of files of which this host had another version than the store or a workspace that it took over.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "unpublished": {
+          "description": "Refs, settings and other parts of the repository that stay on this host, and paths of files in artifacts/ that were not renamed into place.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "DurabilityStatus": {
+      "description": "What of a Space can be read on one host only.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["workspaces", "unpublished_areas", "shared"],
+      "properties": {
+        "workspaces": { "type": "array", "items": { "$ref": "#/$defs/WorkspaceDurability" } },
+        "unpublished_areas": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/UnpublishedArea" }
+        },
+        "shared": { "$ref": "#/$defs/SharedPublicationStatus" }
+      }
+    },
+    "SpaceIpcResponse": {
+      "description": "Local 0600 Unix-socket control responses from kleya-spaced to kleya CLI.",
+      "oneOf": [
+        { "type": "object", "additionalProperties": false, "required": ["kind"], "properties": { "kind": { "const": "ok" } } },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "endpoint_id", "member_public_key", "mlkem768_encaps_key_b64"],
+          "properties": {
+            "kind": { "const": "enroll-info" },
+            "endpoint_id": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" },
+            "member_public_key": { "$ref": "#/$defs/HybridSigningPublicKey" },
+            "mlkem768_encaps_key_b64": { "type": "string", "minLength": 1580, "maxLength": 1580 },
+            "mount_support": { "$ref": "#/$defs/MountSupport" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "space_name", "space_id", "mounted", "leased_workspaces", "online_peers", "store_retained"],
+          "properties": {
+            "kind": { "const": "status" },
+            "space_name": { "$ref": "#/$defs/SpaceName" },
+            "space_id": { "$ref": "#/$defs/SpaceId" },
+            "mounted": { "type": "boolean" },
+            "mountpoint": { "type": ["string", "null"] },
+            "leased_workspaces": { "type": "array", "items": { "$ref": "#/$defs/WorkspaceName" } },
+            "online_peers": { "type": "integer", "minimum": 0 },
+            "store_retained": {
+              "type": "boolean",
+              "description": "Whether the Space is not attached and its local store is kept."
+            },
+            "store_dir": {
+              "type": "string",
+              "minLength": 1,
+              "description": "The place of the local store, <dir>/<space>. A daemon of an earlier version does not send it."
+            },
+            "quarantines": {
+              "$ref": "#/$defs/UnrestoredQuarantines",
+              "description": "Quarantines of this host that are not restored. Absent while the Space is not attached, and from a daemon of an earlier version."
+            },
+            "host_files": { "type": "array", "items": { "$ref": "#/$defs/HostFilesStatus" } },
+            "durability": {
+              "$ref": "#/$defs/DurabilityStatus",
+              "description": "Absent if the daemon has had no key for the local store since it started."
+            },
+            "hydration": {
+              "$ref": "#/$defs/HydrationStatus",
+              "description": "Absent if the daemon has had no grant since it started."
+            },
+            "grant": {
+              "$ref": "#/$defs/SpaceGrant",
+              "description": "The grant that the Space is attached under. Absent if it has ended."
+            },
+            "copy": {
+              "$ref": "#/$defs/LocalCopyStatus",
+              "description": "Absent if the Space is not a local copy on this host and no files of one are left."
+            },
+            "stuck_mount": {
+              "type": "string",
+              "minLength": 1,
+              "description": "What a mount that was removed by force can still make wait, and how to end that. Absent once no program uses that mount."
+            },
+            "lost_writes": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Says that not all that programs have written before the end of a grant could be stored. Kept until the daemon ends."
+            },
+            "manifest_missing": {
+              "type": "boolean",
+              "description": "true if the Space was attached without manifest.sealed and so has the default settings. Absent otherwise."
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Answer to unmount.",
+          "additionalProperties": false,
+          "required": ["kind", "store_retained"],
+          "properties": {
+            "kind": { "const": "unmounted" },
+            "store_retained": { "type": "boolean" },
+            "host_files_left": {
+              "type": "string",
+              "pattern": "^/",
+              "maxLength": 4096,
+              "description": "Directory of the Space in which host files are left that could not be deleted."
+            },
+            "durability": {
+              "$ref": "#/$defs/DurabilityStatus",
+              "description": "What the local store had when it was closed. Absent if the daemon never had a key for it, or could not read it."
+            },
+            "stuck_mount": {
+              "type": "string",
+              "minLength": 1,
+              "description": "What a mount that was removed by force can still make wait, and how to end that. Absent once no program uses that mount."
+            },
+            "lost_writes": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Says that not all that programs have written before the end of a grant could be stored. Kept until the daemon ends."
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Answer to list-artifacts: the next files, sorted by the names on their path, in at most 32768 bytes of JSON.",
+          "additionalProperties": false,
+          "required": ["kind", "artifacts", "more"],
+          "properties": {
+            "kind": { "const": "artifacts" },
+            "artifacts": { "type": "array", "items": { "$ref": "#/$defs/ArtifactEntry" } },
+            "more": {
+              "type": "boolean",
+              "description": "Whether there are files after the last one. Then at least one is listed."
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Answer to list-quarantines: the next ones in the order of their ids, in at most 32768 bytes of JSON.",
+          "additionalProperties": false,
+          "required": ["kind", "quarantines", "more", "refused", "refused_count"],
+          "properties": {
+            "kind": { "const": "quarantines" },
+            "quarantines": { "type": "array", "items": { "$ref": "#/$defs/QuarantineInfo" } },
+            "more": { "type": "boolean", "description": "Whether there are more after the last one." },
+            "refused": {
+              "type": "array",
+              "maxItems": 16,
+              "description": "Records that the host does not accept. With the last answer only.",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["key", "reason"],
+                "properties": { "key": { "type": "string" }, "reason": { "type": "string", "maxLength": 256 } }
+              }
+            },
+            "refused_count": { "type": "integer", "minimum": 0 }
+          }
+        },
+        { "type": "object", "additionalProperties": false, "required": ["kind", "report"], "properties": { "kind": { "const": "quarantine-restored" }, "report": { "$ref": "#/$defs/RestoreReport" } } },
+        { "type": "object", "additionalProperties": false, "required": ["kind", "state", "done_bytes", "total_bytes"], "properties": { "kind": { "const": "restore-progress" }, "state": { "enum": ["reading", "copying", "storing"] }, "done_bytes": { "type": "integer", "minimum": 0, "description": "Bytes of the files that are copied. Never more than total_bytes." }, "total_bytes": { "type": "integer", "minimum": 0, "description": "Size of the files that the workspace needs, as far as that is known." } } },
+        { "type": "object", "additionalProperties": false, "required": ["kind", "sshsig_pem", "cert_id", "payload_blake3"], "properties": { "kind": { "const": "commit-signed" }, "sshsig_pem": { "type": "string", "minLength": 1 }, "cert_id": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }, "payload_blake3": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" } } },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "verified", "cert_id", "author"],
+          "properties": {
+            "kind": { "const": "commit-verified" },
+            "verified": { "type": "boolean" },
+            "cert_id": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" },
+            "author": { "$ref": "#/$defs/AuthorIdentity" }
+          }
+        },
+        { "type": "object", "additionalProperties": false, "required": ["kind", "state"], "properties": { "kind": { "const": "ws-lease" }, "state": { "$ref": "#/$defs/WorkspaceLeaseState" } } },
+        {
+          "type": "object",
+          "description": "Answer to use-store-dir. Places are paths of <dir>/<space>.",
+          "required": ["kind", "state", "store_dir", "configured_store_dir", "has_store", "was_recorded", "taken_over"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "store-place" },
+            "state": {
+              "enum": ["ready", "differs"]
+            },
+            "store_dir": { "type": "string", "minLength": 1, "description": "The place that counts now." },
+            "configured_store_dir": {
+              "type": "string",
+              "minLength": 1,
+              "description": "The place that the setting names. The same as store_dir if the state is ready."
+            },
+            "has_store": { "type": "boolean", "description": "Whether there is a store. If not, the next attach makes one." },
+            "was_recorded": { "type": "boolean", "description": "Whether this host had a record or a store before the request." },
+            "taken_over": { "type": "boolean", "description": "Whether this request took over what an earlier version has left." },
+            "volume": { "$ref": "#/$defs/StoreVolume", "description": "The volume of store_dir. Absent if the state is differs." }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Answer to move-store.",
+          "required": ["kind", "state", "store_dir", "done_bytes", "total_bytes"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "store-move" },
+            "state": {
+              "enum": ["checking", "copying", "comparing", "deleting", "done", "cancelled"]
+            },
+            "store_dir": { "type": "string", "minLength": 1, "description": "The place that counts now." },
+            "done_bytes": { "type": "integer", "minimum": 0 },
+            "total_bytes": { "type": "integer", "minimum": 0 },
+            "volume": { "$ref": "#/$defs/StoreVolume", "description": "The volume of the new place. Absent until it is checked." },
+            "leftover": { "type": "string", "minLength": 1, "description": "Path of an old store that could not be deleted." }
+          }
+        },
+        { "type": "object", "additionalProperties": false, "required": ["kind", "env"], "properties": { "kind": { "const": "exec-env" }, "env": { "type": "object", "additionalProperties": { "type": "string" } }, "mountpoint": { "type": "string", "pattern": "^/", "maxLength": 4096, "description": "Absent if the Space is not mounted." }, "host_files": { "$ref": "#/$defs/HostFilesPlace", "description": "Absent if it was not asked for, or if this host does not have the workspace mounted and writable." } } },
+        { "type": "object", "additionalProperties": false, "required": ["kind", "code", "reason"], "properties": { "kind": { "const": "error" }, "code": { "enum": ["invalid", "fenced", "unauthorized", "not-found", "io"] }, "reason": { "type": "string", "minLength": 1 } } }
+      ]
+    },
+    "SpaceDomainKeys": {
+      "type": "object",
+      "description": "Disjoint 256-bit domain subkeys derived from the Space Master Key via blake3::derive_key.",
+      "additionalProperties": false,
+      "required": ["k_obj_root", "k_name", "k_local_root", "k_wire_psk", "key_id"],
+      "properties": {
+        "k_obj_root": { "type": "array", "minItems": 32, "maxItems": 32, "items": { "type": "integer", "minimum": 0, "maximum": 255 } },
+        "k_name": { "type": "array", "minItems": 32, "maxItems": 32, "items": { "type": "integer", "minimum": 0, "maximum": 255 } },
+        "k_local_root": { "type": "array", "minItems": 32, "maxItems": 32, "items": { "type": "integer", "minimum": 0, "maximum": 255 } },
+        "k_wire_psk": { "type": "array", "minItems": 32, "maxItems": 32, "items": { "type": "integer", "minimum": 0, "maximum": 255 } },
+        "key_id": { "$ref": "#/$defs/KeyId" }
+      }
+    },
+    "ScopedS3Credentials": {
+      "type": "object",
+      "description": "Optional scoped, expiring S3 credentials delivered inside AttachSubkeys.",
+      "additionalProperties": false,
+      "required": ["access_key_id", "secret_access_key"],
+      "properties": {
+        "access_key_id": { "type": "string", "minLength": 1 },
+        "secret_access_key": { "type": "string", "minLength": 1 },
+        "session_token": { "type": ["string", "null"], "minLength": 1 },
+        "expires_at": { "type": ["integer", "null"], "minimum": 0 }
+      }
+    },
+    "AttachSubkeys": {
+      "type": "object",
+      "description": "Derived domain subkey bundle sealed under ML-KEM-768 for AttachGrant and passed to one-shot kleya-spaced worker commands.",
+      "additionalProperties": false,
+      "required": ["domain_keys", "root_public_key"],
+      "properties": {
+        "domain_keys": { "$ref": "#/$defs/SpaceDomainKeys" },
+        "root_public_key": { "$ref": "#/$defs/HybridSigningPublicKey" },
+        "s3_credentials": {
+          "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/ScopedS3Credentials" }]
+        }
+      }
+    },
+    "WorkerLockAuthority": {
+      "type": "object",
+      "description": "Short-lived writer authority with which kleya-spaced worker gc and recover hold refs/git_lock.sealed, and with which recover and access-replace sign leases.",
+      "additionalProperties": false,
+      "required": ["member", "workspace", "mldsa65_seed_b64", "ed25519_seed_b64", "grant"],
+      "properties": {
+        "member": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" },
+        "workspace": { "$ref": "#/$defs/WorkspaceName" },
+        "mldsa65_seed_b64": { "type": "string", "minLength": 44, "maxLength": 44 },
+        "ed25519_seed_b64": { "type": "string", "minLength": 44, "maxLength": 44 },
+        "grant": { "$ref": "#/$defs/SpaceGrant" }
+      }
+    },
+    "RecordFailure": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key", "reason"],
+      "properties": {
+        "key": { "type": "string", "minLength": 1 },
+        "reason": {
+          "enum": ["time", "multipart", "grant", "invalid", "rolled-back", "incomplete", "revoked"]
+        }
+      }
+    },
+    "WorkerRequest": {
+      "description": "One-shot JSON request written to kleya-spaced worker stdin for unmounted init-check, init, gc, recover, and verify-commit.",
+      "oneOf": [
+        {
+          "type": "object",
+          "description": "Say what is in the prefix. Changes nothing.",
+          "additionalProperties": false,
+          "required": ["kind", "config", "subkeys"],
+          "properties": {
+            "kind": { "const": "init-check" },
+            "config": { "$ref": "#/$defs/SpaceConfig" },
+            "subkeys": { "$ref": "#/$defs/AttachSubkeys" },
+            "is_repeat": {
+              "type": "boolean",
+              "default": false,
+              "description": "Whether the root key is of an earlier init, so that what is there can be of the same Space. The worker then reads it, and can answer complete, unfinished or keys-changed."
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "config", "manifest", "subkeys"],
+          "properties": {
+            "kind": { "const": "init" },
+            "config": { "$ref": "#/$defs/SpaceConfig" },
+            "manifest": { "$ref": "#/$defs/SpaceManifest" },
+            "subkeys": { "$ref": "#/$defs/AttachSubkeys" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "config", "subkeys", "dry_run"],
+          "properties": {
+            "kind": { "const": "gc" },
+            "config": { "$ref": "#/$defs/SpaceConfig" },
+            "subkeys": { "$ref": "#/$defs/AttachSubkeys" },
+            "dry_run": { "type": "boolean" },
+            "lock": {
+              "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/WorkerLockAuthority" }]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "config", "subkeys", "repo_path", "rev"],
+          "properties": {
+            "kind": { "const": "verify-commit" },
+            "config": { "$ref": "#/$defs/SpaceConfig" },
+            "subkeys": { "$ref": "#/$defs/AttachSubkeys" },
+            "repo_path": { "type": "string", "minLength": 1 },
+            "rev": { "type": "string", "minLength": 1, "maxLength": 256 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "config", "subkeys"],
+          "properties": {
+            "kind": { "const": "recover-check" },
+            "config": { "$ref": "#/$defs/SpaceConfig" },
+            "subkeys": { "$ref": "#/$defs/AttachSubkeys" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "config", "subkeys", "manifest", "if_match"],
+          "properties": {
+            "kind": { "const": "recover-copied" },
+            "config": { "$ref": "#/$defs/SpaceConfig" },
+            "subkeys": { "$ref": "#/$defs/AttachSubkeys" },
+            "manifest": { "$ref": "#/$defs/SpaceManifest" },
+            "if_match": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "config", "subkeys", "authority", "mark", "accept_loss", "apply"],
+          "properties": {
+            "kind": { "const": "recover-lease" },
+            "config": { "$ref": "#/$defs/SpaceConfig" },
+            "subkeys": { "$ref": "#/$defs/AttachSubkeys" },
+            "authority": {
+              "description": "authority.workspace names the workspace to recover.",
+              "$ref": "#/$defs/WorkerLockAuthority"
+            },
+            "mark": {
+              "description": "Value of --mark, or null.",
+              "anyOf": [
+                { "type": "null" },
+                { "$ref": "#/$defs/LeaseMark" }
+              ]
+            },
+            "accept_loss": { "type": "boolean" },
+            "apply": {
+              "description": "Null to make a plan. Otherwise the plan the operator confirmed: base_snapshot, lease_etag and lost_digest of the recover-plan reply, and in newer_snapshot the digest from newer, or null. The worker writes only if the plan it makes under the lock has the same four values.",
+              "anyOf": [
+                { "type": "null" },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["base_snapshot", "newer_snapshot", "lease_etag", "lost_digest"],
+                  "properties": {
+                    "newer_snapshot": {
+                      "anyOf": [
+                        { "type": "null" },
+                        {
+                          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+                        }
+                      ]
+                    },
+                    "base_snapshot": {
+                      "anyOf": [
+                        { "type": "null" },
+                        {
+                          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+                        }
+                      ]
+                    },
+                    "lease_etag": { "type": ["string", "null"], "minLength": 1 },
+                    "lost_digest": {
+                      "anyOf": [
+                        { "type": "null" },
+                        {
+                          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+                        }
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "The grant in authority is not limited to workspaces.",
+          "additionalProperties": false,
+          "required": ["kind", "config", "subkeys", "authority", "marks", "accept_loss", "apply"],
+          "properties": {
+            "kind": { "const": "recover-roots" },
+            "config": { "$ref": "#/$defs/SpaceConfig" },
+            "subkeys": { "$ref": "#/$defs/AttachSubkeys" },
+            "authority": { "$ref": "#/$defs/WorkerLockAuthority" },
+            "marks": { "description": "Values of --mark.", "$ref": "#/$defs/RootMarks" },
+            "accept_loss": { "type": "boolean" },
+            "apply": {
+              "description": "Null to make a plan. Otherwise the BLAKE3 digest of the canonical CBOR of the confirmed roots array; the worker writes only if its plan under the lock has the same digest.",
+              "anyOf": [
+                { "type": "null" },
+                { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "config", "subkeys", "branches", "copy", "with_members", "revoked"],
+          "properties": {
+            "kind": { "const": "access-read" },
+            "config": { "$ref": "#/$defs/SpaceConfig" },
+            "subkeys": {
+              "description": "Keys of the generation in copy, or of the first one.",
+              "$ref": "#/$defs/AttachSubkeys"
+            },
+            "branches": {
+              "description": "Keys of every record that is current or in conflict, at most ACCESS_BRANCHES_MAX. Empty for the first generation. Held in zeroizing memory and never given to a daemon.",
+              "type": "array",
+              "maxItems": 8,
+              "items": { "$ref": "#/$defs/BranchKey" }
+            },
+            "copy": {
+              "description": "The copy saved by this machine, never a record whose write is not confirmed. The worker stores it again if the store has an older record or none, and under access-held/ if the store has one in conflict with it.",
+              "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/SpaceAccess" }]
+            },
+            "with_members": { "type": "boolean" },
+            "revoked": {
+              "description": "The member about to be revoked, or null. It is left out of members and undelivered, and the leases it holds are reported.",
+              "anyOf": [
+                { "type": "null" },
+                { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" }
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Look for generations that stored objects name and that no known access record lists. Changes nothing.",
+          "additionalProperties": false,
+          "required": ["kind", "config", "subkeys", "branches", "copy", "candidates", "removed"],
+          "properties": {
+            "kind": { "const": "access-search" },
+            "config": { "$ref": "#/$defs/SpaceConfig" },
+            "subkeys": {
+              "description": "Keys of the generation in copy, or of the first one.",
+              "$ref": "#/$defs/AttachSubkeys"
+            },
+            "branches": {
+              "description": "Keys of every record that is current or in conflict, at most ACCESS_BRANCHES_MAX. Empty for the first generation. Held in zeroizing memory and never given to a daemon.",
+              "type": "array",
+              "maxItems": 8,
+              "items": { "$ref": "#/$defs/BranchKey" }
+            },
+            "copy": {
+              "description": "The copy saved by this machine.",
+              "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/SpaceAccess" }]
+            },
+            "candidates": {
+              "description": "Keys of the unlisted generations that an earlier reply named, to be tested. At most ACCESS_UNLISTED_MAX. Held in zeroizing memory.",
+              "type": "array",
+              "maxItems": 1024,
+              "items": { "$ref": "#/$defs/BranchKey" }
+            },
+            "removed": {
+              "description": "Lost revocations by which the leases are judged, at most ACCESS_REMOVED_MAX and one for each member.",
+              "type": "array",
+              "maxItems": 63,
+              "items": { "$ref": "#/$defs/RemovedMember" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "config", "subkeys", "branches", "record", "if_match", "authority", "allow_undelivered"],
+          "properties": {
+            "kind": { "const": "access-replace" },
+            "config": { "$ref": "#/$defs/SpaceConfig" },
+            "subkeys": {
+              "description": "Keys of the generation in record. branches has those of the records that it ends in replaces with.",
+              "$ref": "#/$defs/AttachSubkeys"
+            },
+            "branches": {
+              "description": "Keys of every record that is current or in conflict, at most ACCESS_BRANCHES_MAX. Empty for the first generation. Held in zeroizing memory and never given to a daemon.",
+              "type": "array",
+              "maxItems": 8,
+              "items": { "$ref": "#/$defs/BranchKey" }
+            },
+            "record": { "$ref": "#/$defs/SpaceAccess" },
+            "if_match": {
+              "description": "ETag from access-state, or null to create the first record.",
+              "type": ["string", "null"],
+              "minLength": 1
+            },
+            "authority": {
+              "description": "Writer authority of the new generation for all workspaces, valid for GC_GRANT_TTL_SECONDS, with which the worker releases leases. Its workspace is the label access.",
+              "$ref": "#/$defs/WorkerLockAuthority"
+            },
+            "allow_undelivered": {
+              "description": "False: write nothing if any live member has no delivery. True: accept members that cannot get keys, but write nothing if one that can has no delivery and the record has room for it.",
+              "type": "boolean"
+            }
+          }
+        }
+      ]
+    },
+    "WorkerResponse": {
+      "description": "One-shot JSON response written to kleya-spaced worker stdout.",
+      "oneOf": [
+        { "type": "object", "additionalProperties": false, "required": ["kind"], "properties": { "kind": { "const": "ok" } } },
+        {
+          "type": "object",
+          "description": "Reply to init-check, and to init if the stored manifest is not the one that was sent: occupied if another root key signed it, complete if it has other settings. found is a name of the layout that is in use, or null if state is empty.",
+          "additionalProperties": false,
+          "required": ["kind", "state", "found"],
+          "properties": {
+            "kind": { "const": "init-state" },
+            "state": { "enum": ["empty", "complete", "unfinished", "keys-changed", "occupied"] },
+            "found": {
+              "enum": [
+                null, "manifest.sealed", "access.signed", "access-held/", "roots/", "peers/", "leases/",
+                "refs/", "grants/", "commits/", "quarantine/", "snapshots/", "packlets/"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "dry_run", "unreferenced_snapshots", "unreferenced_packlets", "retained_recent", "expired_claims", "deleted"],
+          "properties": {
+            "kind": { "const": "gc-report" },
+            "dry_run": { "type": "boolean" },
+            "unreferenced_snapshots": {
+              "type": "array",
+              "description": "Snapshots that nothing references and that are at least GC_RETENTION_SECONDS old.",
+              "items": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
+            },
+            "unreferenced_packlets": {
+              "type": "array",
+              "description": "Packlets that hold no referenced chunk and that are at least GC_RETENTION_SECONDS old.",
+              "items": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
+            },
+            "retained_recent": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Snapshots and packlets younger than GC_RETENTION_SECONDS, which this run did not consider for deletion."
+            },
+            "expired_claims": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Claim records that do not count and that are at least CLAIM_RETENTION_SECONDS old."
+            },
+            "deleted": { "type": "integer", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "verified", "cert_id", "author"],
+          "properties": {
+            "kind": { "const": "commit-verified" },
+            "verified": { "type": "boolean" },
+            "cert_id": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" },
+            "author": { "$ref": "#/$defs/AuthorIdentity" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "code", "reason"],
+          "properties": {
+            "kind": { "const": "error" },
+            "code": { "enum": ["invalid", "fenced", "unauthorized", "not-found", "io"] },
+            "reason": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Reply to recover-check, and to recover-copied when records still fail and the manifest was not replaced. manifest and manifest_etag are the stored ones. proposed_window is null when no record fails on time alone.",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "records_checked",
+            "failures",
+            "failures_total",
+            "proposed_window",
+            "manifest",
+            "manifest_etag"
+          ],
+          "properties": {
+            "kind": { "const": "recover-report" },
+            "records_checked": { "type": "integer", "minimum": 0 },
+            "failures": {
+              "type": "array",
+              "maxItems": 1000,
+              "items": { "$ref": "#/$defs/RecordFailure" }
+            },
+            "failures_total": { "type": "integer", "minimum": 0 },
+            "proposed_window": {
+              "anyOf": [
+                { "type": "null" },
+                { "$ref": "#/$defs/StoreCopyWindow" }
+              ]
+            },
+            "manifest": { "$ref": "#/$defs/SpaceManifest" },
+            "manifest_etag": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Reply to recover-lease with apply null. base_snapshot is the snapshot to restore, or null when none can be restored under the request, or when source is empty. base_epoch, base_created_at and base_author are null when base_snapshot is null or the empty-workspace digest. lost_files belong to lost_from, whose header has lost_epoch and lost_created_at; all three are null when nothing is lost. lost_digest is the BLAKE3 digest of a canonical CBOR array of two items, or null when nothing is lost: the array of all lost paths in byte order, including those over the limit of lost_files, and lost_parts. newer is the first complete snapshot that comes before base_snapshot in the order of epoch, created_at and digest, and null if there is none; the question must show it, with mark as the --mark value that selects it. lease_etag is null when no lease is stored.",
+          "additionalProperties": false,
+          "required": ["kind", "workspace", "reason", "source", "base_snapshot", "base_epoch", "base_created_at", "base_author", "newer", "lost_from", "lost_epoch", "lost_created_at", "lost_files", "lost_files_total", "lost_parts", "lost_digest", "lease_etag"],
+          "properties": {
+            "kind": { "const": "recover-plan" },
+            "workspace": { "$ref": "#/$defs/WorkspaceName" },
+            "reason": { "enum": ["missing", "time", "multipart", "grant", "invalid", "rolled-back", "incomplete", "revoked"] },
+            "source": { "enum": ["mark", "store", "other", "empty", "none"] },
+            "base_snapshot": {
+              "anyOf": [
+                { "type": "null" },
+                { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
+              ]
+            },
+            "base_epoch": { "type": ["integer", "null"], "minimum": 1 },
+            "base_created_at": { "type": ["integer", "null"], "minimum": 0 },
+            "base_author": {
+              "anyOf": [
+                { "type": "null" },
+                { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" }
+              ]
+            },
+            "newer": {
+              "anyOf": [
+                { "type": "null" },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["snapshot", "epoch", "created_at", "author", "mark"],
+                  "properties": {
+                    "snapshot": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" },
+                    "epoch": { "type": "integer", "minimum": 1 },
+                    "created_at": { "type": "integer", "minimum": 0 },
+                    "author": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" },
+                    "mark": { "$ref": "#/$defs/LeaseMark" }
+                  }
+                }
+              ]
+            },
+            "lost_from": {
+              "anyOf": [
+                { "type": "null" },
+                { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
+              ]
+            },
+            "lost_epoch": { "type": ["integer", "null"], "minimum": 1 },
+            "lost_created_at": { "type": ["integer", "null"], "minimum": 0 },
+            "lost_files": {
+              "type": "array",
+              "maxItems": 10000,
+              "description": "Paths relative to the workspace, at most 8388608 bytes in total as JSON strings.",
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "lost_files_total": { "type": "integer", "minimum": 0 },
+            "lost_parts": {
+              "description": "Parts of the contribution that are gone. The files that they listed are not known.",
+              "type": "integer",
+              "minimum": 0
+            },
+            "lost_digest": {
+              "anyOf": [
+                { "type": "null" },
+                { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
+              ]
+            },
+            "lease_etag": { "type": ["string", "null"], "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Reply to recover-lease with a confirmed plan, once a lease was written and its snapshot was found complete after the write.",
+          "additionalProperties": false,
+          "required": ["kind", "workspace", "epoch", "root_snapshot", "source", "files_left_out"],
+          "properties": {
+            "kind": { "const": "lease-recovered" },
+            "workspace": { "$ref": "#/$defs/WorkspaceName" },
+            "epoch": { "type": "integer", "minimum": 2 },
+            "root_snapshot": {
+              "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+            },
+            "source": { "enum": ["mark", "store", "other", "empty"] },
+            "files_left_out": { "type": "integer", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Reply to recover-roots with apply null: one plan for each root that is replaced, union-cas first.",
+          "additionalProperties": false,
+          "required": ["kind", "roots"],
+          "properties": {
+            "kind": { "const": "recover-roots-plan" },
+            "roots": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 2,
+              "items": { "$ref": "#/$defs/RootPlan" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Reply to recover-roots once the new roots, whose marks it has, were found complete.",
+          "additionalProperties": false,
+          "required": ["kind", "roots"],
+          "properties": {
+            "kind": { "const": "roots-recovered" },
+            "roots": { "$ref": "#/$defs/RootMarks" }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Reply to access-read when branches covers exactly the records that are left. records has one item, or several in conflict, or none in the first generation. etag is that of access.signed. members, undelivered and leases are empty unless with_members is true; the most recently updated members come first.",
+          "additionalProperties": false,
+          "required": ["kind", "records", "etag", "store_time", "members", "members_total", "undelivered", "undelivered_total", "leases"],
+          "properties": {
+            "kind": { "const": "access-state" },
+            "records": {
+              "type": "array",
+              "maxItems": 8,
+              "items": { "$ref": "#/$defs/SpaceAccess" }
+            },
+            "etag": { "type": ["string", "null"], "minLength": 1 },
+            "store_time": { "type": "integer", "minimum": 0 },
+            "members": {
+              "type": "array",
+              "maxItems": 256,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["endpoint_id", "member_keys_digest", "mlkem768_encaps_key_b64", "role", "workspaces", "expires_at", "key_id"],
+                "properties": {
+                  "endpoint_id": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" },
+                  "member_keys_digest": {
+                    "description": "Null for a member that is known only from a lease.",
+                    "anyOf": [
+                      { "type": "null" },
+                      { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
+                    ]
+                  },
+                  "mlkem768_encaps_key_b64": {
+                    "description": "Null for a member that is known only from a lease.",
+                    "type": ["string", "null"],
+                    "minLength": 1580,
+                    "maxLength": 1580
+                  },
+                  "role": { "enum": ["writer", "reader"] },
+                  "workspaces": { "type": "array", "items": { "$ref": "#/$defs/WorkspaceName" } },
+                  "expires_at": { "type": "integer", "minimum": 0 },
+                  "key_id": { "$ref": "#/$defs/KeyId" }
+                }
+              }
+            },
+            "members_total": { "type": "integer", "minimum": 0 },
+            "undelivered": {
+              "type": "array",
+              "maxItems": 256,
+              "items": { "$ref": "#/$defs/UndeliveredMember" }
+            },
+            "undelivered_total": { "type": "integer", "minimum": 0 },
+            "leases": {
+              "type": "array",
+              "description": "Entries for details of the next record: first those of the current record whose workspace still has no lease that passes the rules and the marks, then the mark of each lease that passes and names the member in revoked or a holder whose grant the record ends.",
+              "items": { "$ref": "#/$defs/AccessLease" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Reply to access-search. Nothing was changed. reading is what the next record is based on.",
+          "additionalProperties": false,
+          "required": ["kind", "reading", "unlisted", "unlisted_total", "unreadable", "unreadable_total", "writings", "writings_total", "hosts"],
+          "properties": {
+            "kind": { "const": "access-found" },
+            "reading": {
+              "description": "As in access-state, without members, because the next record ends every grant. store_time is the last second before the search began, when the grants will end.",
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["records", "etag", "store_time", "members", "members_total", "undelivered", "undelivered_total", "leases"],
+              "properties": {
+                "records": { "type": "array", "maxItems": 8, "items": { "$ref": "#/$defs/SpaceAccess" } },
+                "etag": { "type": ["string", "null"], "minLength": 1 },
+                "store_time": { "type": "integer", "minimum": 0 },
+                "members": { "type": "array", "maxItems": 0 },
+                "members_total": { "const": 0 },
+                "undelivered": { "type": "array", "maxItems": 0 },
+                "undelivered_total": { "const": 0 },
+                "leases": { "type": "array", "items": { "$ref": "#/$defs/AccessLease" } }
+              }
+            },
+            "unlisted": {
+              "description": "Those with the oldest objects first, at most ACCESS_UNLISTED_MAX.",
+              "type": "array",
+              "maxItems": 1024,
+              "items": { "$ref": "#/$defs/UnlistedGeneration" }
+            },
+            "unlisted_total": { "type": "integer", "minimum": 0 },
+            "unopened": {
+              "description": "Keys of the objects of those generations of which nothing opens, at most ACCESS_UNOPENED_KEYS_BYTES_MAX bytes of them.",
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "unopened_total": { "type": "integer", "minimum": 0 },
+            "unreadable": {
+              "description": "Keys of objects that should name a generation and do not, at most RECOVER_FAILURES_MAX and RECOVER_FAILURE_KEYS_BYTES_MAX bytes.",
+              "type": "array",
+              "maxItems": 1000,
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "unreadable_total": { "type": "integer", "minimum": 0 },
+            "writings": {
+              "description": "Every lease and shared root, at most ACCESS_WRITINGS_MAX. Those that cannot be read come last, at most RECOVER_FAILURE_KEYS_BYTES_MAX bytes of keys.",
+              "type": "array",
+              "maxItems": 4096,
+              "items": { "$ref": "#/$defs/StoredWriting" }
+            },
+            "writings_total": { "type": "integer", "minimum": 0 },
+            "unproven": {
+              "description": "Every host about whose records the owner has to decide, at most ACCESS_WRITINGS_MAX. Empty if no generation is lost.",
+              "type": "array",
+              "maxItems": 4096,
+              "items": { "$ref": "#/$defs/UnprovenWriter" }
+            },
+            "hosts": {
+              "description": "Endpoints that have access now, or may have it, as far as the bucket shows.",
+              "type": "array",
+              "maxItems": 4096,
+              "items": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "The record is in force. unreleased lists the workspaces whose lease names a holder that the record ends and could not be released, and those in details whose lease does not pass; reason is null when the store failed, or when the lease or the access record changed meanwhile. key is the object key of the lease. marked says whether details has a last good lease for the workspace. undelivered lists the live members without a delivery that the check before the write or the look after it found, or is null if that look failed.",
+          "additionalProperties": false,
+          "required": ["kind", "released", "unreleased", "undelivered", "undelivered_total"],
+          "properties": {
+            "kind": { "const": "access-replaced" },
+            "released": { "type": "array", "items": { "$ref": "#/$defs/WorkspaceName" } },
+            "unreleased": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["workspace", "key", "marked", "reason"],
+                "properties": {
+                  "key": { "type": "string", "minLength": 1 },
+                  "marked": { "type": "boolean" },
+                  "workspace": { "$ref": "#/$defs/WorkspaceName" },
+                  "reason": {
+                    "enum": [null, "missing", "time", "multipart", "grant", "invalid", "rolled-back", "revoked"]
+                  }
+                }
+              }
+            },
+            "undelivered": {
+              "anyOf": [
+                { "type": "null" },
+                {
+                  "type": "array",
+                  "maxItems": 256,
+                  "items": { "$ref": "#/$defs/UndeliveredMember" }
+                }
+              ]
+            },
+            "undelivered_total": { "type": ["integer", "null"], "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Reply to any request except init-check and init. Nothing was stored or deleted, except that a known access record may have been put back. records has the records that are left, and none in the first generation. Either they are not those whose keys the request has, or, for access-replace, the stored record is not the one named by if_match, or a live member has no delivery that allow_undelivered does not accept.",
+          "additionalProperties": false,
+          "required": ["kind", "records"],
+          "properties": {
+            "kind": { "const": "access-changed" },
+            "records": {
+              "type": "array",
+              "maxItems": 8,
+              "items": { "$ref": "#/$defs/SpaceAccess" }
+            }
+          }
+        }
+      ]
+    }
+  }
+}
