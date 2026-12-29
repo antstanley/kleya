@@ -35,12 +35,12 @@ impl Place<'_> {
         match (self.node, self.is_configured) {
             (Some(node), true) => {
                 let options = match self.form {
-                    Form::Mounted => "the --ws or --shared-write that it should have",
+                    Form::Mounted => "every --ws, or the --shared-write, that it should have",
                     Form::Headless => {
-                        "the --ws or --shared-write that it should have, and with --no-mount, \
+                        "every --ws, or the --shared-write, that it should have, and with --no-mount, \
                          because it is not mounted there"
                     }
-                    Form::Copied => "--copy and the --ws that it should have",
+                    Form::Copied => "--copy and every --ws that it should have",
                 };
                 format!(
                     "run {Kleya} space attach {space} --node {} with {options}",
@@ -58,7 +58,8 @@ impl Place<'_> {
                 }
                 command
             }
-            (_, false) => "ask its owner to run kleya space attach for this host again".to_owned(),
+            (_, false) => "ask its owner to run kleya space attach for this host again, with all options that \
+                            it had".to_owned(),
         }
     }
 
@@ -147,7 +148,7 @@ mod tests {
         };
         assert_eq!(
             place(Some("dev")).renew(&space),
-            "run kleya space attach work --node dev with --copy and the --ws that it should have"
+            "run kleya space attach work --node dev with --copy and every --ws that it should have"
         );
         assert_eq!(
             place(None).renew(&space),

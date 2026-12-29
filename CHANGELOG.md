@@ -7,6 +7,10 @@
 - **`kleya launch --instance-type c7i.large` works without a setting for the image.** If you have set neither `ami_alias` nor `ami_id`, the image is the one for the architecture of the instance type. If you have set one that does not fit, the launch exits `2`, says which setting it is, and starts nothing. Before, AWS refused it with exit `70`. The same holds for `--dry-run`, and for a launch without binaries for the architecture.
 - **A launch says `the Node is still booting`** while the Node has not connected yet. Before, it said `no connection with the Node was reached in time`, which looked like an error in each launch that worked. If the Node never connects, the message at the end still has the reason.
 
+### Spaces
+
+- **A message that asks for `kleya space attach` no longer hides that it replaces the last grant.** After an attach that leaves out a workspace, the hint is the whole command, with all `--ws` or `--shared-write`, if Kleya could verify the last grant. Everywhere else it says that every `--ws` has to be repeated. Before, whoever typed the command as printed took the other workspaces away from the Node.
+
 ### Credentials
 
 - **`kleya creds approve` says what hides a stored secret.** If a plugin `kleya-auth-<name>` or a binding in `[credentials]` supplies the credential, the message names it and where it is, and says what to do to use the stored secret. `kleya creds store` and `status` say the same. Which of them is used has not changed.

@@ -176,8 +176,8 @@ pub enum SpaceError {
     /// The current access record carries no keys for this host.
     #[error(
         "this host has not received the keys of generation {key_id}; on a machine with the root \
-         key, attach the Space again with `kleya space attach` for a Node or `kleya space mount` \
-         for that machine itself"
+         key, attach the Space again with `kleya space attach` and every --ws that it had for a Node, \
+         or `kleya space mount` for that machine itself"
     )]
     KeysNotDelivered {
         /// Generation whose keys are missing.

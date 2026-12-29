@@ -10,10 +10,14 @@ use super::{
     local_copy::{Asked, Followed},
     now_unix, parse_space_name, parse_ws_name,
     quarantine::Unrestored,
-    send_remote_space_ipc, utc, AttachHost, AttachOptions, NodeAnswer, Owner,
+    send_remote_space_ipc, utc, AttachHost, AttachOptions, NodeAnswer, Owner, GRANT_TTL_HOURS,
 };
-use crate::{bindings::BindingStore, caller::Kleya, node_session, output};
-use kleya_core::{Error, ParsedConfig, Result};
+use crate::{
+    bindings::BindingStore,
+    caller::{option, Kleya},
+    node_session, output,
+};
+use kleya_core::{util::shell_word, Error, ParsedConfig, Result};
 use kleya_ipc::HostBinding;
 use space_core::{
     access::Revocations,
@@ -458,9 +462,11 @@ impl<'a> Attaching<'a> {
     ) -> Result<()> {
         let host = AttachHost::Node(self.binding);
         let (new, access) = attach_space(self.cfg, owner, host, options, self.cancel).await?;
+        let mut again = None;
         if let Some(found) = &found {
             let before = self.live_grant(owner, access.revocations(), found, new.issued_at);
             self.report_lost(before, &new);
+            again = before.and_then(|before| Again::of(options, before));
         }
         // With a grant, the Node knows what it holds and what became of the edits.
         let now = match self.ask_status().await {
@@ -469,7 +475,7 @@ impl<'a> Attaching<'a> {
         };
         self.report_quarantines(now.as_ref());
         if !new.allows_shared_write() {
-            self.report_left_out(&new, found, now);
+            self.report_left_out(&new, (found, now), again.as_ref());
         }
         Ok(())
     }
@@ -494,8 +500,14 @@ impl<'a> Attaching<'a> {
     }
 
     /// Say what has become of workspaces that the Node holds and `new` does not permit.
-    /// `before` is what it said before it had the grant, and `after` since.
-    fn report_left_out(&self, new: &SpaceGrant, before: Option<Found>, after: Option<Found>) {
+    /// `before` is what it said before it had the grant, and `after` since. `again` gives it both
+    /// what the last grant allowed and what this one does.
+    fn report_left_out(
+        &self,
+        new: &SpaceGrant,
+        (before, after): (Option<Found>, Option<Found>),
+        again: Option<&Again>,
+    ) {
         let left_out = |found: &Found| -> Vec<WorkspaceName> {
             let held = found.held.iter();
             let left_out = held.filter(|workspace| !new.allows_workspace_write(workspace));
@@ -537,11 +549,103 @@ impl<'a> Attaching<'a> {
             ));
         }
         if !left_out.is_empty() {
+            self.hint_at_attach(&left_out, again);
+        }
+    }
+
+    /// Say how the Node can change the workspaces in `left_out` as well as those of its new grant.
+    fn hint_at_attach(&self, left_out: &[WorkspaceName], again: Option<&Again>) {
+        // The Node can name workspaces that the last grant did not allow. Those are its claim.
+        let known = again.filter(|again| left_out.iter().all(|it| again.allows(it)));
+        if let Some(again) = known {
+            output::hint(format_args!(
+                "to let the node go on there: {Kleya} space attach {} --node {}{}",
+                self.space,
+                shell_word(self.node),
+                again.options
+            ));
+        } else {
             output::hint(format_args!(
                 "to let the node go on there, repeat `{Kleya} space attach` with a --ws for each \
-                 workspace that it is to change"
+                 workspace that it is to change, also for those of this command: each attach \
+                 replaces the last grant"
             ));
         }
+    }
+}
+
+/// The options of an attach that allows what two grants did.
+struct Again {
+    /// Each with a space before it.
+    options: String,
+    /// The workspaces that they allow. Empty if they allow all.
+    workspaces: Vec<WorkspaceName>,
+}
+
+impl Again {
+    /// The options of `new`, with what the verified grant `before` allowed. `None` if no single
+    /// attach can give both.
+    fn of(new: &AttachOptions, before: &SpaceGrant) -> Option<Self> {
+        let is_shared = new.scope.shared_write || before.allows_shared_write();
+        if is_shared && new.copy || !is_shared && before.role != GrantRole::Writer {
+            return None;
+        }
+        let mut named = new.scope.workspaces.clone();
+        if is_shared {
+            named.truncate(1);
+        } else {
+            let more = before.workspaces.iter();
+            named.extend(
+                more.filter(|it| !new.scope.workspaces.contains(it))
+                    .cloned(),
+            );
+        }
+        if named.len() > GRANT_WORKSPACES_MAX {
+            return None;
+        }
+        let mut options = String::new();
+        let mut add = |flag: &str, value: Option<&str>| {
+            options.push(' ');
+            options.push_str(&value.map_or_else(|| flag.to_owned(), |it| option(flag, it)));
+        };
+        for workspace in &named {
+            add("--ws", Some(workspace.as_str()));
+        }
+        // The other one is the default of the command.
+        let mode = new
+            .lease_mode
+            .filter(|mode| *mode == LeaseMode::Optimistic)
+            .map(|_| "optimistic".to_owned());
+        let hours = Some(new.grant_ttl_hours).filter(|hours| *hours != GRANT_TTL_HOURS);
+        let site = new.site.as_ref().or(before.site.as_ref());
+        for (flag, is_set) in [
+            ("--shared-write", is_shared),
+            ("--no-mount", new.headless),
+            ("--copy", new.copy),
+        ] {
+            if is_set {
+                add(flag, None);
+            }
+        }
+        for (flag, value) in [
+            ("--mountpoint", new.mountpoint.clone()),
+            ("--lease-mode", mode),
+            ("--grant-ttl-hours", hours.map(|hours| hours.to_string())),
+            ("--site", site.map(ToString::to_string)),
+        ] {
+            if value.is_some() {
+                add(flag, value.as_deref());
+            }
+        }
+        let workspaces = if is_shared { Vec::new() } else { named };
+        Some(Self {
+            options,
+            workspaces,
+        })
+    }
+
+    fn allows(&self, workspace: &WorkspaceName) -> bool {
+        self.workspaces.is_empty() || self.workspaces.contains(workspace)
     }
 }
 
@@ -628,6 +732,71 @@ mod tests {
             lost,
             ["time: it ends at 2025-10-09T08:53:19Z and not at 2025-10-09T08:53:20Z"]
         );
+    }
+
+    #[test]
+    fn the_command_for_both_grants_can_be_typed_as_it_is() {
+        use crate::clap_args::{Cli, Cmd, SpaceCommand};
+        use clap::Parser as _;
+        let root = HybridSigningKeyPair::generate().unwrap();
+        let access = first_access(&SpaceDomainKeys::derive_from_master(&[9; 32], KeyId::FIRST));
+        let before = |names: &[&str]| {
+            let names = names.iter().map(|name| parse_ws_name(name).unwrap());
+            let (member, key) = (IrohEndpointId::from_bytes([7; 32]), root.public_key());
+            let (names, role) = (names.collect(), GrantRole::Writer);
+            sign_space_grant(&root, &access, member, key.clone(), role, names, 10, 20).unwrap()
+        };
+        let new = |names: &[&str], shared_write| {
+            AttachOptions::to_enter(flags(names, shared_write).unwrap().unwrap(), None)
+        };
+        for (new, last, expected) in [
+            (new(&["b"], false), &["a", "b"][..], " --ws b --ws a"),
+            (new(&["b"], false), &[], " --ws b --shared-write"),
+            (new(&["b"], true), &["a"], " --ws b --shared-write"),
+        ] {
+            let again = Again::of(&new, &before(last)).unwrap();
+            assert_eq!(again.options, expected);
+            assert!(again.allows(&parse_ws_name("a").unwrap()));
+        }
+        let mut full = new(&["b"], false);
+        full.mountpoint = Some("/my dir".into());
+        full.lease_mode = Some(LeaseMode::Optimistic);
+        full.grant_ttl_hours = GRANT_TTL_HOURS + 1;
+        full.site = Some("lab".parse().unwrap());
+        let again = Again::of(&full, &before(&["a"])).unwrap();
+        assert!(!again.allows(&parse_ws_name("c").unwrap()));
+        let script = format!(
+            "printf '%s\\0' kleya space attach s --node n{}",
+            again.options
+        );
+        let sh = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .output();
+        let words = String::from_utf8(sh.unwrap().stdout).unwrap();
+        let typed = Cli::try_parse_from(words.split_terminator('\0'))
+            .unwrap()
+            .command;
+        let Cmd::Space {
+            action: SpaceCommand::Attach { ws, mountpoint, .. },
+        } = typed
+        else {
+            panic!("{typed:?}");
+        };
+        assert_eq!(
+            (ws, mountpoint),
+            (vec!["b".into(), "a".into()], full.mountpoint.clone())
+        );
+
+        // A copy has no full access, and a grant only so many workspaces.
+        full.copy = true;
+        assert!(Again::of(&full, &before(&[])).is_none());
+        full.copy = false;
+        let many: Vec<_> = (0..GRANT_WORKSPACES_MAX)
+            .map(|it| format!("w{it}"))
+            .collect();
+        let many: Vec<_> = many.iter().map(String::as_str).collect();
+        assert!(Again::of(&full, &before(&many)).is_none());
+        assert!(Again::of(&full, &before(&many[1..])).is_some());
     }
 
     fn signed(scope: &Scope) -> Vec<String> {

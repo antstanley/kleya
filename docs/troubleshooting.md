@@ -707,7 +707,7 @@ Edits that were not flushed stay encrypted on this host. After a new grant they 
 The keys of the Space were changed and this host was left out, for example because its record in the bucket was damaged or it was attached at the same moment. It can still read what it could read before, and keeps your edits, but cannot store them. On a machine with the root key, attach the Space again, with the options that the host had before (`kleya space members` shows its workspaces):
 
 ```bash
-kleya space attach <SPACE> --node <NODE> --ws <WS>
+kleya space attach <SPACE> --node <NODE> --ws <WS>   # repeat every --ws, or --shared-write, that the Node had
 # or, if this is that machine
 kleya space mount <SPACE>
 ```
