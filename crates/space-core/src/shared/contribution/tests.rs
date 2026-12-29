@@ -339,6 +339,10 @@ fn what_cannot_be_contributed_is_left_out_and_only_a_tag_is_named() {
     let there: Vec<&str> = found.passed_on.keys().map(RefName::as_str).collect();
     assert_eq!(there, ["refs/remotes/origin/main", "refs/tags/v1"]);
     assert_eq!(found.left_out, ["refs/tags/gone".to_owned()].into());
+    assert_eq!(
+        found.tags().collect::<Vec<_>>(),
+        [(&name("refs/tags/v1"), oid(2))]
+    );
     // A name that no host could hold as a file is not contributed either.
     let long = format!("refs/tags/{}", "t".repeat(REF_COMPONENT_BYTES_MAX + 1));
     let fits = format!("refs/tags/{}", "t".repeat(REF_COMPONENT_BYTES_MAX));

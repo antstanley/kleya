@@ -212,7 +212,8 @@ kleya space quarantine list work --json
 kleya space quarantine restore work main@epoch-3 --dry-run --json
 kleya space quarantine restore work main@epoch-3
 # Its commits are only shown, at refs/remotes/space/main@epoch-3/. Merge what is needed; `delete`
-# removes them. Tags are not shown: if some would be lost, `delete --yes` stops and names them. Do not add --discard-commits to `delete` without asking the user.
+# removes them. Tags are not shown: if some would be lost, `delete --yes` stops and names them.
+# Do not add --discard-commits to `delete` without asking the user.
 
 # Reclaim S3 objects that nothing has referenced for 24 hours, and cleanly unmount
 kleya space gc work --dry-run
