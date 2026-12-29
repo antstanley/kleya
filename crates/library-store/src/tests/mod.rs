@@ -94,7 +94,7 @@ impl Node {
         let (home, state) = (self.home(""), self.state());
         let home = PathBuf::from(home.to_str().unwrap().trim_end_matches('/'));
         let mut store = LibraryStore::open(&home, &state).unwrap();
-        store.home.hook.clone_from(&self.hook);
+        store.home.set_hook(self.hook.as_ref(), false);
         store.state.hook.clone_from(&self.hook);
         run(&store)
     }

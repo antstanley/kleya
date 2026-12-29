@@ -4,35 +4,48 @@
 //! programs that run at the same time. It records each item that it writes in `library.json`,
 //! changes nothing that is not in there, and never follows a link below the home directory. The
 //! caller holds the [`HomeLock`], and keeps everybody else out of the state directory.
+//!
+//! [`UserSet`] is the store for the machine of the operator. It also follows the links and variables
+//! that the operator allows, and brings configuration files back as they were.
 
+mod attributes;
 mod change;
 mod commands;
 mod contents;
+mod home;
 mod items;
 mod lock;
 mod merge;
+mod originals;
+mod places;
 mod plan;
 mod private_dir;
 mod record;
+mod resolve;
 mod tree;
+mod user;
 
 use change::Disk;
 use contents::{Contents, Stored};
+use home::Home;
 use items::{Finding, Items};
 use kleya_core::{Error, LibraryName, Result};
 use node_core::library::{
-    harness::{config_names, render, NodePaths, Rendered},
+    harness::{render, NodePaths, Rendered},
     limits::LIBRARY_REPORT_ITEM_BYTES_MAX,
     machine::Managed,
-    HarnessId, Library, LibraryOutcome, LibraryReport, LibraryVariable,
+    HarnessId, Library, LibraryOutcome, LibraryReport, LibraryServerName, LibraryVariable,
 };
+use originals::Originals;
 use plan::Plan;
-use record::Record;
+use record::{Record, Seen};
 use std::{collections::BTreeSet, path::Path};
-use tree::Tree;
+use tree::{Found, Tree};
 
 pub use lock::{HomeLock, Locking};
 pub use private_dir::private_dir;
+pub use resolve::{Link, Surroundings};
+pub use user::{Moved, Request, Used, UserSet};
 
 const FILE_MODE: u32 = 0o600;
 const PROGRAM_MODE: u32 = 0o700;
@@ -58,7 +71,7 @@ pub struct Options {
 pub struct LibraryStore<'a> {
     home_path: &'a Path,
     state_path: &'a Path,
-    home: Tree,
+    home: Home,
     state: Tree,
 }
 
@@ -74,7 +87,7 @@ impl<'a> LibraryStore<'a> {
         Ok(Self {
             home_path: home,
             state_path: state,
-            home: Tree::open(home)?,
+            home: Home::new(Tree::open(home)?, false),
             state: Tree::open(state)?,
         })
     }
@@ -133,35 +146,51 @@ impl<'a> LibraryStore<'a> {
         let rendered = render(library, &self.node_paths()?)?;
         self.recover()?;
         let old = self.attached()?;
-        let (next, conflicts) = plan::next_record(&self.home, library, &rendered, old.as_ref())?;
+        let (next, conflicts) =
+            plan::next_record(&self.home, library, &rendered, old.as_ref(), None)?;
         let mut plan = self.compare(old.as_ref(), Some(&next), options.force)?;
         plan.items.extend(conflicts);
         plan.compare_machine(library, &next, machine);
-        let is_same = old.as_ref().is_some_and(|old| old.digest == next.digest);
-        let outcome = if plan.items.is_refused() {
-            LibraryOutcome::Refused
-        } else if options.dry_run {
-            LibraryOutcome::Planned
-        } else if is_same && plan.items.is_empty() {
-            LibraryOutcome::Unchanged
-        } else {
-            LibraryOutcome::Changed
-        };
+        let outcome = outcome_of(old.as_ref(), &next, &plan, options.dry_run);
         let mut attached = old.clone();
         if outcome == LibraryOutcome::Changed {
-            attached = Some(next.clone());
-            let changed = self
-                .contents()
-                .install(library)
-                .and_then(|()| self.disk().change(old.as_ref(), Some(next), plan.seen));
-            if let Err(error) = changed {
-                self.clean_after_failure(old.as_ref());
-                return Err(error);
-            }
+            let seen = std::mem::take(&mut plan.seen);
+            attached = self.install(library, old.as_ref(), next, seen)?.0;
         }
         let mut report = report(outcome, attached.as_ref(), &plan.items);
         self.add_needs(&mut report, library, path);
         Ok(report)
+    }
+
+    /// Carry out what was planned. Returns what is attached then, and the configuration files whose
+    /// original is out of date.
+    fn install(
+        &self,
+        library: &Library,
+        old: Option<&Record>,
+        mut next: Record,
+        seen: Seen,
+    ) -> Result<(Option<Record>, BTreeSet<String>)> {
+        let disk = self.disk();
+        let change = || {
+            self.contents().install(library)?;
+            if next.set.is_some() {
+                let read = |path: &str| match self.home.read_config(path)? {
+                    Found::File { bytes, .. } => Ok(Some(bytes)),
+                    _ => Ok(None),
+                };
+                let originals = Originals(&self.state);
+                originals.store(&originals.plan(old, &mut next, read)?)?;
+            }
+            disk.change(old, Some(next), seen)
+        };
+        match change() {
+            Ok(outdated) => Ok((disk.record()?, outdated)),
+            Err(error) => {
+                self.clean_after_failure(old);
+                Err(error)
+            }
+        }
     }
 
     /// Remove the attached Library.
@@ -238,7 +267,7 @@ impl<'a> LibraryStore<'a> {
     fn attached(&self) -> Result<Option<Record>> {
         let mut record = self.disk().record()?;
         if let Some(record) = &mut record {
-            plan::follow_names(&self.home, &mut record.configs)?;
+            record.follow_names(&self.home)?;
         }
         Ok(record)
     }
@@ -275,7 +304,8 @@ impl<'a> LibraryStore<'a> {
     fn clean_after_failure(&self, old: Option<&Record>) {
         // With a journal, the next request may still need them.
         if matches!(self.disk().journal(), Ok(None)) {
-            if let Err(error) = self.contents().clean(old) {
+            let cleaned = Originals(&self.state).clean(old);
+            if let Err(error) = cleaned.and_then(|()| self.contents().clean(old)) {
                 tracing::warn!(%error, "the contents of a Library are not removed");
             }
         }
@@ -298,7 +328,21 @@ impl<'a> LibraryStore<'a> {
                 !file.is_some_and(|file| file.executable)
             });
         }
-        report.credentials_needed = needed_variables(library).into_iter().collect();
+        report.credentials_needed = needed_variables(library, |_| true).into_iter().collect();
+    }
+}
+
+/// What becomes of a request to install a Library, before anything is written.
+fn outcome_of(old: Option<&Record>, next: &Record, plan: &Plan, dry_run: bool) -> LibraryOutcome {
+    let is_same = old.is_some_and(|old| old.is_same_request(next));
+    if plan.items.is_refused() {
+        LibraryOutcome::Refused
+    } else if dry_run {
+        LibraryOutcome::Planned
+    } else if is_same && plan.items.is_empty() {
+        LibraryOutcome::Unchanged
+    } else {
+        LibraryOutcome::Changed
     }
 }
 
@@ -334,9 +378,13 @@ impl Attached<'_> {
     }
 }
 
-/// The variables of every credential. No Node has a value for one yet.
-fn needed_variables(library: &Library) -> BTreeSet<LibraryVariable> {
+/// The variables of the credentials of some servers. No Node has a value for one yet.
+fn needed_variables(
+    library: &Library,
+    is_wanted: impl Fn(&LibraryServerName) -> bool,
+) -> BTreeSet<LibraryVariable> {
     let servers = library.index().servers.iter();
+    let servers = servers.filter(|(name, _)| is_wanted(name));
     let credentials = servers.filter_map(|(name, entry)| entry.server.credentials(name).ok());
     credentials
         .flatten()
@@ -346,14 +394,15 @@ fn needed_variables(library: &Library) -> BTreeSet<LibraryVariable> {
 
 /// Whether the adapters still write what the record says.
 fn is_rendered(library: &Library, rendered: &Rendered, record: &Record) -> Result<bool> {
-    let files = plan::files(library, rendered)?;
+    let places = record.places();
+    let files = plan::files(library, rendered, &places)?;
     let mut both = files.iter().zip(&record.files);
     let has_files = files.len() == record.files.len()
         && both.all(|((path, now), (known, file))| path == known && now.is_same(file));
     let has_table = |path: &String, config: &record::ConfigRecord| {
         let mut tables = rendered.tables.iter();
         tables.any(|table| {
-            config_names(path) == Some(table.files) && plan::entries(table) == config.entries
+            places.names(path) == Some(table.files) && plan::entries(table) == config.entries
         })
     };
     let has_configs = rendered.tables.len() == record.configs.len()

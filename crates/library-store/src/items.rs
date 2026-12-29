@@ -1,8 +1,7 @@
 //! What a report says: one item for each skill, server and file with a problem.
 
 use node_core::library::{
-    harness::directory_of, limits::LIBRARY_REPORT_ITEMS_MAX, LibraryCause, LibraryItem,
-    LibraryItemState as State,
+    limits::LIBRARY_REPORT_ITEMS_MAX, LibraryCause, LibraryItem, LibraryItemState as State,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -45,11 +44,6 @@ pub enum Finding {
 }
 
 impl Items {
-    /// Add a file of a skill or of the plugin directory.
-    pub fn add_file(&mut self, path: &str, finding: Finding) {
-        self.add(directory_of(path).to_owned(), finding);
-    }
-
     pub fn add(&mut self, item: String, finding: Finding) {
         let part = match finding {
             Finding::Gone => return,
@@ -171,7 +165,7 @@ mod tests {
         for (count, shown) in [(63, 63), (64, 64), (65, 64)] {
             let mut items = Items::default();
             for at in 0..count {
-                items.add_file(&format!(".agents/skills/{at}/SKILL.md"), Finding::Create);
+                items.add(format!(".agents/skills/{at}"), Finding::Create);
             }
             let (list, total) = items.list(false);
             assert_eq!((list.len(), total), (shown, count));

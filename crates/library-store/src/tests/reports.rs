@@ -1,6 +1,9 @@
 //! What a report says, and what the store keeps, in the cases that no other test tells apart.
 
-use super::super::record::{FileRecord, Source};
+use super::super::{
+    places::Places,
+    record::{FileRecord, Source},
+};
 use super::*;
 use node_core::library::harness::{FileSource, RenderedFile};
 use std::rc::Rc;
@@ -181,7 +184,10 @@ fn the_size_of_a_generated_file_is_bounded() {
             files: BTreeMap::from([("file".to_owned(), file)]),
             tables: Vec::new(),
         };
-        assert_eq!(plan::files(&first(), &rendered).is_ok(), is_valid);
+        assert_eq!(
+            plan::files(&first(), &rendered, &Places::default()).is_ok(),
+            is_valid
+        );
     }
 }
 

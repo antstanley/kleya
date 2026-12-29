@@ -4,12 +4,16 @@
 //! puts in place meanwhile is refused and never followed. A file is replaced by a rename, right
 //! after a last look at what it replaces.
 
+use crate::attributes;
 use kleya_core::{Error, Result};
-use node_core::library::LibraryCause;
+use node_core::library::{
+    limits::{LIBRARY_ENTRIES_MAX, LIBRARY_MERGE_ATTEMPTS_MAX},
+    LibraryCause,
+};
 use rustix::{
     fs::{
-        fchmod, fstat, linkat, mkdirat, open, openat, renameat, statat, unlinkat, AtFlags, Dir,
-        FileType, Mode, OFlags,
+        fchmod, fstat, linkat, mkdirat, open, openat, renameat, renameat_with, statat, unlinkat,
+        AtFlags, Dir, FileType, Mode, OFlags, RenameFlags,
     },
     io::Errno,
 };
@@ -52,6 +56,8 @@ pub enum Step {
     Look,
     /// The new contents take the name of the file.
     Replace,
+    /// The file that was taken out is compared with what the new contents were made from.
+    Compare,
     /// A file is removed.
     Remove,
     /// An empty directory is removed.
@@ -64,11 +70,15 @@ pub type Hook = std::rc::Rc<dyn Fn(Step, &str) -> Result<()>>;
 
 /// One directory and what is below it.
 pub struct Tree {
-    root: OwnedFd,
+    /// None for a directory that is not there, in which nothing is found or written.
+    root: Option<OwnedFd>,
     /// Directories whose entries have changed and are not durable yet.
     unsynced: RefCell<BTreeSet<String>>,
     #[cfg(test)]
     pub hook: Option<Hook>,
+    /// Whether the file system behaves as if it could not exchange two files.
+    #[cfg(test)]
+    pub cannot_exchange: bool,
 }
 
 const DIRECTORY: OFlags = OFlags::RDONLY
@@ -77,6 +87,8 @@ const DIRECTORY: OFlags = OFlags::RDONLY
     .union(OFlags::CLOEXEC);
 const PRIVATE_DIRECTORY: Mode = Mode::RWXU;
 const PERMISSIONS: u32 = 0o777;
+/// Where Python keeps compiled modules, beside the script that imports them.
+const PYTHON_CACHE: &[u8] = b"__pycache__";
 
 /// Where the way to a file ends.
 enum Way {
@@ -103,7 +115,7 @@ fn split(path: &str) -> Result<(&str, &str)> {
     Ok(path.rsplit_once('/').unwrap_or(("", path)))
 }
 
-fn permissions(mode: u32) -> Mode {
+pub(crate) fn permissions(mode: u32) -> Mode {
     // The type differs between Linux and macOS.
     #[allow(clippy::cast_possible_truncation, clippy::unnecessary_cast)]
     Mode::from_raw_mode((mode & PERMISSIONS) as rustix::fs::RawMode)
@@ -113,11 +125,25 @@ impl Tree {
     /// Open the directory `root`, whose own path may contain links.
     pub fn open(root: &Path) -> Result<Self> {
         Ok(Self {
-            root: open_root(root)?,
+            root: Some(open_root(root)?),
             unsynced: RefCell::default(),
             #[cfg(test)]
             hook: None,
+            #[cfg(test)]
+            cannot_exchange: false,
         })
+    }
+
+    /// A directory that does not exist.
+    pub fn absent() -> Self {
+        Self {
+            root: None,
+            unsynced: RefCell::default(),
+            #[cfg(test)]
+            hook: None,
+            #[cfg(test)]
+            cannot_exchange: false,
+        }
     }
 
     #[cfg(test)]
@@ -131,9 +157,23 @@ impl Tree {
         Ok(())
     }
 
+    #[cfg(test)]
+    fn can_exchange(&self) -> bool {
+        !self.cannot_exchange
+    }
+
+    #[cfg(not(test))]
+    #[allow(clippy::unused_self)] // The same call as in tests.
+    const fn can_exchange(&self) -> bool {
+        true
+    }
+
     /// Open the directory `path`, or the root for an empty path.
     fn directory(&self, path: &str) -> Result<Way> {
-        let mut at = self.root.try_clone()?;
+        let Some(root) = &self.root else {
+            return Ok(Way::Absent);
+        };
+        let mut at = root.try_clone()?;
         for part in path.split('/').filter(|part| !part.is_empty()) {
             at = match openat(&at, part, DIRECTORY, Mode::empty()) {
                 Ok(below) => below,
@@ -150,6 +190,49 @@ impl Tree {
     /// Whether there is a directory at `path`.
     pub fn has_directory(&self, path: &str) -> Result<bool> {
         Ok(matches!(self.directory(path)?, Way::Parent(_)))
+    }
+
+    /// Names in the directory `path`, or none if there is no such directory.
+    pub fn names(&self, path: &str) -> Result<Vec<String>> {
+        let Way::Parent(directory) = self.directory(path)? else {
+            return Ok(Vec::new());
+        };
+        let mut names = Vec::new();
+        for entry in Dir::read_from(&directory).map_err(io)? {
+            let entry = entry.map_err(io)?;
+            let name = entry.file_name().to_str().unwrap_or_default();
+            if !matches!(name, "" | "." | "..") {
+                names.push(name.to_owned());
+            }
+        }
+        Ok(names)
+    }
+
+    /// Whether the directory `path` has something else than `__pycache__` directories, which a
+    /// script of a skill leaves behind. An empty one belongs to somebody too.
+    pub fn is_taken(&self, path: &str) -> Result<bool> {
+        let Way::Parent(directory) = self.directory(path)? else {
+            return Ok(false);
+        };
+        let (mut open, mut has_cache) = (vec![directory], false);
+        let mut left = LIBRARY_ENTRIES_MAX;
+        while let Some(directory) = open.pop() {
+            for entry in Dir::read_from(&directory).map_err(io)? {
+                let entry = entry.map_err(io)?;
+                let name = entry.file_name();
+                if matches!(name.to_bytes(), b"." | b"..") {
+                    continue;
+                }
+                left = left.saturating_sub(1);
+                let below = openat(&directory, name, DIRECTORY, Mode::empty());
+                match below {
+                    Ok(_) if name.to_bytes() == PYTHON_CACHE => has_cache = true,
+                    Ok(below) if left > 0 => open.push(below),
+                    _ => return Ok(true),
+                }
+            }
+        }
+        Ok(!has_cache)
     }
 
     /// Create the directory `path` and those above it, for their owner only.
@@ -187,6 +270,23 @@ impl Tree {
         }
     }
 
+    /// Like [`Self::read`], but a file that has another name too is refused, because a file that
+    /// replaces it would have only one of them.
+    pub fn read_sole(&self, path: &str, max: usize) -> Result<Found> {
+        let (above, name) = split(path)?;
+        let found = self.read(path, max)?;
+        if let (Way::Parent(parent), Found::File { .. } | Found::Large { .. }) =
+            (self.directory(above)?, &found)
+        {
+            match statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(now) if now.st_nlink > 1 => return Ok(Found::Refused(LibraryCause::Path)),
+                Ok(_) | Err(Errno::NOENT) => {}
+                Err(error) => return Err(io(error)),
+            }
+        }
+        Ok(found)
+    }
+
     /// Give `path` new contents if it still is as `before`, which `max` bounded when it was read.
     /// Returns whether it was.
     pub fn write(
@@ -203,7 +303,7 @@ impl Tree {
             return Err(blocked());
         };
         self.step(Step::Prepare, path)?;
-        remove_temporary(&parent)?;
+        remove_temporary(&parent, TEMPORARY)?;
         let written = write_temporary(&parent, bytes, mode);
         let replaced = written.and_then(|()| {
             self.step(Step::Look, path)?;
@@ -215,9 +315,104 @@ impl Tree {
             take_name(&parent, name, *before == Found::Absent)
         });
         if !matches!(replaced, Ok(true)) {
-            let _ = remove_temporary(&parent);
+            let _ = remove_temporary(&parent, TEMPORARY);
         }
         replaced
+    }
+
+    /// Write new contents beside the file at `path`, with its mode, group, extended attributes and
+    /// access list. Returns whether there still is a file.
+    pub fn prepare(&self, path: &str, bytes: &[u8]) -> Result<bool> {
+        let (above, name) = split(path)?;
+        self.step(Step::Prepare, path)?;
+        let Way::Parent(parent) = self.directory(above)? else {
+            return Ok(false);
+        };
+        let beside = beside(name);
+        remove_temporary(&parent, &beside)?;
+        let old = match open_file(&parent, name) {
+            Ok(old) => old,
+            Err(Errno::NOENT | Errno::LOOP) => return Ok(false),
+            Err(error) => return Err(io(error)),
+        };
+        let written = attributes::write_like(&old, &parent, &beside, bytes);
+        if written.is_err() {
+            let _ = remove_temporary(&parent, &beside);
+        }
+        written.map(|()| true)
+    }
+
+    /// Exchange the file at `path` with what [`Self::prepare`] has written, or take it away if
+    /// `new` is none, and then look at the file that came out. If it is not as `before`, another
+    /// program has written it in between, and it is put back. Returns whether it was.
+    pub fn exchange(
+        &self,
+        path: &str,
+        new: Option<&[u8]>,
+        (before, max): (&Found, usize),
+    ) -> Result<bool> {
+        let (above, name) = split(path)?;
+        let beside = beside(name);
+        self.step(Step::Look, path)?;
+        let Way::Parent(parent) = self.directory(above)? else {
+            return Ok(false);
+        };
+        if read_at(&parent, name, max)? != *before {
+            remove_temporary(&parent, &beside)?;
+            return Ok(false);
+        }
+        self.step(Step::Replace, path)?;
+        self.unsynced.borrow_mut().insert(above.to_owned());
+        let ours = if new.is_some() {
+            identity(&parent, &beside)?
+        } else {
+            None
+        };
+        let is_exchanged = if new.is_some() {
+            self.can_exchange() && swap(&parent, &beside, name)?
+        } else {
+            renameat(&parent, name, &parent, &beside).map_err(io)?;
+            true
+        };
+        if !is_exchanged {
+            // The look before is all that this file system allows.
+            renameat(&parent, &beside, &parent, name).map_err(io)?;
+            return Ok(true);
+        }
+        self.step(Step::Compare, path)?;
+        if read_at(&parent, &beside, max)? == *before {
+            remove_temporary(&parent, &beside)?;
+            return Ok(true);
+        }
+        give_back(&parent, name, ours)?;
+        Ok(false)
+    }
+
+    /// End an exchange at `path` that was stopped. `from` is the file that the new contents were
+    /// made from and `to` the new one, or none for a removal. A file that is neither was written by
+    /// another program just before the exchange. It is put back, unless there is a later one.
+    pub fn settle(
+        &self,
+        path: &str,
+        is_from: &dyn Fn(&Found) -> bool,
+        is_to: &dyn Fn(&Found) -> bool,
+        max: usize,
+    ) -> Result<()> {
+        let (above, name) = split(path)?;
+        let beside = beside(name);
+        let Way::Parent(parent) = self.directory(above)? else {
+            return Ok(());
+        };
+        let taken = read_at(&parent, &beside, max)?;
+        if taken == Found::Absent {
+            return Ok(());
+        }
+        let now = read_at(&parent, name, max)?;
+        if !is_from(&taken) && !is_to(&taken) && is_to(&now) {
+            self.unsynced.borrow_mut().insert(above.to_owned());
+            return give_back(&parent, name, identity(&parent, name)?);
+        }
+        remove_temporary(&parent, &beside)
     }
 
     /// Remove the file at `path` if it still is as `before`. Returns whether it was.
@@ -263,8 +458,12 @@ impl Tree {
 
     /// Remove what a stopped daemon has left beside `path`.
     pub fn remove_leftover(&self, path: &str) -> Result<()> {
-        match self.directory(split(path)?.0)? {
-            Way::Parent(parent) => remove_temporary(&parent),
+        let (above, name) = split(path)?;
+        match self.directory(above)? {
+            Way::Parent(parent) => {
+                remove_temporary(&parent, &beside(name))?;
+                remove_temporary(&parent, TEMPORARY)
+            }
             Way::Absent | Way::Refused(_) => Ok(()),
         }
     }
@@ -297,6 +496,72 @@ impl Tree {
             self.unsynced.borrow_mut().remove(&path);
         }
         Ok(())
+    }
+}
+
+/// The name of new contents that will be exchanged with the file `name`. Links can bring several
+/// configuration files into one directory, so each has a name of its own.
+fn beside(name: &str) -> String {
+    let digest = blake3::hash(name.as_bytes()).to_hex();
+    format!(".kleya-library.{}.tmp", &digest[..16])
+}
+
+/// Whether a file system says that it does not have a call. Some give two names to one answer.
+pub(crate) fn is_unsupported(error: Errno) -> bool {
+    [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP, Errno::OPNOTSUPP].contains(&error)
+}
+
+/// Exchange two files in one step, unless the file system cannot.
+fn swap(parent: &OwnedFd, one: &str, other: &str) -> Result<bool> {
+    match renameat_with(parent, one, parent, other, RenameFlags::EXCHANGE) {
+        Ok(()) => Ok(true),
+        Err(error) if is_unsupported(error) => Ok(false),
+        Err(error) => Err(io(error)),
+    }
+}
+
+/// Put the file back that was taken out for `name`, because another program had just written it.
+/// If that program has written once more since, its last file stays. `ours` is the file that has
+/// the name if it has not, or none if there should be no file.
+fn give_back(parent: &OwnedFd, name: &str, ours: Option<Identity>) -> Result<()> {
+    let beside = beside(name);
+    if ours.is_none() {
+        match linkat(parent, &beside, parent, name, AtFlags::empty()) {
+            Ok(()) | Err(Errno::EXIST) => return remove_temporary(parent, &beside),
+            Err(error) => return Err(io(error)),
+        }
+    }
+    // What comes out of the next exchange, if nobody else writes.
+    let mut expected = ours;
+    for _ in 0..LIBRARY_MERGE_ATTEMPTS_MAX {
+        let returned = identity(parent, &beside)?;
+        if !swap(parent, &beside, name)? {
+            break;
+        }
+        if identity(parent, &beside)? == expected {
+            return remove_temporary(parent, &beside);
+        }
+        expected = returned;
+    }
+    Err(crate::failure(&format!(
+        "another program keeps changing {name}"
+    )))
+}
+
+/// Number of a file, and the time of its last change, for a program that writes in place.
+type Identity = (u64, i128, i128);
+
+/// Which file has a name, or none.
+fn identity(parent: &OwnedFd, name: &str) -> Result<Option<Identity>> {
+    match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+        // The types differ between Linux and macOS.
+        Ok(found) => Ok(Some((
+            found.st_ino,
+            i128::from(found.st_mtime),
+            i128::from(found.st_mtime_nsec),
+        ))),
+        Err(Errno::NOENT) => Ok(None),
+        Err(error) => Err(io(error)),
     }
 }
 
@@ -356,21 +621,21 @@ fn read_at(parent: &OwnedFd, name: &str, max: usize) -> Result<Found> {
 }
 
 /// Create the file for new contents, which nothing may have created before.
-fn create_temporary(parent: &OwnedFd) -> rustix::io::Result<OwnedFd> {
+pub(crate) fn create_temporary(parent: &OwnedFd, name: &str) -> rustix::io::Result<OwnedFd> {
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    openat(parent, TEMPORARY, flags, permissions(0o600))
+    openat(parent, name, flags, permissions(0o600))
 }
 
 fn write_temporary(parent: &OwnedFd, bytes: &[u8], mode: u32) -> Result<()> {
-    let mut file = File::from(create_temporary(parent).map_err(io)?);
+    let mut file = File::from(create_temporary(parent, TEMPORARY).map_err(io)?);
     file.write_all(bytes)?;
     // After the contents, and whatever the umask is.
     fchmod(&file, permissions(mode)).map_err(io)?;
     Ok(file.sync_all()?)
 }
 
-fn remove_temporary(parent: &OwnedFd) -> Result<()> {
-    match unlinkat(parent, TEMPORARY, AtFlags::empty()) {
+fn remove_temporary(parent: &OwnedFd, name: &str) -> Result<()> {
+    match unlinkat(parent, name, AtFlags::empty()) {
         Ok(()) | Err(Errno::NOENT) => Ok(()),
         Err(error) => Err(io(error)),
     }
@@ -388,7 +653,7 @@ fn take_name(parent: &OwnedFd, name: &str, is_new: bool) -> Result<bool> {
         Err(error) => return Err(io(error)),
     }
     // The file is in place, and what is left of its other name is removed with the next one.
-    let _ = remove_temporary(parent);
+    let _ = remove_temporary(parent, TEMPORARY);
     Ok(true)
 }
 
@@ -398,11 +663,15 @@ mod tests {
     use rustix::io::{fcntl_getfd, FdFlags};
     use std::os::unix::fs::symlink;
 
+    fn root_of(tree: &Tree) -> &OwnedFd {
+        tree.root.as_ref().unwrap()
+    }
+
     #[test]
     fn a_tree_is_a_directory_that_no_other_program_inherits() {
         let root = tempfile::tempdir().unwrap();
         let tree = Tree::open(root.path()).unwrap();
-        let flags = fcntl_getfd(&tree.root).unwrap();
+        let flags = fcntl_getfd(tree.root.as_ref().unwrap()).unwrap();
         assert!(flags.contains(FdFlags::CLOEXEC));
         let file = root.path().join("file");
         std::fs::write(&file, "x").unwrap();
@@ -420,19 +689,25 @@ mod tests {
         };
         std::fs::write(at("file"), "x").unwrap();
         symlink(at("file"), at("link")).unwrap();
-        let file = open_file(&tree.root, "file").unwrap();
+        let file = open_file(root_of(&tree), "file").unwrap();
         assert!(!is_inherited(&file));
-        assert_eq!(open_file(&tree.root, "link").unwrap_err(), Errno::LOOP);
+        assert_eq!(open_file(root_of(&tree), "link").unwrap_err(), Errno::LOOP);
         // Without its flag, a pipe is only open when somebody writes into it.
         let flags = rustix::fs::fcntl_getfl(&file).unwrap();
         assert!(flags.contains(OFlags::NONBLOCK));
 
-        let new = create_temporary(&tree.root).unwrap();
+        let new = create_temporary(root_of(&tree), TEMPORARY).unwrap();
         assert!(!is_inherited(&new));
-        assert_eq!(create_temporary(&tree.root).unwrap_err(), Errno::EXIST);
-        remove_temporary(&tree.root).unwrap();
+        assert_eq!(
+            create_temporary(root_of(&tree), TEMPORARY).unwrap_err(),
+            Errno::EXIST
+        );
+        remove_temporary(root_of(&tree), TEMPORARY).unwrap();
         symlink(at("absent"), at(TEMPORARY)).unwrap();
-        assert_eq!(create_temporary(&tree.root).unwrap_err(), Errno::EXIST);
+        assert_eq!(
+            create_temporary(root_of(&tree), TEMPORARY).unwrap_err(),
+            Errno::EXIST
+        );
         assert!(!at("absent").exists());
     }
 

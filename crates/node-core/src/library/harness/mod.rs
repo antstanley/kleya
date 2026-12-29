@@ -13,6 +13,7 @@ mod opencode;
 
 use super::{
     bundle::Library,
+    index::IndexedServer,
     literal::{self, Placeholders},
     names::{HarnessId, LibraryLabel, LibraryServerName},
     server::{split_plugin_cwd, Transport},
@@ -172,17 +173,42 @@ impl HarnessId {
     }
 }
 
+/// The variable that moves the file or directory at `path`, and the directory below the home
+/// directory that its value replaces. The variables of OMP replace none, but choose between several.
+#[must_use]
+pub fn moving_variable(path: &str) -> Option<(&'static str, &'static str)> {
+    let known = [
+        ("CLAUDE_CONFIG_DIR", ".claude"),
+        ("CODEX_HOME", ".codex"),
+        ("GROK_HOME", ".grok"),
+        ("KIRO_HOME", ".kiro"),
+        ("XDG_CONFIG_HOME", ".config"),
+    ];
+    known.into_iter().find(|(_, directory)| {
+        path.strip_prefix(directory)
+            .is_some_and(|below| below.is_empty() || below.starts_with('/'))
+    })
+}
+
+/// Every name that the configuration file of `harness` can have, and the file beside it that Kleya
+/// only reads. Claude Code has none, because its servers are in a file of their own.
+#[must_use]
+pub const fn config_files(harness: HarnessId) -> (&'static [&'static str], Option<&'static str>) {
+    match harness {
+        HarnessId::Antigravity => (antigravity::FILES, None),
+        HarnessId::ClaudeCode => (&[], None),
+        HarnessId::Codex => (codex::FILES, None),
+        HarnessId::Grok => (grok::FILES, None),
+        HarnessId::Kiro => (kiro::FILES, None),
+        HarnessId::Omp => (omp::FILES, Some(omp::SECOND_FILE)),
+        HarnessId::Opencode => (opencode::FILES, None),
+    }
+}
+
 /// Every name that the configuration file at `path` can have, or none for another file.
 #[must_use]
 pub fn config_names(path: &str) -> Option<&'static [&'static str]> {
-    let all = [
-        antigravity::FILES,
-        codex::FILES,
-        grok::FILES,
-        kiro::FILES,
-        omp::FILES,
-        opencode::FILES,
-    ];
+    let all = HarnessId::ALL.map(|harness| config_files(harness).0);
     all.into_iter().find(|files| files.contains(&path))
 }
 
@@ -218,20 +244,86 @@ pub fn directory_of(path: &str) -> &str {
 ///
 /// Returns [`kleya_core::Error::ConfigInvalid`] if a server cannot be expressed.
 pub fn render(library: &Library, paths: &NodePaths) -> Result<Rendered> {
-    let index = library.index();
     let mut rendered = Rendered::default();
     copy_skills(library, SHARED_SKILLS, &mut rendered);
-    for harness in &index.harnesses {
-        let servers = servers_of(library, *harness, paths)?;
+    render_into(&mut rendered, library, paths, Reader::Node)?;
+    Ok(rendered)
+}
+
+/// Run the adapters of `harnesses` for the machine of the operator. A server that needs a
+/// credential is left out, and the shared directory for skills is written only if one of these
+/// harnesses reads it.
+///
+/// # Errors
+///
+/// Returns [`kleya_core::Error::ConfigInvalid`] if a server cannot be expressed.
+pub fn render_here(
+    library: &Library,
+    paths: &NodePaths,
+    harnesses: &[HarnessId],
+) -> Result<Rendered> {
+    let mut rendered = Rendered::default();
+    if harnesses
+        .iter()
+        .any(|harness| harness.skills_directory() == SHARED_SKILLS)
+    {
+        copy_skills(library, SHARED_SKILLS, &mut rendered);
+    }
+    render_into(&mut rendered, library, paths, Reader::Here(harnesses))?;
+    Ok(rendered)
+}
+
+/// Who reads what the adapters write.
+#[derive(Clone, Copy)]
+enum Reader<'a> {
+    /// Every harness of the Library on a Node.
+    Node,
+    /// These harnesses on the machine of the operator.
+    Here(&'a [HarnessId]),
+}
+
+impl Reader<'_> {
+    fn reads(self, harness: HarnessId, name: &LibraryServerName, entry: &IndexedServer) -> bool {
+        let harnesses = entry.server.harnesses.as_deref().unwrap_or_default();
+        let needs_credential = || {
+            let credentials = entry.server.credentials(name);
+            credentials.map_or(true, |credentials| !credentials.is_empty())
+        };
+        harnesses.contains(&harness) && (matches!(self, Self::Node) || !needs_credential())
+    }
+
+    const fn plugin_description(self) -> &'static str {
+        match self {
+            Self::Node => "MCP servers of the Kleya Library of this Node",
+            Self::Here(_) => "MCP servers of the Kleya Library in use here",
+        }
+    }
+}
+
+fn render_into(
+    rendered: &mut Rendered,
+    library: &Library,
+    paths: &NodePaths,
+    reader: Reader<'_>,
+) -> Result<()> {
+    let index = library.index();
+    let is_read = |harness: &&HarnessId| match reader {
+        Reader::Node => true,
+        Reader::Here(harnesses) => harnesses.contains(harness),
+    };
+    for harness in index.harnesses.iter().filter(is_read) {
+        let servers = servers_of(library, *harness, paths, reader)?;
         if harness.skills_directory() != SHARED_SKILLS {
-            copy_skills(library, harness.skills_directory(), &mut rendered);
+            copy_skills(library, harness.skills_directory(), rendered);
         }
         if servers.is_empty() {
             continue;
         }
         match harness {
             HarnessId::Antigravity => rendered.tables.push(antigravity::table(&servers)?),
-            HarnessId::ClaudeCode => claude_code::plugin(&servers, &mut rendered.files),
+            HarnessId::ClaudeCode => {
+                claude_code::plugin(&servers, reader.plugin_description(), &mut rendered.files);
+            }
             HarnessId::Codex => rendered.tables.push(codex::table(&servers)),
             HarnessId::Grok => rendered.tables.push(grok::table(&servers)),
             HarnessId::Kiro => rendered.tables.push(kiro::table(&servers)),
@@ -240,7 +332,7 @@ pub fn render(library: &Library, paths: &NodePaths) -> Result<Rendered> {
         }
     }
     debug_assert!(rendered.tables.len() <= index.harnesses.len());
-    Ok(rendered)
+    Ok(())
 }
 
 /// The servers that `harness` gets.
@@ -248,11 +340,11 @@ fn servers_of(
     library: &Library,
     harness: HarnessId,
     paths: &NodePaths,
+    reader: Reader<'_>,
 ) -> Result<BTreeMap<LibraryServerName, Resolved>> {
     let mut servers = BTreeMap::new();
     for (name, entry) in &library.index().servers {
-        let harnesses = entry.server.harnesses.as_deref().unwrap_or_default();
-        if harnesses.contains(&harness) {
+        if reader.reads(harness, name, entry) {
             let resolved = launcher::resolve(harness, name, entry, library.digest(), paths)?;
             servers.insert(name.clone(), resolved);
         }
@@ -269,7 +361,7 @@ fn servers_of(
 pub fn notes(library: &Library) -> Result<Vec<Note>> {
     // The directories of the Node are not known here. OMP looks at arguments with paths too.
     let paths = NodePaths::new("/home/user", "/home/user/.local/state/kleya/nodes")?;
-    let servers = servers_of(library, HarnessId::Omp, &paths)?;
+    let servers = servers_of(library, HarnessId::Omp, &paths, Reader::Node)?;
     Ok(omp::notes(&omp::table(&servers)?))
 }
 
