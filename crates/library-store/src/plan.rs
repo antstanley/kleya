@@ -126,7 +126,9 @@ pub fn next_record(
         directories: old.map_or_default(|old| old.directories.clone()),
         set,
     };
-    record.directories.extend(new_directories(home, &record)?);
+    record
+        .directories
+        .extend(new_directories(home, old, &record)?);
     Ok((record, items))
 }
 
@@ -216,9 +218,20 @@ pub fn read_config(home: &Home, path: &str) -> Result<Edited<Option<Vec<u8>>>> {
     })
 }
 
-fn new_directories(home: &Home, record: &Record) -> Result<BTreeSet<String>> {
+fn new_directories(home: &Home, old: Option<&Record>, record: &Record) -> Result<BTreeSet<String>> {
     let needed: BTreeSet<&str> = record.paths().flat_map(directories_to).collect();
     let mut new = BTreeSet::new();
+    if home.is_careful {
+        // The directory of a new skill is refused if somebody has one. If it is there, it is the
+        // rest of an earlier set, and goes with this one.
+        let places = record.places();
+        let is_new = |path: &&String| old.is_none_or(|old| !old.files.contains_key(*path));
+        for path in record.files.keys().filter(is_new) {
+            let own = places.directory_of(path);
+            let ways = directories_to(path).filter(|way| way.len() >= own.len());
+            new.extend(ways.map(str::to_owned));
+        }
+    }
     for directory in needed {
         if !home.has_directory(directory)? {
             new.insert(directory.to_owned());
