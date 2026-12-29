@@ -347,7 +347,8 @@ async fn the_commits_of_a_repository_of_its_own_can_be_brought_over() {
     };
     let host = live(VcsMode::Both).await;
     host.prints(
-        "cd ws/agent-1; jj git init; echo a > a; jj commit -m one; echo b > .b; mkdir c; echo c > c/c",
+        "cd ws/agent-1; jj git init; echo a > a; jj commit -m one
+         echo b > .b; mkdir c; echo c > c/c",
     )
     .await;
     let old = host.home.path().join("agent-1-old").display().to_string();
