@@ -518,7 +518,9 @@ A host with access to the whole Space that still has these commits publishes the
 
 Versions up to `v0.1.0-rc.9` could cause this. When the list of shared files became large, they could list a Git pack in a way that hosts which joined later did not find it, and the host that had it said `clean`. If you cannot update that host now, update this one: it finds such a pack by itself.
 
-If it stays after ten minutes, no mounted host has the commits. Mount the Space on each host that has worked in it.
+If it stays after ten minutes, no mounted host has the commits. Mount the Space on each host that has worked in it. If this host took over a workspace while they were missing, release that workspace and attach it again once the other host has published them.
+
+A host without a mount cannot tell whether commits are missing, so it never says this.
 
 ### Commits of another host do not appear
 
