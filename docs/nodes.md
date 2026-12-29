@@ -176,6 +176,7 @@ stderr says what the launch waits for. Times count from the start of the command
 ```text
 launched: id=i-0123456789abcdef0 name=dev provider=aws scope=123456789012/us-west-1
 running: 0 min 21 s; waiting for the Node to connect, for at most 15 min
+waiting: 0 min 51 s; the Node is still booting
 paired: 1 min 40 s; waiting until the Node is ready
 waiting: 1 min 41 s; cloud-init is running: stage 'modules-final'
 waiting: 2 min 41 s; cloud-init is running: stage 'modules-final'

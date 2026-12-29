@@ -76,12 +76,13 @@ stderr gets one line for each stage. Times count from the start of the command:
 ```text
 launched: id=i-0123456789abcdef0 name=dev provider=aws scope=<scope>
 running: 0 min 21 s; waiting for the Node to connect, for at most 15 min
+waiting: 0 min 51 s; the Node is still booting
 paired: 1 min 40 s; waiting until the Node is ready
 waiting: 1 min 41 s; cloud-init is running: stage 'modules-final'
 waiting: 2 min 41 s; cloud-init is running: stage 'modules-final'
 ```
 
-A `waiting:` line is printed when the reason changes, and otherwise every `LAUNCH_PROGRESS_SECONDS` (60). A reason that had a line within that time gets no other, so reasons that alternate do not fill the screen. If the first attempt of a stage takes that long, the reason is `it has not answered yet`. Before the Node is paired, the reason is the error of the last attempt to reach it. If a Space, `--machine`, a Library or `--remote-job` follows, a line `attaching space '<space>'`, `applying machine settings`, `attaching the Library '<name>'` or `running the job` says so.
+A `waiting:` line is printed when the reason changes, and otherwise every `LAUNCH_PROGRESS_SECONDS` (60). A reason that had a line within that time gets no other, so reasons that alternate do not fill the screen. If the first attempt of a stage takes that long, the reason is `it has not answered yet`. Before the Node is paired, the reason is the error of the last attempt to reach it. As long as nothing has connected at all, which is normal while a Node starts, the line says `the Node is still booting` instead. If the wait ends without success, the message has the error itself. If a Space, `--machine`, a Library or `--remote-job` follows, a line `attaching space '<space>'`, `applying machine settings`, `attaching the Library '<name>'` or `running the job` says so.
 
 stdout gets the result. `ready:` is printed as soon as the Node is ready, before a Space, machine settings, a Library or a job, whose failure does not make the Node less ready:
 

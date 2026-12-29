@@ -452,7 +452,7 @@ async fn a_launch_says_what_it_waits_for_and_ready_only_when_the_node_is() {
     let expected = [
         LAUNCHED,
         RUNNING,
-        "waiting: no connection yet",
+        "waiting: the Node is still booting",
         PAIRED,
         "waiting: cloud-init is running: stage 'init'",
         "waiting: cloud-init is running: stage '\\u202efinal'",
