@@ -55,6 +55,11 @@ impl Machine {
         self.node.home(path)
     }
 
+    /// The same file as a report names it: the temporary directory of macOS is behind a link.
+    pub(super) fn real(&self, path: &str) -> PathBuf {
+        self.home(path).canonicalize().unwrap()
+    }
+
     pub(super) fn state(&self) -> PathBuf {
         self.home(".config/kleya/in-use/user")
     }
@@ -245,7 +250,7 @@ fn what_a_harness_changed_meanwhile_stays() {
     machine.node.replace(KIRO, "\"a\"", "\"b\"");
     assert_eq!(machine.status().report.items, []);
     let used = machine.install(&two());
-    assert_eq!(used.outdated, [machine.home(KIRO)]);
+    assert_eq!(used.outdated, [machine.real(KIRO)]);
     assert_eq!(machine.originals(), 5);
     // It is said when it happens, and not again.
     let removed = machine.remove();
@@ -266,7 +271,7 @@ fn what_a_harness_changed_meanwhile_stays() {
     machine
         .node
         .replace(CODEX, "model = \"x\"", "model = \"y\"");
-    assert_eq!(machine.remove().outdated, [machine.home(CODEX)]);
+    assert_eq!(machine.remove().outdated, [machine.real(CODEX)]);
     assert_eq!(
         machine.node.read(CODEX),
         CODEX_TEXT.replace("\"x\"", "\"y\"")

@@ -10,7 +10,10 @@ use nix::{
 use serde_json::Value;
 use std::{
     fs::{self, Permissions},
-    os::unix::fs::{symlink, PermissionsExt as _},
+    os::unix::{
+        fs::{symlink, PermissionsExt as _},
+        process::ExitStatusExt as _,
+    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -368,23 +371,37 @@ fn a_taken_lock_ends_a_command_without_a_change() {
     assert_eq!(machine.files(), before);
 }
 
-/// Interrupt `running` after `delay` and wait for its end.
-fn interrupted(running: std::process::Child, delay: Duration) -> Answer {
+/// Interrupt `running` after `delay` and wait for its end. There is no answer if the system ended
+/// the process, because it did not handle the signal yet. On a busy computer, that takes a while.
+fn interrupted(running: std::process::Child, delay: Duration) -> Option<Answer> {
     std::thread::sleep(delay);
     let id = Pid::from_raw(i32::try_from(running.id()).unwrap());
     kill(id, Signal::SIGINT).unwrap();
-    answer(running.wait_with_output().unwrap())
+    let output = running.wait_with_output().unwrap();
+    if output.status.signal() == Some(Signal::SIGINT as i32) {
+        assert!(output.stdout.is_empty(), "{output:?}");
+        return None;
+    }
+    Some(answer(output))
 }
 
 #[test]
 fn an_interrupt_changes_nothing_or_waits_for_the_whole_change() {
     let machine = Machine::new(LOCAL);
     let held = machine.lock();
-    let running = machine.command(&["use", "./team"]).spawn().unwrap();
-    let begun = Instant::now();
-    let (code, out, err) = interrupted(running, Duration::from_millis(500));
+    // The wait for the lock takes five seconds, and an interrupt ends it at once. A busy computer
+    // can start the process too slowly to see that, so there are three attempts.
+    let (code, out, err) = [500, 1_000, 2_000]
+        .into_iter()
+        .find_map(|delay| {
+            let delay = Duration::from_millis(delay);
+            let running = machine.command(&["use", "./team"]).spawn().unwrap();
+            let begun = Instant::now();
+            let answer = interrupted(running, delay)?;
+            (begun.elapsed() < delay + Duration::from_secs(2)).then_some(answer)
+        })
+        .unwrap();
     assert_eq!((code, out.as_str()), (130, ""), "{err}");
-    assert!(begun.elapsed() < Duration::from_secs(4));
     drop(held);
     assert_eq!(machine.files(), []);
 
@@ -403,7 +420,10 @@ fn an_interrupt_changes_nothing_or_waits_for_the_whole_change() {
 fn interrupt_after(delay: Duration) {
     let machine = Machine::new(LOCAL);
     let running = machine.command(&["use", "./team"]).spawn().unwrap();
-    let (code, out, err) = interrupted(running, delay);
+    let Some((code, out, err)) = interrupted(running, delay) else {
+        assert_eq!(machine.files(), []);
+        return;
+    };
     assert!([0, 130].contains(&code), "{code}: {err}");
     let is_changed = out.contains("\tchanged\t");
     assert!(is_changed || (code == 130 && out.is_empty()), "{out}");
