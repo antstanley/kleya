@@ -630,13 +630,35 @@ If the command is interrupted, run it again. If it then finds nothing lost, but 
 
 ## Unattended hybrid commit signing & `verify-commit`
 
-Git signs every commit that you make in `kleya space exec`, without a question and without a key of your own. Each workspace has its own key for this, which `kleya-spaced` keeps in memory. You can then [check](#author-of-commits) from which workspace a commit came. To switch it off, give `space init` the option `--no-commit-signing`. Commits of `jj` are unsigned unless you have set up signing for it yourself.
+Git and `jj` sign the commits that you make in `kleya space exec`, without a question and without a key of your own. Git signs each commit when you make it, and [`jj` when you push it](#signing-with-jj). Each workspace has its own key for this, which `kleya-spaced` keeps in memory. You can then [check](#author-of-commits) from which workspace a commit came. To switch it off, give `space init` the option `--no-commit-signing`.
 
 How it works:
 
-- **`kleya space exec work --ws agent-1 -- <cmd>`** runs `<cmd>` with the workspace's active session credentials, author identity (`GIT_AUTHOR_*`, `GIT_COMMITTER_*`, `JJ_USER`, `JJ_EMAIL`), `KLEYA_SPACE`, `KLEYA_SPACE_WS`, and `GIT_CONFIG_*` entries that turn on signing and point `gpg.ssh.program` at the `kleya` that runs `exec` and `gpg.ssh.allowedSignersFile` at `<mountpoint>/repo/.git/kleya-space/allowed_signers`. It [stops `<cmd>`](#programs-in-a-workspace-that-was-lost) if the workspace is lost.
-- **`kleya space sign-commit -Y sign`** is what Git calls then, as `kleya -Y sign`. `kleya-spaced` signs the commit for the workspace in `KLEYA_SPACE` and `KLEYA_SPACE_WS` and adds an OpenSSH `SSHSIG` signature and a hybrid `mldsa65-ed25519` commit attestation. The key never leaves its memory.
+- **`kleya space exec work --ws agent-1 -- <cmd>`** runs `<cmd>` with the workspace's active session credentials, author identity (`GIT_AUTHOR_*`, `GIT_COMMITTER_*`, `JJ_USER`, `JJ_EMAIL`), `KLEYA_SPACE`, `KLEYA_SPACE_WS`, and `GIT_CONFIG_*` entries that turn on signing and point `gpg.ssh.program` at the `kleya` that runs `exec` and `gpg.ssh.allowedSignersFile` at `<mountpoint>/repo/.git/kleya-space/allowed_signers`. `JJ_CONFIG` does the same for `jj`. It [stops `<cmd>`](#programs-in-a-workspace-that-was-lost) if the workspace is lost.
+- **`kleya space sign-commit -Y sign`** is what Git and `jj` call then, as `kleya -Y sign`. `kleya-spaced` signs the commit for the workspace in `KLEYA_SPACE` and `KLEYA_SPACE_WS` and adds an OpenSSH `SSHSIG` signature and a hybrid `mldsa65-ed25519` commit attestation. The key never leaves its memory.
 - **`kleya space sign-commit -Y verify|check-novalidate|find-principals`** has `ssh-keygen` check a signature, so `git verify-commit` and `git log --show-signature` work in `kleya space exec` too.
+
+### Signing with `jj`
+
+`jj git push` signs your commits before it sends them. You need no setup:
+
+```bash
+jj commit -m "feat: add search"
+jj bookmark create search -r @-
+jj git push --bookmark search   # signs the commit, and then pushes it
+```
+
+- **Until the push, commits are unsigned.** For work that is merged inside the Space and never pushed by its author, sign it yourself: `jj sign -r <revisions>`.
+- **Signing gives a commit a new ID.** The change ID stays, and `jj` rebases what is built on the commit. If you have noted a commit ID, look it up again after the push.
+- **If signing fails, nothing is pushed.** `jj git push` exits `255` and shows the reason, for example that `kleya-spaced` does not run. All other commands of `jj` go on working.
+- **These commits stay unsigned:** those of other authors, those that are on the remote already or that `jj` takes for immutable, and everything that you push outside `kleya space exec` or with `git push`.
+
+**Your own settings of `jj` stay**, except those for signing and `git.abandon-unreachable-commits`. `kleya space exec` puts your files into `JJ_CONFIG` and adds a directory of its own at the end. Settings in `/etc/jj` count too. Four things to know:
+
+- **If `jj config set --user` fails with `Permission denied`**, you have no settings file yet. Create it, and repeat the command: `mkdir -p ~/.config/jj && touch ~/.config/jj/config.toml`. If you use `XDG_CONFIG_HOME`, create it there.
+- **Settings of one repository win.** If you have set another signing program or backend with `jj config set --repo`, `jj` signs with your own key, and `kleya space verify-commit` does not accept the commit.
+- **Do not set `JJ_CONFIG` in a startup file of your shell.** It would replace the one of `kleya space exec` in every shell that you open there, and `jj` would not sign.
+- **If `space exec` says `jj does not sign commits in this command`**, the reason follows, such as a mistake in your settings or a `jj` older than 0.39.0. The program starts all the same. If `jj` was not on the `PATH` when you started `space exec`, nothing is said, and `jj` does not sign.
 
 ### Author of commits
 

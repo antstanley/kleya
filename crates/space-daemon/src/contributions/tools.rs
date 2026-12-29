@@ -5,11 +5,12 @@
 //! user and without hooks, and see nothing of the environment of the daemon.
 
 use super::jj_setting::{may_ask, Unasked, NOT_INSTALLED};
-use crate::limits::{CONNECTIVITY_CHECKS_MAX, GIT_TIMEOUT, JJ_VERSION_MIN};
+use crate::limits::{CONNECTIVITY_CHECKS_MAX, GIT_TIMEOUT};
 use space_core::{
-    limits::REPO_TOOL_OUTPUT_BYTES_MAX,
+    limits::{JJ_VERSION_MIN, REPO_TOOL_OUTPUT_BYTES_MAX},
     model::WorkspaceName,
     shared::{ConfigKey, Oid, RefName},
+    vcs::parse_jj_version,
     Result, SpaceError,
 };
 use space_nfs::beside_tasks;
@@ -518,14 +519,6 @@ async fn check_version_of(program: &str) -> Result<std::result::Result<(), Strin
     )))
 }
 
-fn parse_jj_version(printed: &str) -> Option<(u32, u32, u32)> {
-    let version = printed.trim().strip_prefix("jj ")?;
-    let end = version.find(|c: char| !c.is_ascii_digit() && c != '.');
-    let mut parts = version[..end.unwrap_or(version.len())].split('.');
-    let mut number = || parts.next()?.parse().ok();
-    Some((number()?, number()?, number()?))
-}
-
 /// Commits with commas between them. The root commit of `jj`, whose name is all zeros, is none that
 /// Git has.
 fn parse_commits(listed: &[u8]) -> Result<BTreeSet<Oid>> {
@@ -999,17 +992,7 @@ mod tests {
     }
 
     #[test]
-    fn versions_and_bookmarks_are_read_as_jj_prints_them() {
-        for (printed, version) in [
-            ("jj 0.39.0-ab12cd\n", Some((0, 39, 0))),
-            ("jj 0.48.0", Some((0, 48, 0))),
-            ("jj 1.2.10+x", Some((1, 2, 10))),
-            ("jj 0.39", None),
-            ("jujutsu 0.39.0", None),
-            ("", None),
-        ] {
-            assert_eq!(parse_jj_version(printed), version, "{printed}");
-        }
+    fn bookmarks_are_read_as_jj_prints_them() {
         let (one, two) = ("1".repeat(40), "2".repeat(40));
         let root = "0".repeat(40);
         let listed =

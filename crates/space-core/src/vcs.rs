@@ -8,6 +8,16 @@ pub const JJ_WORKSPACE_REPO_POINTER: &str = "../../../repo/.jj/repo";
 /// Relative pointer stored in `repo/.jj/repo/store/git_target` pointing to `repo/.git`.
 pub const JJ_GIT_TARGET_POINTER: &str = "../../../.git";
 
+/// Major, minor and patch in what `jj --version` prints.
+#[must_use]
+pub fn parse_jj_version(printed: &str) -> Option<(u32, u32, u32)> {
+    let version = printed.trim().strip_prefix("jj ")?;
+    let end = version.find(|c: char| !c.is_ascii_digit() && c != '.');
+    let mut parts = version[..end.unwrap_or(version.len())].split('.');
+    let mut number = || parts.next()?.parse().ok();
+    Some((number()?, number()?, number()?))
+}
+
 /// Relative workspace store path registered in `repo/.jj/repo/workspace_store/`.
 #[must_use]
 pub fn jj_workspace_store_path(workspace: &WorkspaceName) -> String {
@@ -349,6 +359,20 @@ fn value_and_comment(line: &[u8]) -> (Option<Vec<u8>>, &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn versions_are_read_as_jj_prints_them() {
+        for (printed, version) in [
+            ("jj 0.39.0-ab12cd\n", Some((0, 39, 0))),
+            ("jj 0.48.0", Some((0, 48, 0))),
+            ("jj 1.2.10+x", Some((1, 2, 10))),
+            ("jj 0.39", None),
+            ("jujutsu 0.39.0", None),
+            ("", None),
+        ] {
+            assert_eq!(parse_jj_version(printed), version, "{printed}");
+        }
+    }
 
     #[test]
     fn git_worktree_normalizer_rewrites_absolute_paths_and_config() {

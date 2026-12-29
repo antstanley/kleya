@@ -54,6 +54,7 @@
 | `EXEC_LEASE_POLL_SECONDS` | `2` | Interval at which `kleya space exec` checks its workspace |
 | `EXEC_STUCK_LOOK_SECONDS` | `10` | Interval at which it looks for a [build that waits for itself](09-host-files.md#a-build-that-waits-for-itself) |
 | `EXEC_STOP_GRACE_SECONDS` | `10` | Time between `SIGTERM` and `SIGKILL` for the child of a paused or fenced workspace |
+| `EXEC_JJ_TIMEOUT_SECONDS` | `5` | Longest wait of `kleya space exec` for an answer of `jj` about its version or paths |
 | `CONTRIBUTION_PASS_GAP` | `1 s` | Least time between two such looks, however many peers announce one (`space-daemon`) |
 | `ANNOUNCEMENT_GAP` | `1 s` | Least time between two looks that announcements of peers start (`space-daemon`) |
 | `ANNOUNCE_TIMEOUT` | `5 s` | Limit on telling all peers about something new. The session of a peer that has not taken it by then ends (`space-daemon`) |
@@ -64,7 +65,9 @@
 | `REPO_TOOL_TIMEOUT` | `600 s` | Limit on one Git command that checks or adds objects (`space-daemon`) |
 | `ATTACH_RESTORE_WAIT` | `8 s` | How long `ws attach` waits for the branch, index and operations of the last holder (`space-daemon`) |
 | `TEARDOWN_PUBLISH_TIMEOUT` | `10 s` | Limit on storing contributions before the operating system unmounts (`space-daemon`) |
-| `JJ_VERSION_MIN` | `0.39.0` | Oldest `jj` whose bookmarks are contributed (`space-daemon`) |
+| `JJ_VERSION_MIN` | `0.39.0` | Oldest `jj` whose bookmarks are contributed, and that signs commits |
+| `JJ_SYSTEM_CONFIG_VERSION` | `0.43.0` | Oldest `jj` that reads settings in `/etc/jj` |
+| `JJ_SIGN_REVSET_VERSION` | `0.47.1` | Oldest `jj` that knows `revsets.git-sign-on-push` |
 | `CONNECTIVITY_CHECKS_MAX` | `1_024` | Commands that look for the contributed branches with missing commits, by halving, and again as many for the refs that only go to the next holder. Those that are not decided by then count as incomplete (`space-daemon`) |
 | `ANCESTRY_QUESTIONS_AT_ONCE` | `8` | Git processes that say at the same time which of two commits contains the other, when a workspace is taken over (`space-daemon`) |
 | `PACK_BEGIN_BYTES_MIN` | `64` | Bytes at the beginning of an unfinished Git pack that have to be the same as those of a contributed one before it is deleted (`space-nfs`) |
