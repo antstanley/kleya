@@ -623,6 +623,13 @@ fn nothing_is_approved_outside_the_rules_or_without_a_terminal() {
     };
     let out = home.run_with(&APPROVE, "y\n", on_node).exits(2);
     assert!(out.stderr.contains("this machine is a Node"), "{out:?}");
+}
+
+/// Which program it is, where it lies and how the stored secret is used.
+#[test]
+fn a_credential_of_another_source_is_not_approved_and_named() {
+    let home = Home::new();
+    home.store("npm", "NPM_TOKEN");
     let provided = |command: &mut Command| {
         command.env("KLEYA_SESSION_PROVIDER", "/bin/false");
     };
@@ -638,7 +645,6 @@ fn nothing_is_approved_outside_the_rules_or_without_a_terminal() {
     fs::write(&plugin, "#!/bin/sh\nexit 1\n").unwrap();
     set_mode(&plugin, 0o700);
     let out = home.run(&APPROVE, "y\n").exits(2);
-    // Which program it is, where it lies and how the stored secret is used.
     let bin = home.path("bin");
     for part in [
         format!("the plugin '{}' is used for npm", plugin.display()),

@@ -38,8 +38,8 @@ impl Place<'_> {
                 let options = match self.form {
                     Form::Mounted => "every --ws, or the --shared-write, that it should have",
                     Form::Headless => {
-                        "every --ws, or the --shared-write, that it should have, and with --no-mount, \
-                         because it is not mounted there"
+                        "every --ws, or the --shared-write, that it should have, and with \
+                         --no-mount, because it is not mounted there"
                     }
                     Form::Copied => "--copy and every --ws that it should have",
                 };
@@ -59,8 +59,9 @@ impl Place<'_> {
                 }
                 command
             }
-            (_, false) => "ask its owner to run kleya space attach for this host again, with all options that \
-                            it had".to_owned(),
+            (_, false) => "ask its owner to run kleya space attach for this host again, \
+                           with all options that it had"
+                .to_owned(),
         }
     }
 

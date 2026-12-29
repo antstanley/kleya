@@ -212,14 +212,14 @@ fn leave_out(root: &str, files: &LibraryTree, omit: &mut Omit<'_>) -> Result<&'s
 fn lists_plugins(path: &str, file: &LibraryFile) -> bool {
     #[derive(Deserialize)]
     struct Marketplace {
-        plugins: Vec<BTreeMap<String, IgnoredAny>>,
+        plugins: Vec<serde_json::Map<String, Value>>,
     }
 
     if path.rsplit('/').next() != Some(MARKETPLACE_FILE) {
         return false;
     }
     parse_json::<Marketplace>(file, MARKETPLACE_FILE).is_ok_and(|marketplace| {
-        let mut fields = marketplace.plugins.iter().flat_map(BTreeMap::keys);
+        let mut fields = marketplace.plugins.iter().flat_map(serde_json::Map::keys);
         fields.all(|field| !COMPONENT_FIELDS.contains(&field.as_str()))
     })
 }
