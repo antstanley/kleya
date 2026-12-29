@@ -17,6 +17,13 @@
 - **`jj` signs your commits in `kleya space exec`**, with the key of the workspace, when you push them. Until then they are unsigned. A commit gets a new ID when it is signed, and `jj sign` signs work that is never pushed. Your own settings of `jj` stay, except those for signing. See [Signing with `jj`](docs/spaces.md#signing-with-jj).
 - **`kleya space verify-commit` says that a commit is not signed.** Before, it said `instance not found: name=not found: 'gpgsig header'`. It now exits `2` for such a commit, and no longer `3`.
 
+### Fixed: Spaces
+
+- **New hosts of a Space get all branches again.** Once a Space had many commits, `kleya` could list a Git pack in a way that hosts which joined later did not find it. They showed no branches at all, and every host said `clean`. Your data was in the bucket all the time. This heals by itself: a new host finds such a pack, and after the update a host with access to the whole Space lists it again for older ones. Unmount the Space and mount it again after the update.
+- **A host publishes what the shared data lacks.** If the host has commits that a shared branch needs and that are not in the bucket, it stores them, and says `unpublished=repo/` until that is done.
+- **`kleya space status` says `state=incomplete`** in place of `clean` if commits of shared branches are missing on this host, and what to do. `last_applied` stays at the time when everything was there, and `kleya status` reports a problem after five minutes. A script that waits for `clean` should end at `incomplete` too, because nothing of this host waits then. An older `kleya` cannot read the new state, so update your own machine before the Nodes. See [Troubleshooting](docs/troubleshooting.md#commits-of--are-missing-here-and-in-the-shared-data).
+- A copy of a diverged branch whose commits are missing no longer keeps other branches from moving.
+
 ### Fixed: Nodes
 
 - **Two `kleya-noded` with the same home directory no longer change its Library at the same time.** `kleya-noded` now locks the home directory for `kleya library attach`, `detach` and `status`, and waits up to five seconds for others. Other commands do not wait. If it cannot get the lock, [repeat the command](docs/troubleshooting.md#kleya-library-attach-or-detach-is-refused-exit-2).
