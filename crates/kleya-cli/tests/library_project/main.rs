@@ -314,7 +314,11 @@ fn jj_that_runs_at_the_same_time_records_no_file() {
     std::thread::scope(|scope| {
         scope.spawn(|| {
             while !is_done.load(order) {
-                machine.jj(&root, &["status"]);
+                let status = machine.command("jj", &root).arg("status").output();
+                let (code, _, err) = answer(status.unwrap());
+                // It gives up if a directory goes while it reads it, whoever removes that.
+                let is_gone = err.contains("No such file or directory");
+                assert!(code == 0 || is_gone, "{err}");
             }
         });
         for _ in 0..5 {

@@ -210,8 +210,8 @@ impl Tree {
     }
 
     /// Whether the directory `path` has something else than `__pycache__` directories, which a
-    /// script of a skill leaves behind. With `has_ignore_file`, the one in it is a rest of Kleya. An
-    /// empty directory belongs to somebody too.
+    /// script of a skill leaves behind. With `has_ignore_file`, the one in it is a rest of Kleya.
+    /// An empty directory belongs to somebody too.
     pub fn is_taken(&self, path: &str, has_ignore_file: bool) -> Result<bool> {
         let Way::Parent(directory) = self.directory(path)? else {
             return Ok(false);

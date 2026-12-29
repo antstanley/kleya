@@ -159,8 +159,8 @@ impl Disk<'_> {
         Originals(self.state)
     }
 
-    /// Change from one state to the other. If that fails or `last_look` refuses it, the state before
-    /// is put back.
+    /// Change from one state to the other. If that fails or `last_look` refuses it, the state
+    /// before is put back.
     pub fn change(
         &self,
         old: Option<&Record>,
