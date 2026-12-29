@@ -510,15 +510,27 @@ async fn an_attach_says_what_becomes_of_workspaces_that_it_leaves_out() {
     assert!(line("agent-2").is_some_and(|line| line.contains("stored nowhere else")));
     assert_eq!(line("main"), None);
     assert!(out.stderr.contains("--shared-write"), "{out:?}");
-    // The last grant is verified, so the command is whole.
-    let command = " space attach alpha --node box-1 --ws main --shared-write\n";
-    let go_on = out.stderr.find(GO_ON).map(|at| &out.stderr[at..]);
-    assert!(go_on.is_some_and(|it| it.contains(command)), "{out:?}");
+    // The last grant is verified, but no hint gives the Node full access again.
+    let go_on = out.stderr.lines().find(|line| line.contains(GO_ON));
+    assert!(
+        go_on.is_some_and(|it| it.contains("a --ws for each") && !it.contains("--shared-write")),
+        "{out:?}"
+    );
     assert!(out.stderr.contains(NOT_STORED), "{out:?}");
     assert!(
         !out.stderr.contains("it ends at"),
         "the new one lasts longer: {out:?}"
     );
+
+    // A verified grant for workspaces makes the command whole.
+    let limited = bench.grant(&member, &["agent-1", "main"], None, ends).await;
+    let mut node = FakeNode::new(status_of(&bench, Some(limited), &held[..1], &held[..1]));
+    node.statuses.push(status_of(&bench, None, &held[..1], &[]));
+    let (out, _) = node.run(&bench, &member, &args).await;
+    let out = out.exits(0);
+    let command = " space attach alpha --node box-1 --ws main --ws agent-1\n";
+    let go_on = out.stderr.find(GO_ON).map(|at| &out.stderr[at..]);
+    assert!(go_on.is_some_and(|it| it.contains(command)), "{out:?}");
 }
 
 /// What a Node said before it got the new grant is not repeated as if it were still so.

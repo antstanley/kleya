@@ -500,8 +500,8 @@ impl<'a> Attaching<'a> {
     }
 
     /// Say what has become of workspaces that the Node holds and `new` does not permit.
-    /// `before` is what it said before it had the grant, and `after` since. `again` gives it both
-    /// what the last grant allowed and what this one does.
+    /// `before` is what it said before it had the grant, and `after` since. `again` allows the
+    /// workspaces of the last grant and those of this one.
     fn report_left_out(
         &self,
         new: &SpaceGrant,
@@ -574,32 +574,31 @@ impl<'a> Attaching<'a> {
     }
 }
 
-/// The options of an attach that allows what two grants did.
+/// The options of an attach that also allows the workspaces of the last grant.
 struct Again {
     /// Each with a space before it.
     options: String,
-    /// The workspaces that they allow. Empty if they allow all.
+    /// The workspaces that they allow.
     workspaces: Vec<WorkspaceName>,
 }
 
 impl Again {
-    /// The options of `new`, with what the verified grant `before` allowed. `None` if no single
-    /// attach can give both.
+    /// The options of `new`, with the workspaces of the verified grant `before`. `None` if one of
+    /// the two allows the whole Space, or if a grant cannot name so many.
+    ///
+    /// A Node that was tampered with can show an older grant that is still valid. So nothing but
+    /// workspaces is taken from it, and never full access.
     fn of(new: &AttachOptions, before: &SpaceGrant) -> Option<Self> {
         let is_shared = new.scope.shared_write || before.allows_shared_write();
-        if is_shared && new.copy || !is_shared && before.role != GrantRole::Writer {
+        if is_shared || before.role != GrantRole::Writer {
             return None;
         }
         let mut named = new.scope.workspaces.clone();
-        if is_shared {
-            named.truncate(1);
-        } else {
-            let more = before.workspaces.iter();
-            named.extend(
-                more.filter(|it| !new.scope.workspaces.contains(it))
-                    .cloned(),
-            );
-        }
+        let more = before.workspaces.iter();
+        named.extend(
+            more.filter(|it| !new.scope.workspaces.contains(it))
+                .cloned(),
+        );
         if named.len() > GRANT_WORKSPACES_MAX {
             return None;
         }
@@ -617,12 +616,7 @@ impl Again {
             .filter(|mode| *mode == LeaseMode::Optimistic)
             .map(|_| "optimistic".to_owned());
         let hours = Some(new.grant_ttl_hours).filter(|hours| *hours != GRANT_TTL_HOURS);
-        let site = new.site.as_ref().or(before.site.as_ref());
-        for (flag, is_set) in [
-            ("--shared-write", is_shared),
-            ("--no-mount", new.headless),
-            ("--copy", new.copy),
-        ] {
+        for (flag, is_set) in [("--no-mount", new.headless), ("--copy", new.copy)] {
             if is_set {
                 add(flag, None);
             }
@@ -631,21 +625,21 @@ impl Again {
             ("--mountpoint", new.mountpoint.clone()),
             ("--lease-mode", mode),
             ("--grant-ttl-hours", hours.map(|hours| hours.to_string())),
-            ("--site", site.map(ToString::to_string)),
+            ("--site", new.site.as_ref().map(ToString::to_string)),
         ] {
             if value.is_some() {
                 add(flag, value.as_deref());
             }
         }
-        let workspaces = if is_shared { Vec::new() } else { named };
+        debug_assert!(named.len() >= new.scope.workspaces.len());
         Some(Self {
             options,
-            workspaces,
+            workspaces: named,
         })
     }
 
     fn allows(&self, workspace: &WorkspaceName) -> bool {
-        self.workspaces.is_empty() || self.workspaces.contains(workspace)
+        self.workspaces.contains(workspace)
     }
 }
 
@@ -750,15 +744,17 @@ mod tests {
         let new = |names: &[&str], shared_write| {
             AttachOptions::to_enter(flags(names, shared_write).unwrap().unwrap(), None)
         };
-        for (new, last, expected) in [
-            (new(&["b"], false), &["a", "b"][..], " --ws b --ws a"),
-            (new(&["b"], false), &[], " --ws b --shared-write"),
-            (new(&["b"], true), &["a"], " --ws b --shared-write"),
-        ] {
-            let again = Again::of(&new, &before(last)).unwrap();
-            assert_eq!(again.options, expected);
-            assert!(again.allows(&parse_ws_name("a").unwrap()));
-        }
+        let again = Again::of(&new(&["b"], false), &before(&["a", "b"])).unwrap();
+        assert_eq!(again.options, " --ws b --ws a");
+        assert!(again.allows(&parse_ws_name("a").unwrap()));
+        // The Node can show an older grant, so no command gives it full access again.
+        assert!(Again::of(&new(&["b"], false), &before(&[])).is_none());
+        assert!(Again::of(&new(&["b"], true), &before(&["a"])).is_none());
+        // Nor the place in the network that the last grant had.
+        let mut placed = before(&["a"]);
+        placed.site = Some("lab".parse().unwrap());
+        let again = Again::of(&new(&["b"], false), &placed).unwrap();
+        assert_eq!(again.options, " --ws b --ws a");
         let mut full = new(&["b"], false);
         full.mountpoint = Some("/my dir".into());
         full.lease_mode = Some(LeaseMode::Optimistic);
@@ -788,15 +784,11 @@ mod tests {
             (vec!["b".into(), "a".into()], full.mountpoint.clone())
         );
 
-        // An attach lets the host write, so it gives a right to read only if it gives all.
+        // An attach lets the host write, so it cannot give a right to read.
         let reader = before_as(GrantRole::Reader, &["a"]);
         assert!(Again::of(&new(&["b"], false), &reader).is_none());
-        assert!(Again::of(&new(&["b"], true), &reader).is_some());
 
-        // A copy has no full access, and a grant only so many workspaces.
-        full.copy = true;
-        assert!(Again::of(&full, &before(&[])).is_none());
-        full.copy = false;
+        // A grant names only so many workspaces.
         let many: Vec<_> = (0..GRANT_WORKSPACES_MAX)
             .map(|it| format!("w{it}"))
             .collect();
