@@ -767,13 +767,7 @@ fn change_all(
     } else {
         return Ok(Step::Locked);
     };
-    let named = taken.named.iter().chain(&known.named);
-    let copies = taken.diverged.values().chain(passed_on.diverged.values());
-    let copies = copies.chain(named);
-    let copies = Copies {
-        refs: copies.map(ToString::to_string).collect(),
-        paths: conflicts.into_values().collect(),
-    };
+    let copies = copies_of(&taken, &passed_on, known, conflicts);
     Copies::add(change, store, copies)?;
     let has_linked = SnapshotRoots::from(&bundle.header).has_linked();
     note_restored(change, plan, has_linked)?;
@@ -781,10 +775,25 @@ fn change_all(
         replace_heads(change, heads)?;
     }
     if !passed_on.left_out.is_empty() {
-        let names = &passed_on.left_out;
-        info!(%workspace, ?names, "Git cannot have these beside others here; fetch brings them");
+        let left_out = &passed_on.left_out;
+        info!(%workspace, ?left_out, "Git cannot have these refs beside others of this host");
     }
     Ok(Step::Done)
+}
+
+/// The copies that the status names: of refs, and those that `conflicts` has of artifacts.
+fn copies_of(
+    taken: &TakeOver,
+    passed_on: &PassedOn,
+    known: &Known,
+    conflicts: BTreeMap<String, String>,
+) -> Copies {
+    let named = taken.named.iter().chain(&known.named);
+    let copies = taken.diverged.values().chain(passed_on.diverged.values());
+    Copies {
+        refs: copies.chain(named).map(ToString::to_string).collect(),
+        paths: conflicts.into_values().collect(),
+    }
 }
 
 /// What Git has to do for `taken` in a repository on a disk, where the refs are `local`, and to
@@ -1029,6 +1038,42 @@ mod tests {
             .collect()
     }
 
+    /// What Git has to do on a disk with this `folding`, for a host with the refs `local`.
+    fn edits_on(
+        folding: Folding,
+        local: &Branches,
+        branches: &Branches,
+        others: &Branches,
+    ) -> Vec<RefEdit> {
+        let refs = local.iter();
+        let refs = refs.map(|(name, oid)| (name.clone(), RefValue::Oid(*oid)));
+        let files = RefFiles {
+            refs: refs.collect(),
+            ..RefFiles::default()
+        };
+        let taken = take_over(TakeOverInput {
+            author_short: "0a0b0c0d",
+            bases: &Branches::new(),
+            local,
+            blocked: &BTreeSet::new(),
+            contributed: branches,
+            missing: &BTreeSet::new(),
+            unnamed: None,
+            held: &HeldRefs::default(),
+            ancestry: &Ancestry::default(),
+            folding,
+        });
+        let passed_on = take_passed_on(PassedOnInput {
+            author_short: "0a0b0c0d",
+            bases: &Branches::new(),
+            local: &files,
+            contributed: others,
+            ancestry: &Ancestry::default(),
+            folding,
+        });
+        moves(&taken, &passed_on.changes, &files).edits
+    }
+
     /// The disk is the one on which the tests run. That of a Mac takes the names for one.
     #[tokio::test]
     async fn refs_that_a_disk_takes_for_one_do_not_stop_a_takeover() {
@@ -1060,36 +1105,7 @@ mod tests {
             "refs/tags/V1",
         ];
         let others = refs(&others, theirs);
-        let files = local.iter();
-        let files = RefFiles {
-            refs: files
-                .map(|(name, oid)| (name.clone(), RefValue::Oid(*oid)))
-                .collect(),
-            ..RefFiles::default()
-        };
-        let edits = |folding| {
-            let taken = take_over(TakeOverInput {
-                author_short: "0a0b0c0d",
-                bases: &Branches::new(),
-                local: &local,
-                blocked: &BTreeSet::new(),
-                contributed: &branches,
-                missing: &BTreeSet::new(),
-                unnamed: None,
-                held: &HeldRefs::default(),
-                ancestry: &Ancestry::default(),
-                folding,
-            });
-            let passed_on = take_passed_on(PassedOnInput {
-                author_short: "0a0b0c0d",
-                bases: &Branches::new(),
-                local: &files,
-                contributed: &others,
-                ancestry: &Ancestry::default(),
-                folding,
-            });
-            moves(&taken, &passed_on.changes, &files).edits
-        };
+        let edits = |folding| edits_on(folding, &local, &branches, &others);
 
         let folding = find_folding(&Disk::open_root(dir.path()).unwrap()).unwrap();
         let mount = dir.path().to_path_buf();
