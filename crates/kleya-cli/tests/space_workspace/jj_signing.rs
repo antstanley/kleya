@@ -138,8 +138,7 @@ async fn the_settings_of_the_user_stay() {
         return;
     }
     let host = host().await;
-    let home = host.home.path().canonicalize().unwrap();
-    let own = home.join("run/jj/demo/agent-1/revset");
+    let own = host.home.path().join("run/jj/demo/agent-1/revset");
     let own = own.to_str().unwrap();
 
     // Without a file of the user, `jj` cannot write one, and says where it has tried.
@@ -193,6 +192,12 @@ async fn the_settings_of_the_user_stay() {
     let made = ended(command).await;
     let both = format!("{chosen}:{own}");
     assert_eq!(lines(&made), [chosen, own, &both], "{made:?}");
+
+    // An empty one says that `jj` is to read no settings, and an inner `exec` keeps to that.
+    let mut command = host.exec_with(&["--no-host-files"], &format!("{PATHS}; {inner}"));
+    command.env("JJ_CONFIG", "");
+    let made = ended(command).await;
+    assert_eq!(lines(&made), [own, own], "{made:?}");
     host.end().await;
 }
 

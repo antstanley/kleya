@@ -281,8 +281,8 @@ When `SpaceConfig.commit_signing` is `true` (default), acquiring or attaching a 
 
 `kleya space exec` sets `JJ_CONFIG` to a list of paths, of which a later one wins:
 
-1. If the caller has no `JJ_CONFIG`: `/etc/jj/config.toml` and `/etc/jj/conf.d`, as far as they exist, because `jj` reads them only while `JJ_CONFIG` is not set. `jj` older than 0.43.0 never reads them, and does not get them. Then the paths that `jj config path --user` prints.
-2. If the caller has one: its paths, unchanged. Only those that an outer `kleya space exec` has added are left out.
+1. If the caller has no `JJ_CONFIG`: the paths that `jj config path --user` prints. Before them come `/etc/jj/config.toml` and `/etc/jj/conf.d`, as far as they exist, because `jj` reads them only while `JJ_CONFIG` is not set. `jj` older than 0.43.0 never reads them, and does not get them. With settings of the system, the paths of the user are also at the very start of the list, because `jj config set --user` writes to the first file in it that exists.
+2. If the caller has one: its paths, unchanged. Only the directory that an outer `kleya space exec` has added is left out. An empty `JJ_CONFIG`, with which `jj` reads no settings, stays a choice of the caller there too.
 3. The directory `jj/<space>/<ws>/revset` in the [runtime directory](../../core/specs/03-capability-bus-ipc.md), which only `kleya` writes (mode `0500`), with the file `kleya.toml`. It has no secret and stays there after an unmount.
 
 | Setting in the file | Value |
@@ -292,7 +292,9 @@ When `SpaceConfig.commit_signing` is `true` (default), acquiring or attaching a 
 | `revsets.git-sign-on-push` | `"~signed() & mine()"`. For `jj` older than 0.47.1, which does not know it, `git.sign-on-push = true` instead, in the directory `switch` in place of `revset` |
 | `git.abandon-unreachable-commits` | `false`, the [managed setting](#jujutsu-jj-workspace-mechanics), for a repository that the daemon has not seen yet |
 
-The signing settings replace those of the user, as they do for Git, because the user's own key is not on a Node. All others stay. `jj config set --user` goes on to write to the user's file. If that does not exist yet, it fails with the path of the directory of `kleya` in its message, and the user has to create the file first.
+The signing settings replace those of the user, as they do for Git, because the user's own key is not on a Node. All others stay. `jj config set --user` goes on to write to the user's file. If that does not exist yet, it fails with the path of the directory of `kleya`, or of a file in `/etc/jj`, in its message, and the user has to create the file first. No mode stops root there, so for root `exec` creates the file, empty, if the caller has no `JJ_CONFIG`.
+
+Two differences remain. Settings of the repository or workspace (`jj config set --repo`) win over the list, so a user who has set another `signing.backend` or `signing.backends.ssh.program` there signs with their own key. `signing.key` alone changes nothing, because `kleya` always signs with the key of the workspace. And `ui.editor` and `ui.color` in `/etc/jj` win over `EDITOR`, `VISUAL` and `NO_COLOR`, because `jj` takes every path in `JJ_CONFIG` for one of the user.
 
 - **Without signing**, `JJ_CONFIG` stays as it was: without `jj` on the `PATH` of `exec`, or without `commit_signing`. The same holds if `jj` is older than 0.39.0, reports a mistake in the user's settings or does not answer within `EXEC_JJ_TIMEOUT_SECONDS`, or if the file cannot be written. `exec` then says on stderr why `jj` does not sign, and starts the program.
 - **If the daemon cannot sign**, `jj git push` fails with its message, exits `255` and pushes nothing. All other commands work, because they need no signature.

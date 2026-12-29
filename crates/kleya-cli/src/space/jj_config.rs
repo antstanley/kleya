@@ -6,6 +6,7 @@
 
 use crate::{bus::resolve_runtime_paths, output};
 use kleya_ipc::ensure_private_dir;
+use nix::unistd::geteuid;
 use space_core::{
     limits::{
         EXEC_JJ_TIMEOUT_SECONDS, JJ_SIGN_REVSET_VERSION, JJ_SYSTEM_CONFIG_VERSION, JJ_VERSION_MIN,
@@ -135,10 +136,11 @@ pub(super) async fn set(
     };
     // Like `jj`, take one that is not UTF-8 for none.
     let set = std::env::var(JJ_CONFIG).ok();
-    let (callers, is_nested) = callers_paths(set.as_deref(), &dir);
-    if is_nested {
-        take_back(program, callers.as_deref());
+    let callers = set.as_deref().map(|set| callers_paths(set, &dir));
+    if let Some((callers, true)) = &callers {
+        take_back(program, callers);
     }
+    let callers = callers.map(|(callers, _)| callers);
     let Some(signing) = Signing::of(of_space) else {
         return;
     };
@@ -154,10 +156,10 @@ pub(super) async fn set(
 
 /// Leave `program` only the paths of the caller. That of an outer `exec` can be of another Space,
 /// and is not to stay if this one does not sign.
-fn take_back(program: &mut Command, callers: Option<&[PathBuf]>) {
-    match callers.map(std::env::join_paths) {
-        Some(Ok(callers)) => program.env(JJ_CONFIG, callers),
-        _ => program.env_remove(JJ_CONFIG),
+fn take_back(program: &mut Command, callers: &[PathBuf]) {
+    match std::env::join_paths(callers) {
+        Ok(callers) => program.env(JJ_CONFIG, callers),
+        Err(_) => program.env_remove(JJ_CONFIG),
     };
 }
 
@@ -167,18 +169,12 @@ fn not_signed(why: &dyn Display) {
     ));
 }
 
-/// The paths in the `JJ_CONFIG` of the caller without those of an outer `exec` in `dir`, and
-/// whether it had such ones. `None` if the caller has chosen no paths.
-fn callers_paths(set: Option<&str>, dir: &Path) -> (Option<Vec<PathBuf>>, bool) {
-    let Some(set) = set else {
-        return (None, false);
-    };
+/// The paths in `set`, the `JJ_CONFIG` of the caller, without those of an outer `exec` in `dir`, and
+/// whether it had such ones. No path at all is a choice too: `jj` is to read no settings.
+fn callers_paths(set: &str, dir: &Path) -> (Vec<PathBuf>, bool) {
     let paths = std::env::split_paths(set).filter(|path| !path.as_os_str().is_empty());
     let (own, callers): (Vec<_>, Vec<_>) = paths.partition(|path| path.starts_with(dir));
-    let is_nested = !own.is_empty();
-    // An empty list is a choice too: `jj` is to read no settings.
-    let is_chosen = !is_nested || !callers.is_empty();
-    (is_chosen.then_some(callers), is_nested)
+    (callers, !own.is_empty())
 }
 
 /// The value of `JJ_CONFIG`, or `None` without `jj`. `callers` are the paths that the caller has
@@ -197,9 +193,9 @@ async fn list(
         callers
     } else {
         let printed = ask(program, &["config", "path", "--user"]).await?;
-        let mut paths = system_paths(version, Path::new(SYSTEM_DIR));
-        paths.extend(printed_paths(&printed.unwrap_or_default()));
-        paths
+        let users = printed_paths(&printed.unwrap_or_default());
+        make_file_of_root(geteuid().is_root(), &users);
+        around(system_paths(version, Path::new(SYSTEM_DIR)), users)
     };
     let at_push = AtPush::of(version);
     let own = dir.join(at_push.dir());
@@ -260,6 +256,30 @@ fn system_paths(version: Version, dir: &Path) -> Vec<PathBuf> {
     }
     let paths = ["config.toml", "conf.d"].map(|name| dir.join(name));
     paths.into_iter().filter(|path| path.exists()).collect()
+}
+
+/// Make the settings file of root if it is missing, as `jj config set --user` does without a
+/// `JJ_CONFIG`. No mode keeps root from writing to the file of `kleya` or that of the system
+/// instead, where the setting would be lost, or count for everyone.
+fn make_file_of_root(is_root: bool, users: &[PathBuf]) {
+    let Some(file) = users.first().filter(|_| is_root) else {
+        return;
+    };
+    // If it cannot be made, `jj` alone could not write it either.
+    if let Some(dir) = file.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let _ = File::options().write(true).create_new(true).open(file);
+}
+
+/// `system` with the paths of the user behind it, so that these win, and also before it. For `jj`
+/// all of them are files of the user, and `jj config set --user` writes to the first one that
+/// exists. That must not be one of the system.
+fn around(system: Vec<PathBuf>, users: Vec<PathBuf>) -> Vec<PathBuf> {
+    if system.is_empty() {
+        return users;
+    }
+    [users.clone(), system, users].concat()
 }
 
 /// The paths that `jj config path --user` has printed, one in each line.

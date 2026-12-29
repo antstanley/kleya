@@ -95,36 +95,68 @@ fn only_a_supported_version_is_used() {
 #[test]
 fn the_paths_of_the_caller_stay_and_those_of_an_outer_exec_go() {
     let dir = Path::new("/run/kleya/jj");
-    let paths = |paths: &[&str]| Some(paths.iter().map(PathBuf::from).collect::<Vec<_>>());
     for (set, callers, is_nested) in [
-        (None, None, false),
-        (Some(""), paths(&[]), false),
-        (Some("/a:own.toml:"), paths(&["/a", "own.toml"]), false),
-        (Some("/run/kleya/jjx"), paths(&["/run/kleya/jjx"]), false),
-        (
-            Some("/a:/run/kleya/jj/work/main/revset"),
-            paths(&["/a"]),
-            true,
-        ),
-        (Some("/run/kleya/jj/work/main/revset"), None, true),
+        ("", &[][..], false),
+        ("/a:own.toml:", &["/a", "own.toml"], false),
+        ("/run/kleya/jjx", &["/run/kleya/jjx"], false),
+        ("/a:/run/kleya/jj/work/main/revset", &["/a"], true),
+        // The caller of the outer one had chosen that `jj` reads no settings.
+        ("/run/kleya/jj/work/main/revset", &[], true),
     ] {
+        let callers = callers.iter().map(PathBuf::from).collect();
         assert_eq!(callers_paths(set, dir), (callers, is_nested), "{set:?}");
     }
 }
 
 #[test]
 fn nothing_of_an_outer_exec_stays_if_the_inner_one_does_not_sign() {
-    let given = |callers: Option<&[PathBuf]>| {
+    let given = |callers: &[&str]| {
         let mut program = Command::new("true");
-        take_back(&mut program, callers);
+        let callers: Vec<_> = callers.iter().map(PathBuf::from).collect();
+        take_back(&mut program, &callers);
         let mut variables = program.as_std().get_envs();
         let (name, value) = variables.next().unwrap();
         assert_eq!((name, variables.count()), (OsStr::new(JJ_CONFIG), 0));
         value.map(OsStr::to_owned)
     };
-    assert_eq!(given(None), None);
-    let callers = ["/a", "own.toml"].map(PathBuf::from);
-    assert_eq!(given(Some(&callers)), Some("/a:own.toml".into()));
+    assert_eq!(given(&[]), Some("".into()));
+    assert_eq!(given(&["/a", "own.toml"]), Some("/a:own.toml".into()));
+    // No list can have it.
+    assert_eq!(given(&["/a:b"]), None);
+}
+
+#[test]
+fn the_first_file_and_the_last_word_are_those_of_the_user() {
+    let paths = |paths: &[&str]| paths.iter().map(PathBuf::from).collect::<Vec<_>>();
+    let (system, users) = (
+        paths(&["/etc/jj/conf.d"]),
+        paths(&["/u/a.toml", "/u/conf.d"]),
+    );
+    assert_eq!(around(Vec::new(), users.clone()), users);
+    let all = [
+        "/u/a.toml",
+        "/u/conf.d",
+        "/etc/jj/conf.d",
+        "/u/a.toml",
+        "/u/conf.d",
+    ];
+    assert_eq!(around(system, users), paths(&all));
+}
+
+#[test]
+fn only_root_gets_a_settings_file_and_one_that_exists_stays() {
+    let home = tempfile::tempdir().unwrap();
+    let file = home.path().join("jj/config.toml");
+    let users = [file.clone(), home.path().join("jj/conf.d")];
+    make_file_of_root(false, &users);
+    assert!(!home.path().join("jj").exists());
+    make_file_of_root(true, &users);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "");
+    assert!(!users[1].exists());
+    fs::write(&file, "own = 1").unwrap();
+    make_file_of_root(true, &users);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "own = 1");
+    make_file_of_root(true, &NO_PATHS);
 }
 
 #[test]

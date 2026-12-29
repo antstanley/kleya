@@ -650,9 +650,11 @@ jj git push --bookmark search   # signs the commit, and then pushes it
 - **If signing fails, nothing is pushed.** `jj git push` exits `255` and shows the reason, for example that `kleya-spaced` does not run. All other commands of `jj` go on working.
 - **These commits stay unsigned:** those of other authors, those that are on the remote already or that `jj` takes for immutable, and everything that you push outside `kleya space exec` or with `git push`.
 
-**Your own settings of `jj` stay**, except those for signing and `git.abandon-unreachable-commits`. `kleya space exec` puts your files into `JJ_CONFIG` and adds a directory of its own at the end. Two things to know:
+**Your own settings of `jj` stay**, except those for signing and `git.abandon-unreachable-commits`. `kleya space exec` puts your files into `JJ_CONFIG` and adds a directory of its own at the end. Settings in `/etc/jj` count too. Four things to know:
 
-- **If `jj config set --user` fails with `Permission denied`**, you have no settings file yet. Create it, and repeat the command: `mkdir -p ~/.config/jj && touch ~/.config/jj/config.toml`. If you use `XDG_CONFIG_HOME`, create it there. Then start `kleya space exec` again.
+- **If `jj config set --user` fails with `Permission denied`**, you have no settings file yet. Create it, and repeat the command: `mkdir -p ~/.config/jj && touch ~/.config/jj/config.toml`. If you use `XDG_CONFIG_HOME`, create it there.
+- **Settings of one repository win.** If you have set another signing program or backend with `jj config set --repo`, `jj` signs with your own key, and `kleya space verify-commit` does not accept the commit.
+- **Do not set `JJ_CONFIG` in a startup file of your shell.** It would replace the one of `kleya space exec` in every shell that you open there, and `jj` would not sign.
 - **If `space exec` says `jj does not sign commits in this command`**, the reason follows, such as a mistake in your settings or a `jj` older than 0.39.0. The program starts all the same. If `jj` was not on the `PATH` when you started `space exec`, nothing is said, and `jj` does not sign.
 
 ### Author of commits
