@@ -195,8 +195,9 @@ kleya space creds sync work --preset agent --preset npm=NODE_AUTH_TOKEN --node d
 kleya space exec work --ws main -- gh pr status
 kleya space creds revoke work --node dev
 
-# Git commits made in `kleya space exec` are signed by themselves; those of jj are not. Do not set up GPG or SSH
-# signing keys there. Verify the hybrid PQ commit signatures
+# In `kleya space exec`, Git signs each commit, and jj signs yours at `jj git push`, which changes their commit IDs.
+# For work that is never pushed: `jj sign -r <revisions>`. Do not set up GPG or SSH signing keys there.
+# Verify the hybrid PQ commit signatures
 kleya space verify-commit work HEAD --json
 
 # Claim a task that agents on other hosts could also take: exactly one of them succeeds
@@ -312,6 +313,7 @@ kleya launch --name dev --library team   # checked before anything is started
 - Exit `1` of `attach` means that the Library is attached and a command or credential is missing on the Node. Exit `2` with a `refused` row means that nothing was changed there. Show the user the `conflict`, `modified` and `missing` rows.
 - `default_library = "team"` in `config.toml` makes every launch attach that Library, and stderr says so. `--no-library` leaves it out. Set it only if the user asks for it.
 - If a launch ends with commands under `To go on`, or with `the Node does not have the Library`, the Node runs. Resolve what stderr names, run these commands as they are and in their order, and do not launch again.
+- If a Node answers `another program is changing a Library in this home directory`, nothing was changed. Run the command again after a few seconds.
 - Use `--force` only if the user agrees to lose what was changed on the Node. It never replaces an item that Kleya did not write, so do not delete such an item to get past a conflict without asking.
 - Never write a secret into `library.toml`. Name it: `{ credential = "docs" }`, with a name that the user chooses, or the preset `github`, `gcp` or `cloudflare`. Only `aws` and `azure` also take a `variable`. The user can store such a secret with `kleya creds store docs --variable DOCS_TOKEN`. This release cannot deliver it to a server, so do not invent a command for that.
 - Without a terminal, Kiro CLI and Antigravity CLI deny a call of a tool that nobody approved, and Kiro CLI also denies reading a skill. Kleya approves none. The Library Guide says how the user allows a server. Do not widen such a permission without asking.

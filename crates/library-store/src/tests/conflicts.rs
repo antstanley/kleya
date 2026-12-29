@@ -294,85 +294,45 @@ fn an_entry_that_became_something_else_is_modified() {
     assert_eq!(node.status().items, []);
 }
 
+/// Settings of a machine with these variables and files.
+fn managing(variables: &[&str], files: &[&str]) -> Managed {
+    let set = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+    Managed {
+        variables: set(variables),
+        files: set(files),
+    }
+}
+
 #[test]
-fn machine_settings_and_the_library_refuse_each_other() {
-    let document = |text: &str| RemoteMachine::parse(text.as_bytes()).unwrap();
+fn what_the_machine_settings_manage_is_a_conflict() {
+    let variable = |name| (managing(&[name], &[]), name);
+    let file = |path| (managing(&[], &[path]), path);
     for (machine, item) in [
-        (r#"{"version":1,"env":{"HOME":"/x"}}"#, "HOME"),
-        (r#"{"version":1,"env":{"CODEX_HOME":"/x"}}"#, "CODEX_HOME"),
-        (
-            r#"{"version":1,"env":{"CLAUDE_CONFIG_DIR":"/x"}}"#,
-            "CLAUDE_CONFIG_DIR",
-        ),
-        (
-            r#"{"version":1,"env":{"XDG_CONFIG_HOME":"/x"}}"#,
-            "XDG_CONFIG_HOME",
-        ),
-        (
-            r#"{"version":1,"files":{".config/opencode/opencode.json":"{}"}}"#,
-            ".config/opencode/opencode.json",
-        ),
-        (
-            r#"{"version":1,"files":{".config/opencode/opencode.jsonc":"{}"}}"#,
-            ".config/opencode/opencode.jsonc",
-        ),
-        (
-            r#"{"version":1,"files":{".config/opencode":"x"}}"#,
-            ".config/opencode",
-        ),
+        variable("HOME"),
+        variable("CODEX_HOME"),
+        variable("CLAUDE_CONFIG_DIR"),
+        variable("XDG_CONFIG_HOME"),
+        file(".config/opencode/opencode.json"),
+        file(".config/opencode/opencode.jsonc"),
+        file(".config/opencode"),
         // The same file on a Mac.
-        (
-            r#"{"version":1,"files":{".config/OpenCode/opencode.JSON":"x"}}"#,
-            ".config/OpenCode/opencode.JSON",
-        ),
+        file(".config/OpenCode/opencode.JSON"),
     ] {
         let mut node = Node::new();
-        node.machine = document(machine);
+        node.machine = machine;
         let conflict = (
             item.to_owned(),
             State::Conflict,
             Some(LibraryCause::Machine),
         );
         assert_eq!(refused(&node, &first(), FORCE), conflict);
-        node.with(|store| store.check_machine(&node.machine))
-            .unwrap();
-        node.machine = document(r#"{"version":1}"#);
+        node.machine = Managed::default();
         node.attach(&first());
-        let refused = node.with(|store| store.check_machine(&document(machine)));
-        let error = refused.unwrap_err();
-        assert!(matches!(error, Error::ConfigInvalid { .. }));
-        assert!(error.to_string().contains(item), "{error}");
-        node.detach(Options::default());
-        node.with(|store| store.check_machine(&document(machine)))
-            .unwrap();
     }
     // A harness that the Library leaves out does not matter, and neither does another file.
     let mut node = Node::new();
-    node.machine = document(
-        r#"{"version":1,"env":{"GROK_HOME":"/x"},"files":{".config/opencode/theme":"x"}}"#,
-    );
+    node.machine = managing(&["GROK_HOME"], &[".config/opencode/theme"]);
     node.attach(&first());
-    node.with(|store| store.check_machine(&node.machine))
-        .unwrap();
-}
-
-#[test]
-fn machine_settings_are_refused_although_the_stored_contents_are_gone() {
-    let node = Node::new();
-    let library = first();
-    node.attach(&library);
-    let contents = node.state().join(format!("library/{}", library.digest()));
-    fs::remove_dir_all(contents).unwrap();
-    for name in ["HOME", "CODEX_HOME"] {
-        let text = json!({ "version": 1, "env": { name: "/x" } }).to_string();
-        let machine = RemoteMachine::parse(text.as_bytes()).unwrap();
-        let error = node
-            .with(|store| store.check_machine(&machine))
-            .unwrap_err();
-        assert!(error.to_string().contains(name), "{error}");
-    }
-    node.with(|store| store.check_machine(&node.machine))
-        .unwrap();
 }
 
 /// A Node on which another program changes `CODEX` before each of the first `times` last looks.

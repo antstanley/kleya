@@ -31,7 +31,7 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 |---|---|---|
 | [`core`](core/README.md) | `kleyad` (`kleya-ipc`, `kleya-net`, `kleya-daemon`), `kleya-enroll-aws` | Minimal zero-SDK Core daemon: single `iroh` 1.7 `Endpoint`, PQC host identity, ALPN router, Unix-socket capability bus (`v1`), `enroll-provider/v1` workload helper contract, and capability supervision |
 | [`cli`](cli/README.md) | `kleya` (`kleya-cli`, `kleya-auth-aws`) | Unified human and agent CLI, session auth (`kleya-auth-aws` + `kleya-auth-<name>` plugins), interactive keyring unlock, and capability/plugin orchestration |
-| [`nodes`](nodes/README.md) | `kleya-noded` (`node-core`, `node-daemon`), `kleya-node-aws` | Pluggable Nodes execution daemon (`RemoteMachine`, `RemoteJob`, PTY/pipe `exec` and `harness`, `copy`) and out-of-process stdio JSON-RPC compute provider plugins (`node-provider/v1`) |
+| [`nodes`](nodes/README.md) | `kleya-noded` (`node-core`, `library-store`, `node-daemon`), `kleya-node-aws` | Pluggable Nodes execution daemon (`RemoteMachine`, `RemoteJob`, PTY/pipe `exec` and `harness`, `copy`) and out-of-process stdio JSON-RPC compute provider plugins (`node-provider/v1`) |
 | [`spaces`](spaces/README.md) | `kleya-spaced` (`space-core`, `space-nfs`, `space-s3`, `space-daemon`) | Pluggable Spaces sparse NFSv3 filesystem, FastCDC + S3 `.spack`, `jj`/`git` workspaces, and unattended commit signing |
 
 ## Change specs

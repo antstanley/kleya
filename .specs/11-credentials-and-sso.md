@@ -10,7 +10,7 @@ Kleya separates interactive operator session grants from cloud compute provision
 
 - [Clap](../crates/kleya-cli/src/clap_args.rs) parses `--provider`, `--region`, and `--profile` pass-through inputs.
 - [Dispatch](../crates/kleya-cli/src/dispatch.rs) routes session auth through `kleya-cli/src/session/` (`kleya-auth-aws` + built-in adapters + `kleya-auth-<name>` plugins) and forwards cloud provisioning context to `kleya-node-<provider>`.
-- Core crates (`kleya-core`, `kleya-net`, `kleya-daemon`, `node-core`, `node-daemon`) link zero cloud SDKs and never receive operator credentials.
+- Core crates (`kleya-core`, `kleya-net`, `kleya-daemon`, `node-core`, `library-store`, `node-daemon`) link zero cloud SDKs and never receive operator credentials.
 
 ## Session provider contract
 

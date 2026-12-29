@@ -260,26 +260,21 @@ fn each_variable_conflicts_only_with_its_harness() {
     for harness in HarnessId::ALL {
         for name in harness.directory_variables() {
             count += 1;
-            let text = json!({ "version": 1, "env": { *name: "x" } }).to_string();
-            let machine = RemoteMachine::parse(text.as_bytes()).unwrap();
             let mut node = Node::new();
-            node.machine = machine.clone();
+            node.machine.variables.insert((*name).to_owned());
             let others: Vec<_> = HarnessId::ALL
                 .into_iter()
                 .filter(|h| *h != harness)
                 .collect();
             let without = docs_for(json!(others));
             assert_eq!(node.attach(&without).outcome, LibraryOutcome::Changed);
-            node.with(|store| store.check_machine(&machine)).unwrap();
 
             let report = node.attach(&docs_for(json!([harness])));
             assert_eq!(report.outcome, LibraryOutcome::Refused, "{name}");
             assert_eq!(states(&report)[0].0, *name);
             assert_eq!(report.items[0].cause, Some(LibraryCause::Machine));
-            node.machine = RemoteMachine::parse(b"{\"version\":1}").unwrap();
+            node.machine = Managed::default();
             node.attach(&docs_for(json!([harness])));
-            let refused = node.with(|store| store.check_machine(&machine));
-            assert!(refused.unwrap_err().to_string().contains(name), "{name}");
         }
     }
     assert!(count >= 9, "{count}");

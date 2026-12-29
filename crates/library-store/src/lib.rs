@@ -1,40 +1,49 @@
-//! The Library of this Node: skills, plugins and MCP servers for its coding harnesses.
+//! Applies a Library to a home directory: skills, plugins and MCP servers for coding harnesses.
 //!
 //! [`LibraryStore`] writes into directories and configuration files that belong to the user and to
 //! programs that run at the same time. It records each item that it writes in `library.json`,
 //! changes nothing that is not in there, and never follows a link below the home directory. The
-//! caller holds the lock of the machine settings.
+//! caller holds the [`HomeLock`], and keeps everybody else out of the state directory.
 
 mod change;
 mod commands;
 mod contents;
 mod items;
+mod lock;
 mod merge;
 mod plan;
+mod private_dir;
 mod record;
 mod tree;
 
-use crate::{invalid, storage::private_dir};
 use change::Disk;
 use contents::{Contents, Stored};
 use items::{Finding, Items};
-use kleya_core::Result;
-use node_core::{
-    library::{
-        harness::{config_names, render, NodePaths, Rendered},
-        limits::LIBRARY_REPORT_ITEM_BYTES_MAX,
-        machine::{managed, moved},
-        HarnessId, Library, LibraryOutcome, LibraryReport, LibraryVariable,
-    },
-    RemoteMachine,
+use kleya_core::{Error, LibraryName, Result};
+use node_core::library::{
+    harness::{config_names, render, NodePaths, Rendered},
+    limits::LIBRARY_REPORT_ITEM_BYTES_MAX,
+    machine::Managed,
+    HarnessId, Library, LibraryOutcome, LibraryReport, LibraryVariable,
 };
 use plan::Plan;
 use record::Record;
 use std::{collections::BTreeSet, path::Path};
 use tree::Tree;
 
+pub use lock::{HomeLock, Locking};
+pub use private_dir::private_dir;
+
 const FILE_MODE: u32 = 0o600;
 const PROGRAM_MODE: u32 = 0o700;
+
+fn failure(msg: &str) -> Error {
+    Error::Io(std::io::Error::other(msg))
+}
+
+fn invalid(msg: &str) -> Error {
+    Error::ConfigInvalid { reason: msg.into() }
+}
 
 /// How a change is made.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -45,7 +54,7 @@ pub struct Options {
     pub force: bool,
 }
 
-/// The Library of one user on this Node.
+/// The Library of one user on this machine.
 pub struct LibraryStore<'a> {
     home_path: &'a Path,
     state_path: &'a Path,
@@ -54,7 +63,8 @@ pub struct LibraryStore<'a> {
 }
 
 impl<'a> LibraryStore<'a> {
-    /// Open the home directory of the development user and the state directory of `kleya-noded`.
+    /// Open the home directory of the development user and the state directory of the
+    /// program that keeps the record.
     ///
     /// # Errors
     ///
@@ -89,6 +99,15 @@ impl<'a> LibraryStore<'a> {
         NodePaths::new(text(self.home_path)?, text(self.state_path)?)
     }
 
+    /// Whether a change was stopped, or its journal cannot be read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if nothing can tell.
+    pub fn is_interrupted(&self) -> Result<bool> {
+        self.disk().has_journal()
+    }
+
     /// Complete or undo a change that was stopped. Does nothing if there is none.
     ///
     /// # Errors
@@ -108,7 +127,7 @@ impl<'a> LibraryStore<'a> {
         &self,
         library: &Library,
         options: Options,
-        machine: &RemoteMachine,
+        machine: &Managed,
         path: &str,
     ) -> Result<LibraryReport> {
         let rendered = render(library, &self.node_paths()?)?;
@@ -199,38 +218,20 @@ impl<'a> LibraryStore<'a> {
         Ok(report)
     }
 
-    /// Refuse machine settings that manage a file of the Library or move the directory of one of
-    /// its harnesses.
+    /// What is attached, and then what a stopped change was going to attach.
     ///
     /// # Errors
     ///
-    /// Returns [`kleya_core::Error::ConfigInvalid`] that names the file or the variable.
-    pub fn check_machine(&self, machine: &RemoteMachine) -> Result<()> {
+    /// Returns an I/O error if the record or the journal cannot be read.
+    pub fn attached_or_pending(&self) -> Result<Vec<Attached<'_>>> {
         let disk = self.disk();
-        // What a stopped change was going to write counts too.
         let next = disk.journal()?.and_then(|journal| journal.next);
-        for record in disk.record()?.iter().chain(&next) {
-            // The Node does not know the name that the operator has for it, so no command is named.
-            let refused = |what: &str| {
-                let name = &record.name;
-                Err(invalid(&format!(
-                    "{what} the attached Library '{name}'; detach it first"
-                )))
-            };
-            if let Some(file) = managed(record.paths(), machine).first() {
-                return refused(&format!("'{file}' has servers of"));
-            }
-            let harnesses = match self.contents().load(&record.digest)? {
-                Stored::Whole(library) => library.index().harnesses.clone(),
-                // Nothing says any more which they are.
-                Stored::Damaged | Stored::Missing => HarnessId::ALL.to_vec(),
-            };
-            let first = moved(&harnesses, machine).next();
-            if let Some(name) = first {
-                return refused(&format!("{name} moves files of"));
-            }
-        }
-        Ok(())
+        let records = disk.record()?.into_iter().chain(next);
+        let attached = records.map(|record| Attached {
+            contents: self.contents(),
+            record,
+        });
+        Ok(attached.collect())
     }
 
     /// The record, with the names that the configuration files have now.
@@ -298,6 +299,38 @@ impl<'a> LibraryStore<'a> {
             });
         }
         report.credentials_needed = needed_variables(library).into_iter().collect();
+    }
+}
+
+/// A Library in a home directory, as the record of the store describes it.
+pub struct Attached<'a> {
+    contents: Contents<'a>,
+    record: Record,
+}
+
+impl Attached<'_> {
+    /// Name of the Library.
+    #[must_use]
+    pub fn name(&self) -> &LibraryName {
+        &self.record.name
+    }
+
+    /// Every file that it has or shares, below the home directory.
+    pub fn paths(&self) -> impl Iterator<Item = &str> {
+        self.record.paths()
+    }
+
+    /// The harnesses that it serves, or every harness if its stored contents are gone and nothing
+    /// says any more which they are.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the stored contents cannot be read.
+    pub fn harnesses(&self) -> Result<Vec<HarnessId>> {
+        Ok(match self.contents.load(&self.record.digest)? {
+            Stored::Whole(library) => library.index().harnesses.clone(),
+            Stored::Damaged | Stored::Missing => HarnessId::ALL.to_vec(),
+        })
     }
 }
 

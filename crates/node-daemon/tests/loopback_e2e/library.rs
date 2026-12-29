@@ -2,6 +2,7 @@
 
 use super::*;
 use kleya_core::Blake3Digest;
+use library_store::{HomeLock, Locking};
 use node_core::library::{
     assemble, Library, LibraryFile, LibraryItemState, LibraryLabel, LibraryOutcome, LibraryPayload,
     LibraryReport, LibrarySources, LibraryTree,
@@ -387,5 +388,38 @@ async fn machine_settings_do_not_move_an_attached_library() {
     assert_eq!(refused.outcome, LibraryOutcome::Refused);
     assert_eq!(refused.items[0].item, "CODEX_HOME");
     assert_eq!(node.config(), CONFIG);
+    node.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_program_of_the_user_keeps_only_library_requests_waiting() {
+    let node = Loopback::start().await;
+    let one = library("one", "1");
+    report(node.ask(1, attach(&one), Some(one.bundle())).await);
+    interrupt(&node.state);
+    let pending = node.state.join("pending-library.json");
+    let lock = HomeLock::attempt(&node.home).unwrap();
+    assert!(matches!(lock, Locking::Held(_)));
+    // At the same time, so that the program runs while a request waits for the lock.
+    let (refused, printed) = tokio::join!(
+        node.ask(2, NodeRequest::LibraryStatus, None),
+        echo(&node, 3)
+    );
+    assert_eq!(printed.trim(), "works");
+    let NodeFrame::Failed { reason } = refused else {
+        panic!("{refused:?}");
+    };
+    assert!(reason.contains("another program is changing"), "{reason}");
+    assert!(pending.exists());
+
+    // One that waits goes on as soon as it can.
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(pending.exists());
+        drop(lock);
+    };
+    let (status, ()) = tokio::join!(node.ask(4, NodeRequest::LibraryStatus, None), release);
+    assert_eq!(report(status).items, []);
+    assert!(!pending.exists());
     node.stop().await;
 }

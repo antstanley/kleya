@@ -3,7 +3,7 @@
 //! test can so end the worker, or change the bucket, at any request.
 
 use super::{kill_group, Signal};
-use crate::own_config::without_config;
+use crate::{open_home::OpenHome, own_config::without_config};
 use kleya_cli::bindings::BindingStore;
 use kleya_core::{
     remote::Enrollment, Blake3Digest as CoreDigest, IrohEndpointId as CoreEndpoint, PluginName,
@@ -294,7 +294,7 @@ impl Out {
 
 /// Home directory of one user of `kleya`.
 pub struct Machine {
-    home: tempfile::TempDir,
+    home: OpenHome,
 }
 
 impl Machine {
@@ -540,7 +540,7 @@ pub struct Bench {
 }
 
 fn new_machine(bin: &Path) -> Machine {
-    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let home = OpenHome::new();
     let machine = Machine { home };
     let config = format!(
         "[capabilities]\nenabled = [\"spaces\"]\nbin_dir = \"{}\"\n\

@@ -42,7 +42,7 @@ const OPENCODE_TEXT: &str = "{\n  // mine\n  \"theme\": \"dark\", // keep\n  \"m
 struct Node {
     root: TempDir,
     hook: Option<Hook>,
-    machine: RemoteMachine,
+    machine: Managed,
 }
 
 impl Node {
@@ -51,11 +51,10 @@ impl Node {
         for directory in ["home", "home/.local"] {
             fs::create_dir(root.path().join(directory)).unwrap();
         }
-        let machine = RemoteMachine::parse(b"{\"version\":1}").unwrap();
         Self {
             root,
             hook: None,
-            machine,
+            machine: Managed::default(),
         }
     }
 
