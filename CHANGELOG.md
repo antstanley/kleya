@@ -7,6 +7,11 @@
 - **Kiro CLI is checked with a login.** Kiro CLI 3.14.0 on macOS, with both of its engines, reads the servers and skills of a Library, gets every value as you wrote it, and leaves your settings as they were. Nothing changes in what Kleya writes.
 - **The Library Guide says what to look out for.** In a run without a terminal, Kiro also asks before it reads a skill, so allow the skills as well as the servers. Its V2 engine, which such a run uses by default, ignores all of `mcp.json` for one comment or trailing comma. `127.0.0.1` works in a `url` like `localhost`. See [Kiro](docs/library.md#kiro) and [Sessions without a terminal](docs/library.md#sessions-without-a-terminal).
 
+### Spaces
+
+- **`jj` signs your commits in `kleya space exec`**, with the key of the workspace, when you push them. Until then they are unsigned. A commit gets a new ID when it is signed, and `jj sign` signs work that is never pushed. Your own settings of `jj` stay, except those for signing. See [Signing with `jj`](docs/spaces.md#signing-with-jj).
+- **`kleya space verify-commit` says that a commit is not signed.** Before, it said `instance not found: name=not found: 'gpgsig header'`. It now exits `2` for such a commit, and no longer `3`.
+
 ### Fixed: Nodes
 
 - **Two `kleya-noded` with the same home directory no longer change its Library at the same time.** `kleya-noded` now locks the home directory for `kleya library attach`, `detach` and `status`, and waits up to five seconds for others. Other commands do not wait. If it cannot get the lock, [repeat the command](docs/troubleshooting.md#kleya-library-attach-or-detach-is-refused-exit-2).

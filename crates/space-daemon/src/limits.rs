@@ -112,9 +112,6 @@ pub const CONNECTIVITY_CHECKS_MAX: usize = 1_024;
 /// Concurrent operations of `jj` that a snapshot can contribute.
 pub const JJ_HEADS_MAX: usize = 16;
 
-/// Oldest `jj` whose repositories can be shared: major, minor and patch.
-pub const JJ_VERSION_MIN: (u32, u32, u32) = (0, 39, 0);
-
 /// Time for all `jj` commands of one look that makes the managed setting. Flushes and clients wait
 /// for them.
 pub const JJ_SETTING_TIMEOUT: Duration = Duration::from_secs(5);

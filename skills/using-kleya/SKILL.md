@@ -195,8 +195,9 @@ kleya space creds sync work --preset agent --preset npm=NODE_AUTH_TOKEN --node d
 kleya space exec work --ws main -- gh pr status
 kleya space creds revoke work --node dev
 
-# Git commits made in `kleya space exec` are signed by themselves; those of jj are not. Do not set up GPG or SSH
-# signing keys there. Verify the hybrid PQ commit signatures
+# In `kleya space exec`, Git signs each commit, and jj signs yours at `jj git push`, which changes their commit IDs.
+# For work that is never pushed: `jj sign -r <revisions>`. Do not set up GPG or SSH signing keys there.
+# Verify the hybrid PQ commit signatures
 kleya space verify-commit work HEAD --json
 
 # Claim a task that agents on other hosts could also take: exactly one of them succeeds

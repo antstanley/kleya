@@ -112,8 +112,8 @@ pub fn split_signed_commit(raw: &[u8]) -> Result<(Vec<u8>, String)> {
         payload.extend_from_slice(line);
     }
     if !found {
-        return Err(SpaceError::NotFound {
-            key: "gpgsig header".into(),
+        return Err(SpaceError::SignatureInvalid {
+            reason: "the commit is not signed".into(),
         });
     }
     payload.extend_from_slice(rest);
@@ -304,6 +304,7 @@ mod tests {
         let (p, s) = split_signed_commit(&signed).unwrap();
         assert_eq!(p, payload);
         assert_eq!(s, sig);
-        assert!(split_signed_commit(payload).is_err());
+        let unsigned = split_signed_commit(payload).unwrap_err().to_string();
+        assert!(unsigned.ends_with("the commit is not signed"), "{unsigned}");
     }
 }
