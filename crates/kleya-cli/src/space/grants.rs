@@ -594,11 +594,9 @@ impl Again {
             return None;
         }
         let mut named = new.scope.workspaces.clone();
-        let more = before.workspaces.iter();
-        named.extend(
-            more.filter(|it| !new.scope.workspaces.contains(it))
-                .cloned(),
-        );
+        let left_out = before.workspaces.iter();
+        let left_out = left_out.filter(|it| !new.scope.workspaces.contains(it));
+        named.extend(left_out.cloned());
         if named.len() > GRANT_WORKSPACES_MAX {
             return None;
         }
