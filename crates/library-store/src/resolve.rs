@@ -308,7 +308,7 @@ mod tests {
         if !rustix::process::geteuid().is_root() {
             let closed = root.join("closed");
             fs::create_dir(&closed).unwrap();
-            fs::set_permissions(&closed, fs::Permissions::from_mode(0)).unwrap();
+            fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
             assert!(walk(&closed.join("a")).is_err());
             fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
             assert!(walk(&closed.join("a")).is_ok());
