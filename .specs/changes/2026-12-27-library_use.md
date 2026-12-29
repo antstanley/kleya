@@ -193,11 +193,13 @@ The page `06-library.md` does not exist yet. Its text is a block of [Attach a Li
 > | `codex` | `-c mcp_servers.<name>=…` | No |
 > | `opencode` 2, `grok`, `omp`, `agy`, `kiro-cli` | Refused (`2`) | |
 >
-> `<HARNESS>` is the name of a program on the `PATH` or its path, and its file name says which harness it is. One that is not found, or that the set has nothing for, is refused (`2`). For `codex`, the definitions of the servers are arguments, which other users of the machine can see in the process list. They hold no secret.
+> `<HARNESS>` is the name of a program on the `PATH` or its path, and its file name says which harness it is. One that is not found, or that the set has nothing for, is refused (`2`). `opencode --version` says which version it is, within `LIBRARY_HARNESS_VERSION_SECONDS`. For `codex`, the definitions of the servers are arguments, which other users of the machine can see in the process list. They hold no secret.
 >
 > A Library with skills is refused for `codex`, unless `--without-skills` says that this is intended. OpenCode 2 runs the servers in one background service for all projects, so a set for one process is not possible there. Each other program is added when a check has shown that it reads servers and skills from outside the project.
 >
-> `kleya` stays beside the harness, passes signals on, reserves stdout for it and returns its status. What it made for the harness has a lock of its own, which `kleya`, the harness and all that the harness starts keep open. So it stays as long as one of these processes runs, also if `kleya` was killed. The next `use` or `run` removes it.
+> Codex and OpenCode merge two servers of one name field by field. If a file of the user or the project has a server with the name of one in the Library and with a field that this one does not replace, `run` is refused (`2`).
+>
+> `kleya` stays beside the harness, passes signals on, reserves stdout for it and returns its status. What it made for the harness has a lock of its own, which `kleya`, the harness and all that the harness starts keep open. So it stays as long as one of these processes runs, also if `kleya` was killed. `kleya` removes it after the harness has ended, or else the next `use` or `run` does.
 >
 > ## Credentials for MCP servers
 >
@@ -281,6 +283,8 @@ The page `06-library.md` does not exist yet. Its text is a block of [Attach a Li
 > | `LIBRARY_HISTORY_SEARCH_SECONDS` | `60` | Longest search of a repository for tracked paths |
 > | `LIBRARY_HISTORY_ANSWER_BYTES_MAX` | `67_108_864` | What `git` or `jj` may answer to one question of this search. A `use` is refused beyond it |
 > | `LIBRARY_GITIGNORE_BYTES_MAX` | `65_536` | Existing `.gitignore` to which Kleya adds lines |
+> | `LIBRARY_HARNESS_VERSION_SECONDS` | `10` | Longest wait for `opencode --version` |
+> | `LIBRARY_HARNESS_VERSION_BYTES_MAX` | `4_096` | What is read of its answer |
 > | `LIBRARY_PROJECTS_MAX` | `256` | Projects with a set. One more is refused (`2`), and the message names `status --here` |
 >
 > Compile-time assertions: `LIBRARY_LOCK_WAIT_SECONDS < LIBRARY_STATUS_TIMEOUT_SECONDS`, `LIBRARY_LOCK_RETRY_MILLISECONDS < LIBRARY_LOCK_WAIT_SECONDS * 1_000` and `LIBRARY_GITIGNORE_BYTES_MAX < LIBRARY_CONFIG_BYTES_MAX`.
@@ -687,7 +691,7 @@ Each pull request is complete by itself and has its tests, user documentation an
 1. **Move the store.** `crates/node-daemon/src/library/` moves to the new crate `crates/library-store`, with the lock of the home directory and without any other change of behaviour. The tests move along. The example `attach_library`, with which `tools/library-harness-check` works, uses the new crate and stays in `kleya-cli`, whose code reads the Library.
 2. **The user** (step 1 of the request): `use`, `use --none` and `status` for this machine, with links, variables, originals and the exchange of files. Servers with a credential are left out with exit `1`. This is useful without the later pull requests: every skill and every server without a secret is there for all harnesses of the user.
 3. **Projects** (step 2 of the request): `--project`, the places in a project, the ignore files, the search of the history, and the causes `tracked` and `hidden`.
-4. **`kleya library run`,** for servers without a credential. The message that refuses a project in a Space or in a local copy names it from then on.
+4. **`kleya library run`,** for servers without a credential. The message that refuses a project in a Space or in a local copy names it from then on. Built. The review with real harnesses added one refusal that was not planned: that of a server which Codex or OpenCode would mix with another one of the same name.
 5. **Credentials.** `start-server`, the question, and credentials in `run`.
 
 Pull request 5 needs the digest of a server's definition and the list of servers in a consent. Both come with pull request 5 of [`node_library`](2026-12-26-node_library.md#order-of-work), which builds on its pull request 4. It does not need the store in the memory of `kleya-noded` from pull request 4. Until then, a Library with such servers can be used here for everything else.
@@ -733,6 +737,9 @@ On Linux (arm64) with Claude Code 2.1.358, Codex 0.180.0, OpenCode 1.19.6 and 2.
 | `jj status` between the creation and the writing of a `.gitignore` | `jj` tracks the `.gitignore` from then on |
 | `npx -y <name>@<version>` in a directory that has this version in `node_modules` | The program in the directory runs, without a request to the registry |
 | Exchange of two files on XFS | Works |
+| `kleya library run` with Claude Code, Codex and OpenCode 1 | Each starts the servers with the right values, and the first and the last find the skills. Each keeps the lock that it inherits after `kleya` was killed, and the lock is free when it has ended |
+| A server of the same name in the user's own configuration, with `-c` in Codex and `OPENCODE_CONFIG_DIR` in OpenCode 1 | Merged field by field. The user's variables reach the server of the Library. With a `url` of the user beside a `command`, Codex does not start |
+| A skill of the same name of the user or the project, with `OPENCODE_CONFIG_DIR` | That of the Library counts |
 
 Project servers were started from the places in the table of projects for Claude Code, Codex, OpenCode 1 and 2, Grok and OMP, with a server of the same name in the user configuration. Claude Code needs another plugin name for the project than for the user, or the plugin of the user counts. Codex does not find the root of a `jj` repository without `.git`.
 

@@ -27,6 +27,21 @@ At the end, the script ends the processes that a harness left in the background.
 
 **Ctrl-C stops the check** within seconds: it ends the harnesses, asks no model any more, and prints no points. `kill` does the same.
 
+## Check `kleya library run`
+
+With `--run` in place of `--attach`, the script starts each harness with `kleya library run`. It takes `claude-code`, `codex`, `opencode-1` and `opencode-2`, and the program must have its usual file name:
+
+```sh
+cargo build -p kleya-cli
+python3 tools/library-harness-check/check.py \
+  --run "${CARGO_TARGET_DIR:-target}/debug/kleya" \
+  --path "$(dirname "$(command -v node)")" \
+  --work "$CHECK/one-process" \
+  claude-code="$(command -v claude)" codex="$CHECK/codex/node_modules/.bin/codex"
+```
+
+The servers get literals only, because `run` leaves out one that needs a credential, which is a point too. `keeps its files without kleya` kills `kleya` beside the harness: the harness must keep the lock of its files until it ends. This point fails if a new version of a harness closes what it inherits. `opencode-2` must be refused. Record the results in the [change](../../.specs/changes/2026-12-27-library_use.md#what-was-measured).
+
 ## Pinned versions
 
 The adapters follow these versions. Check the digest before you start a program.
@@ -114,6 +129,7 @@ Every point must be `ok`: `omp read mcp://` lists the resources of all servers, 
 |---|---|
 | `check.py` | Writes the Library, prepares one home directory for each harness, starts it and compares |
 | `kiro.py` | The points that only Kiro CLI has, and its sessions over ACP |
+| `one_process.py` | The points of `--run` |
 | `test_check.py` | Tests of the script itself with a stand-in for Kiro. Run `python3 tools/library-harness-check/test_check.py` after a change to it. CI does not |
 | `server.py` | MCP server over stdio and Streamable HTTP that records how it is started and called |
 | [`attach_library.rs`](../../crates/kleya-cli/examples/attach_library.rs) | Attaches a Library to a home directory with the store that `kleya-noded` uses, or removes it |
