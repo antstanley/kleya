@@ -136,7 +136,7 @@ Also, current text:
 
 Becomes:
 
-> - Tags and remote-tracking refs are written if this host lacks them, and none is deleted. A tag that has another value here stays, and the contributed one is kept at `refs/space-diverged/tags/<tag>-<endpoint_short>`. Of two values of a remote-tracking ref, the commit that contains the other is kept, or else the contributed one. The next `git fetch` corrects it.
+> - Tags and remote-tracking refs are written if this host lacks them, and none is deleted. One that this host has deleted or moved since it had the workspace stays so, unless the last holder has moved it too. A tag that has another value here stays, and the contributed one is kept at `refs/space-diverged/tags/<tag>-<endpoint_short>`. Of two values of a remote-tracking ref, the commit that contains the other is kept, or else the contributed one. The next `git fetch` corrects it.
 > - `jj` operations are added, and their heads come last: in one transaction with all these refs, or in a [local copy](08-local-copy.md) after Git has written the refs. So a program that runs `jj` meanwhile, or a daemon that is killed, never leaves an operation whose refs are still to come. The heads replace those of this host if they contain them. Otherwise both stay,
 
 Also, current text:

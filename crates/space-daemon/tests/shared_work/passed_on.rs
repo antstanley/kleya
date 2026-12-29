@@ -19,7 +19,7 @@ const COPIES: &str = "git -C repo/.git for-each-ref --format='%(refname) %(objec
     refs/space-diverged";
 
 impl Host {
-    async fn rev(&self, name: &str) -> String {
+    pub(super) async fn rev(&self, name: &str) -> String {
         let script = format!("git -C repo/.git rev-parse --verify '{name}'");
         self.sh(&script).await
     }
@@ -302,4 +302,66 @@ async fn a_copy_with_a_worktree_gets_them_too() {
     assert_eq!(shared.diverged_refs, [copy]);
     b.0.stop().await;
     a.stop().await;
+}
+
+/// Tags that were deleted while another workspace, or none, was held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tag_that_was_deleted_here_does_not_come_back_with_the_workspace() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0x98);
+    let (a, b) = (lab.host().await, lab.host().await);
+    a.attach("agent-1", false).await;
+    a.sh(GIT_REPOSITORY).await;
+    a.sh(TAGS_AND_REMOTE).await;
+    a.release("agent-1").await;
+    let side = a
+        .sh(
+            "cd repo/.git; git tag -d v1 >/dev/null; git update-ref -d refs/remotes/origin/main
+             git commit-tree -m side 'main^{tree}'",
+        )
+        .await;
+    a.sh(&format!("git -C repo/.git tag -f v2 {side}")).await;
+    let refs = a.sh(PASSED_ON).await;
+    for host in [&a, &b] {
+        host.attach("agent-1", false).await;
+        host.prints(PASSED_ON, &refs).await;
+        host.prints(COPIES, "").await;
+        assert_eq!(host.shared().await.last_error, None);
+        host.release("agent-1").await;
+    }
+    a.stop().await;
+    b.stop().await;
+}
+
+/// What a host only repeats for the next holder was never its own, so it was not deleted there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_host_that_loses_full_access_takes_what_it_carried() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0x99);
+    let (limited, next) = (lab.host().await, lab.host().await);
+    let owner = lab.publisher().await;
+    limited.attach("agent-1", false).await;
+    limited.sh(GIT_REPOSITORY).await;
+    limited.sh(TAGS_AND_REMOTE).await;
+    let refs = limited.sh(PASSED_ON).await;
+    let main = limited.rev("main").await;
+    limited.hand_to(&owner).await;
+    owner.exchange().await;
+    owner.commit("more").await;
+    owner.publish("agent-1").await;
+    owner.commit("again").await;
+    owner.publish("agent-1").await;
+    owner.grant(&lab, &["agent-1"]).await;
+    owner.follow().await;
+    owner.prints(PASSED_ON, &refs).await;
+    owner.prints("git -C repo/.git rev-parse main", &main).await;
+    owner.hand_to(&next).await;
+    next.prints(PASSED_ON, &refs).await;
+    for host in [limited, owner, next] {
+        host.stop().await;
+    }
 }

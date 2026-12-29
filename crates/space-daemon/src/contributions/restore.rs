@@ -87,6 +87,7 @@ struct Plan {
     /// Ends the names of copies.
     author: String,
     offered: CompleteRefs,
+    /// Branches, tags and remote-tracking refs that this host had with the workspace last.
     bases: Branches,
     /// Other workspaces of this host.
     held: BTreeSet<WorkspaceName>,
@@ -430,7 +431,7 @@ impl Applier {
     }
 }
 
-/// The branches that this host has contributed through `workspace` last, or has taken over with it.
+/// The refs that this host has contributed through `workspace` last, or has taken over with it.
 ///
 /// Those that it only repeated were never among its own. That it lacks them now does not say that
 /// somebody has deleted them.
@@ -438,7 +439,8 @@ fn own_bases(store: &EncryptedLocalStore, workspace: &WorkspaceName) -> Result<B
     if is_carried(store, workspace)? {
         return Ok(Branches::new());
     }
-    Ok(last_refs(store, workspace)?.branches)
+    let last = last_refs(store, workspace)?;
+    Ok(last.branches.into_iter().chain(last.passed_on).collect())
 }
 
 impl CompleteRefs {
@@ -652,6 +654,7 @@ fn choose_passed_on(plan: &Plan, refs: &RefFiles, known: &Known) -> PassedOn {
     }
     take_passed_on(PassedOnInput {
         author_short: &plan.author,
+        bases: &plan.bases,
         local: refs,
         contributed: &plan.offered.passed_on,
         ancestry: &known.ancestry,
@@ -774,10 +777,9 @@ fn note_restored(change: &mut SharedChange<'_>, plan: &Plan, has_linked: bool) -
         b""
     };
     change.put_meta(&carried_name(workspace), carried)?;
-    let mut bases = offered.branches.clone();
+    let mut bases = offered.for_carrying();
     if plan.fate == Fate::Carried {
         bases.extend(offered.kept.clone());
-        bases.extend(offered.passed_on.clone());
     }
     let bases = encode_branches(&bases)?;
     change.put_meta(&bases_name(workspace), bases.as_bytes())?;

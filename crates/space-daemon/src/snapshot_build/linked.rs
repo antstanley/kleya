@@ -300,14 +300,16 @@ pub(super) async fn find_linked<G: Clone + Send + 'static>(
     } else {
         (Arc::default(), Branches::new())
     };
+    let mut own = chosen.branches.passed_on.clone();
+    own.extend(chosen.branches.branches.clone());
     let mut contributed = Contribution {
         carries: linked.carries && carried.is_needed(&branches),
         left_out: limited("", &chosen.branches.left_out),
-        branches: join(&chosen.branches.branches, branches, linked.with_areas),
+        branches: join(&own, branches, linked.with_areas),
     };
     let parts = Parts {
         refs: join(
-            &chosen.branches.for_next_holder(),
+            &chosen.branches.kept,
             contributed.branches.clone(),
             linked.with_areas,
         ),

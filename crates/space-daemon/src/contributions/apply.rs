@@ -1049,7 +1049,12 @@ pub(super) fn pack_refs(
 /// The list `packed` with `refs`, in the order that its first line promises. That line also says
 /// that a tag is followed by what it leads to: Git takes one that is not for no tag.
 fn with_refs(packed: &[u8], refs: &Branches, peeled: &BTreeMap<Oid, Oid>) -> Vec<u8> {
-    let mut header = b"# pack-refs with: peeled fully-peeled sorted \n".to_vec();
+    // A list without such a line does not say what its tags lead to, and is not known to be sorted.
+    let mut header: Vec<u8> = if packed.trim_ascii().is_empty() {
+        b"# pack-refs with: peeled fully-peeled sorted \n".to_vec()
+    } else {
+        b"# pack-refs with: sorted \n".to_vec()
+    };
     // The lines of each ref by its name: Git searches the list by the order of its bytes.
     let mut lines: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
     let mut last = None;
@@ -1127,6 +1132,15 @@ mod tests {
             with.ends_with(&end) && with.matches('^').count() == 1,
             "{with}"
         );
+        // Git would not look for the commit of a tag if the first line said that it is there.
+        let bare = format!("{} refs/tags/v0\n", oid(8));
+        let listed = with_refs(bare.as_bytes(), &tag, &none);
+        let expected = format!(
+            "# pack-refs with: sorted \n{} refs/tags/v0\n{} refs/tags/v1\n",
+            oid(8),
+            oid(6)
+        );
+        assert_eq!(String::from_utf8(listed).unwrap(), expected);
         let listed = with_refs(b"", &refs(&[("refs/jj/keep/a", 4)]), &none);
         let expected = format!(
             "# pack-refs with: peeled fully-peeled sorted \n{} refs/jj/keep/a\n",

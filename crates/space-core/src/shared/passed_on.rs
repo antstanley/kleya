@@ -6,7 +6,7 @@
 use super::{
     contribution::is_tag,
     ref_merge::copy_place,
-    refs::{clashes, COPIES_OF_OTHERS},
+    refs::{clashes, resolve, COPIES_OF_OTHERS},
     take_over::copy_name,
     Ancestry, AncestryQuestion, Branches, Oid, RefFiles, RefName,
 };
@@ -17,6 +17,9 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct PassedOnInput<'a> {
     /// Short name of the host that made the contribution. It ends the names of copies.
     pub author_short: &'a str,
+    /// What this host has contributed through the workspace last, or has taken over with it. Empty
+    /// if it never held the workspace, or only repeated what the last holder had.
+    pub bases: &'a Branches,
     /// All refs of this host.
     pub local: &'a RefFiles,
     /// Tags and remote-tracking refs in the contribution whose objects are here.
@@ -38,6 +41,7 @@ pub struct PassedOn {
 
 /// Add the tags and remote-tracking refs of a contribution to those of its new holder.
 ///
+/// One that is as this host had it last stays what it is here, also if it was deleted here since.
 /// A tag of this host stays. Of two values of a remote-tracking ref, the commit that contains the
 /// other counts, or else the contributed one: the next fetch corrects it. A missing answer about
 /// two commits counts as "neither contains the other".
@@ -54,8 +58,12 @@ pub fn take_passed_on(input: PassedOnInput<'_>) -> PassedOn {
     let mut done = PassedOn::default();
     let mut copies = Vec::new();
     for (name, theirs) in input.contributed {
+        if input.bases.get(name) == Some(theirs) {
+            continue;
+        }
         let is_written = match refs.get(name) {
             Some(Some(mine)) if mine == theirs => continue,
+            Some(None) if leads_to(input.local, name) == Some(*theirs) => continue,
             Some(_) if is_tag(name) => false,
             Some(None) => continue,
             Some(Some(mine)) => {
@@ -94,6 +102,11 @@ pub fn take_passed_on(input: PassedOnInput<'_>) -> PassedOn {
     done
 }
 
+/// The object that a link among the refs of this host leads to.
+fn leads_to(local: &RefFiles, name: &RefName) -> Option<Oid> {
+    resolve(&local.refs, local.refs.get(name)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -126,8 +139,18 @@ mod tests {
     }
 
     fn take(local: &RefFiles, contributed: &[(&str, u8)], ancestry: &Ancestry) -> PassedOn {
+        take_since(&[], local, contributed, ancestry)
+    }
+
+    fn take_since(
+        bases: &[(&str, u8)],
+        local: &RefFiles,
+        contributed: &[(&str, u8)],
+        ancestry: &Ancestry,
+    ) -> PassedOn {
         take_passed_on(PassedOnInput {
             author_short: AUTHOR,
+            bases: &branches(bases),
             local,
             contributed: &branches(contributed),
             ancestry,
@@ -160,6 +183,20 @@ mod tests {
         let same = take(&files(&both), &both, &Ancestry::default());
         assert_eq!(same, PassedOn::default());
         assert_eq!(take(&local, &[], &ancestry()), PassedOn::default());
+    }
+
+    #[test]
+    fn what_this_host_has_deleted_or_moved_since_stays_so() {
+        let both = [(TAG, 1), (REMOTE, 1)];
+        for local in [files(&[]), files(&[(TAG, 3), (REMOTE, 3)])] {
+            let done = take_since(&both, &local, &both, &Ancestry::default());
+            assert_eq!(done, PassedOn::default());
+        }
+        // The last holder has moved them too, or this host had another value.
+        let done = take_since(&both, &files(&[]), &[(TAG, 2), (REMOTE, 2)], &ancestry());
+        assert_eq!(done.changes, branches(&[(TAG, 2), (REMOTE, 2)]));
+        let done = take_since(&both, &files(&[(TAG, 3)]), &[(TAG, 2)], &ancestry());
+        assert_eq!(done.changes, branches(&[(COPY, 2)]));
     }
 
     #[test]
@@ -219,6 +256,14 @@ mod tests {
         local.skipped.insert(name(TAG));
         let done = take(&local, &[(TAG, 1), (REMOTE, 1)], &ancestry());
         assert_eq!(done.changes, branches(&[(COPY, 1)]));
+        // The contribution has the object that a tag leads to. That is the same tag.
+        let mut linked = files(&[("refs/tags/v0", 1)]);
+        let link = RefValue::Symbolic(name("refs/tags/v0"));
+        linked.refs.insert(name(TAG), link);
+        let same = take(&linked, &[(TAG, 1)], &ancestry());
+        assert_eq!(same, PassedOn::default());
+        let done = take(&linked, &[(TAG, 2)], &ancestry());
+        assert_eq!(done.changes, branches(&[(COPY, 2)]));
         // A ref in the place of the directory for copies is no reason to look for a name for ever.
         let dir = name("refs/space-diverged");
         assert_eq!(dir.class(), RefClass::HostLocal);
