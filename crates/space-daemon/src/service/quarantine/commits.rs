@@ -8,7 +8,7 @@ use crate::{
 };
 use space_core::{
     model::{InodeEntry, InodePayload, QuarantineId, ShownCommits},
-    shared::{Branches, ContributedBranches, Oid, RefValue, MANAGED_REMOTE},
+    shared::{Branches, ContributedBranches, Oid, RefValue, CONTRIBUTED_REFS},
     slices::CONTRIBUTED_ARTIFACTS,
     Result, SpaceError,
 };
@@ -20,7 +20,7 @@ pub(super) fn shown_commits(id: &QuarantineId, tree: &QuarantinedTree) -> Option
     let header = &tree.bundle.header;
     let has_any = header.linked_tree.is_some() || header.lacks_contribution;
     has_any.then(|| ShownCommits {
-        refs: format!("{MANAGED_REMOTE}/{}/", id.name),
+        refs: format!("{CONTRIBUTED_REFS}/{}/", id.name),
         problem: None,
     })
 }
@@ -104,7 +104,7 @@ pub(super) async fn check_commits_are_kept(
             let named = named[..named.len().min(QUARANTINE_LOST_NAMED_MAX)].join(", ");
             format!(
                 "quarantine {id} has {} commits, branches, tags or artifacts that are nowhere else \
-                 on this host: {named}; restore it, merge what is in {MANAGED_REMOTE}/{name}/, \
+                 on this host: {named}; restore it, merge what is in {CONTRIBUTED_REFS}/{name}/, \
                  make each tag that is named here with 'git update-ref <name> <object>', and copy \
                  what is in {CONTRIBUTED_ARTIFACTS}/{name}/",
                 lost.len(),

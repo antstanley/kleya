@@ -698,9 +698,9 @@ mod tests {
         let refs = [
             "heads/Foo",
             "heads/foo",
-            "remotes/space/agent-1/Foo",
-            "remotes/space/agent-1/foo/x",
-            "remotes/space/agent-1/head",
+            "space/agent-1/Foo",
+            "space/agent-1/foo/x",
+            "space/agent-1/head",
         ];
         for name in refs {
             let entry = space_core::merkle::build_file_entry("x", 0o644, 5, b"x").unwrap();
@@ -712,7 +712,7 @@ mod tests {
             let mut plan = TreePlan::new(&vfs, DiskTree::Repository).unwrap();
             plan.leave_out_refs(folding);
             let files = plan.files.iter();
-            let refs = files.filter_map(|file| file.path.strip_prefix(".git/refs/remotes/space/"));
+            let refs = files.filter_map(|file| file.path.strip_prefix(".git/refs/space/"));
             let refs: BTreeSet<_> = refs.map(str::to_owned).collect();
             (
                 refs,

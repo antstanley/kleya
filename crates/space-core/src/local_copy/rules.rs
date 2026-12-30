@@ -1,7 +1,7 @@
 //! Which part of a pass is responsible for a path.
 
 use super::{disk::ancestors, CopyProblemReason};
-use crate::slices::SpaceIgnore;
+use crate::{shared::is_managed, slices::SpaceIgnore};
 
 /// What a pass does with a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,11 +74,7 @@ pub(super) fn is_lock_name(name: &str) -> bool {
 
 /// `path` is below `.git/`.
 fn git_part(path: &str) -> Part {
-    if is_at(path, "kleya-space") {
-        return Part::Daemon;
-    }
-    let shown = ["refs/remotes/space", "refs/remotes/space-shared"];
-    if shown.iter().any(|dir| is_at(path, dir)) {
+    if is_at(path, "kleya-space") || is_managed(path) {
         return Part::Daemon;
     }
     // A hook can come with files of any name.
@@ -160,6 +156,9 @@ mod tests {
             (".git/refs/heads/a.lock", Part::Skipped),
             (".git/refs/stash", Part::GitState),
             (".git/refs/remotes/origin/a", Part::GitState),
+            (".git/refs/space", Part::Daemon),
+            (".git/refs/space/dev/a", Part::Daemon),
+            (".git/refs/space-diverged/tags/a", Part::GitState),
             (".git/refs/remotes/space", Part::Daemon),
             (".git/refs/remotes/space/dev/a", Part::Daemon),
             (".git/refs/remotes/space-shared/a", Part::Daemon),

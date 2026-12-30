@@ -117,13 +117,13 @@ async fn branches_stay_when_another_workspace_carries_them_on_the_other_host() {
     b.flush("agent-2").await;
     c.follow().await;
     let shown = "git -C repo/.git for-each-ref --format='%(objectname)' \
-                 'refs/remotes/space/*/keep' | sort -u";
+                 'refs/space/*/keep' | sort -u";
     c.prints(shown, &kept).await;
     b.flush("agent-1").await;
     // The other one has outdated branches now.
     b.publish("agent-2").await;
     c.follow().await;
-    let names = "git -C repo/.git for-each-ref --format='%(refname:lstrip=3)'";
+    let names = "git -C repo/.git for-each-ref --format='%(refname:lstrip=2)'";
     c.prints(names, "agent-1/keep\nagent-1/main\nagent-2/head")
         .await;
     b.release("agent-2").await;

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests of the check itself, with a stand-in for Kiro CLI: no login, no model, no network."""
 
+import fcntl
 import os
 import pathlib
 import signal
@@ -13,6 +14,7 @@ import unittest
 sys.dont_write_bytecode = True  # Keeps the repository clean.
 import check  # noqa: E402
 import kiro  # noqa: E402
+import one_process  # noqa: E402
 
 CHECK = pathlib.Path(__file__).resolve().parent / "check.py"
 STAND_IN = """#!/bin/sh
@@ -103,6 +105,30 @@ class StandIn(unittest.TestCase):
         self.assertIn("--no-model needs --stored-login", run.communicate(timeout=60)[0])
         self.assertEqual(run.returncode, 2)
         self.assertEqual(self.started(), [])
+
+
+class OneProcess(unittest.TestCase):
+    def test_the_lock_of_a_run_is_seen_until_its_last_process_ends(self):
+        with tempfile.TemporaryDirectory() as directory:
+            descriptor = os.open(directory, os.O_RDONLY)
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            holder = subprocess.Popen(["/bin/sleep", "60"], pass_fds=[descriptor])
+            os.close(descriptor)
+            self.assertTrue(one_process.is_locked(directory))
+            holder.kill()
+            holder.wait()
+            self.assertFalse(one_process.is_locked(directory))
+
+    def test_only_some_harnesses_can_be_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = pathlib.Path(directory) / "work"
+            done = subprocess.run(
+                [sys.executable, CHECK, "--run", "true", "--work", work, "omp=true"],
+                text=True, stderr=subprocess.PIPE,
+            )
+            self.assertEqual(done.returncode, 2)
+            self.assertIn("--run is for claude-code", done.stderr)
+            self.assertFalse(work.exists())
 
 
 class Points(unittest.TestCase):

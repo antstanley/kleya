@@ -1356,6 +1356,11 @@ async fn full_cli_to_kleyad_to_noded_loopback_e2e() {
 
         // 9c. A Library is attached, compared and removed.
         library_nodes::check(&kleya, &home, &node_home);
+        #[cfg(not(target_os = "macos"))]
+        {
+            let credentials = library_nodes::credentials::check(&kleya, &home, &node_home);
+            tokio::runtime::Handle::current().block_on(credentials);
+        }
 
         // 10. `kleya node revoke` revokes the binding here and then on the Node. Once the Node
         // has acknowledged, repeating the command tells it nothing.

@@ -12,8 +12,8 @@ use space_core::{
     limits::REPO_FILE_BYTES_MAX,
     model::{InodePayload, WorkspaceName},
     shared::{
-        classify_repo_path, index_objects, named_objects, pack_objects, read_refs, Oid, PackPart,
-        RefFiles, RefValue, RepoPath, MANAGED_REMOTE,
+        classify_repo_path, index_objects, is_managed, named_objects, pack_objects, read_refs, Oid,
+        PackPart, RefFiles, RefValue, RepoPath,
     },
     vcs::is_repository_config,
     Result, SpaceError,
@@ -295,7 +295,7 @@ impl Repository {
                 RepoPath::GitObject(_) | RepoPath::GitPack { .. } => {
                     found.own.insert(path, inode);
                 }
-                _ if in_git.starts_with(MANAGED_REMOTE) => {}
+                _ if is_managed(in_git) => {}
                 _ if in_git == "HEAD" || in_git.starts_with("refs/") => {
                     loose.push((in_git.to_owned(), small.read(&path, &inode)?));
                 }
@@ -411,7 +411,7 @@ impl Repository {
             .names
             .iter()
             .filter_map(|name| name.strip_prefix(".git/"));
-        let mut in_git = in_git.filter(|name| !name.starts_with(MANAGED_REMOTE));
+        let mut in_git = in_git.filter(|name| !is_managed(name));
         let is_used = in_git.any(|name| USED.iter().any(|used| name.starts_with(used)));
         !is_used && self.operations.is_empty()
     }

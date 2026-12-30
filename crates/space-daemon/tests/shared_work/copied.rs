@@ -232,7 +232,8 @@ async fn contributions_with_names_that_differ_only_in_case_show_in_a_copy() {
 }
 
 const STATUS: &str = "git -C ws/agent-1 status --porcelain";
-const SHOWN: &str = "git -C repo/.git for-each-ref --format='%(refname:lstrip=2)' refs/remotes";
+const SHOWN: &str =
+    "git -C repo/.git for-each-ref --format='%(refname:lstrip=1)' refs/space refs/remotes";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_workspace_moves_from_a_mount_to_a_copy_and_back() {
@@ -319,7 +320,7 @@ async fn commits_of_a_mount_and_a_copy_show_on_the_other() {
         "idx\npack\nrev",
     )
     .await;
-    // Only the daemon has written to `refs/remotes`, and no branch has come from there.
+    // Only the daemon has written to `refs/space`, and no branch has come from there.
     b.prints("git -C repo/.git for-each-ref refs/heads", "")
         .await;
 
@@ -337,11 +338,9 @@ async fn commits_of_a_mount_and_a_copy_show_on_the_other() {
     a.sh("git -C repo/.git fsck --connectivity-only").await;
 
     // What a program does to these refs is undone, and what leaves the store leaves the disk.
-    b.sh(
-        "git -C repo/.git update-ref -d refs/remotes/space/agent-1/main
-          rm -r repo/.git/refs/remotes",
-    )
-    .await;
+    b.sh("git -C repo/.git update-ref -d refs/space/agent-1/main
+          rm -r repo/.git/refs/space")
+        .await;
     a.sh("cd ws/agent-1; git switch -qc other; git branch -D main")
         .await;
     a.publish("agent-1").await;

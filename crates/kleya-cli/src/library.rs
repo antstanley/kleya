@@ -1,6 +1,7 @@
 //! `kleya library ...`: a set of skills, MCP servers and plugins for coding harnesses.
 
 mod advice;
+mod creds;
 mod files;
 mod here;
 mod launch;
@@ -8,6 +9,7 @@ pub(crate) mod mounts;
 mod nodes;
 mod project;
 mod repository;
+mod run;
 mod show;
 mod status;
 
@@ -35,7 +37,10 @@ pub async fn run(
     cancel: &CancellationToken,
 ) -> Result<i32> {
     match execute(action, cli, cfg, cancel).await {
-        // No command here asks a question that the operator could decline.
+        // An interrupted question is one that was declined. No other command here asks one.
+        Err(Error::UserAborted) if matches!(action, LibraryCommand::Creds(_)) => {
+            Err(Error::UserAborted)
+        }
         Err(Error::UserAborted) if cancel.is_cancelled() => Ok(nodes::INTERRUPTED),
         done => done,
     }
@@ -58,16 +63,25 @@ async fn execute(
             }
             Ok(0)
         }
-        LibraryCommand::Attach { library, change } => {
-            let (library, _) = load(library)?;
+        LibraryCommand::Attach {
+            library: argument,
+            change,
+        } => {
+            let (library, _) = load(argument)?;
             let nodes = nodes::Nodes::named(&change.nodes, cli, cfg, cancel).await?;
-            nodes::attach(cfg, &nodes, library, change, cancel).await
+            nodes::attach(cfg, &nodes, (library, argument), change, cancel).await
         }
         LibraryCommand::Detach { change } => {
             let nodes = nodes::Nodes::named(&change.nodes, cli, cfg, cancel).await?;
             nodes::detach(cfg, &nodes, change, cancel).await
         }
+        LibraryCommand::Creds(command) => Box::pin(creds::run(command, cli, cfg, cancel)).await,
         LibraryCommand::Use(args) => here::change(args, cancel).await,
+        LibraryCommand::Run {
+            library,
+            without_skills,
+            command,
+        } => run::start(library, !without_skills, command, cancel).await,
         LibraryCommand::Status {
             library,
             here,

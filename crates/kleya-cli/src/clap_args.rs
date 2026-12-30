@@ -241,6 +241,23 @@ pub enum LibraryCommand {
         override_usage = "kleya library use [OPTIONS] <LIBRARY>\n       kleya library use --none [OPTIONS]"
     )]
     Use(LibraryUseArgs),
+    /// Start a coding harness with a Library that only this process gets
+    ///
+    /// Writes no file into the project or the settings of the harness. For claude, opencode
+    /// (version 1), and codex, which gets the servers only.
+    #[command(
+        override_usage = "kleya library run [OPTIONS] <LIBRARY>\n       -- <HARNESS> [ARG]..."
+    )]
+    Run {
+        /// Name below ~/.config/kleya/libraries, or a path that contains a '/'
+        library: String,
+        /// Leave the skills out. Needed for codex, which cannot get them this way
+        #[arg(long)]
+        without_skills: bool,
+        /// The harness, by its name in PATH or by its path, and its arguments
+        #[arg(last = true, required = true, value_name = "HARNESS")]
+        command: Vec<String>,
+    },
     /// Install or update a Library on paired Nodes
     #[command(
         override_usage = "kleya library attach [OPTIONS] <LIBRARY>\n       --node <HANDLE>..."
@@ -257,6 +274,9 @@ pub enum LibraryCommand {
         #[command(flatten)]
         change: LibraryChangeArgs,
     },
+    /// Send credentials to the MCP servers of an attached Library, or wipe them
+    #[command(subcommand)]
+    Creds(LibraryCredsCommand),
     /// Compare the Library in use here and on each Node with its files and with its source
     Status {
         /// Library to compare with. Default: the one that was used here, and for a Node the one
@@ -272,6 +292,37 @@ pub enum LibraryCommand {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum LibraryCredsCommand {
+    /// Send the credentials that the servers of a Library name, after a question
+    ///
+    /// The Node keeps them in memory only, and gives them to programs of `kleya node harness`,
+    /// `kleya node terminal` and `kleya connect`.
+    #[command(
+        override_usage = "kleya library creds sync [OPTIONS] <LIBRARY>\n       --node <HANDLE>"
+    )]
+    Sync(LibraryCredsSyncArgs),
+    /// Wipe the credentials on a Node. Programs that run keep what they got
+    Revoke {
+        /// Node whose credentials are wiped
+        #[arg(long, value_name = "HANDLE")]
+        node: String,
+    },
+}
+
+#[derive(Args, Debug)]
+pub struct LibraryCredsSyncArgs {
+    /// Name below ~/.config/kleya/libraries, or a path that contains a '/'
+    pub library: String,
+    /// Node that has this Library
+    #[arg(long, value_name = "HANDLE")]
+    pub node: String,
+    /// Hours until the Node wipes its copy, 1 to 168 [default: when the source ends, and 24 for a
+    /// stored secret]
+    #[arg(long, value_name = "HOURS")]
+    pub ttl_hours: Option<u64>,
 }
 
 #[derive(Args, Debug)]

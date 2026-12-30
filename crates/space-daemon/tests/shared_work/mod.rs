@@ -11,6 +11,7 @@ mod conflicts;
 #[cfg(target_os = "linux")]
 mod copied;
 mod divided;
+mod earlier;
 mod following;
 mod ignored;
 mod jj_files;
@@ -414,9 +415,9 @@ async fn commits_reach_a_host_that_holds_nothing() {
     .await;
     a.publish("agent-1").await;
     b.follow().await;
-    let main = "git -C repo/.git rev-parse refs/remotes/space/agent-1/main";
+    let main = "git -C repo/.git rev-parse refs/space/agent-1/main";
     b.prints(main, &first).await;
-    let show = "git -C repo/.git show refs/remotes/space/agent-1/main:one.txt";
+    let show = "git -C repo/.git show refs/space/agent-1/main:one.txt";
     b.prints(show, "one").await;
     let checked = b.sh("git -C repo/.git fsck --strict --no-dangling").await;
     assert!(!checked.contains("missing"), "{checked}");
@@ -436,7 +437,7 @@ async fn commits_reach_a_host_that_holds_nothing() {
     a.publish("agent-1").await;
     b.follow().await;
     let refs = "git -C repo/.git for-each-ref --format='%(refname)'";
-    let names = "refs/remotes/space/agent-1/head\nrefs/remotes/space/agent-1/main";
+    let names = "refs/space/agent-1/head\nrefs/space/agent-1/main";
     b.prints(refs, names).await;
     a.stop().await;
     b.stop().await;
@@ -590,7 +591,7 @@ async fn a_jj_workspace_moves_with_its_operations() {
         .sh("cd ws/agent-1; jj log --no-graph -r topic -T commit_id")
         .await;
     b.prints(
-        "git -C repo/.git rev-parse refs/remotes/space/agent-1/topic",
+        "git -C repo/.git rev-parse refs/space/agent-1/topic",
         &topic,
     )
     .await;
@@ -675,10 +676,10 @@ async fn work_without_a_branch_is_shown_and_what_stays_is_named() {
     let left = a.shared().await.unpublished;
     assert_eq!(left, ["refs/heads/head", "refs/notes/commits"]);
     b.follow().await;
-    let refs = "git -C repo/.git for-each-ref --format='%(refname:lstrip=3)'";
+    let refs = "git -C repo/.git for-each-ref --format='%(refname:lstrip=2)'";
     b.prints(refs, "agent-1/agent-1\nagent-1/head\nagent-1/main")
         .await;
-    let head = "git -C repo/.git rev-parse refs/remotes/space/agent-1/head";
+    let head = "git -C repo/.git rev-parse refs/space/agent-1/head";
     b.prints(head, &detached).await;
     a.stop().await;
     b.stop().await;

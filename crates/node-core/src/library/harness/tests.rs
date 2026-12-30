@@ -1,7 +1,11 @@
 use super::*;
 use crate::library::{
-    assemble, LibraryFile, LibraryManifest, LibrarySources, LibraryTree, LibraryVariable,
+    assemble, LibraryFile, LibraryLabel, LibraryManifest, LibrarySources, LibraryTree,
+    LibraryVariable,
 };
+
+#[path = "run_tests.rs"]
+mod run;
 
 fn tree(files: &[(&str, &str)]) -> LibraryTree {
     let files = files.iter().map(|(path, text)| {

@@ -363,6 +363,7 @@ mod tests {
             "repo/.git/config.lock",
             "repo/.git/refs/stash",
             "repo/.git/refs/heads/main.lock",
+            "repo/.git/refs/space/agent-1/main",
             "repo/.git/refs/remotes/space/agent-1/main",
             "repo/.git/logs/HEAD",
             "repo/.git/objects/info/alternates",

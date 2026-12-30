@@ -35,6 +35,8 @@ use tokio_util::sync::CancellationToken;
 
 /// Exit code of a command that was interrupted.
 pub(super) const INTERRUPTED: i32 = 130;
+/// What a refused delivery begins with.
+pub(super) const FAILED_TO_TAKE: &str = "the Node did not take the credentials";
 const CHANGE_TIMEOUT: Duration = Duration::from_secs(LIBRARY_CHANGE_TIMEOUT_SECONDS);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(LIBRARY_STATUS_TIMEOUT_SECONDS);
 /// Wait for the reason of a Node that no longer reads the bundle.
@@ -155,7 +157,7 @@ async fn ask(cfg: &ParsedConfig, binding: &HostBinding, message: Message) -> Res
     }
 }
 
-fn failure(reason: String) -> Error {
+pub(super) fn failure(reason: String) -> Error {
     Error::Io(io::Error::other(reason))
 }
 
@@ -182,6 +184,20 @@ async fn ask_within(
     Ok(report)
 }
 
+/// What one Node says about its Library.
+pub(super) async fn ask_status(
+    cfg: &ParsedConfig,
+    binding: &HostBinding,
+    cancel: &CancellationToken,
+) -> Result<LibraryReport> {
+    let message = Message {
+        request: NodeRequest::LibraryStatus,
+        bundle: None,
+    };
+    let request = (message, Asked::Status);
+    ask_within(cfg, binding, request, STATUS_TIMEOUT, cancel).await
+}
+
 /// Install `library` on the Node of a launch, and return what the Node reports.
 pub(super) async fn attach_at_launch(
     cfg: &ParsedConfig,
@@ -195,11 +211,11 @@ pub(super) async fn attach_at_launch(
     ask_within(cfg, binding, request, CHANGE_TIMEOUT, cancel).await
 }
 
-/// Install `library` on one Node after another.
+/// Install `library`, which the operator calls `argument`, on one Node after another.
 pub(super) async fn attach(
     cfg: &ParsedConfig,
     nodes: &Nodes,
-    library: Library,
+    (library, argument): (Library, &str),
     args: &LibraryChangeArgs,
     cancel: &CancellationToken,
 ) -> Result<i32> {
@@ -209,7 +225,12 @@ pub(super) async fn attach(
         library: &library,
         dry_run: args.dry_run,
     };
-    change(cfg, nodes, (&message, asked), args.json, cancel).await
+    let request = Request {
+        message: &message,
+        asked,
+        library: Some(argument),
+    };
+    change(cfg, nodes, &request, args.json, cancel).await
 }
 
 /// Remove the Library from one Node after another.
@@ -225,21 +246,34 @@ pub(super) async fn detach(
         bundle: None,
     };
     let asked = Asked::Detach { dry_run };
-    change(cfg, nodes, (&message, asked), args.json, cancel).await
+    let request = Request {
+        message: &message,
+        asked,
+        library: None,
+    };
+    change(cfg, nodes, &request, args.json, cancel).await
+}
+
+/// What every Node of one command is asked.
+struct Request<'a> {
+    message: &'a dyn Fn() -> Message,
+    asked: Asked<'a>,
+    /// How the operator names the Library.
+    library: Option<&'a str>,
 }
 
 async fn change(
     cfg: &ParsedConfig,
     nodes: &Nodes,
-    (message, asked): (&dyn Fn() -> Message, Asked<'_>),
+    request: &Request<'_>,
     json: bool,
     cancel: &CancellationToken,
 ) -> Result<i32> {
     let mut results = Vec::new();
     let mut codes = Vec::new();
     for (node, binding) in &nodes.nodes {
-        let request = (message(), asked);
-        let answer = ask_within(cfg, binding, request, CHANGE_TIMEOUT, cancel).await;
+        let one = ((request.message)(), request.asked);
+        let answer = ask_within(cfg, binding, one, CHANGE_TIMEOUT, cancel).await;
         if cancel.is_cancelled() && answer.is_err() {
             output::hint(format_args!(
                 "interrupted at node '{node}', which may still complete the change; \
@@ -265,7 +299,7 @@ async fn change(
         if !json {
             result.print_change()?;
         }
-        result.advise();
+        result.advise(request.library);
         results.push(result);
         codes.push(code);
     }
@@ -356,12 +390,7 @@ async fn ask_all(
         let cancel = cancel.clone();
         asking.spawn(async move {
             let _slot = free.acquire().await;
-            let message = Message {
-                request: NodeRequest::LibraryStatus,
-                bundle: None,
-            };
-            let request = (message, Asked::Status);
-            let answer = ask_within(&cfg, &binding, request, STATUS_TIMEOUT, &cancel).await;
+            let answer = ask_status(&cfg, &binding, &cancel).await;
             (index, answer)
         });
     }

@@ -519,7 +519,7 @@ async fn contributed_objects_can_be_read_and_are_no_edits() {
 async fn a_shared_change_takes_effect_as_a_whole() {
     let dir = tempfile::tempdir().unwrap();
     let vfs = open(dir.path());
-    let refs = "repo/.git/refs/remotes/space/two";
+    let refs = "repo/.git/refs/space/two";
     let made = vfs.change_shared(|change| {
         change.put(&format!("{refs}/feat/x"), file("1"))?;
         change.put(&format!("{refs}/head"), file("2"))?;

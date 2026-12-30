@@ -10,10 +10,11 @@ use crate::{
     creds::{self, SecretInfo, SecretStore},
     output,
     session::{
-        check_fits, prepare_to_send, AtTerminal, Authorized, Named, Purpose, Receiver, Terms,
+        check_fits, check_ttl, prepare_to_send, AtTerminal, Authorized, Named, Purpose, Receiver,
+        Terms,
     },
 };
-use kleya_core::{limits::SECRET_COPY_HOURS_MAX, Error, ParsedConfig, Result};
+use kleya_core::{Error, ParsedConfig, Result};
 use kleya_ipc::{HostBinding, HostBindingState};
 use space_core::{
     crypto::seal_credentials,
@@ -67,16 +68,6 @@ async fn ask_daemon(
         };
     };
     send_remote_space_ipc(cfg, binding, space, request, cancel).await
-}
-
-/// Refuse a life of the copy that is outside the range.
-fn check_ttl(hours: Option<u64>) -> Result<()> {
-    if hours.is_some_and(|hours| !(1..=SECRET_COPY_HOURS_MAX).contains(&hours)) {
-        return Err(invalid(format!(
-            "--ttl-hours takes 1 to {SECRET_COPY_HOURS_MAX} hours"
-        )));
-    }
-    Ok(())
 }
 
 /// The Node of `handle` as this machine trusts it now. What follows keeps to this one, even if
@@ -201,7 +192,7 @@ impl Delivery<'_> {
             return Err(Error::UserAborted);
         }
         let until = authorized.packet.expires;
-        prepare_to_send(self.store, node, authorized, Some(until))?;
+        prepare_to_send(self.store, node, &authorized.outgoing(), Some(until))?;
         let reply = ask_daemon(self.cfg, self.space, self.binding, request, cancel).await;
         if matches!(reply, Err(Error::UserAborted)) {
             output::hint(format_args!(
@@ -220,26 +211,6 @@ impl Delivery<'_> {
         match self.receiver {
             Receiver::ThisMachine | Receiver::NewNode { .. } => String::new(),
             Receiver::Node { handle, .. } => format!(" --node {handle}"),
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_copy_lives_for_1_to_168_hours() {
-        for (hours, is_allowed) in [
-            (Some(0), false),
-            (Some(1), true),
-            (Some(167), true),
-            (Some(168), true),
-            (Some(169), false),
-            (Some(u64::MAX), false),
-            (None, true),
-        ] {
-            assert_eq!(check_ttl(hours).is_ok(), is_allowed, "{hours:?}");
         }
     }
 }

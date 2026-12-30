@@ -74,7 +74,7 @@ After a change, stderr says for each harness what a session that runs already ne
 - **Your files come back.** `use` keeps a copy of each configuration file that it changes, and `use --none` puts it back byte for byte. If you or a harness changed the file in between, Kleya removes only its own entries and keeps the rest, so the layout can differ a little. stderr then names the file.
 - **Nothing of yours is replaced.** If you have a skill or server of the same name, `use` changes nothing and exits `2`. [Troubleshooting](troubleshooting.md#kleya-library-use-is-refused-exit-2) explains each reason.
 - **End your harnesses before `use --none`.** One that still runs can write its old settings back, with entries of the Library in them.
-- **A server that needs a credential is left out.** This release cannot give it one. Everything else is installed, stderr names the server, and the exit code is `1`.
+- **A server that needs a credential is left out.** Kleya can give credentials to servers on Nodes, but not yet on this machine. Everything else is installed, stderr names the server, and the exit code is `1`.
 - **`default_library` has no effect here.** It is for `kleya launch`.
 
 **Your settings are in a repository?** If `~/.codex` or `~/.claude` is a link, for example into a repository with your dotfiles, `use` refuses it and shows where it leads. Add `--follow-links` once to allow it. The files of the Library then appear in that repository, so take care not to commit them. stderr also names the repository if a directory such as `~/.claude` is one itself.
@@ -123,9 +123,35 @@ Some things you should know:
 - **`git add --force` and `docker build` do not care about a `.gitignore`.** The files hold no secret, but they name programs on your machine.
 - **`git clean -x` deletes the files.** `kleya library use data --project --force` puts them back.
 - **You moved the project?** Kleya finds the Library again. If you deleted it, `kleya library status --here` still lists it, and `kleya library use --none --project=<old path>` forgets it. A copy of a project has the files, but no Library in use: delete them there.
-- **Not in a Space.** A project in a mounted Space, or in a local copy of one, is refused, because the files would reach hosts that do not have what they refer to. Your home directory is no project either.
+- **Not in a Space.** A project in a mounted Space, or in a local copy of one, is refused, because the files would reach hosts that do not have what they refer to. [Start your agent with the Library](#use-it-for-one-session) instead. Your home directory is no project either.
 - **Links are not followed.** If `.codex` in the project is a symlink, `use` refuses it.
 - **Submodules get no files.** If `.agents` or another directory of a harness is a submodule or a repository of its own, `use` refuses it. Name the other harnesses with `--harness`.
+
+## Use it for one session
+
+```bash
+kleya library run data -- claude
+kleya library run data -- opencode run "review the last commit"
+kleya library run data --without-skills -- codex
+```
+
+This starts the harness in the current directory with the Library, and only this session has it. Kleya writes no file into the project or into your settings, so it also works in a Space, and where `use --project` is refused. What you already use on this machine or in the project is there too.
+
+Everything after `--` is the program and its arguments. The exit code is that of the program.
+
+| Program | Servers | Skills |
+|---|---|---|
+| `claude` | Yes | Yes, as `kleya-library-run:<name>` |
+| `opencode`, version 1 | Yes | Yes |
+| `codex` | Yes | No, so a Library with skills needs `--without-skills` |
+
+OpenCode 2, Grok Build, Antigravity CLI, Kiro CLI and OMP are refused, because they cannot take a Library for one session only, or nobody has checked it yet.
+
+- **A server that needs a credential is left out,** as with `use`. stderr names it, and the harness starts.
+- **The same server name twice.** Codex and OpenCode would mix a server of yours with the one of the Library, for example its variables. If that could happen, `run` refuses to start and names the file. Rename one of the two. This also covers the file in `OPENCODE_CONFIG`, the settings in `OPENCODE_CONFIG_CONTENT`, and a profile that you give Codex with `-p`.
+- **Codex gets the servers as arguments.** Other users of this machine can see them in the list of processes. They hold no secret.
+- **Ctrl-Z, `fg` and `nohup`** work as without `kleya`. On macOS, `nohup` does not protect the harness: use `tmux` there.
+- **The files for the session** are in `~/.config/kleya/in-use/run/`. They go when the harness and all that it started have ended.
 
 ## Put it on Nodes
 
@@ -147,7 +173,7 @@ dev	create	.codex/config.toml#mcp_servers.issues
 dev	missing-command	issues
 ```
 
-`missing-command` means that the Library is attached, but the program of this server is not on the Node. `attach` installs no programs. New AWS Nodes have `npx` from their first boot. If yours has none, [install Node.js](troubleshooting.md#program--not-found-in--exit-74). `missing-credential` names a value that this release cannot deliver yet. The server starts without it.
+`missing-command` means that the Library is attached, but the program of this server is not on the Node. `attach` installs no programs. New AWS Nodes have `npx` from their first boot. If yours has none, [install Node.js](troubleshooting.md#program--not-found-in--exit-74). `missing-credential` names a value that a server lacks. The server starts without it until you [send it](#send-credentials-to-a-node), and stderr shows the command.
 
 ### Attach it at launch
 
@@ -243,8 +269,6 @@ harnesses = ["claude-code", "codex", "opencode", "grok", "kiro", "omp"]
 
 ### Credentials
 
-**This release cannot give a credential to an MCP server yet.** You can name one in a Library, and `attach` installs the server and says what is missing. The server then starts without it. A server that needs none works.
-
 Never write a secret into a Library. Write `{ credential = "NAME" }` instead, where `NAME` is one of these:
 
 | Name | Meaning |
@@ -256,6 +280,36 @@ Never write a secret into a Library. Write `{ credential = "NAME" }` instead, wh
 `variable` is an error for every name except `aws` and `azure`, because the others stand for one value. The presets `agent` and `git` are refused. `check` accepts the names, and does not look whether a [secret](credentials.md#stored-secrets) exists.
 
 A literal value is refused if the name of the variable, header or query parameter ends with `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY` or `PRIVATE_KEY`, and for `Authorization`, `Proxy-Authorization` and `Cookie`. `args` are not checked. They show in the list of processes, so keep secrets out of them.
+
+#### Send credentials to a Node
+
+```bash
+kleya creds store docs --variable DOCS_TOKEN    # once, on your own machine
+kleya library attach team --node dev
+kleya library creds sync team --node dev
+kleya node harness dev --pty -- claude
+```
+
+`creds sync` shows which server gets what, and asks before it sends anything:
+
+```text
+servers of the Library 'team' on node 'dev' (i-0123456789abcdef0) that need credentials:
+  docs (https://mcp.example.com/docs) gets docs as Authorization
+Programs on the Node can read and keep these secrets, and each works until its issuer ends it:
+  docs  9c04e7a15d2b8f36  for docs (https://mcp.example.com/docs)
+Send them to node 'dev' (i-0123456789abcdef0) for these servers, until 2026-12-27 18:30 UTC? [y/N]
+```
+
+- **You have to be at a terminal.** Without one, nothing is sent and the exit code is `10`. An [approval in advance](credentials.md#approving-secrets-in-advance) does not count here, because it is for programs and not for servers.
+- **Who gets the values:** what you start with `kleya node harness`, `kleya node terminal` or `kleya connect`. `kleya node exec` and jobs do not. Each value has a variable of its own, such as `KLEYA_MCP_DOCS__AUTHORIZATION`, so no other program takes it for its own login.
+- **For how long:** 24 hours, or 1 to 168 with `--ttl-hours`. If a credential such as `github` ends earlier, all of them go then. If a Library needs no stored secret, only credentials such as `github`, they stay until the first of them ends, unless you set `--ttl-hours`. `kleya library status` shows the time in the row `credentials-until`. The Node keeps them only in memory, so they are also gone after its daemon or the Node restarts.
+- **After another version of the Library is attached,** or after `detach`, they are gone too. Send them again. A server whose URL or command has changed never gets a secret that you allowed for the old one.
+- **What runs already does not change.** Start a harness again after `creds sync`. If a terminal multiplexer such as `tmux` runs, end it too. The background service of OpenCode 2 ends with `opencode service stop`, and for OMP see [below](#omp).
+- **To take them back:** `kleya library creds revoke --node dev`. Do this before `kleya node revoke`, which does not wipe them. Programs that run keep what they got. To be sure, end the secret where you got it.
+
+**Every program of your user on the Node can read these values**, also a skill or another MCP server. Use a token that can do only what the server needs.
+
+A value for a header cannot have a `"`, `\`, `$` or `{`, because some harnesses would read them as more than text. For `env`, they are allowed.
 
 **A running process keeps an old value.** After a credential changes, end every session of the harness. OMP also keeps servers running in the background, see [OMP](#omp).
 
