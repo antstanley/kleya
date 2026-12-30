@@ -6,7 +6,7 @@ use super::{
     slice::SliceJob,
 };
 use crate::{
-    contributions::{repository::find, restore::operation_heads, tools::check_jj, trial::Trial},
+    contributions::{repository::find, restore::operation_heads, trial::Trial},
     limits::{ANNOUNCED_REMOVALS_MAX, JJ_HEADS_MAX},
 };
 use space_core::{
@@ -225,7 +225,7 @@ impl SliceJob {
         }
         // Users can have another `jj` than this process, or install it later. So these wait until
         // it can be asked, or until another host has merged them.
-        if let Err(reason) = check_jj().await? {
+        if let Err(reason) = self.applier.tools.check_jj().await? {
             return Ok(Some(format!(
                 "concurrent operations of jj wait until they can be merged: {reason}"
             )));

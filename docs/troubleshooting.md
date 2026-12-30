@@ -681,6 +681,7 @@ kleya space ws attach work agent-1 --from rescued
 
 - **`Permission denied` or `Read-only file system`:** `kleya-spaced` cannot write to `~/.config/jj/`, or to `$XDG_CONFIG_HOME/jj/`. Correct the permissions.
 - **`jj is not installed`:** `kleya-spaced` looks on its own `PATH` and in `~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. Install `jj` in one of them. If nobody uses `jj` on this host, you can ignore the line.
+- **`<path>/jj is not used`:** other users can write to this directory or to the program, so one of them could have put it there. If you trust it, take the right away with `chmod go-w`, or start `kleya` with the directory on your `PATH`.
 - **`Configuration cannot be parsed`:** correct the file that the message names.
 - **`jj has not answered within 5 seconds`:** the host is busy, or your home directory is slow. If the line stays, run `jj config list --repo` in the workspace to see what `jj` waits for.
 
