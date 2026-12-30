@@ -3,9 +3,11 @@
 use crate::{exit_code, output};
 use kleya_core::{limits::REMOTE_REASON_CHARS_MAX, Blake3Digest, Error, LibraryName, Result};
 use node_core::library::{
-    Library, LibraryItemState, LibraryOutcome, LibraryReport, LibraryServerName, LibraryVariable,
+    Library, LibraryCause, LibraryItemState, LibraryOutcome, LibraryReport, LibraryServerName,
+    LibraryVariable,
 };
 use serde::Serialize;
+use std::path::Path;
 
 /// Something is left to do.
 pub(super) const INCOMPLETE: i32 = 1;
@@ -39,10 +41,35 @@ impl State {
     }
 }
 
-/// One Node in `kleya library attach`, `detach` and `status --json`.
+/// What an item of `--json` describes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum Place {
+    Machine,
+    Project,
+    Node,
+}
+
+/// Where a Library is.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum At<'a> {
+    /// On this machine, with its home directory.
+    Machine(&'a Path),
+    /// In the project with this root.
+    Project(&'a Path),
+    /// On the Node with this handle.
+    Node(&'a str),
+}
+
+/// This machine, a project or one Node in the JSON of `kleya library use`, `attach`, `detach` and
+/// `status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(super) struct LibraryNodeStatus {
-    pub node: String,
+    pub place: Place,
+    /// The handle of a Node.
+    pub node: Option<String>,
+    /// The home directory of this machine, or the root of a project.
+    pub path: Option<String>,
     /// None for a change that was not made.
     pub state: Option<State>,
     pub report: Option<LibraryReport>,
@@ -132,37 +159,71 @@ pub(super) fn state_of(report: &LibraryReport, here: Here<'_>) -> State {
 }
 
 impl LibraryNodeStatus {
-    /// A Node that changed its Library, or was asked what it would change.
-    pub fn changed(node: &str, report: LibraryReport) -> Self {
+    fn new(
+        at: At<'_>,
+        state: Option<State>,
+        report: std::result::Result<LibraryReport, &Error>,
+    ) -> Self {
+        let (place, node, path) = match at {
+            At::Machine(home) => (Place::Machine, None, Some(home.display().to_string())),
+            At::Project(root) => (Place::Project, None, Some(root.display().to_string())),
+            At::Node(handle) => (Place::Node, Some(handle.to_owned()), None),
+        };
+        let reason = report.as_ref().err().map(|error| reason(error));
+        Self {
+            place,
+            node,
+            path,
+            state,
+            report: report.ok(),
+            reason,
+        }
+    }
+
+    /// A place whose Library was changed, or was asked what would change.
+    pub fn changed(at: At<'_>, report: LibraryReport) -> Self {
         let state = match (report.outcome, &report.digest) {
             (LibraryOutcome::Changed | LibraryOutcome::Unchanged, None) => Some(State::None),
             (LibraryOutcome::Changed | LibraryOutcome::Unchanged, Some(_)) => Some(State::Current),
             _ => None,
         };
-        Self {
-            node: node.to_owned(),
-            state,
-            report: Some(report),
-            reason: None,
-        }
+        Self::new(at, state, Ok(report))
     }
 
-    pub fn reported(node: &str, report: LibraryReport, here: Here<'_>) -> Self {
-        Self {
-            node: node.to_owned(),
-            state: Some(state_of(&report, here)),
-            report: Some(report),
-            reason: None,
-        }
+    pub fn reported(at: At<'_>, report: LibraryReport, here: Here<'_>) -> Self {
+        Self::new(at, Some(state_of(&report, here)), Ok(report))
     }
 
-    /// A Node that gave no report, with the state that this means for the command.
-    pub fn failed(node: &str, state: Option<State>, error: &Error) -> Self {
-        Self {
-            node: node.to_owned(),
-            state,
-            report: None,
-            reason: Some(reason(error)),
+    /// A place that gave no report, with the state that this means for the command.
+    pub fn failed(at: At<'_>, state: Option<State>, error: &Error) -> Self {
+        Self::new(at, state, Err(error))
+    }
+
+    /// Its name in the first column. No handle has a space or a slash.
+    fn name(&self) -> &str {
+        let name = match self.place {
+            Place::Machine => None,
+            Place::Project => self.path.as_deref(),
+            Place::Node => self.node.as_deref(),
+        };
+        name.unwrap_or("this machine")
+    }
+
+    /// Why an item is in conflict, in words for its place.
+    fn cause(&self, cause: LibraryCause) -> &'static str {
+        match (self.place, cause) {
+            (Place::Machine, LibraryCause::Path) => {
+                "leads through a symlink, is no regular file, has a second hard link or cannot be \
+                 written"
+            }
+            (Place::Machine, LibraryCause::Machine) => {
+                "moves the files of a harness to where Kleya cannot follow"
+            }
+            (Place::Project, LibraryCause::Path) => {
+                "leads through a symlink, is no regular file or cannot be written"
+            }
+            (Place::Project, LibraryCause::Size) => "is too large for Kleya to add lines to it",
+            _ => cause.reason(),
         }
     }
 
@@ -179,7 +240,7 @@ impl LibraryNodeStatus {
         }
     }
 
-    /// The exit code after a look at this Node, which the operator may have named.
+    /// The exit code after a look at this place, which the operator may have named.
     pub fn code_of_status(&self, is_named: bool) -> i32 {
         match (self.state, &self.report) {
             (_, None) | (Some(State::Unreachable), _) => FAILED,
@@ -191,7 +252,7 @@ impl LibraryNodeStatus {
 
     /// Print the Node as rows, the first of which begins with `what`.
     fn print(&self, what: &str) -> Result<()> {
-        let node = &self.node;
+        let node = &self.name();
         let Some(report) = &self.report else {
             let reason = self.reason.as_deref().unwrap_or_default();
             return output::row(&[node, &what, &reason]);
@@ -203,7 +264,7 @@ impl LibraryNodeStatus {
         for item in &report.items {
             let state = item_state(item.state);
             match item.cause {
-                Some(cause) => output::row(&[node, &state, &item.item, &cause.reason()])?,
+                Some(cause) => output::row(&[node, &state, &item.item, &self.cause(cause)])?,
                 None => output::row(&[node, &state, &item.item])?,
             }
         }
@@ -267,7 +328,7 @@ impl LibraryNodeStatus {
         let Some(report) = &self.report else {
             return;
         };
-        let node = &self.node;
+        let node = self.name();
         let has = |state| report.items.iter().any(|item| item.state == state);
         if report.outcome == LibraryOutcome::Refused {
             output::hint(format_args!("nothing was changed on node '{node}'"));

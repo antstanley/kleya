@@ -61,6 +61,7 @@ pub fn check(kleya: Kleya<'_>, home: &Path, node: &Path) {
     fs::write(node.join(".codex/config.toml"), CONFIG).unwrap();
     write(home, "sh", "one");
     attach_and_detach(kleya, node);
+    a_node_that_is_also_the_own_machine(kleya, home, node);
     changes_on_the_node(kleya, home, node);
     errors_change_nothing(kleya, node);
     a_node_that_does_not_answer(kleya, home);
@@ -75,7 +76,11 @@ pub fn check(kleya: Kleya<'_>, home: &Path, node: &Path) {
 fn attach_and_detach(kleya: Kleya<'_>, node: &Path) {
     let config = || fs::read_to_string(node.join(".codex/config.toml")).unwrap();
     let (code, out, err) = run(kleya, &["status"]);
-    assert_eq!((code, out.as_str()), (0, "studio\tnone\n"), "{err}");
+    assert_eq!(
+        (code, out.as_str()),
+        (0, "this machine\tnone\nstudio\tnone\n"),
+        "{err}"
+    );
     let (code, out, _) = run(kleya, &["status", "--node", "studio"]);
     assert_eq!((code, out.as_str()), (1, "studio\tnone\n"));
 
@@ -109,16 +114,58 @@ fn attach_and_detach(kleya: Kleya<'_>, node: &Path) {
         (0, format!("studio\tunchanged\tteam\t{digest}\n"))
     );
     let (code, out, _) = run(kleya, &["status", "team"]);
-    assert_eq!(
-        (code, out),
-        (0, format!("studio\tcurrent\tteam\t{digest}\n"))
-    );
+    let current = format!("studio\tcurrent\tteam\t{digest}\n");
+    assert_eq!((code, out), (0, format!("this machine\tnone\n{current}")));
+    assert_eq!(run(kleya, &["status", "--here"]).1, "this machine\tnone\n");
 
     let (code, out, _) = run(kleya, &["detach", "--node", "studio", "--json"]);
     let json: Value = serde_json::from_str(&out).unwrap();
     assert_eq!((code, &json["version"]), (0, &Value::from("1")));
     assert_eq!(json["items"][0]["state"], "none");
     assert_eq!(json["items"][0]["report"]["outcome"], "changed");
+    assert_eq!(config(), CONFIG);
+}
+
+/// An operator uses a Library in the home directory that the Node serves.
+fn a_node_that_is_also_the_own_machine(kleya: Kleya<'_>, home: &Path, node: &Path) {
+    let config = || fs::read_to_string(node.join(".codex/config.toml")).unwrap();
+    let library = home.join(".config/kleya/libraries/team");
+    let here = |args: &[&str]| {
+        let args = [&["library"], args].concat();
+        let output = kleya(&args).env("HOME", node).output().unwrap();
+        let said = String::from_utf8(output.stderr).unwrap();
+        (
+            output.status.code().unwrap(),
+            String::from_utf8(output.stdout).unwrap(),
+            said,
+        )
+    };
+    let team = library.to_str().unwrap();
+    let (code, _, err) = run(kleya, &["attach", "team", "--node", "studio"]);
+    assert_eq!(code, 0, "{err}");
+    let attached = config();
+    // The same names are taken, whichever came first.
+    let (code, out, err) = here(&["use", team, "--force"]);
+    assert_eq!(code, 2, "{err}");
+    let taken = "\tconflict\t.agents/skills/review\t";
+    assert!(out.contains(taken), "{out}");
+    assert!(err.contains("--harness"), "{err}");
+    assert_eq!(here(&["use", "--none", "--force"]).0, 0);
+    assert_eq!(config(), attached);
+    let (code, _, err) = run(kleya, &["detach", "--node", "studio"]);
+    assert_eq!(code, 0, "{err}");
+
+    let (code, _, err) = here(&["use", team]);
+    assert_eq!(code, 0, "{err}");
+    let used = config();
+    let (code, out, err) = run(kleya, &["attach", "team", "--node", "studio", "--force"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(out.contains(taken), "{out}");
+    let (code, _, err) = run(kleya, &["detach", "--node", "studio", "--force"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(config(), used);
+    let (code, _, err) = here(&["use", "--none"]);
+    assert_eq!(code, 0, "{err}");
     assert_eq!(config(), CONFIG);
 }
 
@@ -130,27 +177,29 @@ fn changes_on_the_node(kleya: Kleya<'_>, home: &Path, node: &Path) {
     assert!(out.ends_with("studio\tmissing-command\tlocal\n"), "{out}");
     // Another Library is on the Node than here, which is invalid or gone a little later.
     write(home, "sh", "three");
-    assert!(run(kleya, &["status"])
-        .1
-        .starts_with("studio\toutdated\tteam\t"));
+    let node_row = || {
+        let (_, out, _) = run(kleya, &["status"]);
+        out.lines().nth(1).unwrap().to_owned()
+    };
+    assert!(node_row().starts_with("studio\toutdated\tteam\t"));
     let here = home.join(".config/kleya/libraries/team");
     fs::rename(&here, home.join("team")).unwrap();
-    assert!(run(kleya, &["status"])
-        .1
-        .starts_with("studio\tunknown\tteam\t"));
+    assert!(node_row().starts_with("studio\tunknown\tteam\t"));
     let by_path = home.join("team");
     let (_, out, _) = run(kleya, &["status", by_path.to_str().unwrap()]);
-    assert!(out.starts_with("studio\toutdated\t"), "{out}");
+    assert!(out.contains("\nstudio\toutdated\t"), "{out}");
     fs::rename(home.join("team"), &here).unwrap();
 
     fs::write(&skill, "mine").unwrap();
     let (code, out, _) = run(kleya, &["status", "--json"]);
     let json: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(
-        (code, &json["items"][0]["state"]),
+        (code, &json["items"][1]["state"]),
         (1, &Value::from("drifted"))
     );
-    assert_eq!(json["items"][0]["report"]["items"][0]["state"], "modified");
+    assert_eq!(json["items"][0]["place"], "machine");
+    assert_eq!(json["items"][1]["place"], "node");
+    assert_eq!(json["items"][1]["report"]["items"][0]["state"], "modified");
     for args in [
         &["attach", "team", "--node", "studio"][..],
         &["detach", "--node", "studio"],
@@ -219,7 +268,8 @@ fn a_node_that_does_not_answer(kleya: Kleya<'_>, home: &Path) {
     let (code, out, err) = run(kleya, &["status"]);
     assert_eq!(code, 74, "{err}");
     let rows: Vec<_> = out.lines().map(|row| columns(row)[..2].to_vec()).collect();
-    assert_eq!(rows.len(), 2, "{out}");
+    assert_eq!(rows.len(), 3, "{out}");
+    assert_eq!(rows[0], ["this machine", "none"]);
     assert!(rows.contains(&vec!["studio", "current"]), "{out}");
     assert!(rows.contains(&vec![UPDATED_NODE, "unreachable"]), "{out}");
 

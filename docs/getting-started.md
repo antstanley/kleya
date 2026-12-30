@@ -4,7 +4,7 @@ This guide takes you from nothing to a remote machine that you and your coding a
 
 - A **Node** is a remote machine. You start it in AWS, or connect a Linux or Mac machine that you have.
 - A **Space** is an encrypted folder that several machines share. Its files are stored in your own S3 bucket.
-- A **Library** is one definition of the skills, MCP servers and plugins for your coding agents. Kleya sets them up on your Nodes.
+- A **Library** is one definition of the skills, MCP servers and plugins for your coding agents. Kleya sets them up on your own machine and on your Nodes.
 
 ## 1. Prerequisites
 
@@ -284,15 +284,16 @@ command = "npx"
 args = ["-y", "@example/issues-mcp@2.1.0"]
 ```
 
-`@example/issues-mcp` stands for a server that you use. Check the Library, and put it on a Node:
+`@example/issues-mcp` stands for a server that you use. Check the Library, use it on your own machine, and put it on a Node:
 
 ```bash
 kleya library check team                 # shows what is in it, and changes nothing
-kleya library attach team --node dev
+kleya library use team                   # for the agents on this machine
+kleya library attach team --node dev     # for the agents on the Node
 kleya library status
 ```
 
-Kleya writes the server into the settings of Claude Code, Codex, OpenCode, Grok Build, Antigravity CLI, Kiro CLI and OMP on the Node, and leaves your own settings there alone. Restart an agent that is already running. Kleya sets a Library up only on Nodes, not on the machine that you run `kleya` on.
+Kleya writes the server into the settings of Claude Code, Codex, OpenCode, Grok Build, Antigravity CLI, Kiro CLI and OMP, and leaves your own settings there alone. Restart an agent that is already running. `kleya library use --none` brings back what you had on this machine. With `--project`, only the project that you are in gets the Library.
 
 The [Library Guide](library.md) shows how to add skills, plugins and credentials.
 
@@ -325,6 +326,8 @@ kleya space ws list work
 ```
 
 `init` makes a key and writes it to `~/.config/kleya/spaces/work.key`. **Keep a copy of this file in a safe place.** Without it nobody can open the Space as its owner, and there is no way to restore it.
+
+The workspace is still empty, and `mount` says so. To make the first commit in it, or to bring a project that you have, go on with [Begin with `jj`](spaces.md#begin-with-jj).
 
 In `~/space/work/` you find:
 

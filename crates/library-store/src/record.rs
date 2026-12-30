@@ -1,12 +1,18 @@
 //! What Kleya wrote on this Node, and the journal of a change that is under way.
 
 use super::tree::Found;
-use crate::failure;
+use crate::{
+    failure,
+    home::Home,
+    ignore::IgnoreRecord,
+    places::{moved, Places},
+    plan::follow_names,
+};
 use kleya_core::{Blake3Digest, LibraryName, Result};
 use node_core::library::{
     config::{Entry, Fields},
     harness::ConfigFormat,
-    LibraryLabel, LibraryServerName,
+    HarnessId, LibraryLabel, LibraryServerName,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,6 +36,51 @@ pub struct Record {
     pub configs: BTreeMap<String, ConfigRecord>,
     /// Directories that Kleya created, below the home directory.
     pub directories: BTreeSet<String>,
+    /// What only the set of an operator has, on their own machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set: Option<SetRecord>,
+}
+
+/// What `kleya library use` was asked for, and what it needs to bring back the files from before.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetRecord {
+    /// Absolute path from which the Library was read.
+    pub source: String,
+    /// The harnesses that got it, sorted.
+    pub harnesses: Vec<HarnessId>,
+    /// Where their files are. Every path of the record is a real one.
+    pub places: Places,
+    /// Copies of configuration files from before the first change, by the path of the file.
+    pub originals: BTreeMap<String, OriginalRecord>,
+    /// What Kleya added to ignore files, by their path. Only in a project.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ignores: BTreeMap<String, IgnoreRecord>,
+    /// Paths that Kleya has given up, because the repository of the project has them now.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub given_up: BTreeSet<String>,
+}
+
+/// The copy of a configuration file, which is of use while the file is as Kleya wrote it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OriginalRecord {
+    /// Digest of the copy.
+    pub blake3: Blake3Digest,
+    /// Digest of the file with the entries of Kleya.
+    pub written: Blake3Digest,
+}
+
+/// Two files that are about to be exchanged. If the process ends right after it, this says whether
+/// the file that came out is one that another program had just written.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Exchange {
+    pub path: String,
+    /// The file that the new contents were made from.
+    pub from: Blake3Digest,
+    /// The new contents, or none if the file is removed.
+    pub to: Option<Blake3Digest>,
 }
 
 /// A file that belongs to Kleya as a whole.
@@ -139,11 +190,68 @@ pub fn entry_digest(entry: Option<&Entry>) -> Option<Blake3Digest> {
 }
 
 impl Record {
+    /// Where the files are. Those of a Node are where the adapters say.
+    pub fn places(&self) -> Places {
+        let set = self.set.as_ref();
+        set.map_or_default(|set| set.places.clone())
+    }
+
+    /// Whether both are for the same Library in the same harnesses and places.
+    pub fn is_same_request(&self, other: &Self) -> bool {
+        let request = |record: &Self| {
+            let set = record.set.clone();
+            set.map(|set| (set.source, set.harnesses, set.places))
+        };
+        self.digest == other.digest && request(self) == request(other)
+    }
+
+    /// Rename every item at or below `from`, because its directory was moved to `to`.
+    pub fn follow_directory(&mut self, from: &str, to: &str) {
+        fn follow<T>(items: &mut BTreeMap<String, T>, from: &str, to: &str) {
+            let old = std::mem::take(items).into_iter();
+            items.extend(old.map(|(path, item)| (moved(&path, from, to).unwrap_or(path), item)));
+        }
+        follow(&mut self.files, from, to);
+        follow(&mut self.configs, from, to);
+        let directories = std::mem::take(&mut self.directories).into_iter();
+        let directories = directories.map(|path| moved(&path, from, to).unwrap_or(path));
+        self.directories = directories.collect();
+        if let Some(set) = &mut self.set {
+            set.places.follow(from, to);
+            follow(&mut set.originals, from, to);
+        }
+    }
+
+    /// Follow configuration files that the user has given their other name.
+    pub fn follow_names(&mut self, home: &Home) -> Result<()> {
+        let places = self.places();
+        follow_names(home, &places, &mut self.configs)?;
+        match &mut self.set {
+            Some(set) => follow_names(home, &places, &mut set.originals),
+            None => Ok(()),
+        }
+    }
+
+    /// The copy of the configuration file at `path` from before the first change.
+    pub fn original(&self, path: &str) -> Option<&OriginalRecord> {
+        self.set.as_ref()?.originals.get(path)
+    }
+
+    /// Ignore files with lines of Kleya.
+    pub fn ignores(&self) -> impl Iterator<Item = (&String, &IgnoreRecord)> {
+        self.set.iter().flat_map(|set| &set.ignores)
+    }
+
+    pub fn ignore(&self, path: &str) -> Option<&IgnoreRecord> {
+        self.set.as_ref()?.ignores.get(path)
+    }
+
     /// Every path that the record names, below the home directory.
     pub fn paths(&self) -> impl Iterator<Item = &str> {
         self.files
             .keys()
             .chain(self.configs.keys())
+            .chain(self.ignores().map(|(path, _)| path))
             .map(String::as_str)
     }
 }
@@ -151,9 +259,7 @@ impl Record {
 /// Read a record or journal that only Kleya writes.
 pub fn parse<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T> {
     let damaged = || {
-        failure(
-            "the record of the Library is damaged or was written by another version of kleya-noded",
-        )
+        failure("the record of the Library is damaged or was written by another version of Kleya")
     };
     serde_json::from_slice(bytes).map_err(|_| damaged())
 }

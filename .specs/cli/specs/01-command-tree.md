@@ -21,8 +21,8 @@ Every operator and agent workflow enters through `kleya` ([`crates/kleya-cli/src
 | **Node revocation** | `kleya node revoke HANDLE [--spaces] [--json]` | Only if cloud lookup | Local `kleyad`; the Node is told if it can be reached. Ending its access to Spaces also needs `kleya-spaced`, the root key and the bucket of each |
 | **Spaces (local)** | `kleya space init\|mount\|unmount\|status\|store\|ws\|quarantine\|scratch\|artifact\|creds\|verify-commit\|sign-commit\|exec\|gc\|recover\|members\|revoke\|rotate-keys\|daemon` | No | Local `kleya-spaced` (+ `kleyad` when mounted or copied) |
 | **Spaces (remote attach)** | `kleya space attach SPACE --node HANDLE (--ws WS... \| --shared-write [--ws WS]) [--mountpoint PATH \| --no-mount]` | Only if cloud lookup | Local `kleyad` + `kleya-spaced` with bucket access, remote `kleyad` + `kleya-spaced` |
-| **Library (local)** | `kleya library check` | No | None |
-| **Library (Nodes)** | `kleya library attach\|detach\|status` | Only if cloud lookup | Local `kleyad` + remote `kleyad` + `kleya-noded` |
+| **Library (local)** | `kleya library check\|use`, `kleya library status --here` | No | None |
+| **Library (Nodes)** | `kleya library attach\|detach\|status` | Only if cloud lookup | Local `kleyad` + remote `kleyad` + `kleya-noded`. `status` needs none of them if no Node is paired |
 | **Self-update** | `kleya update [--check] [--yes] [--version V] [--pre] [--json]` | No | None (stops idle `kleyad`) |
 | **Stored secrets** | `kleya creds store\|remove\|approve\|status` | No | None |
 | **Local helpers** | `kleya config show\|path`, `kleya completions <shell>` | No | None |
@@ -236,7 +236,10 @@ A key store that waits for its user, such as 1Password, is given up when the tim
 kleya library check <LIBRARY> [--json]
 kleya library attach <LIBRARY> --node HANDLE... [--dry-run] [--force] [--json]
 kleya library detach --node HANDLE... [--dry-run] [--force] [--json]
-kleya library status [<LIBRARY>] [--node HANDLE...] [--json]
+kleya library use <LIBRARY> [--project[=DIR]] [--harness NAME]... [--follow-links]
+                  [--dry-run] [--force] [--json]
+kleya library use --none [--project[=DIR]] [--dry-run] [--force] [--json]
+kleya library status [<LIBRARY>] [--here] [--node HANDLE...] [--json]
 ```
 
 `<LIBRARY>` is the name of a [Library](../../changes/2026-12-26-node_library.md#specsnodesspecs06-librarymd-add-new-page) in `~/.config/kleya/libraries/`, or a path that contains a `/`. `--node` is given once for each Node.
@@ -246,17 +249,19 @@ kleya library status [<LIBRARY>] [--node HANDLE...] [--json]
 | `check` | Validate the Library and print its digest, its skills, every command, URL, header name and credential, where each harness gets them, and what deserves a look. Contacts no other host |
 | `attach` | Install or update the Library. Does nothing if the Node has it unchanged |
 | `detach` | Remove it |
-| `status` | State of each named Node, or of every paired one |
+| `use` | Install, replace or remove a Library [on this machine](04-local-library.md), for the user or for one project |
+| `status` | State of this machine, of the project of the current directory, and of every paired Node, or of each named Node only |
 
 `attach` and `detach` resolve every handle first, and then treat the Nodes one after another. A failure does not stop the next. For each Node, stdout gets one row with the outcome (`planned`, `unchanged`, `changed`, `refused` or `failed`), and one for each item that is changed or in conflict, with the reason, and for each server whose command or credential is missing. `--dry-run` prints the same and changes nothing. A report that does not fit the request, such as another digest after an attach, or a change that was made in spite of a conflict, counts as a failure of the Node.
 
 | Situation | Exit |
 |---|---|
 | Done, and nothing is left to do. Also a `--dry-run` without a conflict | `0` |
-| `attach`: the Library is in force, but a command is missing or a credential has no value | `1` |
-| `status`: a Node is neither `current` nor `unreachable`, or has a missing command or credential. A Node in the state `none` counts only if it was named | `1` |
-| Invalid Library, conflict, or changed items without `--force` | `2` |
+| `attach`, `use`: the Library is in force, but a command is missing, a credential has no value, or a server was left out for lack of one | `1` |
+| `status`: a Node, this machine or a project is neither `current` nor `unreachable`, or has a missing command or credential. `none` counts only for a Node that was named, and for this machine with `--here` | `1` |
+| Invalid Library, conflict, or changed items without `--force`. With `--project`, also a directory that cannot be a project, or a history that cannot be searched | `2` |
 | A Node did not answer, or a write failed there | `74` |
+| `use`: another command changes the set, or a write failed and the earlier state is back | `74` |
 
 If Nodes end differently, the first of `74`, `2` and `1` that occurred is the exit code. SIGINT starts no further Node and exits with `130`. With `--json`, stdout then has the Nodes that were done before, if there are any. A Node that has the whole bundle completes the change on its own, and `status` shows the result.
 

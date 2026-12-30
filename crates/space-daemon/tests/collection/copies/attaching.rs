@@ -189,8 +189,13 @@ async fn a_workspace_whose_commits_are_out_of_reach_holds_up_no_other() {
     assert!(!copied.file("agent-1").exists());
     copied.write("agent-2/mine", b"mine");
     assert_eq!(copied.flush("agent-2").await, SpaceIpcResponse::Ok);
-    // It waits before it is tried again, and passes run meanwhile.
-    assert!(copied.tend().await > Duration::ZERO);
+    // It waits before it is tried again, and passes run meanwhile. On a slow machine the wait can
+    // be over by now. Then one more attempt fails, and the next wait has just begun.
+    let mut has_waited = false;
+    for _ in 0..3 {
+        has_waited |= copied.tend().await > Duration::ZERO;
+    }
+    assert!(has_waited);
 
     copied.host.line.clear();
     Box::pin(copied.host.daemon().daemon().apply_contributions()).await;

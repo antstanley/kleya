@@ -26,6 +26,13 @@ impl Host {
         self.try_sh(&find).await.0
     }
 
+    /// Let `jj` delete what no operation here names. It spares what is as new as this command, and
+    /// Git counts that in whole seconds.
+    pub(super) async fn clean_up(&self) {
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        self.in_workspace("jj util gc --expire=now 2>&1").await;
+    }
+
     /// Look at the shared data once, without a flush of the workspaces.
     pub(super) async fn pass(&self) {
         let daemon = self.daemon.daemon();
@@ -63,7 +70,7 @@ async fn a_cleanup_on_one_host_deletes_no_commit_of_another() {
     a.exchange().await;
     assert!(a.keeps(&work).await);
 
-    a.sh("cd ws/agent-1; jj util gc --expire=now 2>&1").await;
+    a.clean_up().await;
     assert!(!a.keeps(&work).await, "jj has deleted the ref");
     a.exchange().await;
     assert!(!a.keeps(&work).await, "it does not come back here");
@@ -82,6 +89,7 @@ async fn a_cleanup_on_one_host_deletes_no_commit_of_another() {
     b.exchange().await;
     a.exchange().await;
     let log = "cd ws/agent-1; jj log --no-graph -r 'all()' -T 'description.first_line() ++ \"\n\"'";
+    forget_attributes().await;
     let log = a.sh(log).await;
     assert!(log.lines().any(|line| line == "work"), "{log}");
     for host in [a, b, next] {
@@ -188,7 +196,7 @@ async fn a_cleanup_before_an_operation_comes_does_not_cost_its_commit() {
     let work = b.sh(current).await;
     b.pass().await;
     a.exchange().await;
-    a.sh("cd ws/agent-1; jj util gc --expire=now 2>&1").await;
+    a.clean_up().await;
     assert!(!a.keeps(&work).await, "nothing here needs it yet");
     b.exchange().await;
     // The operation is not used before the ref is there. The one here waits for no files then.
@@ -208,6 +216,7 @@ async fn a_cleanup_before_an_operation_comes_does_not_cost_its_commit() {
     // Now an operation here names it.
     a.sh("git -C repo/.git gc --quiet --prune=now").await;
     let log = "cd ws/agent-1; jj log --no-graph -r 'all()' -T 'description.first_line() ++ \"\n\"'";
+    forget_attributes().await;
     let log = a.sh(log).await;
     assert!(log.lines().any(|line| line == "work"), "{log}");
     assert!(a.keeps(&work).await);

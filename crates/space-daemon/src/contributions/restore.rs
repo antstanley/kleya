@@ -18,7 +18,7 @@ use super::{
     carried::{carried_name, is_carried, last_refs, Carried},
     tools::{Before, RefEdit},
     trial::Trial,
-    Copies, Unrestored,
+    without_room, without_room_name, Copies, Unrestored,
 };
 use crate::{
     limits::{ANCESTRY_QUESTIONS_AT_ONCE, CONTRIBUTION_TOOL_TIMEOUT, JJ_HEADS_MAX},
@@ -33,8 +33,9 @@ use space_core::{
     shared::{
         classify_repo_path, conflict_copy, contributed_branches, encode_branches, is_managed,
         read_refs, resolve, shown_refs, take_over, take_passed_on, Ancestry, AncestryQuestion,
-        Branches, HeldRefs, LinkedFiles, Oid, PassedOn, PassedOnInput, RefFiles, RefName, RefValue,
-        RepoPath, TakeOver, TakeOverInput, CONTRIBUTED_REFS, LINKED_REPO,
+        Branches, Folding, HeldRefs, LinkedFiles, Oid, PassedOn, PassedOnInput, Placed, RefFiles,
+        RefName, RefValue, RepoPath, TakeOver, TakeOverInput, WithoutRoom, CONTRIBUTED_REFS,
+        LINKED_REPO,
     },
     slices::CONTRIBUTED_ARTIFACTS,
     vcs::{canonical_worktree_backpointer, CANONICAL_WORKTREE_COMMONDIR, JJ_GIT_TARGET_POINTER},
@@ -47,6 +48,7 @@ use std::{
     sync::Arc,
 };
 use tokio::task::JoinSet;
+use tracing::info;
 
 const FILE_MODE: u32 = 0o644;
 const JJ_REPO: &str = "repo/.jj/repo";
@@ -90,6 +92,8 @@ struct Plan {
     offered: CompleteRefs,
     /// Branches, tags and remote-tracking refs that this host had with the workspace last.
     bases: Branches,
+    /// Those that came with the workspace before, and that the disk had no room for.
+    without: WithoutRoom,
     /// Other workspaces of this host.
     held: BTreeSet<WorkspaceName>,
     /// The `HEAD` of the worktree.
@@ -117,6 +121,9 @@ struct NewHeads {
 /// The refs of a contribution whose commits are here.
 #[derive(Default)]
 struct CompleteRefs {
+    /// Whether the contribution has a list of them. Without one, another workspace had them, and
+    /// nothing is known about them.
+    has_list: bool,
     head: Option<Oid>,
     branches: Branches,
     /// Marks of `jj` that keep commits.
@@ -135,6 +142,18 @@ enum Operations {
     Taken(Option<NewHeads>),
     /// They are not used, for this reason.
     Aside(String),
+}
+
+impl Operations {
+    /// Whether nothing else than a ref can lead to the current commit of `linked`, the new heads,
+    /// and why the operations are not used.
+    fn split(self, linked: &LinkedFiles<'_>) -> (bool, Option<NewHeads>, Option<String>) {
+        match self {
+            Self::None => (linked.worktree.is_none(), None, None),
+            Self::Taken(heads) => (false, heads, None),
+            Self::Aside(reason) => (true, None, Some(reason)),
+        }
+    }
 }
 
 /// Result of one attempt.
@@ -160,6 +179,8 @@ struct Known {
     /// Whether the repository is one on a disk, and then whether programs can have a branch of it
     /// checked out there.
     has_worktrees: Option<bool>,
+    /// What that disk ignores in the names of refs. The mount ignores nothing.
+    folding: Folding,
 }
 
 /// Changes of branches in a repository that is on a disk.
@@ -194,9 +215,6 @@ impl Applier {
         self.held_packs.forget(linked);
         let mut offered = self.install(bundle, linked, Large::Fetch).await?;
         let mut problem = offered.problem.take();
-        // Without a list of branches, another workspace of the last holder had them. Then nothing
-        // is known about them, and none was deleted.
-        let has_branches = offered.branches.is_some();
         let offered = self.complete_refs(offered).await?;
         let missing = offered.missing.first();
         let lacks_commits = problem.is_none() && missing.is_some();
@@ -219,7 +237,8 @@ impl Applier {
         } else {
             Fate::Shown
         };
-        let bases = if has_branches {
+        // Without a list, none was deleted.
+        let bases = if offered.has_list {
             own_bases(self.vfs().store(), workspace)?
         } else {
             Branches::new()
@@ -230,16 +249,7 @@ impl Applier {
         } else {
             BTreeMap::new()
         };
-        let needs_name = match operations {
-            Operations::None => linked.worktree.is_none(),
-            Operations::Taken(_) => false,
-            Operations::Aside(_) => true,
-        };
-        let (heads, aside) = match operations {
-            Operations::None => (None, None),
-            Operations::Taken(heads) => (heads, None),
-            Operations::Aside(reason) => (None, Some(reason)),
-        };
+        let (needs_name, heads, aside) = operations.split(linked);
         let plan = Arc::new(Plan {
             workspace: workspace.clone(),
             fate,
@@ -247,6 +257,7 @@ impl Applier {
             author: bundle.header.author_endpoint.short_hex(),
             offered,
             bases,
+            without: without_room(self.vfs().store(), workspace)?,
             held: others,
             checked_out: worktree_head(bundle, linked)?,
             is_jj: !linked.operation_heads.is_empty(),
@@ -265,6 +276,7 @@ impl Applier {
 
     /// Leave out the refs of `offered` with commits that are missing.
     async fn complete_refs(&self, offered: Offered) -> Result<CompleteRefs> {
+        let has_list = offered.branches.is_some();
         let offered_refs = offered.branches.unwrap_or_default();
         let others = offered_refs.for_next_holder();
         let mut branches = offered_refs.branches;
@@ -280,6 +292,7 @@ impl Applier {
             .into_iter()
             .partition(|(name, _)| offered_refs.kept.contains_key(name));
         Ok(CompleteRefs {
+            has_list,
             head,
             branches,
             kept,
@@ -299,6 +312,7 @@ impl Applier {
             if let Some(copy) = &self.copy {
                 read_branches(copy).await?;
                 known.has_worktrees = Some(copy.has_worktrees().await?);
+                known.folding = copy.folding().await?;
             }
             let (bundle, plan) = (Arc::clone(bundle), Arc::clone(plan));
             let now = known.clone();
@@ -642,6 +656,8 @@ fn choose_refs(
     }
     let (workspace, offered) = (&plan.workspace, &plan.offered);
     let mut bases = plan.bases.clone();
+    let without = &plan.without;
+    bases.extend(without.outdated(&bases, &offered.branches, &offered.missing));
     let shared = CoordRefs::read(change)?;
     for (name, oid) in local {
         // What this host only has from the shared slices is no value of its own.
@@ -675,6 +691,7 @@ fn choose_refs(
         unnamed: unnamed.map(|head| (workspace, head)),
         held: &held,
         ancestry: &known.ancestry,
+        folding: known.folding,
     }))
 }
 
@@ -689,6 +706,7 @@ fn choose_passed_on(plan: &Plan, refs: &RefFiles, known: &Known) -> PassedOn {
         local: refs,
         contributed: &plan.offered.passed_on,
         ancestry: &known.ancestry,
+        folding: known.folding,
     })
 }
 
@@ -761,20 +779,34 @@ fn change_all(
     } else {
         return Ok(Step::Locked);
     };
-    let named = taken.named.iter().chain(&known.named);
-    let copies = taken.diverged.values().chain(passed_on.diverged.values());
-    let copies = copies.chain(named);
-    let copies = Copies {
-        refs: copies.map(ToString::to_string).collect(),
-        paths: conflicts.into_values().collect(),
-    };
+    let copies = copies_of(&taken, &passed_on, known, conflicts);
     Copies::add(change, store, copies)?;
     let has_linked = SnapshotRoots::from(&bundle.header).has_linked();
-    note_restored(change, plan, has_linked)?;
+    let without = still_without_room(plan, &refs, (&taken, &passed_on), known);
+    note_restored(change, plan, &without, has_linked)?;
     if let Some(heads) = &plan.heads {
         replace_heads(change, heads)?;
     }
+    if !passed_on.left_out.is_empty() {
+        let left_out = &passed_on.left_out;
+        info!(%workspace, ?left_out, "Git cannot have these refs beside others of this host");
+    }
     Ok(Step::Done)
+}
+
+/// The copies that the status names: of refs, and those that `conflicts` has of artifacts.
+fn copies_of(
+    taken: &TakeOver,
+    passed_on: &PassedOn,
+    known: &Known,
+    conflicts: BTreeMap<String, String>,
+) -> Copies {
+    let named = taken.named.iter().chain(&known.named);
+    let copies = taken.diverged.values().chain(passed_on.diverged.values());
+    Copies {
+        refs: copies.chain(named).map(ToString::to_string).collect(),
+        paths: conflicts.into_values().collect(),
+    }
 }
 
 /// What Git has to do for `taken` in a repository on a disk, where the refs are `local`, and to
@@ -797,9 +829,38 @@ fn moves(taken: &TakeOver, listed: &Branches, local: &RefFiles) -> Moves {
     }
 }
 
-/// Note that the contribution is taken over.
-fn note_restored(change: &mut SharedChange<'_>, plan: &Plan, has_linked: bool) -> Result<()> {
+/// The refs of the contribution that the disk has no room for, now that this host has the `refs`.
+fn still_without_room(
+    plan: &Plan,
+    refs: &RefFiles,
+    (taken, passed_on): (&TakeOver, &PassedOn),
+    known: &Known,
+) -> WithoutRoom {
+    if plan.fate != Fate::Own {
+        return WithoutRoom::default();
+    }
+    if !plan.offered.has_list {
+        return plan.without.clone();
+    }
+    plan.without.after(Placed {
+        refs,
+        contributed: &plan.offered.for_carrying(),
+        missing: &plan.offered.missing,
+        taken,
+        passed_on,
+        folding: known.folding,
+    })
+}
+
+/// Note that the contribution is taken over, and which of its refs are `without` room.
+fn note_restored(
+    change: &mut SharedChange<'_>,
+    plan: &Plan,
+    without: &WithoutRoom,
+    has_linked: bool,
+) -> Result<()> {
     let (workspace, offered) = (&plan.workspace, &plan.offered);
+    change.put_meta(&without_room_name(workspace), without.encode().as_bytes())?;
     change.put_meta(&applied_name(workspace), b"")?;
     change.put_meta(&Unrestored::name(workspace), b"")?;
     let carried: &[u8] = if plan.fate == Fate::Carried {
@@ -987,6 +1048,133 @@ fn take_artifacts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        contributions::tools::RepoTools,
+        local_copy::{
+            disk::{Disk, OWN_DIR},
+            names::find_folding,
+        },
+    };
+
+    const REPO: &str = "repo/.git";
+
+    /// Run Git in the repository below `dir`, and return what it prints.
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let done = std::process::Command::new("git")
+            .args(["-c", "user.name=Kleya", "-c", "user.email=k@example.com"])
+            .args(args)
+            .env("GIT_DIR", dir.join(REPO))
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&done.stderr);
+        assert!(done.status.success(), "{args:?}: {said}");
+        String::from_utf8(done.stdout).unwrap().trim().to_owned()
+    }
+
+    fn refs_in(dir: &Path) -> Branches {
+        let listed = git(dir, &["for-each-ref", "--format=%(objectname) %(refname)"]);
+        let refs = listed.lines().filter_map(|line| line.split_once(' '));
+        refs.map(|(oid, name)| (RefName::new(name).unwrap(), Oid::new(oid).unwrap()))
+            .collect()
+    }
+
+    /// What Git has to do on a disk with this `folding`, for a host with the refs `local`.
+    fn edits_on(
+        folding: Folding,
+        local: &Branches,
+        branches: &Branches,
+        others: &Branches,
+    ) -> Vec<RefEdit> {
+        let refs = local.iter();
+        let refs = refs.map(|(name, oid)| (name.clone(), RefValue::Oid(*oid)));
+        let files = RefFiles {
+            refs: refs.collect(),
+            ..RefFiles::default()
+        };
+        let taken = take_over(TakeOverInput {
+            author_short: "0a0b0c0d",
+            bases: &Branches::new(),
+            local,
+            blocked: &BTreeSet::new(),
+            contributed: branches,
+            missing: &BTreeSet::new(),
+            unnamed: None,
+            held: &HeldRefs::default(),
+            ancestry: &Ancestry::default(),
+            folding,
+        });
+        let passed_on = take_passed_on(PassedOnInput {
+            author_short: "0a0b0c0d",
+            bases: &Branches::new(),
+            local: &files,
+            contributed: others,
+            ancestry: &Ancestry::default(),
+            folding,
+        });
+        moves(&taken, &passed_on.changes, &files).edits
+    }
+
+    /// The disk is the one on which the tests run. That of a Mac takes the names for one.
+    #[tokio::test]
+    async fn refs_that_a_disk_takes_for_one_do_not_stop_a_takeover() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(REPO)).unwrap();
+        std::fs::create_dir(dir.path().join(OWN_DIR)).unwrap();
+        git(dir.path(), &["init", "-q", "--bare"]);
+        // Git for macOS would show a name in one form that it has written in the other.
+        git(dir.path(), &["config", "core.precomposeUnicode", "false"]);
+        let tree = git(dir.path(), &["mktree", "--missing"]);
+        let commit = |of: &str| Oid::new(&git(dir.path(), &["commit-tree", "-m", of, &tree]));
+        let (mine, theirs) = (commit("mine").unwrap(), commit("theirs").unwrap());
+        let refs = |names: &[&str], oid: Oid| -> Branches {
+            let names = names.iter();
+            names.map(|it| (RefName::new(*it).unwrap(), oid)).collect()
+        };
+        let local = ["refs/heads/dir/a", "refs/heads/foo", "refs/tags/v1"];
+        for name in local {
+            git(dir.path(), &["update-ref", name, &mine.to_string()]);
+        }
+        let local = refs(&local, mine);
+        assert_eq!(refs_in(dir.path()), local);
+        let branches = ["Dir/b", "Foo", "caf\u{e9}", "cafe\u{301}"];
+        let branches = branches.map(|branch| format!("refs/heads/{branch}"));
+        let branches = refs(&branches.each_ref().map(String::as_str), theirs);
+        let others = [
+            "refs/remotes/origin/A",
+            "refs/remotes/origin/a",
+            "refs/tags/V1",
+        ];
+        let others = refs(&others, theirs);
+        let edits = |folding| edits_on(folding, &local, &branches, &others);
+
+        let folding = find_folding(&Disk::open_root(dir.path()).unwrap()).unwrap();
+        let mount = dir.path().to_path_buf();
+        let tools = RepoTools::new(mount, CONTRIBUTION_TOOL_TIMEOUT, Arc::default());
+        if !folding.is_exact() {
+            // As if the disk was like others. This is why the names count.
+            let refused = tools.update_refs(&edits(Folding::default())).await;
+            assert!(refused.unwrap().is_err());
+            assert_eq!(refs_in(dir.path()), local);
+        }
+        let edits = edits(folding);
+        tools.update_refs(&edits).await.unwrap().unwrap();
+        let mut expected = local.clone();
+        expected.extend(
+            edits
+                .into_iter()
+                .filter_map(|edit| Some((edit.name, edit.to?))),
+        );
+        assert_eq!(refs_in(dir.path()), expected);
+        // Every branch and tag has its commit, under one name or another.
+        let written = expected.iter().filter(|(_, oid)| **oid == theirs);
+        let fetched = written.filter(|(name, _)| name.as_str().starts_with("refs/remotes/"));
+        let is_one = |is_one: bool| usize::from(is_one);
+        assert_eq!(fetched.count(), 2 - is_one(folding.ignores_case));
+        let written = expected.values().filter(|oid| **oid == theirs);
+        assert_eq!(written.count(), 7 - is_one(folding.ignores_case));
+    }
 
     #[test]
     fn operations_of_two_hosts_have_room_up_to_the_limit() {

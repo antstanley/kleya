@@ -5,6 +5,7 @@
 
 use super::{
     contribution::is_tag,
+    folding::{Folding, Spellings},
     ref_merge::copy_place,
     refs::{clashes, resolve},
     take_over::copy_name,
@@ -26,6 +27,8 @@ pub struct PassedOnInput<'a> {
     pub contributed: &'a Branches,
     /// What is known about commits.
     pub ancestry: &'a Ancestry,
+    /// What the disk ignores on which Git keeps the refs of this host.
+    pub folding: Folding,
 }
 
 /// What a new holder has to write.
@@ -35,6 +38,8 @@ pub struct PassedOn {
     pub changes: Branches,
     /// Tags that this host cannot have as they are contributed, with the name of the copy.
     pub diverged: BTreeMap<RefName, RefName>,
+    /// Remote-tracking refs that this host cannot have beside its other refs.
+    pub left_out: BTreeSet<RefName>,
     /// Questions that would change the result if they were answered.
     pub open: BTreeSet<AncestryQuestion>,
 }
@@ -53,6 +58,7 @@ pub fn take_passed_on(input: PassedOnInput<'_>) -> PassedOn {
     refs.extend(skipped.map(|name| (name.clone(), None)));
     let local = input.local.refs.iter();
     refs.extend(local.map(|(name, value)| (name.clone(), value.oid())));
+    let mut spellings = Spellings::new(input.folding, refs.keys());
     let mut done = PassedOn::default();
     let mut copies = Vec::new();
     for (name, theirs) in input.contributed {
@@ -80,17 +86,20 @@ pub fn take_passed_on(input: PassedOnInput<'_>) -> PassedOn {
             }
             None => !clashes(&refs, name.as_str()),
         };
-        if is_written {
+        if is_written && spellings.add(name.as_str()) {
             refs.insert(name.clone(), Some(*theirs));
             done.changes.insert(name.clone(), *theirs);
         } else if is_tag(name) {
             copies.push((name, *theirs));
+        } else {
+            done.left_out.insert(name.clone());
         }
     }
     let none = BTreeSet::new();
     for (name, oid) in copies {
         let place = (copy_place(name), input.author_short);
-        let copy = copy_name(&refs, &none, place, &Some(oid));
+        let copy = copy_name((&refs, &none, &spellings), place, &Some(oid));
+        spellings.add(copy.as_str());
         if refs.insert(copy.clone(), Some(oid)).is_none() {
             done.changes.insert(copy.clone(), oid);
         }
@@ -146,12 +155,23 @@ mod tests {
         contributed: &[(&str, u8)],
         ancestry: &Ancestry,
     ) -> PassedOn {
+        take_on(Folding::default(), bases, local, contributed, ancestry)
+    }
+
+    fn take_on(
+        folding: Folding,
+        bases: &[(&str, u8)],
+        local: &RefFiles,
+        contributed: &[(&str, u8)],
+        ancestry: &Ancestry,
+    ) -> PassedOn {
         take_passed_on(PassedOnInput {
             author_short: AUTHOR,
             bases: &branches(bases),
             local,
             contributed: &branches(contributed),
             ancestry,
+            folding,
         })
     }
 
@@ -237,6 +257,7 @@ mod tests {
     fn a_ref_that_git_cannot_keep_beside_others_is_a_copy_or_is_left_out() {
         let below = [("refs/tags/v1/x", 1), ("refs/remotes/origin/main/x", 1)];
         let done = take(&files(&[(TAG, 3), (REMOTE, 3)]), &below, &ancestry());
+        assert_eq!(done.left_out, [name(below[1].0)].into());
         let copy = "refs/space-diverged/tags/v1/x-0a0b0c0d";
         assert_eq!(done.changes, branches(&[(copy, 1)]));
         // Another copy can have the name of the directory.
@@ -244,6 +265,47 @@ mod tests {
         let done = take(&files(&beside), &below[..1], &ancestry());
         let copy = "refs/space-diverged/tags-v1-x-0a0b0c0d";
         assert_eq!(done.changes, branches(&[(copy, 1)]));
+    }
+
+    #[test]
+    fn a_ref_that_a_disk_takes_for_another_one_is_a_copy_or_is_left_out() {
+        let folding = Folding {
+            ignores_case: true,
+            ignores_form: true,
+        };
+        let theirs = [
+            ("refs/remotes/Space/main", 1),
+            ("refs/remotes/origin/Foo", 1),
+            ("refs/remotes/origin/foo", 2),
+            ("refs/tags/V1", 1),
+            ("refs/tags/v1", 2),
+        ];
+        let take = |local: &RefFiles| take_on(folding, &[], local, &theirs, &ancestry());
+        let copy = |tag: &str| format!("refs/space-diverged/tags/{tag}-{AUTHOR}");
+        // On a disk that tells them apart, all are written.
+        let exact = take_since(&[], &files(&[]), &theirs, &ancestry());
+        assert_eq!(exact.changes, branches(&theirs));
+        assert!(exact.left_out.is_empty() && exact.diverged.is_empty());
+
+        let done = take(&files(&[]));
+        let small = copy("v1");
+        let written = [theirs[1], theirs[3], (small.as_str(), 2)];
+        assert_eq!(done.changes, branches(&written));
+        assert_eq!(done.left_out, [name(theirs[0].0), name(theirs[2].0)].into());
+        assert_eq!(done.diverged, [(name("refs/tags/v1"), name(&small))].into());
+        assert_eq!(take(&files(&written)).changes, Branches::new());
+
+        // This host has the other one, perhaps with a directory of that name.
+        let local = files(&[("refs/tags/v1/x", 3), ("refs/remotes/origin/foo", 3)]);
+        let done = take(&local);
+        let (large, second) = (copy("V1"), format!("{small}-2"));
+        let written = [
+            ("refs/remotes/origin/foo", 2),
+            (large.as_str(), 1),
+            (second.as_str(), 2),
+        ];
+        assert_eq!(done.changes, branches(&written));
+        assert_eq!((done.left_out.len(), done.diverged.len()), (2, 2));
     }
 
     #[test]

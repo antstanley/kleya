@@ -1,6 +1,9 @@
 //! The Library of `kleya launch`: which one it is, and what attaches it if the launch does not.
 
-use super::{invalid, load, nodes, status::LibraryNodeStatus};
+use super::{
+    invalid, load, nodes,
+    status::{At, LibraryNodeStatus},
+};
 use crate::{
     clap_args::{EnrollmentArg, LaunchArgs},
     config_loader::file_to_edit,
@@ -119,7 +122,7 @@ impl LaunchLibrary {
         let error = match answer {
             Ok(report) => {
                 let is_refused = report.outcome == LibraryOutcome::Refused;
-                LibraryNodeStatus::changed(handle, report).tell_at_launch();
+                LibraryNodeStatus::changed(At::Node(handle), report).tell_at_launch();
                 if !is_refused {
                     return Ok(());
                 }

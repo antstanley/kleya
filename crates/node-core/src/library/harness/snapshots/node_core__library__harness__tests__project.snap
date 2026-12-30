@@ -1,0 +1,333 @@
+---
+source: crates/node-core/src/library/harness/tests.rs
+expression: "text.replace(library.digest().as_str(), \"<digest>\")"
+---
+== .agents/mcp_config.json
+{
+  "mcpServers": {
+    "deploy-log": {
+      "args": [
+        "-c",
+        "cd \"$1\" && shift && exec \"$@\"",
+        "sh",
+        "/home/dev/.config/kleya/in-use/projects/0/library/<digest>/plugins/deploy",
+        "deploy-log"
+      ],
+      "command": "/bin/sh",
+      "env": {
+        "PLUGIN_DATA": "/home/dev/.config/kleya/in-use/projects/0/library/data/deploy",
+        "PLUGIN_ROOT": "/home/dev/.config/kleya/in-use/projects/0/library/<digest>/plugins/deploy"
+      }
+    },
+    "local": {
+      "headers": {
+        "X-Tenant": "public"
+      },
+      "serverUrl": "http://localhost:8080/mcp"
+    },
+    "notes": {
+      "args": [
+        "-c",
+        "cd \"$1\" && shift && exec \"$@\"",
+        "sh",
+        "/home/dev/my notes",
+        "/opt/notes"
+      ],
+      "command": "/bin/sh",
+      "env": {}
+    },
+    "plain": {
+      "args": [],
+      "command": "plain-mcp",
+      "env": {}
+    }
+  }
+}
+== .agents/skills/deploy/.gitignore
+*
+== .agents/skills/deploy/SKILL.md from plugins/deploy/skills/deploy/SKILL.md
+== .agents/skills/review/.gitignore
+*
+== .agents/skills/review/SKILL.md from skills/review/SKILL.md
+== .agents/skills/review/scripts/run.sh from skills/review/scripts/run.sh
+== .claude/skills/deploy/.gitignore
+*
+== .claude/skills/deploy/SKILL.md from plugins/deploy/skills/deploy/SKILL.md
+== .claude/skills/kleya-project/.claude-plugin/plugin.json
+{
+  "description": "MCP servers of the Kleya Library in use in this project",
+  "name": "kleya-project"
+}
+== .claude/skills/kleya-project/.gitignore
+*
+== .claude/skills/kleya-project/.mcp.json
+{
+  "mcpServers": {
+    "deploy-log": {
+      "args": [
+        "-c",
+        "cd \"$1\" && shift && exec \"$@\"",
+        "sh",
+        "/home/dev/.config/kleya/in-use/projects/0/library/<digest>/plugins/deploy",
+        "deploy-log"
+      ],
+      "command": "/bin/sh",
+      "env": {
+        "PLUGIN_DATA": "/home/dev/.config/kleya/in-use/projects/0/library/data/deploy",
+        "PLUGIN_ROOT": "/home/dev/.config/kleya/in-use/projects/0/library/<digest>/plugins/deploy"
+      },
+      "type": "stdio"
+    },
+    "local": {
+      "headers": {
+        "X-Tenant": "public"
+      },
+      "type": "http",
+      "url": "http://localhost:8080/mcp"
+    },
+    "notes": {
+      "args": [
+        "-c",
+        "cd \"$1\" && shift && exec \"$@\"",
+        "sh",
+        "/home/dev/my notes",
+        "/opt/notes"
+      ],
+      "command": "/bin/sh",
+      "env": {},
+      "type": "stdio"
+    },
+    "plain": {
+      "args": [],
+      "command": "plain-mcp",
+      "env": {},
+      "type": "stdio"
+    }
+  }
+}
+== .claude/skills/review/.gitignore
+*
+== .claude/skills/review/SKILL.md from skills/review/SKILL.md
+== .claude/skills/review/scripts/run.sh from skills/review/scripts/run.sh
+== .codex/config.toml
+[mcp_servers.deploy-log]
+args = ["-c", 'cd "$1" && shift && exec "$@"', "sh", "/home/dev/.config/kleya/in-use/projects/0/library/<digest>/plugins/deploy", "deploy-log"]
+command = "/bin/sh"
+env = { PLUGIN_DATA = "/home/dev/.config/kleya/in-use/projects/0/library/data/deploy", PLUGIN_ROOT = "/home/dev/.config/kleya/in-use/projects/0/library/<digest>/plugins/deploy" }
+
+[mcp_servers.local]
+http_headers = { X-Tenant = "public" }
+url = "http://localhost:8080/mcp"
+
+[mcp_servers.notes]
+args = ["-c", 'cd "$1" && shift && exec "$@"', "sh", "/home/dev/my notes", "/opt/notes"]
+command = "/bin/sh"
+
+[mcp_servers.plain]
+args = []
+command = "plain-mcp"
+== .grok/config.toml
+[mcp_servers.deploy-log]
+args = ["-c", 'cd "$1" && shift && exec "$@"', "sh", "/home/dev/.config/kleya/in-use/projects/0/library/<digest>/plugins/deploy", "deploy-log"]
+command = "/bin/sh"
+env = { PLUGIN_DATA = "/home/dev/.config/kleya/in-use/projects/0/library/data/deploy", PLUGIN_ROOT = "/home/dev/.config/kleya/in-use/projects/0/library/<digest>/plugins/deploy" }
+
+[mcp_servers.local]
+headers = { X-Tenant = "public" }
+url = "http://localhost:8080/mcp"
+
+[mcp_servers.notes]
+args = ["-c", 'cd "$1" && shift && exec "$@"', "sh", "/home/dev/my notes", "/opt/notes"]
+command = "/bin/sh"
+env = {}
+
+[mcp_servers.plain]
+args = []
+command = "plain-mcp"
+env = {}
+== .grok/skills/deploy/.gitignore
+*
+== .grok/skills/deploy/SKILL.md from plugins/deploy/skills/deploy/SKILL.md
+== .grok/skills/review/.gitignore
+*
+== .grok/skills/review/SKILL.md from skills/review/SKILL.md
+== .grok/skills/review/scripts/run.sh from skills/review/scripts/run.sh
+== .kiro/settings/mcp.json
+{
+  "mcpServers": {
+    "deploy-log": {
+      "args": [
+        "-c",
+        "cd \"$1\" && shift && exec \"$@\"",
+        "sh",
+        "/home/dev/.config/kleya/in-use/projects/0/library/<digest>/plugins/deploy",
+        "deploy-log"
+      ],
+      "command": "/bin/sh",
+      "env": {
+        "PLUGIN_DATA": "/home/dev/.config/kleya/in-use/projects/0/library/data/deploy",
+        "PLUGIN_ROOT": "/home/dev/.config/kleya/in-use/projects/0/library/<digest>/plugins/deploy"
+      }
+    },
+    "local": {
+      "headers": {
+        "X-Tenant": "public"
+      },
+      "url": "http://localhost:8080/mcp"
+    },
+    "notes": {
+      "args": [
+        "-c",
+        "cd \"$1\" && shift && exec \"$@\"",
+        "sh",
+        "/home/dev/my notes",
+        "/opt/notes"
+      ],
+      "command": "/bin/sh",
+      "env": {}
+    },
+    "plain": {
+      "args": [],
+      "command": "plain-mcp",
+      "env": {}
+    }
+  }
+}
+== .kiro/skills/deploy/.gitignore
+*
+== .kiro/skills/deploy/SKILL.md from plugins/deploy/skills/deploy/SKILL.md
+== .kiro/skills/review/.gitignore
+*
+== .kiro/skills/review/SKILL.md from skills/review/SKILL.md
+== .kiro/skills/review/scripts/run.sh from skills/review/scripts/run.sh
+== .omp/mcp.json
+{
+  "mcpServers": {
+    "deploy-log": {
+      "args": [
+        "PLUGIN_DATA=/home/dev/.config/kleya/in-use/projects/0/library/data/deploy",
+        "PLUGIN_ROOT=/home/dev/.config/kleya/in-use/projects/0/library/<digest>/plugins/deploy",
+        "/bin/sh",
+        "-c",
+        "cd \"$1\" && shift && exec \"$@\"",
+        "sh",
+        "/home/dev/.config/kleya/in-use/projects/0/library/<digest>/plugins/deploy",
+        "deploy-log"
+      ],
+      "command": "/usr/bin/env",
+      "type": "stdio"
+    },
+    "local": {
+      "headers": {
+        "X-Tenant": "!printf %s 'public'"
+      },
+      "type": "http",
+      "url": "http://localhost:8080/mcp"
+    },
+    "notes": {
+      "args": [
+        "-c",
+        "cd \"$1\" && shift && exec \"$@\"",
+        "sh",
+        "/home/dev/my notes",
+        "/opt/notes"
+      ],
+      "command": "/bin/sh",
+      "type": "stdio"
+    },
+    "plain": {
+      "args": [],
+      "command": "plain-mcp",
+      "type": "stdio"
+    }
+  }
+}
+== .opencode/opencode.json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "deploy-log": {
+        "command": [
+          "/bin/sh",
+          "-c",
+          "cd \"$1\" && shift && exec \"$@\"",
+          "sh",
+          "/home/dev/.config/kleya/in-use/projects/0/library/<digest>/plugins/deploy",
+          "deploy-log"
+        ],
+        "environment": {
+          "PLUGIN_DATA": "/home/dev/.config/kleya/in-use/projects/0/library/data/deploy",
+          "PLUGIN_ROOT": "/home/dev/.config/kleya/in-use/projects/0/library/<digest>/plugins/deploy"
+        },
+        "type": "local"
+      },
+      "local": {
+        "headers": {
+          "X-Tenant": "public"
+        },
+        "type": "remote",
+        "url": "http://localhost:8080/mcp"
+      },
+      "notes": {
+        "command": [
+          "/bin/sh",
+          "-c",
+          "cd \"$1\" && shift && exec \"$@\"",
+          "sh",
+          "/home/dev/my notes",
+          "/opt/notes"
+        ],
+        "environment": {},
+        "type": "local"
+      },
+      "plain": {
+        "command": [
+          "plain-mcp"
+        ],
+        "environment": {},
+        "type": "local"
+      }
+    }
+  }
+}
+== .agents/.gitignore, lines
+# Kleya library, begin
+/mcp_config.json
+/.kleya-library.tmp
+/.gitignore
+# Kleya library, end
+== .codex/.gitignore, lines
+# Kleya library, begin
+/config.toml
+/.kleya-library.tmp
+/.gitignore
+# Kleya library, end
+== .grok/.gitignore, lines
+# Kleya library, begin
+/config.toml
+/.kleya-library.tmp
+/.gitignore
+# Kleya library, end
+== .kiro/settings/.gitignore, lines
+# Kleya library, begin
+/mcp.json
+/.kleya-library.tmp
+/.gitignore
+# Kleya library, end
+== .omp/.gitignore, lines
+# Kleya library, begin
+/mcp.json
+/.kleya-library.tmp
+/.gitignore
+# Kleya library, end
+== .opencode/.gitignore, lines
+# Kleya library, begin
+/opencode.json
+/.kleya-library.tmp
+/.gitignore
+/node_modules
+/package.json
+/package-lock.json
+/bun.lock
+# Kleya library, end

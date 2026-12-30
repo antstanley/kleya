@@ -66,7 +66,7 @@ cargo llvm-cov --version       # cargo install cargo-llvm-cov --locked
 cargo deny --version           # cargo install cargo-deny --locked
 node --version                 # >= 22 (for infra/downloads CDK stack)
 pnpm --version                 # 12.29.0 (for infra/downloads CDK stack)
-jj --version                   # https://github.com/jj-vcs/jj  — preferred VCS
+jj --version                   # https://github.com/jj-vcs/jj  — preferred VCS; the tests of Spaces need 0.48.0 or newer
 lefthook version               # brew install lefthook   — pre-push hook runner
 docker --version               # optional; required only for local Floci tests
 gh --version                   # for releases + `gh actions-lock`
@@ -110,6 +110,10 @@ cargo deny check
 
 # Run a single test
 cargo nextest run -p kleya-core --lib error::tests::cancelled_display_contains_instance
+
+# Tests that mount Spaces sync many files. On a Mac with a slow system disk, let them use another
+# one. The path has to be short.
+KLEYA_SHORT_TEST_DIR=/Volumes/Fast/t cargo nextest run -p space-daemon
 ```
 
 ### Floci integration tests (optional)
@@ -227,7 +231,7 @@ After a merge, `ci.yml` skips each job that passed on the PR if `main` now has e
 | `dist manifest` (lists what a release would publish; fails on a broken `[workspace.metadata.dist]`) | Yes |
 | `cargo llvm-cov nextest --workspace --fail-under-lines 50` (the tests, run once, with coverage) | Yes |
 | `cargo deny check` | Yes |
-| Mount and terminal tests on macOS 26 (`macos` job; a push to `main` also runs them on macOS 15 and 27) | Yes |
+| Mount, terminal and Library tests on macOS 26 (`macos` job; a push to `main` also runs them on macOS 15 and 27) | Yes |
 | Floci integration test (`floci` job) | **No** (continue-on-error; see above) |
 
 Commit `Cargo.lock` with every change to a manifest. If the first step fails, run `cargo update --workspace`, review any third-party version that changed, and commit the file.

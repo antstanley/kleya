@@ -4,7 +4,7 @@ A **Library** is one definition of the skills, MCP servers and plugins that your
 
 It works for Claude Code, Codex, OpenCode, Grok Build, Antigravity CLI, Kiro CLI and OMP. This page calls these programs **harnesses**: a harness is the program in which an agent runs. Not everything is checked with every harness: see [what is not checked](#what-is-not-checked-yet).
 
-You write a Library once, check it with `kleya library check`, and put it on your Nodes with `kleya library attach` or while you [launch](#attach-it-at-launch) them. Kleya sets a Library up only on Nodes, and not on the machine on which you run `kleya`.
+You write a Library once and check it with `kleya library check`. Then you [use it on your own machine](#use-it-on-this-machine) with `kleya library use`, also for [one project only](#use-it-in-one-project), and put it on your Nodes with `kleya library attach` or while you [launch](#attach-it-at-launch) them. For your own machine you need nothing but `kleya`: no Node, no cloud account and no login.
 
 ## Quick start
 
@@ -33,10 +33,18 @@ description: Reviews a change before it is merged.
 Read the diff and look for missing tests.
 ```
 
-Then check it:
+Then check it,
 
 ```bash
 kleya library check team
+```
+
+and give it to the coding agents on this machine:
+
+```bash
+kleya library use team --dry-run   # what would change
+kleya library use team
+kleya library use --none           # everything as it was before
 ```
 
 The argument is a name, which means `~/.config/kleya/libraries/<name>/` and must be the `name` in its manifest, or a path. A path contains a `/`, so write `./team` for a directory that is here.
@@ -50,12 +58,81 @@ The argument is a name, which means `~/.config/kleya/libraries/<name>/` and must
 
 Read the commands and the notes before you use a Library that someone else wrote. An MCP server runs with all rights of your user. `check` applies the rules below, but it cannot tell whether a program is harmless.
 
+## Use it on this machine
+
+```bash
+kleya library use team                    # for every harness in the Library
+kleya library use team --harness codex    # only for Codex. Repeat --harness for more
+kleya library status --here               # what is in use, and whether it is still as written
+kleya library use --none                  # take it away again
+```
+
+One Library is in use at a time. Using another one replaces it, and what you leave out with `--harness` goes too. Kleya also sets up harnesses that you have not installed yet, which creates directories such as `~/.grok`. Name yours with `--harness` if you do not want that.
+
+After a change, stderr says for each harness what a session that runs already needs, for example a restart.
+
+- **Your files come back.** `use` keeps a copy of each configuration file that it changes, and `use --none` puts it back byte for byte. If you or a harness changed the file in between, Kleya removes only its own entries and keeps the rest, so the layout can differ a little. stderr then names the file.
+- **Nothing of yours is replaced.** If you have a skill or server of the same name, `use` changes nothing and exits `2`. [Troubleshooting](troubleshooting.md#kleya-library-use-is-refused-exit-2) explains each reason.
+- **End your harnesses before `use --none`.** One that still runs can write its old settings back, with entries of the Library in them.
+- **A server that needs a credential is left out.** This release cannot give it one. Everything else is installed, stderr names the server, and the exit code is `1`.
+- **`default_library` has no effect here.** It is for `kleya launch`.
+
+**Your settings are in a repository?** If `~/.codex` or `~/.claude` is a link, for example into a repository with your dotfiles, `use` refuses it and shows where it leads. Add `--follow-links` once to allow it. The files of the Library then appear in that repository, so take care not to commit them. stderr also names the repository if a directory such as `~/.claude` is one itself.
+
+**You moved a directory?** `use` follows `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GROK_HOME`, `KIRO_HOME` and `XDG_CONFIG_HOME` if they are set, and says so. They must be absolute paths. If one changes later, `status` shows `drifted` with both directories, and the next `use` moves the files. Kleya cannot follow the variables of OMP, such as `PI_CODING_AGENT_DIR`: unset them, or leave OMP out with `--harness`.
+
+Kleya keeps its records and the copies in `~/.config/kleya/in-use/`. The copies can hold secrets that you wrote into your settings, so only you can read them, and Git ignores the directory. `use --none` deletes it. Do not change or delete it yourself: without it, Kleya no longer knows which entries are its own. If it is damaged, see [Troubleshooting](troubleshooting.md#the-record-of-kleya-library-use-cannot-be-read-exit-74).
+
+## Use it in one project
+
+```bash
+cd ~/src/shop
+kleya library use data --project          # only for this project
+kleya library status                      # this machine, this project and your Nodes
+kleya library status --here               # this machine and all of its projects
+kleya library use --none --project        # take it away again
+```
+
+Harnesses that you start in this project get the Library `data` in addition to the one that you use for the whole machine. Each project can have a Library of its own, up to 256 projects. A Git worktree and a workspace of `jj` count as projects of their own.
+
+The project is the nearest directory with `.git` or `.jj` at or above the current one, or else the current directory. `--project=DIR` names another one. Write the `=`.
+
+**Nothing of it gets into a commit.** The files are for you and this machine only:
+
+- Kleya adds new files and never changes one of yours, not even with `--force`. If `.codex/config.toml` is there already, `use` changes nothing and exits `2`.
+- A `.gitignore` beside the files hides them, and itself, from Git and `jj`. Your own `.gitignore` files stay as they are.
+- `use` asks `git`, and `jj` if you use it, whether a commit ever had a file in one of these places. If so, it refuses. This can take up to a minute in a large repository, and contacts no other host.
+
+Some things you should know:
+
+- **Harnesses ask whether you trust the folder.** Kleya never answers for you. After `use`, stderr says which harness asks, and which one you have to start in the root of the project.
+
+  | Harness | Asks before it starts the servers | Started in a subdirectory |
+  |---|---|---|
+  | Claude Code | Yes, for the folder and each server | Finds the skills, not the servers |
+  | Codex | Yes, for the folder | Finds both if the root has `.git` |
+  | OpenCode | No | Finds both |
+  | Grok Build | Not known | Finds both if the root has `.git` |
+  | Antigravity CLI | Yes, at its start | Finds both |
+  | Kiro CLI | Yes, for the folder | Not known |
+  | OMP | No | Finds the skills, not the servers |
+
+- **The same name twice.** If a server of the project has the name of one of your own, that of the project counts. Claude Code starts both. For Antigravity CLI, nobody has tried it. If you have a skill of the same name with other contents, Claude Code would use yours, so `use` refuses it as `hidden`.
+- **OMP reads the files of Codex and OpenCode in a project,** and starts their servers too. stderr names them. A value that begins with `!` is refused there, because OMP would run it as a command.
+- **A commit that you fetch later can have a file in the same place.** `status` then shows it as `conflict`, with `is or was in the repository of the project`. Run `kleya library use --none --project`. Git has put the file of the commit there already, and Kleya leaves it alone. With `jj`, also run `jj restore <file>`. If the commit has a `.gitignore` in such a place, `git status` shows files of Kleya, so do this before you run `git add --all`.
+- **`git add --force` and `docker build` do not care about a `.gitignore`.** The files hold no secret, but they name programs on your machine.
+- **`git clean -x` deletes the files.** `kleya library use data --project --force` puts them back.
+- **You moved the project?** Kleya finds the Library again. If you deleted it, `kleya library status --here` still lists it, and `kleya library use --none --project=<old path>` forgets it. A copy of a project has the files, but no Library in use: delete them there.
+- **Not in a Space.** A project in a mounted Space, or in a local copy of one, is refused, because the files would reach hosts that do not have what they refer to. Your home directory is no project either.
+- **Links are not followed.** If `.codex` in the project is a symlink, `use` refuses it.
+- **Submodules get no files.** If `.agents` or another directory of a harness is a submodule or a repository of its own, `use` refuses it. Name the other harnesses with `--harness`.
+
 ## Put it on Nodes
 
 ```bash
 kleya library attach team --node dev --node ci --dry-run   # what would change
 kleya library attach team --node dev --node ci
-kleya library status                                       # every paired Node
+kleya library status                                       # this machine, this project and every Node
 kleya library detach --node dev
 ```
 
@@ -100,7 +177,7 @@ Harnesses keep MCP servers in the same file as your settings, for example `~/.co
 - If a skill or server of the same name is already there, `attach` changes nothing on this Node and exits `2`. Rename or remove yours, or rename it in the Library. `--force` does not help here.
 - If you change something that Kleya wrote, `status` shows the Node as `drifted`. `attach` and `detach` then refuse until you add `--force`, which gives up your change.
 - What a harness adds to an entry, such as an approval of a tool, is kept by an update and is no drift. It goes with the entry.
-- Kleya follows no symlinks. If `~/.codex` or `~/.agents` is a link, for example into a repository with your dotfiles, `attach` refuses it.
+- On a Node, Kleya follows no symlinks. If `~/.codex` or `~/.agents` is a link, for example into a repository with your dotfiles, `attach` refuses it.
 
 If the Node stops in the middle of a change, the next request to it completes the change or undoes it.
 
@@ -108,14 +185,16 @@ If the Node stops in the middle of a change, the next request to it completes th
 
 | State | Meaning |
 |---|---|
-| `current` | The Node has this Library, and every item is as written |
-| `outdated` | It has another version or another Library, or a newer `kleya-noded` would write it differently. Run `attach` |
-| `drifted` | Something was changed or removed on the Node |
-| `unknown` | This machine does not have the Library that the Node names, or the copy here is not valid |
-| `none` | No Library is attached |
-| `unreachable` | The Node did not answer within 10 seconds, or gave no usable answer |
+| `current` | The Library is there, and every item is as written |
+| `outdated` | Another version or another Library is there, or a newer release of Kleya would write it differently. Run `use` or `attach` |
+| `drifted` | Something was changed, moved or removed |
+| `unknown` | The Library to compare with is not on this machine, or is not valid |
+| `none` | No Library is in use or attached |
+| `unreachable` | The Node did not answer within 10 seconds, or gave no usable answer. For this machine: another command was changing the Library, or a file could not be read. For a project: it is gone |
 
-`status` compares with the Library in `~/.config/kleya/libraries/` that has the name the Node reports. Name one, as in `kleya library status ./team`, to compare with that.
+`status` shows this machine first, then the project of the current directory if it has a Library, and then every paired Node. `--here` leaves the Nodes out and shows all projects, and `--node` shows only the Nodes that you name.
+
+It compares this machine and each project with the directory from which you used the Library, and a Node with the Library in `~/.config/kleya/libraries/` that has the name the Node reports. Name one, as in `kleya library status ./team`, to compare with that.
 
 ## `library.toml`
 
@@ -291,6 +370,8 @@ Kleya's output for a harness is checked with the real program, as far as that wo
 | Antigravity CLI | That it finds the skills, and a call of a tool with and without a permission |
 | Kiro CLI | A run with a login on Linux, and a login with an API key |
 | OMP | A call of a tool by a model |
+| Grok Build | In a project: whether it asks before it starts servers, and that it finds the skills |
+| All | The files of a project on macOS |
 
 ## Files
 

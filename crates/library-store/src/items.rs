@@ -1,8 +1,7 @@
 //! What a report says: one item for each skill, server and file with a problem.
 
 use node_core::library::{
-    harness::directory_of, limits::LIBRARY_REPORT_ITEMS_MAX, LibraryCause, LibraryItem,
-    LibraryItemState as State,
+    limits::LIBRARY_REPORT_ITEMS_MAX, LibraryCause, LibraryItem, LibraryItemState as State,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -45,11 +44,6 @@ pub enum Finding {
 }
 
 impl Items {
-    /// Add a file of a skill or of the plugin directory.
-    pub fn add_file(&mut self, path: &str, finding: Finding) {
-        self.add(directory_of(path).to_owned(), finding);
-    }
-
     pub fn add(&mut self, item: String, finding: Finding) {
         let part = match finding {
             Finding::Gone => return,
@@ -64,7 +58,10 @@ impl Items {
         let parts = self.0.entry(item).or_default();
         parts.states.insert(part);
         if let Finding::Conflict(cause) = finding {
-            parts.cause.get_or_insert(cause);
+            // It says more than the others: without the file, the repository would still have it.
+            if parts.cause.is_none() || cause == LibraryCause::Tracked {
+                parts.cause = Some(cause);
+            }
         }
     }
 
@@ -167,11 +164,29 @@ mod tests {
     }
 
     #[test]
+    fn the_first_cause_counts_unless_the_repository_has_the_path() {
+        let [exists, hidden, tracked] = [
+            LibraryCause::Exists,
+            LibraryCause::Hidden,
+            LibraryCause::Tracked,
+        ]
+        .map(Finding::Conflict);
+        for (parts, cause) in [
+            ([exists, hidden], LibraryCause::Exists),
+            ([exists, tracked], LibraryCause::Tracked),
+            ([tracked, exists], LibraryCause::Tracked),
+        ] {
+            let (list, _) = items(&parts.map(|part| ("a", part))).list(true);
+            assert_eq!(list[0].cause, Some(cause));
+        }
+    }
+
+    #[test]
     fn a_report_names_a_bounded_number_of_items() {
         for (count, shown) in [(63, 63), (64, 64), (65, 64)] {
             let mut items = Items::default();
             for at in 0..count {
-                items.add_file(&format!(".agents/skills/{at}/SKILL.md"), Finding::Create);
+                items.add(format!(".agents/skills/{at}"), Finding::Create);
             }
             let (list, total) = items.list(false);
             assert_eq!((list.len(), total), (shown, count));

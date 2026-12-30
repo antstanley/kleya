@@ -167,10 +167,12 @@ impl Kept {
         self.copy.bring_refs(&self.tools).await.unwrap()
     }
 
-    async fn pass(&self) {
+    /// Run a pass. Returns the first edit in each tree that has any.
+    async fn pass(&self) -> Vec<String> {
         let report = self.copy.pass(LIMIT).await.unwrap();
         assert!(report.has_git_state);
         assert_eq!(report.problems.named(), []);
+        report.edited.into_values().collect()
     }
 
     /// The refs of the daemon by the names that users type, as Git sees them.
@@ -231,7 +233,7 @@ async fn commits_of_others_come_to_the_disk_and_are_no_edits() {
     let age = fs::metadata(&object).unwrap().modified().unwrap().elapsed();
     assert!(age.unwrap_or_default() < Duration::from_secs(3_600));
     let edits = kept.vfs.store().edits().unwrap();
-    kept.pass().await;
+    assert_eq!(kept.pass().await, [""; 0]);
     assert_eq!(kept.vfs.objects_not_on_disk().unwrap().len(), 0);
     assert_eq!(kept.vfs.store().edits().unwrap(), edits);
 

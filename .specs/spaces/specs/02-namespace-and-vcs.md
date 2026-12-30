@@ -183,7 +183,7 @@ The one workspace is the first by name that the host leases, its grant permits, 
 
 - The state in the worktree directory is replaced, except what stays on each host, so branch, index and an unfinished merge or rebase go on where they were. `gitdir` and `commondir` are written by each host itself.
 - Branches and bookmarks become branches of this host. A branch that only the last holder has changed moves, also by a rewrite or deletion, and so does one whose new value contains the local one. A branch counts as deleted only if the contribution has a list of branches, and this host contributed the branch with the same workspace before. One whose commits are missing stays as it is here. If both have changed it differently, or it is checked out in another workspace of this host, the local value stays and the contributed one is kept at `refs/heads/space-diverged/<branch>-<endpoint_short>`. If the branch of the workspace then has another value than the index and the files are from, the worktree's `HEAD` is detached at that commit.
-- Tags and remote-tracking refs are written if this host lacks them, and none is deleted. One that this host has deleted or moved since it had the workspace stays so, unless the last holder has moved it too. A tag that has another value here stays, and the contributed one is kept at `refs/space-diverged/tags/<tag>-<endpoint_short>`. Of two values of a remote-tracking ref, the commit that contains the other is kept, or else the contributed one. The next `git fetch` corrects it. If this host has a ref `refs/heads/space-diverged` or `refs/space-diverged`, below which Git keeps no other, the copy is beside it: `refs/heads/space-diverged-<branch>-<endpoint_short>` with `-` for each `/`.
+- Tags and remote-tracking refs are written if this host lacks them, and none is deleted. One that this host has deleted or moved since it had the workspace stays so, unless the last holder has moved it too. A tag that has another value here stays, and the contributed one is kept at `refs/space-diverged/tags/<tag>-<endpoint_short>`. Of two values of a remote-tracking ref, the commit that contains the other is kept, or else the contributed one. The next `git fetch` corrects it. If this host has a ref `refs/heads/space-diverged` or `refs/space-diverged`, below which Git keeps no other, the copy is beside it: `refs/heads/space-diverged-<branch>-<endpoint_short>` with `-` for each `/`. In a local copy, the disk [may take two names for one](08-local-copy.md#names-that-the-disk-takes-for-one). Then a branch or tag for which it has no room becomes a copy as well, and such a remote-tracking ref is left out. The host contributes all of them under their own names.
 - `jj` operations are added, and their heads come last: in one transaction with all these refs, or in a [local copy](08-local-copy.md) after Git has written the refs. So a program that runs `jj` meanwhile, or a daemon that is killed, never leaves an operation whose refs are still to come. The heads replace those of this host if they contain them. Otherwise both stay, and `jj` merges them in its next command, unless the [trial](#shared-slices) in a copy has shown that it cannot. In that case the operations of this host stay, `status` says so, and the work goes on in a new `jj` workspace from the contributed branches. If none of them leads to the current commit of the workspace, that becomes `refs/heads/space-diverged/<ws>-<endpoint_short>`.
 - The artifacts are published on this host too. One whose path has another content here becomes `<name>.conflict-<endpoint_short>`, and the next one `<name>.conflict-<endpoint_short>-2`. If this host has a file where the contribution has a directory, the directory gets such a name. A name that would be longer than 255 bytes loses its end before the suffix. Such copies can be deleted, unlike other published artifacts.
 
@@ -265,6 +265,25 @@ An agent that merges the work of limited agents, such as an orchestrator or a me
 - **Renew the grant.** It expires like any other, after at most 30 days. `kleya space attach <name> --node <handle> --shared-write --grant-ttl-hours <hours>` renews it; only a holder of the root key can do so. Repeat the other options too, because every attach sets them anew: a grant without `--shared-write` takes full access away. `kleya node harness --space` leaves a live grant alone and does not renew it.
 
 An agent that only assigns or follows work needs no full access, unless it writes to `shared/` outside `claims/`.
+
+---
+
+## Beginning in a workspace
+
+A new workspace is an empty directory. A program finds the repository of the Space in it only once it is a Git worktree. `jj` then works on the same Git repository:
+
+| `vcs` | What makes the checkout of `<revision>`, in `repo/` | Then, in `ws/<ws>/` |
+|---|---|---|
+| `git` | `git worktree add -b <ws> ../ws/<ws> <revision>`: a new branch with the name of the workspace. If that branch exists and is at `<revision>`, `git worktree add ../ws/<ws> <ws>` | — |
+| `jj`, `both` | `git worktree add --detach ../ws/<ws> <revision>`. No branch is checked out, because a branch that is does not follow other hosts | `jj git init --colocate` |
+
+In a Space without a commit there is no revision. A new project begins with `git worktree add --orphan -b main ../ws/<ws>`, and with `jj git init --colocate` after it.
+
+**`jj` has a repository of its own in the workspace**, `ws/<ws>/.jj/repo/`, whose Git repository is that of the Space. Its commits and bookmarks are commits and branches in `repo/.git/`, and reach other hosts [like these](#contributions). Its operations are files of the workspace, and move with it.
+
+**A repository of its own**, on the other hand, is any other one at the top of a workspace: a directory `.git`, a file `.git` that names no worktree in `repo/.git/worktrees/`, or a `jj` repository whose Git repository is neither that of the Space nor the one that `.git` names. Its commits are only files of the workspace: no other host shows them. `kleya` changes nothing about it, and `kleya space status` says so. One in a directory further down is not looked for, because a test or a tool can make many of them.
+
+**`jj git init` in `repo/`** fails with `The target repo already exists`. That is intended: a checkout there would have no place for its files, since [nothing can be created in `repo/`](#directory-layout-and-slice-routing).
 
 ---
 
@@ -363,6 +382,9 @@ Before an NFS client replaces or removes a file that a program has open, it rena
 - *Check contributed objects.* **Download and verify them before Git can see them.** Git looks in packs before loose objects, so a writer could otherwise replace a file in the history of others. The cost is that contributions do not hydrate on demand.
 - *Never move the branch of another workspace.* **Keep the contributed value beside it.** Moving it would make the next commit there undo the other host's work without a word.
 - *Hooks and config stay on the host.* **Both can run commands.** Sharing them would let a writer run code on every other host.
+- *A repository of `jj` for each workspace.* **`jj git init --colocate` in the worktree**, and not `jj workspace add` from a repository of the Space. It is one command that a user can type, and Kleya itself is developed that way in a Space. What is lost is one operation log for all workspaces, which [a change spec](../../changes/2026-12-26-space_repository.md) would bring.
+- *A new branch only with `git`.* **`jj` gets a detached `HEAD`.** A branch that is checked out does not follow other hosts, and `jj` would set its bookmark back. With Git alone, commits on a detached `HEAD` are easily lost.
+- *The empty directories in `repo/.jj/repo/` stay.* **The message of `jj` is explained, not avoided.** Without them, the operations of other hosts would have no place, and `jj git init` in `repo/` would succeed and then fail at the first file.
 
 **Open questions**
 

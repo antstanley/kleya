@@ -5,14 +5,20 @@ use super::{
     items::{Finding, Items},
     merge::{fields_of, is_as_written, Sides},
     record::{
-        digest, entry_digest, ConfigRecord, FileRecord, Record, Seen, SeenFile, Source, VERSION,
+        digest, entry_digest, ConfigRecord, FileRecord, Record, Seen, SeenFile, SetRecord, Source,
+        VERSION,
     },
-    tree::{Found, Tree},
+    tree::Found,
+};
+use crate::{
+    home::Home,
+    ignore::{usable, IgnoreRecord},
+    places::Places,
 };
 use kleya_core::{Error, Result};
 use node_core::library::{
     config::{is_strict_json, ConfigFile, Edited, Entry, Fields},
-    harness::{config_names, rival_keys, second_file, ConfigTable, FileSource, Rendered},
+    harness::{rival_keys, second_file, ConfigTable, FileSource, Rendered, IGNORE_FILE},
     limits::{LIBRARY_BUNDLE_BYTES_MAX, LIBRARY_CONFIG_BYTES_MAX},
     machine::{directories_to, managed, moved, Managed},
     Library, LibraryCause, LibraryServerName,
@@ -28,8 +34,12 @@ pub struct Plan {
     pub seen: Seen,
 }
 
-/// The files of a Library, before anything on the disk is known.
-pub fn files(library: &Library, rendered: &Rendered) -> Result<BTreeMap<String, FileRecord>> {
+/// The files of a Library by their real paths, before anything on the disk is known.
+pub fn files(
+    library: &Library,
+    rendered: &Rendered,
+    places: &Places,
+) -> Result<BTreeMap<String, FileRecord>> {
     let mut files = BTreeMap::new();
     for (path, file) in &rendered.files {
         let (bytes, source) = match &file.source {
@@ -52,7 +62,8 @@ pub fn files(library: &Library, rendered: &Rendered) -> Result<BTreeMap<String, 
             mode: mode(file.executable),
             source,
         };
-        files.insert(path.clone(), record);
+        // Two places can be one directory, and both then get the same skills.
+        files.insert(places.real(path), record);
     }
     Ok(files)
 }
@@ -67,15 +78,19 @@ pub fn entries(table: &ConfigTable) -> BTreeMap<LibraryServerName, Fields> {
 
 /// Follow a configuration file that the user has given its other name. `configs` has something for
 /// each file by its path.
-pub fn follow_names<T>(home: &Tree, configs: &mut BTreeMap<String, T>) -> Result<()> {
+pub fn follow_names<T>(
+    home: &Home,
+    places: &Places,
+    configs: &mut BTreeMap<String, T>,
+) -> Result<()> {
     for path in configs.keys().cloned().collect::<Vec<_>>() {
         if exists(home, &path)? {
             continue;
         }
-        for other in config_names(&path).unwrap_or_default() {
-            if !configs.contains_key(*other) && exists(home, other)? {
+        for other in places.real_names(places.names(&path).unwrap_or_default()) {
+            if !configs.contains_key(&other) && exists(home, &other)? {
                 if let Some(config) = configs.remove(&path) {
-                    configs.insert((*other).to_owned(), config);
+                    configs.insert(other, config);
                 }
                 break;
             }
@@ -84,51 +99,21 @@ pub fn follow_names<T>(home: &Tree, configs: &mut BTreeMap<String, T>) -> Result
     Ok(())
 }
 
-fn exists(home: &Tree, path: &str) -> Result<bool> {
+fn exists(home: &Home, path: &str) -> Result<bool> {
     Ok(home.read(path, 0)? != Found::Absent)
 }
 
 /// The record that this Library will have, and conflicts that keep it from being known.
 pub fn next_record(
-    home: &Tree,
+    home: &Home,
     library: &Library,
     rendered: &Rendered,
     old: Option<&Record>,
+    set: Option<SetRecord>,
 ) -> Result<(Record, Items)> {
-    let mut items = Items::default();
-    let mut configs = BTreeMap::new();
-    for table in &rendered.tables {
-        let mut present = Vec::new();
-        for path in table.files {
-            if exists(home, path)? {
-                present.push(*path);
-            }
-        }
-        if present.len() > 1 {
-            for path in present {
-                items.add(path.to_owned(), Finding::Conflict(LibraryCause::Ambiguous));
-            }
-            continue;
-        }
-        let known = old.and_then(|old| {
-            let mut names = table.files.iter();
-            names.find_map(|path| old.configs.get_key_value(*path))
-        });
-        let path = present
-            .first()
-            .copied()
-            .or(known.map(|(path, _)| path.as_str()));
-        let path = path.unwrap_or(table.files[0]);
-        let known = known
-            .filter(|_| !present.is_empty())
-            .map(|(_, config)| config);
-        match config_record(home, path, table, known)? {
-            Ok(config) => {
-                configs.insert(path.to_owned(), config);
-            }
-            Err(cause) => items.add(path.to_owned(), Finding::Conflict(cause)),
-        }
-    }
+    let places = set.as_ref().map(|set| set.places.clone());
+    let places = places.unwrap_or_default();
+    let (configs, items) = next_configs(home, rendered, old, &places)?;
     let digest = library.digest().clone();
     let previous = match old {
         Some(old) if old.digest == digest => old.previous.clone(),
@@ -140,16 +125,67 @@ pub fn next_record(
         digest,
         previous,
         plugins: library.index().plugins.clone(),
-        files: files(library, rendered)?,
+        files: files(library, rendered, &places)?,
         configs,
         directories: old.map_or_default(|old| old.directories.clone()),
+        set,
     };
-    record.directories.extend(new_directories(home, &record)?);
+    record
+        .directories
+        .extend(new_directories(home, old, &record)?);
     Ok((record, items))
 }
 
+/// The entries of every configuration file by its real path.
+fn next_configs(
+    home: &Home,
+    rendered: &Rendered,
+    old: Option<&Record>,
+    places: &Places,
+) -> Result<(BTreeMap<String, ConfigRecord>, Items)> {
+    let mut items = Items::default();
+    let mut configs = BTreeMap::new();
+    for table in &rendered.tables {
+        let names = places.real_names(table.files);
+        let mut present = Vec::new();
+        for path in &names {
+            if exists(home, path)? {
+                present.push(path);
+            }
+        }
+        if present.len() > 1 {
+            for path in present {
+                let conflict = Finding::Conflict(LibraryCause::Ambiguous);
+                items.add(places.shown(path, ""), conflict);
+            }
+            continue;
+        }
+        let known = old.and_then(|old| {
+            let mut names = names.iter();
+            names.find_map(|path| old.configs.get_key_value(path))
+        });
+        let path = present.first().copied().or(known.map(|(path, _)| path));
+        let path = path.unwrap_or(&names[0]);
+        let known = known
+            .filter(|_| !present.is_empty())
+            .map(|(_, config)| config);
+        let config = match config_record(home, path, table, known)? {
+            // Links can make one file of the settings of two harnesses, which nobody can read.
+            Ok(_) if configs.contains_key(path) => Err(LibraryCause::Path),
+            config => config,
+        };
+        match config {
+            Ok(config) => {
+                configs.insert(path.clone(), config);
+            }
+            Err(cause) => items.add(places.shown(path, ""), Finding::Conflict(cause)),
+        }
+    }
+    Ok((configs, items))
+}
+
 fn config_record(
-    home: &Tree,
+    home: &Home,
     path: &str,
     table: &ConfigTable,
     known: Option<&ConfigRecord>,
@@ -177,8 +213,8 @@ fn config_record(
 }
 
 /// Read a configuration file within its limit.
-pub fn read_config(home: &Tree, path: &str) -> Result<Edited<Option<Vec<u8>>>> {
-    Ok(match home.read(path, LIBRARY_CONFIG_BYTES_MAX)? {
+pub fn read_config(home: &Home, path: &str) -> Result<Edited<Option<Vec<u8>>>> {
+    Ok(match home.read_config(path)? {
         Found::Absent => Ok(None),
         Found::File { bytes, .. } => Ok(Some(bytes)),
         Found::Large { .. } => Err(LibraryCause::Size),
@@ -186,9 +222,20 @@ pub fn read_config(home: &Tree, path: &str) -> Result<Edited<Option<Vec<u8>>>> {
     })
 }
 
-fn new_directories(home: &Tree, record: &Record) -> Result<BTreeSet<String>> {
+fn new_directories(home: &Home, old: Option<&Record>, record: &Record) -> Result<BTreeSet<String>> {
     let needed: BTreeSet<&str> = record.paths().flat_map(directories_to).collect();
     let mut new = BTreeSet::new();
+    if home.is_careful {
+        // The directory of a new skill is refused if somebody has one. If it is there, it is the
+        // rest of an earlier set, and goes with this one.
+        let places = record.places();
+        let is_new = |path: &&String| old.is_none_or(|old| !old.files.contains_key(*path));
+        for path in record.files.keys().filter(is_new) {
+            let own = places.directory_of(path);
+            let ways = directories_to(path).filter(|way| way.len() >= own.len());
+            new.extend(ways.map(str::to_owned));
+        }
+    }
     for directory in needed {
         if !home.has_directory(directory)? {
             new.insert(directory.to_owned());
@@ -201,13 +248,18 @@ impl Plan {
     /// Compare every item of both records with the disk. With `force`, what somebody has changed
     /// is overwritten.
     pub fn new(
-        home: &Tree,
+        home: &Home,
         old: Option<&Record>,
         next: Option<&Record>,
         force: bool,
     ) -> Result<Self> {
         let mut plan = Self::default();
         let records = || old.into_iter().chain(next);
+        let places = [next, old].map(|record| record.map_or_default(Record::places));
+        let places_with = |path: &String| {
+            let is_new = next.is_some_and(|next| next.files.contains_key(path));
+            &places[usize::from(!is_new)]
+        };
         let paths: BTreeSet<&String> = records().flat_map(|record| record.files.keys()).collect();
         for path in paths {
             let file = |record: Option<&'_ Record>| {
@@ -215,13 +267,35 @@ impl Plan {
             };
             let found = home.read(path, LIBRARY_BUNDLE_BYTES_MAX)?;
             let mut finding = assess_file(&found, file(old).as_ref(), file(next).as_ref());
+            if is_ignore_file(path)
+                && file(old).is_none()
+                && file(next).is_some_and(|next| next.is_at(&found))
+            {
+                // It stayed when an earlier set went, because something was beside it.
+                finding = Finding::Create;
+            }
             if force && matches!(finding, Finding::Modified | Finding::Missing) {
                 plan.seen
                     .files
                     .extend(SeenFile::of(&found).map(|seen| (path.clone(), seen)));
                 finding = forced(finding, file(next).is_some());
             }
-            plan.items.add_file(path, finding);
+            let places = places_with(path);
+            let directory = places.directory_of(path);
+            plan.items.add(places.shown(directory, ""), finding);
+        }
+        if let Some(next) = next.filter(|_| home.is_careful) {
+            plan.compare_directories(home, old, next, &places[0])?;
+        }
+        let paths = records().flat_map(|record| record.ignores().map(|(path, _)| path));
+        for path in paths.collect::<BTreeSet<_>>() {
+            let found = home.read(path, LIBRARY_CONFIG_BYTES_MAX)?;
+            let sides = [old, next].map(|record| record.and_then(|record| record.ignore(path)));
+            let mut finding = assess_ignore(&found, sides);
+            if force && finding == Finding::Missing {
+                finding = Finding::Create;
+            }
+            plan.items.add(path.clone(), finding);
         }
         let paths: BTreeSet<&String> = records().flat_map(|record| record.configs.keys()).collect();
         for path in paths {
@@ -230,9 +304,36 @@ impl Plan {
         Ok(plan)
     }
 
+    /// Refuse the directory of a new skill or plugin if somebody has one with its name.
+    fn compare_directories(
+        &mut self,
+        home: &Home,
+        old: Option<&Record>,
+        next: &Record,
+        places: &Places,
+    ) -> Result<()> {
+        let directories = |record: &Record| -> BTreeSet<String> {
+            let all = record.files.keys().map(|path| places.directory_of(path));
+            all.map(str::to_owned).collect()
+        };
+        let known = old.map_or_default(directories);
+        for directory in directories(next).difference(&known) {
+            let ignore = format!("{directory}/{IGNORE_FILE}");
+            let has_ignore_file = match next.files.get(&ignore) {
+                Some(file) => file.is_at(&home.read(&ignore, LIBRARY_CONFIG_BYTES_MAX)?),
+                None => false,
+            };
+            if home.is_taken(directory, has_ignore_file)? {
+                let conflict = Finding::Conflict(LibraryCause::Exists);
+                self.items.add(places.shown(directory, ""), conflict);
+            }
+        }
+        Ok(())
+    }
+
     fn compare_config(
         &mut self,
-        home: &Tree,
+        home: &Home,
         path: &str,
         (old, next): (Option<&Record>, Option<&Record>),
         force: bool,
@@ -246,15 +347,18 @@ impl Plan {
             to: to.as_ref(),
             seen: None,
         };
+        let record = next.filter(|_| to.is_some()).or(old);
+        let places = record.map_or_default(Record::places);
         let assessed = match read_config(home, path)? {
-            Ok(bytes) => self.assess_entries(path, bytes.as_deref(), sides, force),
+            Ok(bytes) => self.assess_entries((path, &places), bytes.as_deref(), sides, force),
             Err(cause) => Err(cause),
         };
         if let Err(cause) = assessed {
-            self.items.add(path.to_owned(), Finding::Conflict(cause));
+            let item = places.shown(path, "");
+            self.items.add(item, Finding::Conflict(cause));
         }
-        if let (Some(to), Some(second)) = (&to, second_file(path)) {
-            self.compare_second(home, second, from.as_ref(), to)?;
+        if let (Some(to), Some(second)) = (&to, second_file(&places.named(path))) {
+            self.compare_second(home, (second, &places), from.as_ref(), to)?;
         }
         Ok(())
     }
@@ -263,8 +367,8 @@ impl Plan {
     /// not read that file, but the harness may, nobody knows what would be hidden.
     fn compare_second(
         &mut self,
-        home: &Tree,
-        second: &str,
+        home: &Home,
+        (second, places): (&str, &Places),
         from: Option<&ConfigRecord>,
         to: &ConfigRecord,
     ) -> Result<()> {
@@ -274,17 +378,26 @@ impl Plan {
         if new.peek().is_none() {
             return Ok(());
         }
-        let bytes = match read_config(home, second)? {
-            Ok(bytes) => bytes.unwrap_or_default(),
+        let second = places.real(second);
+        // Kleya only reads it, so it may have a second name.
+        let found = match home.read(&second, LIBRARY_CONFIG_BYTES_MAX)? {
+            Found::Absent => Ok(Vec::new()),
+            Found::File { bytes, .. } => Ok(bytes),
+            Found::Large { .. } => Err(LibraryCause::Size),
+            Found::Refused(cause) => Err(cause),
+        };
+        let bytes = match found {
+            Ok(bytes) => bytes,
             Err(cause) => {
-                self.items.add(second.to_owned(), Finding::Conflict(cause));
+                let item = places.shown(&second, "");
+                self.items.add(item, Finding::Conflict(cause));
                 return Ok(());
             }
         };
         let keys: Vec<&str> = to.keys.iter().map(String::as_str).collect();
         let hidden = second_servers(&bytes, &keys);
         for name in new.filter(|name| hidden.contains(name.as_str())) {
-            let item = format!("{second}#{}.{name}", keys.join("."));
+            let item = places.shown(&second, &format!("#{}.{name}", keys.join(".")));
             self.items
                 .add(item, Finding::Conflict(LibraryCause::Exists));
         }
@@ -293,7 +406,7 @@ impl Plan {
 
     fn assess_entries(
         &mut self,
-        path: &str,
+        (path, places): (&str, &Places),
         bytes: Option<&[u8]>,
         sides: Sides<'_>,
         force: bool,
@@ -308,7 +421,7 @@ impl Plan {
             let (from, to) = (fields_of(sides.from, name), fields_of(sides.to, name));
             let mut finding = assess_entry(entry.as_ref(), from, to);
             if finding == Finding::Create {
-                if let Some(rival) = rival_keys(path) {
+                if let Some(rival) = rival_keys(&places.named(path)) {
                     if file.has_server_at(rival, name)? {
                         finding = Finding::Conflict(LibraryCause::Exists);
                     }
@@ -322,8 +435,8 @@ impl Plan {
                 finding,
                 Finding::Conflict(_) | Finding::Modified | Finding::Missing
             );
-            self.items
-                .add(format!("{path}#{}.{name}", keys.join(".")), finding);
+            let entry = format!("#{}.{name}", keys.join("."));
+            self.items.add(places.shown(path, &entry), finding);
         }
         if !is_refused {
             // Whether the file can take it.
@@ -366,6 +479,34 @@ fn second_servers(bytes: &[u8], keys: &[&str]) -> BTreeSet<String> {
     }
     let names = table.and_then(Value::as_object).into_iter();
     names.flat_map(|table| table.keys().cloned()).collect()
+}
+
+/// Whether `path` is an ignore file in the directory of a skill or plugin. No skill has one of its
+/// own.
+pub fn is_ignore_file(path: &str) -> bool {
+    path.rsplit('/').next() == Some(IGNORE_FILE)
+}
+
+/// Compare an ignore file with the lines that Kleya has added, and with those that it will add.
+fn assess_ignore(found: &Found, [old, next]: [Option<&IgnoreRecord>; 2]) -> Finding {
+    let now = match found {
+        Found::File { bytes, .. } => bytes.as_slice(),
+        _ => &[],
+    };
+    let is_in = |record: Option<&IgnoreRecord>| record.is_some_and(|record| record.is_in(now));
+    match (old, next) {
+        (_, None) if is_in(old) => Finding::Remove,
+        (_, None) => Finding::Gone,
+        (Some(_), Some(_)) if is_in(next) => Finding::Same,
+        (Some(_), Some(_)) if is_in(old) => Finding::Update,
+        (Some(_), Some(_)) => match found {
+            Found::Refused(cause) => Finding::Conflict(*cause),
+            Found::Large { .. } => Finding::Conflict(LibraryCause::Size),
+            Found::Absent | Found::File { .. } => Finding::Missing,
+        },
+        (None, Some(_)) if is_in(next) => Finding::Create,
+        (None, Some(_)) => usable(found).map_or_else(Finding::Conflict, |_| Finding::Create),
+    }
 }
 
 const fn forced(finding: Finding, is_wanted: bool) -> Finding {

@@ -23,7 +23,7 @@ You can give these to every command. They count more than environment variables 
 - **Stdout:** Result payloads only (tables, lines, child stdout, or versioned JSON envelopes).
 - **Stderr:** Diagnostics (`tracing`), confirmation prompts (`[y/N]`), session consent prompts, and progress hints.
 - **`--json` envelopes:** Every `--json` subcommand prints a single versioned JSON document on stdout (`"version": "1"`):
-  - List commands (`list --json`, `status --json`, `cap list --json`, `node provider list --json`, `space ws list --json`, `space artifact list --json`, `space quarantine list --json`, `space members --json`, `library attach --json`, `library detach --json`, `library status --json`) emit `{"version": "1", "items": [...]}` (including when empty).
+  - List commands (`list --json`, `status --json`, `cap list --json`, `node provider list --json`, `space ws list --json`, `space artifact list --json`, `space quarantine list --json`, `space members --json`, `library use --json`, `library attach --json`, `library detach --json`, `library status --json`) emit `{"version": "1", "items": [...]}` (including when empty).
   - Single-object commands (`node revoke --json`, `space status --json`, `space verify-commit --json`, `creds status --json`, `library check --json`, `update --check --json`) emit `{"version": "1", "data": {...}}`.
 - **Control characters are shown, not sent to your terminal.** Names, reasons and paths can come from a Node, a plugin or a bucket. In everything `kleya` prints, a line feed, carriage return or tab in such a value appears as `\n`, `\r` or `\t`, and other control characters and bidirectional controls as `\u001b` and the like. A list row therefore always has the same number of columns. Text in any language is printed as it is.
 - **Use `--json` for exact values.** Text output is for reading. JSON output escapes the same characters, and a parser restores them.
@@ -588,6 +588,8 @@ Shows Space name, `space_id`, mount state, mountpoint, online peer count, leased
 
 `store_dir=` is the directory that has the local store. If the [configuration](spaces.md#put-the-local-store-on-another-disk) names another one, `configured_store_dir=` shows it. `--json` always has both as `store_dir` and `configured_store_dir`. If the directory is not there, the command exits `2`.
 
+A line on stderr names each workspace that [has a repository of its own](troubleshooting.md#a-workspace-has-a-repository-of-its-own), whose commits no other host sees. `--json` has `checkouts` in place of that: the branch to begin at (`branch`) and the `workspaces` that are `empty` or have an `own-repository`. It is `null` if the Space is not mounted or `kleya-spaced` is older.
+
 One line for each workspace has its `state`, `unflushed_files`, `unflushed_bytes`, `last_flush` and `last_error`:
 
 | State | Meaning |
@@ -638,12 +640,15 @@ The place goes to stdout, and progress to stderr. `--json` prints `space_name`, 
 
 ```text
 kleya space ws attach <NAME> <WS> [--lease-mode strict|optimistic] [--takeover]
+                      [--from <REVISION>]
 kleya space ws flush <NAME> <WS>
 kleya space ws release <NAME> <WS>
 kleya space ws list <NAME> [--json]
 ```
 
 - `attach`: creates or leases `<WS>` (`--lease-mode` defaults to the mode with which the Space was last mounted or attached on this host, or else `strict`). `--takeover` takes the workspace from another host, for example one that is gone.
+- `attach --from <REVISION>`: also checks out a branch, tag or commit in the workspace, which must be empty. In a Space made for `jj`, as by default, the workspace is then [ready for `jj`](spaces.md#begin-with-jj), and needs `jj` 0.48.0 or newer. With `--vcs git`, it is on a new branch with the name of the workspace. Exits `2` if there is no such revision, the workspace has files, or the Space is not mounted here, and `74` if `git` or `jj` fails. If it fails or you interrupt it (`130`), what it has made is removed and the workspace stays attached. It never removes or replaces a file of yours.
+- `attach` without `--from` says on stderr if the workspace is empty, with the command that fills it. So do `kleya space mount --ws`, `kleya space attach`, `kleya launch --space` and `kleya node harness --space`.
 - `flush`: waits until every edit made so far is in the bucket. Edits are also [stored in the background](spaces.md#when-edits-are-stored), so this is only needed to be certain. If you interrupt it, it exits `130` and the flush goes on. Exits `74` if the edits cannot be stored, and `75` if another host has taken the workspace.
 - Ctrl-C while `attach` or `release` waits for `kleya-spaced` exits `130`. The daemon goes on, and `kleya space status` shows the result.
 - `release`: makes the workspace read-only, flushes its edits and releases the S3 lease. If it fails, the workspace is writable again and still held. Commits made here go with it, and the release fails if they cannot be stored. Names what a host that attaches the workspace does not get, such as a stash.
@@ -964,6 +969,35 @@ Validates a Library and prints its digest, skills, servers with their commands, 
 
 An invalid Library exits `2` and names the first rule that it breaks. A file that cannot be read exits `74`.
 
+### `kleya library use`
+
+```text
+kleya library use <LIBRARY> [--project[=DIR]] [--harness NAME]... [--follow-links]
+                  [--dry-run] [--force] [--json]
+kleya library use --none [--project[=DIR]] [--dry-run] [--force] [--json]
+```
+
+[Gives a Library to the coding harnesses on this machine](library.md#use-it-on-this-machine), in place of the one in use. `--none` removes it and brings back what was there before. Needs no Node, starts no daemon and ignores `default_library`.
+
+| Option | Effect |
+|---|---|
+| `--none` | Remove the Library in use. Without one, this is a success |
+| `--project[=DIR]` | Only for the [project](library.md#use-it-in-one-project) that `DIR` is in. Default: the current directory. Not with `--follow-links` |
+| `--harness <NAME>` | Only for this harness of the Library: `antigravity`, `claude-code`, `codex`, `grok`, `kiro`, `omp` or `opencode`. Repeat it for more. Default: all |
+| `--follow-links` | Write through your own symlinks, for example from `~/.codex` into a repository. Needed once for each link |
+| `--dry-run` | Print what would change, and change nothing |
+| `--force` | Also overwrite or remove what was changed since Kleya wrote it. Never replaces what Kleya did not write |
+
+The rows are those of `attach`, with `this machine` or the root of the project in place of the Node.
+
+| Exit | Meaning |
+|---|---|
+| `0` | Done, or a `--dry-run` without a conflict |
+| `1` | The Library is in use, but a program is missing, or a server that needs a credential was left out |
+| `2` | The Library is not valid, or something is [in the way](troubleshooting.md#kleya-library-use-is-refused-exit-2). With `--project`, also if the directory cannot be a project or its history cannot be searched. Nothing was changed |
+| `74` | Another command is changing the Library, or a write failed and the earlier state is back |
+| `130` | Interrupted. Before the first write nothing was changed, and after it the change was completed |
+
 ### `kleya library attach` and `kleya library detach`
 
 ```text
@@ -995,12 +1029,12 @@ If Nodes end differently, the first of `74`, `2` and `1` is the exit code.
 ### `kleya library status`
 
 ```text
-kleya library status [<LIBRARY>] [--node HANDLE...] [--json]
+kleya library status [<LIBRARY>] [--here] [--node HANDLE...] [--json]
 ```
 
-Shows each named Node, or every paired one, as `current`, `outdated`, `drifted`, `unknown`, `none` or `unreachable`, with the rows of `attach` for what is wrong. See the [Library Guide](library.md#status). Exits `0` if every Node is `current` with nothing missing, `74` if one is `unreachable`, and otherwise `1`. A Node without a Library counts only if you name it.
+Shows this machine, the project of the current directory if it has a Library, and every paired Node, or with `--here` only this machine and all its projects, or with `--node` only the named Nodes, as `current`, `outdated`, `drifted`, `unknown`, `none` or `unreachable`, with the rows of `attach` for what is wrong. See the [Library Guide](library.md#status). Exits `0` if all are `current` with nothing missing, `74` if one is `unreachable`, and otherwise `1`. A Node without a Library counts only if you name it, and this machine only with `--here`. Without a paired Node, no daemon is started.
 
-`--json` of all three emits items with `node`, `state` (null for a change that was not made), `report` (null if the Node gave none) and `reason`.
+`--json` of `use`, `attach`, `detach` and `status` emits items with `place` (`machine`, `project` or `node`), `node` (null except for a Node), `path` (the home directory of this machine or the root of the project, null for a Node), `state` (null for a change that was not made), `report` (null if there is none) and `reason`.
 
 ---
 
@@ -1052,7 +1086,7 @@ A command that runs a program, such as `kleya node exec`, returns the exit code 
 | Code | Meaning |
 |---|---|
 | `0` | Success |
-| `1` | The command ran, and something needs attention or is not done. stderr or the output names it. For example `kleya status` found a problem, `space verify-commit` found no valid signature, `space recover` found records that fail, `space members` could not read a record, `space revoke`, `space rotate-keys` or `node revoke` have a step left, or a Library was attached whose program is missing. Rarely: the start script of a Node is larger than the 16 KiB that AWS allows |
+| `1` | The command ran, and something needs attention or is not done. stderr or the output names it. For example `kleya status` found a problem, `space verify-commit` found no valid signature, `space recover` found records that fail, `space members` could not read a record, `space revoke`, `space rotate-keys` or `node revoke` have a step left, or a Library is attached or in use and a program or credential is missing. Rarely: the start script of a Node is larger than the 16 KiB that AWS allows |
 | `2` | Invalid config, flags, document, destination exists without `--force`, a memory limit that the Node cannot keep, missing/disabled capability or provider, a binary Kleya does not publish named for install or update, `cap update --node` or `node update` without a suitable local binary, a Space grant that has expired or was revoked, a Space whose access records are in conflict, or non-TTY `update` without `--yes` |
 | `3` | Target Node, binding, default VPC, or subnet not found |
 | `4` | Multiple Nodes matched the handle |

@@ -4,7 +4,7 @@ Kleya gives you and your coding agents remote machines to work on, without SSH, 
 
 - **[Nodes](docs/nodes.md)** are remote machines. Start one in AWS when you need it, or connect a Linux or Mac machine that you have. Then run commands, coding agents and builds on it from your own machine.
 - **[Spaces](docs/spaces.md)** are encrypted folders that several machines share. You open the same repository on your laptop and on every Node. The files are stored in your own S3 bucket.
-- **[Library](docs/library.md)** is one list of the skills, MCP servers and plugins that your coding agents should have. Kleya sets them up on your Nodes for Claude Code, Codex, OpenCode, Grok Build, Antigravity CLI, Kiro CLI and OMP.
+- **[Library](docs/library.md)** is one list of the skills, MCP servers and plugins that your coding agents should have. Kleya sets them up on your own machine and on your Nodes for Claude Code, Codex, OpenCode, Grok Build, Antigravity CLI, Kiro CLI and OMP.
 
 All connections between your machines are encrypted, also against a future quantum computer. [Networking & Encryption](docs/networking.md) says how.
 
@@ -106,10 +106,12 @@ kleya space mount work --ws main
 kleya --provider aws --region eu-west-1 launch --name worker --space work --ws agent-1
 ```
 
-**Give your agents the same tools.** Write a [Library](docs/library.md#quick-start) once, check it, and put it on a Node that runs:
+**Give your agents the same tools.** Write a [Library](docs/library.md#quick-start) once, check it, use it here, and put it on a Node that runs:
 
 ```bash
 kleya library check team
+kleya library use team
+kleya library use data --project      # only in this project, and never in a commit
 kleya library attach team --node dev
 ```
 
@@ -130,7 +132,7 @@ Read the guides at [`https://kleya.dev`](https://kleya.dev) or here:
 | [Getting Started](docs/getting-started.md) | Install Kleya, start or connect your first Node, make your first Space and Library, and update |
 | [Nodes Guide](docs/nodes.md) | Nodes in AWS and your own machines, running programs and jobs, copying files, memory limits, updating and ending Nodes |
 | [Spaces Guide](docs/spaces.md) | Making and opening a Space, working in it with several agents, commits, working offline, and getting edits back |
-| [Library Guide](docs/library.md) | Skills, MCP servers and plugins for coding agents, and how to put them on Nodes |
+| [Library Guide](docs/library.md) | Skills, MCP servers and plugins for coding agents, on your machine and on Nodes |
 | [AWS Setup](docs/aws-setup.md) | What Kleya makes in your AWS account, the permissions it needs, and how to remove it |
 | [Credentials Guide](docs/credentials.md) | Giving programs on a Node a login or a secret |
 | [Configuration](docs/configuration.md) | The configuration file, the files that Kleya keeps, and environment variables |

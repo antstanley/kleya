@@ -1,9 +1,13 @@
 //! `kleya library ...`: a set of skills, MCP servers and plugins for coding harnesses.
 
+mod advice;
 mod files;
+mod here;
 mod launch;
 pub(crate) mod mounts;
 mod nodes;
+mod project;
+mod repository;
 mod show;
 mod status;
 
@@ -17,7 +21,8 @@ pub(crate) use launch::LaunchLibrary;
 use node_core::library::{
     assemble, limits::LIBRARY_MANIFEST_BYTES_MAX, Library, LibraryManifest, LibrarySources, Note,
 };
-use std::path::PathBuf;
+use status::{combined, LibraryNodeStatus, REFUSED};
+use std::path::{Path, PathBuf};
 use tokio_util::sync::CancellationToken;
 
 const MANIFEST_FILE: &str = "library.toml";
@@ -62,27 +67,54 @@ async fn execute(
             let nodes = nodes::Nodes::named(&change.nodes, cli, cfg, cancel).await?;
             nodes::detach(cfg, &nodes, change, cancel).await
         }
+        LibraryCommand::Use(args) => here::change(args, cancel).await,
         LibraryCommand::Status {
             library,
+            here,
             nodes,
             json,
         } => {
             let library = library.as_deref().map(load).transpose()?;
-            let nodes = if nodes.is_empty() {
-                nodes::Nodes::paired()?
+            let library = library.map(|(library, _)| library);
+            let asked = if *here {
+                None
+            } else if nodes.is_empty() {
+                Some(nodes::Nodes::paired()?)
             } else {
-                nodes::Nodes::named(nodes, cli, cfg, cancel).await?
+                Some(nodes::Nodes::named(nodes, cli, cfg, cancel).await?)
             };
-            nodes::status(
-                cfg,
-                &nodes,
-                library.map(|(library, _)| library),
-                *json,
-                cancel,
-            )
-            .await
+            let mut results = Vec::new();
+            if nodes.is_empty() {
+                let places = here::status(library.as_ref(), *here, cancel).await?;
+                results.extend(places.into_iter().map(|place| {
+                    let code = place.code_of_status(*here);
+                    (place, code)
+                }));
+            }
+            if let Some(asked) = &asked {
+                let Some(answers) = nodes::status(cfg, asked, library, cancel).await? else {
+                    return Ok(nodes::INTERRUPTED);
+                };
+                results.extend(answers);
+            }
+            show_status(results, *json)
         }
     }
+}
+
+/// Print every place, and return the exit code for all of them.
+fn show_status(results: Vec<(LibraryNodeStatus, i32)>, json: bool) -> Result<i32> {
+    let (results, codes): (Vec<_>, Vec<_>) = results.into_iter().unzip();
+    if json {
+        envelope::print_json_list(&results)?;
+    } else {
+        results
+            .iter()
+            .try_for_each(LibraryNodeStatus::print_status)?;
+    }
+    let code = combined(&codes);
+    debug_assert_ne!(code, REFUSED);
+    Ok(code)
 }
 
 fn invalid(reason: impl Into<String>) -> Error {
@@ -94,14 +126,20 @@ fn invalid(reason: impl Into<String>) -> Error {
 /// Read, validate and pack the Library that `argument` names. Changes nothing.
 pub fn load(argument: &str) -> Result<(Library, Vec<Note>)> {
     let (path, expected) = locate(argument)?;
+    load_from(&path, expected.as_ref())
+}
+
+/// Read, validate and pack the Library in the directory `path`, which must have the name
+/// `expected` if there is one.
+fn load_from(path: &Path, expected: Option<&LibraryName>) -> Result<(Library, Vec<Note>)> {
     // Before anything looks at the path, because a Space whose daemon is gone never answers.
-    mounts::refuse_path_into_space(&path)?;
-    let dir = LibraryDir::open(&path)?;
+    mounts::refuse_path_into_space(path)?;
+    let dir = LibraryDir::open(path)?;
     mounts::refuse_mounted_space(dir.path())?;
     let manifest = parse_manifest(&dir.read_file(MANIFEST_FILE, LIBRARY_MANIFEST_BYTES_MAX)?)?;
-    if expected.is_some_and(|name| name != manifest.name) {
+    if let Some(name) = expected.filter(|name| **name != manifest.name) {
         return Err(invalid(format!(
-            "{MANIFEST_FILE} has the name '{}', which must be '{argument}' like its directory",
+            "{MANIFEST_FILE} has the name '{}', which must be '{name}' like its directory",
             manifest.name
         )));
     }
@@ -131,12 +169,15 @@ fn locate(argument: &str) -> Result<(PathBuf, Option<LibraryName>)> {
             "{error}. Write ./{argument} for a directory that is here"
         ))
     })?;
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let home = home
-        .filter(|home| home.is_absolute())
-        .ok_or_else(|| invalid("HOME must be set to an absolute path"))?;
-    let libraries = home.join(".config/kleya/libraries");
+    let libraries = home()?.join(".config/kleya/libraries");
     Ok((libraries.join(name.as_str()), Some(name)))
+}
+
+/// The home directory of the operator, as the environment has it.
+fn home() -> Result<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    home.filter(|home| home.is_absolute())
+        .ok_or_else(|| invalid("HOME must be set to an absolute path"))
 }
 
 /// Parse `library.toml`. An error never quotes a value that could be a secret.

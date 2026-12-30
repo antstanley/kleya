@@ -4,6 +4,8 @@ use super::{io_error, LocalCopy, Phase, Placed, Reach};
 use crate::{
     contributions::tools::{Before, RefEdit, RepoTools},
     local_copy::{
+        disk::Disk,
+        names::find_folding,
         objects::{drop_unfinished_packs, missing_objects},
         pass::Stop,
         place::{check_room, Placing, Progress, TreePlan},
@@ -11,7 +13,10 @@ use crate::{
     },
 };
 use space_core::{
-    local_copy::PassPurpose, model::WorkspaceName, shared::RefName, Result, SpaceError,
+    local_copy::PassPurpose,
+    model::WorkspaceName,
+    shared::{Folding, RefName},
+    Result, SpaceError,
 };
 use space_nfs::{measure_volume, DiskTree};
 use std::{
@@ -129,7 +134,8 @@ impl LocalCopy {
                 is_wanted: copy.current_stop(),
                 deadline: None,
             };
-            compare_refs(&copy.vfs, &disk, (&stop, &copy.clock))
+            let folding = copy.folding_of(&disk)?;
+            compare_refs(&copy.vfs, &disk, folding, (&stop, &copy.clock))
         });
         let bring = bring.await?;
         let missing = bring.update.values().copied().collect();
@@ -181,6 +187,25 @@ impl LocalCopy {
         changed.map(|()| true)
     }
 
+    /// What the file system of the copy ignores in the names of files.
+    pub async fn folding(self: &Arc<Self>) -> Result<Folding> {
+        if let Some(folding) = self.folding.get() {
+            return Ok(*folding);
+        }
+        // Two at a time would delete each other's files.
+        let (_turn, _) = self.turn(None).await?;
+        self.beside(|copy| copy.folding_of(&copy.disk()?)).await
+    }
+
+    /// The same. The caller has the turn, or nobody else can have it yet.
+    fn folding_of(&self, disk: &Disk) -> Result<Folding> {
+        if let Some(folding) = self.folding.get() {
+            return Ok(*folding);
+        }
+        let folding = find_folding(disk)?;
+        Ok(*self.folding.get_or_init(|| folding))
+    }
+
     /// Whether a worktree is on the disk, in which programs can have a branch checked out.
     pub async fn has_worktrees(self: &Arc<Self>) -> Result<bool> {
         self.beside(|copy| has_worktrees(&copy.disk()?)).await
@@ -206,7 +231,9 @@ impl LocalCopy {
         self.beside(move |copy| {
             let _alone = alone;
             unpack_own_refs(&copy.vfs)?;
-            let plan = TreePlan::new(&copy.vfs, DiskTree::Repository)?;
+            let folding = copy.folding_of(&copy.disk()?)?;
+            let mut plan = TreePlan::new(&copy.vfs, DiskTree::Repository)?;
+            plan.leave_out_refs(folding);
             let stop = Stop {
                 is_wanted: copy.current_stop(),
                 deadline: None,

@@ -122,6 +122,11 @@ impl Host {
                 };
                 let answer = match request {
                     SpaceIpcRequest::Status { .. } => &status,
+                    // Like a daemon that does not know the question.
+                    SpaceIpcRequest::Checkouts { .. } => &SpaceIpcResponse::Error {
+                        code: SpaceIpcErrorCode::Invalid,
+                        reason: String::new(),
+                    },
                     SpaceIpcRequest::CleanHostFiles { .. } => {
                         let Some(cleaned) = &cleaned else {
                             asked.lock().unwrap().push((false, false, false));

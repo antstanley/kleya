@@ -2,18 +2,26 @@
 
 ## Unreleased
 
+### Breaking changes
+
+- **`kleya library status` also shows this machine,** as its first row. In `--json`, each item now has `place` (`machine`, `project` or `node`) and `path`, and `node` is `null` except for a Node. A script that expects a Node in every item has to look at `place`, or name its Nodes with `--node`.
+
 ### Nodes
 
 - **`kleya launch --instance-type c7i.large` works without a setting for the image.** If you have set neither `ami_alias` nor `ami_id`, the image is the one for the architecture of the instance type. If you have set one that does not fit, the launch exits `2`, says which setting it is, and starts nothing. Before, AWS refused it with exit `70`. The same holds for `--dry-run`, and for a launch without binaries for the architecture.
 - **A spot Node that AWS took back is named as such.** If a command loses its connection to a Node, `kleya` asks the provider once what became of it, and the message says that the Node was stopped or terminated, and whether its spot capacity was taken back. Update `kleya` together with `kleya-node-aws`: an older `kleya` cannot read an answer about such a Node.
 - **The hint for a Node that does not answer names its provider**, as in `kleya list --provider aws`. Without `default_provider` in the configuration, the command as printed before did not work.
 - **A launch says `the Node is still booting`** while the Node has not connected yet. Before, it said `no connection with the Node was reached in time`, which looked like an error in each launch that worked. If the Node never connects, the message at the end still has the reason.
+- **New Nodes get `jj` 0.48.0**, the version that Kleya is tested with. Before, a Node had whatever was newest on the day of its launch. On your own machine, your package manager decides as before.
 
 ### Spaces
 
 - **The work of other hosts is at `refs/space/<ws>/<branch>`**, and no longer at `refs/remotes/space/`. Git still takes the short name, as in `git merge space/agent-1/feature`. List them with `git for-each-ref refs/space`, because `git branch -r` no longer does. `jj` does not import them any more, so they do not fill its operation log and make no commit immutable. For `jj`, make a branch first: `git branch <name> space/agent-1/feature`. The bookmarks `<ws>/<branch>@space` are gone, and scripts that name them have to change. Kleya moves the refs when a newer version mounts the Space, and `jj` hides no commit because of that. The old refs go once you have attached a workspace that uses `jj`, or at once in a Space without `jj`. If you have set `git.abandon-unreachable-commits` to `true` in a repository, they stay. Do not go back to an older version on a host with access to the whole Space: it would share `refs/space/` as your own work.
 - **A message that asks for `kleya space attach` no longer hides that it replaces the last grant.** After an attach that leaves out a workspace, the hint is the whole command, with the `--ws` of the last grant too, if Kleya could verify that grant. It never suggests `--shared-write`. Everywhere else it says that every `--ws` has to be repeated. Before, whoever typed the command as printed took the other workspaces away from the Node.
 - **`jj` signs your commits in `kleya space exec`**, with the key of the workspace, when you push them. Until then they are unsigned. A commit gets a new ID when it is signed, and `jj sign` signs work that is never pushed. Your own settings of `jj` stay, except those for signing. See [Signing with `jj`](docs/spaces.md#signing-with-jj).
+- **An empty workspace says how to begin.** A new workspace is an empty directory, in which `git` and `jj` find no repository. `kleya space mount --ws`, `ws attach`, `attach`, `launch --space` and `node harness --space` now say so on stderr, with the command that helps.
+- **`kleya space ws attach <NAME> <WS> --from <REVISION>`** checks out a branch or commit in an empty workspace, ready for `jj`. [Begin with `jj`](docs/spaces.md#begin-with-jj) shows every line from a new Space to the first commit. It never removes or replaces a file of yours, also if it fails.
+- **`kleya space status` warns about a workspace with a repository of its own**, whose commits no other host sees. [Bring them over](docs/troubleshooting.md#a-workspace-has-a-repository-of-its-own). `--json` has the new field `checkouts`.
 - **`kleya space verify-commit` says that a commit is not signed.** Before, it said `instance not found: name=not found: 'gpgsig header'`. It now exits `2` for such a commit, and no longer `3`.
 
 ### Credentials
@@ -22,16 +30,14 @@
 
 ### Library
 
+- **Use a Library on your own machine.** `kleya library use team` gives its skills and MCP servers to the coding agents on the machine where you run it, without a Node, a daemon or a cloud account. `kleya library use --none` takes them away and puts your configuration files back byte for byte. `--harness` picks some of the agents, `--follow-links` allows settings that are linked into a repository, and `kleya library status --here` shows what is in use. Servers that need a credential are left out for now. See [Use it on this machine](docs/library.md#use-it-on-this-machine).
+- **Use a Library in one project only.** `kleya library use data --project` gives the Library to the agents that you start in this project, in addition to the one of your machine, so two projects can have different tools. Kleya only adds files, hides each from Git and `jj` with a `.gitignore`, and refuses a place that a commit of the repository ever had. `kleya library use --none --project` takes them away. See [Use it in one project](docs/library.md#use-it-in-one-project).
 - **Kiro CLI is checked with a login.** Kiro CLI 3.14.0 on macOS, with both of its engines, reads the servers and skills of a Library, gets every value as you wrote it, and leaves your settings as they were. Nothing changes in what Kleya writes.
 - **A plugin may bring its entry for a marketplace.** A directory such as `.agents/` that only has a `marketplace.json` is left out of the package and no longer needs `omit = ["extensions"]`. If something else in it is refused, the message names the file.
 - **The Library Guide says what to look out for.** In a run without a terminal, Kiro also asks before it reads a skill, so allow the skills as well as the servers. Its V2 engine, which such a run uses by default, ignores all of `mcp.json` for one comment or trailing comma. `127.0.0.1` works in a `url` like `localhost`. See [Kiro](docs/library.md#kiro) and [Sessions without a terminal](docs/library.md#sessions-without-a-terminal).
 
 ### Fixed: Spaces
 
-- **New hosts of a Space get all branches again.** Once a Space had many commits, `kleya` could list a Git pack in a way that hosts which joined later did not find it. They showed no branches at all, and every host said `clean`. Your data was in the bucket all the time. This heals by itself: a new host finds such a pack, and after the update a host with access to the whole Space lists it again for older ones. Unmount the Space and mount it again after the update.
-- **A host publishes what the shared data lacks.** If the host has commits that a shared branch needs and that are not in the bucket, it stores them, and says `unpublished=repo/` until that is done.
-- **`kleya space status` says `state=incomplete`** in place of `clean` if commits of shared branches are missing on this host, and what to do. `last_applied` stays at the time when everything was there, and `kleya status` reports a problem after five minutes. A script that waits for `clean` should end at `incomplete` too, because nothing of this host waits then. An older `kleya` cannot read the new state, so update your own machine before the Nodes. See [Troubleshooting](docs/troubleshooting.md#commits-of--are-missing-here-and-in-the-shared-data).
-- A copy of a diverged branch whose commits are missing no longer keeps other branches from moving.
 - A branch of another host that waits for a large file stays where it was. Before, it disappeared until the file was there if `git gc` or `git pack-refs` had run in the Space.
 - **Tags and remote-tracking refs such as `origin/main` follow a workspace to its next host.** Before, a bookmark that you had pushed with `jj`, or a tag, was deleted in `jj` after the move. No other host sees them. If the next host has another tag of the same name, both are kept. **Update all hosts of a Space:** one with an earlier version still leaves them behind. See [Commits of other hosts](docs/spaces.md#commits-of-other-hosts).
 - The operations of `jj` arrive together with the branches and tags that they name, also if `kleya-spaced` is killed meanwhile.
@@ -40,7 +46,13 @@
 - Commits are stored after `jj bookmark delete` of a bookmark that was pushed. Before, a host that is limited to workspaces stored none until the bookmark was deleted on the remote too, and `ws release` failed with `jj printed no bookmark`.
 - A host that loses its access to the whole Space keeps the branches of a workspace that it had from a limited host. Before, it dropped them, and the next host took them for deleted.
 - `kleya space quarantine delete --yes` stops if a tag of the quarantine would be lost, and names it with its object. Before, a commit that only a tag led to was deleted without a word.
+- A workspace comes to a local copy (`--copy`) also if two of its branches or tags differ only in case and the disk ignores that. Before, the takeover failed each time. One of the two gets a name below `space-diverged/`, and the next host has it under its own name again.
+- A local copy (`--copy`) no longer stores unchanged files as edits of yours if `kleya-spaced` has too many files open. The pass fails instead, and the next one tries again.
 - Taking over a workspace no longer hangs or fails if a branch, such as `space-diverged`, has the name of the directory in which a second value of a branch is kept.
+- **New hosts of a Space get all branches again.** Once a Space had many commits, `kleya` could list a Git pack in a way that hosts which joined later did not find it. They showed no branches at all, and every host said `clean`. Your data was in the bucket all the time. This heals by itself: a new host finds such a pack, and after the update a host with access to the whole Space lists it again for older ones. Unmount the Space and mount it again after the update.
+- **A host publishes what the shared data lacks.** If the host has commits that a shared branch needs and that are not in the bucket, it stores them, and says `unpublished=repo/` until that is done.
+- **`kleya space status` says `state=incomplete`** in place of `clean` if commits of shared branches are missing on this host, and what to do. `last_applied` stays at the time when everything was there, and `kleya status` reports a problem after five minutes. A script that waits for `clean` should end at `incomplete` too, because nothing of this host waits then. An older `kleya` cannot read the new state, so update your own machine before the Nodes. See [Troubleshooting](docs/troubleshooting.md#commits-of--are-missing-here-and-in-the-shared-data).
+- A copy of a diverged branch whose commits are missing no longer keeps other branches from moving.
 
 ### Fixed: Nodes
 

@@ -3,7 +3,12 @@
 mod conflicts;
 mod harnesses;
 mod interrupted;
+mod project;
+mod project_interrupted;
 mod reports;
+mod user;
+mod user_interrupted;
+mod user_links;
 
 use super::{
     tree::{Hook, Step},
@@ -94,7 +99,7 @@ impl Node {
         let (home, state) = (self.home(""), self.state());
         let home = PathBuf::from(home.to_str().unwrap().trim_end_matches('/'));
         let mut store = LibraryStore::open(&home, &state).unwrap();
-        store.home.hook.clone_from(&self.hook);
+        store.home.set_hook(self.hook.as_ref(), false);
         store.state.hook.clone_from(&self.hook);
         run(&store)
     }
@@ -151,6 +156,18 @@ impl Node {
         names.sort();
         names
     }
+}
+
+/// Call `check` for each step from the first one until it says that there are no more. Most of the
+/// time is spent waiting for the disk, so several run at once.
+fn for_every_step(check: impl Fn(usize) -> bool + Sync) {
+    const WORKERS: usize = 6;
+    std::thread::scope(|scope| {
+        for worker in 0..WORKERS {
+            let check = &check;
+            scope.spawn(move || (worker..).step_by(WORKERS).find(|at| !check(*at)));
+        }
+    });
 }
 
 fn checked(report: LibraryReport) -> LibraryReport {

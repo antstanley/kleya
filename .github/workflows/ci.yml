@@ -97,7 +97,8 @@ jobs:
       - run: cargo install cargo-deny --locked
       - run: cargo install cargo-llvm-cov --locked
       # Tests that mount a Space through the kernel fail in CI if one of the two is missing.
-      - run: cargo install jj-cli --locked --bin jj
+      # The version is `JJ_CLI_VERSION` of `kleya-bootstrap-assets`, which new Nodes get too.
+      - run: cargo install jj-cli --version 0.48.0 --locked --bin jj
       - name: Install the NFS client
         run: |
           sudo apt-get update
@@ -169,11 +170,13 @@ jobs:
         run: sw_vers && uname -a && id && git --version && jj --version
       # The output of the mount tests is kept if they pass, too: it tells what
       # Apple's client sends.
-      - name: Test mounts, their server and terminal prompts
+      # A Library in the home directory depends on the file system and its calls.
+      - name: Test mounts, their server, terminal prompts and Libraries
         run: |
           cargo nextest run --locked --no-fail-fast --success-output final \
-            -p space-nfs -p space-daemon -p kleya-cli \
-            -E 'package(space-nfs) | package(space-daemon) | test(/^terminate::/)
+            -p space-nfs -p space-daemon -p library-store -p kleya-cli \
+            -E 'package(space-nfs) | package(space-daemon) | package(library-store)
+                | test(/^terminate::/) | binary(library_use)
                 | binary(space_artifact) | binary(space_workspace) | test(/^space::artifact::/)'
       # Linux does not compile the code for macOS, so only this sees its lints. The features are
       # those of the tests, whose build scripts then need no second run. It runs on every image,
@@ -183,7 +186,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           cargo clippy --locked --all-targets \
-            -p space-nfs -p space-daemon -p kleya-cli -- -D warnings
+            -p space-nfs -p space-daemon -p library-store -p kleya-cli -- -D warnings
       - name: Show what the system says about its mounts
         if: failure()
         run: |

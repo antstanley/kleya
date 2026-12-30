@@ -559,7 +559,7 @@ async fn a_commit_that_a_cleanup_has_deleted_comes_back_for_an_operation() {
     assert_eq!(part.repo.len(), 1);
     lab.replace_union(own, vec![part]).await;
     a.exchange().await;
-    a.sh("cd ws/agent-1; jj util gc --expire=now 2>&1").await;
+    a.clean_up().await;
     let is_here = format!("git -C repo/.git cat-file -e {work}");
     assert!(!a.try_sh(&is_here).await.0, "jj has deleted the commit");
 

@@ -3,6 +3,7 @@
 
 pub mod apply;
 pub mod carried;
+pub(crate) mod checkouts;
 pub mod earlier;
 pub(crate) mod jj_setting;
 pub mod objects;
@@ -13,7 +14,9 @@ pub mod tools;
 pub(crate) mod trial;
 
 use serde::{Deserialize, Serialize};
-use space_core::{limits::LEFT_OUT_NAMES_MAX, model::WorkspaceName, Result, SpaceError};
+use space_core::{
+    limits::LEFT_OUT_NAMES_MAX, model::WorkspaceName, shared::WithoutRoom, Result, SpaceError,
+};
 use space_nfs::{EncryptedLocalStore, SharedChange, SpaceVfs};
 use std::collections::BTreeSet;
 
@@ -28,6 +31,18 @@ pub fn applied_name(workspace: &WorkspaceName) -> String {
 #[must_use]
 pub fn bases_name(workspace: &WorkspaceName) -> String {
     format!("contributed/{workspace}")
+}
+
+/// Name in the local store of the refs that came with a workspace and that the disk of a local copy
+/// has no room for.
+fn without_room_name(workspace: &WorkspaceName) -> String {
+    format!("without-room/{workspace}")
+}
+
+/// The refs that came with `workspace` and that the disk has no room for under their names.
+pub fn without_room(store: &EncryptedLocalStore, workspace: &WorkspaceName) -> Result<WithoutRoom> {
+    let stored = store.get_meta(&without_room_name(workspace))?;
+    WithoutRoom::read(&stored.unwrap_or_default())
 }
 
 /// What of the last holder's contribution this host still has to take over.

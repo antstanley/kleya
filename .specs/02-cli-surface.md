@@ -65,7 +65,7 @@ kleya node provider teardown <provider> [--space-access BUCKET/PREFIX]... [--del
              [--delete-enrollment-key] [--account ID] [--dry-run] [--yes] [--json]
 kleya node <configure|apply|exec|harness|terminal|copy|enroll|update> HANDLE ...
 kleya node revoke HANDLE [--spaces] [--json]
-kleya library <check|attach|detach|status> ...
+kleya library <check|use|attach|detach|status> ...
 kleya space <init|mount|unmount|status|store|ws|attach|quarantine|scratch|artifact|creds|verify-commit|sign-commit|exec|gc|recover|members|revoke|rotate-keys|daemon> ...
 kleya creds <store|remove|approve|status> ...
 kleya update [--check] [--yes|-y] [--version <V>] [--pre] [--json]
@@ -115,7 +115,7 @@ kleya completions <shell>
   kleya node apply HANDLE FILE [--preset NAME[=VARIABLE]]...
   kleya space creds sync NAME --preset NAME[=VARIABLE]... [--ttl-hours HOURS] [--persist-s3] [--node HANDLE]
   ```
-- `kleya library` checks a [Library](changes/2026-12-26-node_library.md#specsnodesspecs06-librarymd-add-new-page) of skills, MCP servers and plugins, attaches it to paired Nodes, compares and removes it. See [Library](cli/specs/01-command-tree.md#library).
+- `kleya library` checks a [Library](changes/2026-12-26-node_library.md#specsnodesspecs06-librarymd-add-new-page) of skills, MCP servers and plugins, uses it [on this machine](cli/specs/04-local-library.md) or in one project, attaches it to paired Nodes, compares and removes it. See [Library](cli/specs/01-command-tree.md#library).
 - `kleya launch` attaches the Library of `--library`, or else `default_library`. `--no-library` attaches none. See [Library of a launch](06-launch-and-connect.md#library-of-a-launch).
 
 ### `kleya update` (alias `upgrade`)
@@ -151,7 +151,7 @@ Any clap parse error exits 2 before `code_for` is reached. `kleya` prints clap's
 - Results, diagnostics, help and usage errors carry no color. Redirected and interactive output have the same bytes, except that help wraps at the terminal's width.
 - If a result, prompt, help text or usage error cannot be written, for example because the reader of a pipe has exited, the command returns `Io` (74). The error says that the output was lost. A question that cannot be shown is never taken as answered. A command that changes several things completes them all before it returns that status, and a failure of the action itself takes precedence over it. A log line or progress hint on stderr that cannot be written is dropped and changes nothing else.
 - Foreground `kleya node exec`, `kleya node harness`, and `kleya space exec` reserve stdout for child bytes and return child exit status (or `128 + signal`) directly. The first two return `77` in place of a status other than `0` and `75` if [memory ran out](nodes/specs/03-process-io-and-terminals.md#control-groups-and-memory) in the session.
-- All structured `--json` subcommands emit versioned `{ "version": "1", ... }` JSON envelopes (`JsonList` or `JsonData`, matching `CliEnvelope`) on stdout while writing prompts, consent summaries, progress, and `tracing` diagnostics exclusively to stderr. `kleya creds status --json` emits one `CredsStatus` as `data`. `kleya list --json` emits `ProviderNode` items; `kleya status --json` emits `HostStatus` items, also when it exits `1` or `74`; `kleya cap list --json`, `kleya node provider list --json`, `kleya space ws list --json`, `kleya space artifact list --json`, `kleya space quarantine list --json`, `kleya space members --json`, and `kleya library attach --json`, `detach --json` and `status --json` emit `CliEnvelope` list items; and `kleya node revoke --json`, `kleya space status --json`, `kleya space store move --json`, `kleya space quarantine restore --json`, `kleya space verify-commit --json`, `kleya library check --json`, and `kleya update --json` emit `CliEnvelope` single-record `data` payloads.
+- All structured `--json` subcommands emit versioned `{ "version": "1", ... }` JSON envelopes (`JsonList` or `JsonData`, matching `CliEnvelope`) on stdout while writing prompts, consent summaries, progress, and `tracing` diagnostics exclusively to stderr. `kleya creds status --json` emits one `CredsStatus` as `data`. `kleya list --json` emits `ProviderNode` items; `kleya status --json` emits `HostStatus` items, also when it exits `1` or `74`; `kleya cap list --json`, `kleya node provider list --json`, `kleya space ws list --json`, `kleya space artifact list --json`, `kleya space quarantine list --json`, `kleya space members --json`, and `kleya library attach --json`, `detach --json`, `use --json` and `status --json` emit `CliEnvelope` list items; and `kleya node revoke --json`, `kleya space status --json`, `kleya space store move --json`, `kleya space quarantine restore --json`, `kleya space verify-commit --json`, `kleya library check --json`, and `kleya update --json` emit `CliEnvelope` single-record `data` payloads.
 
 ---
 
@@ -172,6 +172,8 @@ SIGINT does not interrupt the local step of `kleya node revoke`. During the noti
 `kleya space attach` and a request to a Node or a provider plugin that no other paragraph here names also exit `10`. Every other `kleya space` command exits `130` (`NodeWaitCancelled`) after SIGINT, except `kleya space exec` once its program runs, which has the exit status of that. This holds also while it waits for the first answer of a `kleya-spaced` that runs and does not answer, for the next daemon after an unmount, or for the user of a key store. `op` is then ended, and the modes of the terminal are restored. Nothing is left half done: before the daemon has a request that changes something, nothing was changed, and after that the daemon completes it as a whole, which stderr says. `kleya space store move` tells the daemon to give up the move, also one that still waits for an unmount, and waits at most `INTERRUPT_ANSWER_TIMEOUT` (2 s) for the answer. `kleya cap list --node` and `kleya cap disable --node` exit `130` too, and a Node that has the request to disable completes it.
 
 SIGINT during `kleya library attach` or `detach` ends the wait and exits `130`. No further Node is changed, and a Node that has received the whole request completes it. The same holds while `kleya launch` attaches a Library. stderr then names the commands that go on.
+
+SIGINT during `kleya library use` changes nothing if no file was written yet, and ends the search of a history. Otherwise the change is completed first. Both exit `130`.
 
 SIGINT at the first question of `kleya terminate` declines it (`10`). At the second question, or while the Spaces unmount, it ends the command with `130` and the Node is not terminated.
 

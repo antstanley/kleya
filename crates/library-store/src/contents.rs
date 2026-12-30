@@ -89,7 +89,7 @@ impl Contents<'_> {
             return Ok(());
         }
         Err(failure(
-            "another program writes into the state directory of kleya-noded",
+            "another program writes into the state directory of Kleya",
         ))
     }
 
@@ -167,8 +167,22 @@ impl Contents<'_> {
             .collect();
         kept.insert("data".into());
         self.keep_only(LIBRARY, &kept)?;
+        if record.set.is_some() {
+            // An operator who tries another Library for a while gets everything back.
+            return Ok(());
+        }
         let plugins = record.plugins.iter().map(ToString::to_string).collect();
         self.keep_only(DATA, &plugins)
+    }
+
+    /// Names of the plugins that have a data directory.
+    pub fn data(&self) -> Result<Vec<String>> {
+        self.tree.names(DATA)
+    }
+
+    /// Path of the data directory of a plugin.
+    pub fn data_path(&self, plugin: &str) -> PathBuf {
+        self.state.join(DATA).join(plugin)
     }
 
     fn keep_only(&self, directory: &str, kept: &BTreeSet<String>) -> Result<()> {
@@ -194,7 +208,7 @@ impl Contents<'_> {
 }
 
 /// Remove a file, a link or a directory with its contents. A link is never followed.
-fn remove_all(path: &Path) -> Result<()> {
+pub fn remove_all(path: &Path) -> Result<()> {
     let removed = match fs::symlink_metadata(path) {
         Ok(found) if found.is_dir() => fs::remove_dir_all(path),
         Ok(_) => fs::remove_file(path),

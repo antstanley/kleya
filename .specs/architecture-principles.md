@@ -37,7 +37,7 @@ kleya/
 │   ├── kleya-auth-aws/              # lightweight AWS SSO + STS GetCallerIdentity verifier for `kleya`
 │   ├── kleya-enroll-aws/            # `kleya-enroll-aws` binary: enroll-provider/v1 IMDSv2 + KMS Decrypt helper
 │   ├── node-core/                   # Nodes protocol frames, readiness probes, and node-provider/v1 RPC schema
-│   ├── library-store/               # applies a Library to a home directory: ownership, merge, journal, lock
+│   ├── library-store/               # applies a Library to a home directory or a project: ownership, merge, journal, lock
 │   ├── node-daemon/                 # `kleya-noded` binary: remote Node machine/job/PTY/copy capability daemon
 │   ├── kleya-node-aws/              # `kleya-node-aws` binary: node-provider/v1 EC2/SSM/IAM/KMS plugin + Floci tests
 │   ├── space-core/                  # Spaces domain model, hybrid PQ crypto, FastCDC, .spack, leases, VCS helpers
@@ -58,7 +58,7 @@ kleya/
 │       ├── src/node_revoke/         # then the offer to end its access to Spaces
 │       ├── src/space.rs             # space init / attach / mount / unmount / status / ws / scratch / artifact / creds / verify-commit / sign-commit / exec / gc / recover / members / revoke / rotate-keys / daemon flows
 │       ├── src/cap.rs               # cap enable / disable / list / status / update flows
-│       ├── src/library.rs           # library check / attach / detach / status flows
+│       ├── src/library.rs           # library check / use / attach / detach / status flows
 │       ├── src/session.rs           # session consent, kleya-auth-aws + kleya-auth-<name> plugins
 │       ├── src/envelope.rs          # versioned CLI JSON envelopes
 │       ├── src/output.rs            # the only module that prints
@@ -76,7 +76,7 @@ kleya/
 │   ├── getting-started.md           # installation, capabilities, first Node & Space
 │   ├── architecture.md              # Core, capability bus, plugins, PQC model
 │   ├── configuration.md             # config schema, Space config, env vars
-│   ├── library.md                   # skills, MCP servers and plugins on Nodes
+│   ├── library.md                   # skills, MCP servers and plugins on this machine, in projects and on Nodes
 │   ├── nodes.md                     # AWS EC2 & bare-metal Nodes, jobs, copy, plugins
 │   ├── spaces.md                    # S3/NFSv3 Spaces, workspaces, signing, recovery
 │   ├── credentials.md               # session presets, issuer pins, auth plugins
@@ -122,7 +122,7 @@ space-core                   -> kleya-core
 space-nfs                    -> space-core
 space-s3                     -> space-core, kleya-core
 space-daemon (kleya-spaced)  -> space-core, space-nfs, space-s3, kleya-ipc, kleya-core
-kleya-cli (kleya)            -> kleya-core, kleya-ipc, kleya-auth-aws, node-core, space-core
+kleya-cli (kleya)            -> kleya-core, kleya-ipc, kleya-auth-aws, library-store, node-core, space-core
 ```
 
 Workspace dependency rules (dev-dependencies for in-process integration harnesses excluded):
@@ -132,7 +132,7 @@ Workspace dependency rules (dev-dependencies for in-process integration harnesse
 3. `kleya-cli` links only `kleya-auth-aws` (SSO + STS session auth) and zero compute provisioning SDKs (`aws-sdk-ec2`, `aws-sdk-ssm`, `aws-sdk-iam`, `aws-sdk-kms`), zero `iroh`, zero `space-nfs`, zero `redb`, and zero `aws-sdk-s3`.
 4. `kleya-node-aws` isolates AWS EC2/SSM/IAM/KMS/S3 provisioning and AL2023 bootstrap rendering as an out-of-process `node-provider/v1` plugin, whose use of S3 is limited to creating and configuring the bucket for Spaces and never touches an object of a Space; `kleya-enroll-aws` isolates remote EC2 IMDSv2 + KMS decryption as a tiny `enroll-provider/v1` helper.
 5. `node-core` and `space-core` depend only on `kleya-core` and import zero network, cloud, or OS-mount crates. `node_core::health` reads the disk, memory and load of its own host, with `rustix` and, on macOS only, `sysinfo`. Spaces never depends on `node-core` or any compute provider plugin.
-6. `library-store` is the only crate that writes a Library into a home directory. The adapters in `node-core` stay pure. It imports no network, cloud or OS-mount crate, starts no program, and does not know `RemoteMachine`: `kleya-noded` passes in the variables and paths that its machine settings manage.
+6. `library-store` is the only crate that writes a Library into a home directory or a project. The adapters in `node-core` stay pure. It imports no network, cloud or OS-mount crate, starts no program, and does not know `RemoteMachine`: `kleya-noded` passes in the variables and paths that its machine settings manage, and `kleya` the variables of its environment, the mounted Spaces, and what `git` and `jj` say about a project.
 
 ---
 
