@@ -16,7 +16,7 @@ use crate::{
     output,
     session::{
         ask_noded, check_takes_secrets, check_ttl, needs_of, unreadable, AtTerminal, ForServers,
-        Named, Need, Purpose, Receiver, Taken, Terms, NOT_KNOWN,
+        Named, Need, Purpose, Receiver, Taken, Terms, ToServers, NOT_KNOWN,
     },
 };
 use kleya_core::{util::shell_word, ParsedConfig, Result, SecretName};
@@ -73,17 +73,23 @@ async fn sync(
     let binding = paired_node(handle, cli, cfg, cancel).await?;
     let report = nodes::ask_status(cfg, &binding, cancel).await?;
     check_attached(&report, &library, args)?;
+    let changed_on_node = report.items_total > 0;
 
     list(&needs, (handle, &binding), &library);
+    let to = ToServers {
+        library: &args.library,
+        needs: &needs,
+        changed_on_node,
+    };
     let terms = Terms {
         receiver: Receiver::node(handle, &binding),
         purpose: Purpose::Servers {
-            needs: &needs,
+            to,
             ttl_hours: args.ttl_hours,
         },
     };
     let consented = plan.ask(&terms, &mut AtTerminal { cancel }).await?;
-    let values = ForServers::issue(&consented, &library, &needs)?;
+    let values = ForServers::issue(&consented, &library, to)?;
     let expires = deliver(values, (handle, &binding), cfg, cancel).await?;
     let count = needs.len();
     let credentials = if count == 1 {

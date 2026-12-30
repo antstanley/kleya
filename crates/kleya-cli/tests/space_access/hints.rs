@@ -24,9 +24,16 @@ async fn a_proposed_command_has_the_options_of_the_caller() {
             &["creds", "store", "docs"],
             format!("for example: kleya {options} creds store docs --variable DOCS_TOKEN"),
         ),
+        (
+            &["creds", "approve", "--end"],
+            format!("can still use it: kleya {options} creds status names them"),
+        ),
     ] {
         let mut command = machine.kleya(&given);
-        let out = finish(command.args(args).spawn().unwrap()).await.exits(2);
+        let code = if args.contains(&"--end") { 0 } else { 2 };
+        let out = finish(command.args(args).spawn().unwrap())
+            .await
+            .exits(code);
         assert!(out.printed.contains(&way_on), "{args:?}: {out:#?}");
     }
 }

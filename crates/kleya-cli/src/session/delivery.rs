@@ -121,16 +121,17 @@ fn still_paired(asked: &HostBinding) -> Result<HostBinding> {
 /// goes without a question, and until when it is approved.
 ///
 /// A secret about which a person has just answered needs no approval.
-pub(super) fn still_approved(
+pub(super) fn still_approved<'a>(
     store: &SecretStore,
     receiver: Receiver<'_>,
-    outgoing: &Outgoing<'_>,
-) -> Result<Vec<(SecretInfo, u64)>> {
+    outgoing: &Outgoing<'a>,
+) -> Result<Vec<(&'a StoredUse, u64)>> {
     let approved = outgoing.stored.iter().filter(|it| it.approved);
-    let infos: Vec<SecretInfo> = approved.map(|it| it.info.clone()).collect();
+    let approved: Vec<&StoredUse> = approved.collect();
+    let infos: Vec<SecretInfo> = approved.iter().map(|it| it.info.clone()).collect();
     let what = Use {
         enrollment: receiver.enrollment(),
-        for_servers: outgoing.for_servers,
+        servers: outgoing.servers,
         copy_hours: outgoing.copy_hours,
         copy_until: outgoing.copy_hours.map(|_| outgoing.expires),
     };
@@ -144,20 +145,22 @@ pub(super) fn still_approved(
             Some(_) => "Nothing was sent",
             None => "No program was started",
         };
-        explain_not_sent(&ended, receiver, left_undone);
+        let library = outgoing.servers.map(|it| it.library);
+        explain_not_sent(&ended, receiver, library, left_undone);
         return Err(Error::UserAborted);
     }
     let until: Vec<u64> = checked.into_iter().flatten().collect();
-    Ok(infos.into_iter().zip(until).collect())
+    Ok(approved.into_iter().zip(until).collect())
 }
 
 /// Tell the operator what goes to `receiver` although nobody was asked.
-fn say_sending(approved: &[(SecretInfo, u64)], receiver: Receiver<'_>) {
-    for (info, until) in approved {
+fn say_sending(approved: &[(&StoredUse, u64)], receiver: Receiver<'_>) {
+    for (stored, until) in approved {
+        let info = &stored.info;
         output::hint(format_args!(
             "sending {} as {} ({}) to {receiver} without asking: approved until {}",
             info.name,
-            info.variable,
+            stored.delivered_as,
             info.fingerprint,
             utc_minutes(*until)
         ));
@@ -167,11 +170,11 @@ fn say_sending(approved: &[(SecretInfo, u64)], receiver: Receiver<'_>) {
 /// Refuse to send what this machine would not send any more: to a Node that it does not trust now,
 /// under an approval that has ended, or after the end of the credentials. Returns each secret that
 /// goes without a question, and until when it is approved.
-fn look_again(
+fn look_again<'a>(
     store: &SecretStore,
     node: Option<(&str, &HostBinding)>,
-    outgoing: &Outgoing<'_>,
-) -> Result<Vec<(SecretInfo, u64)>> {
+    outgoing: &Outgoing<'a>,
+) -> Result<Vec<(&'a StoredUse, u64)>> {
     let current = node.map(|(_, binding)| still_paired(binding)).transpose()?;
     let receiver = match (node, &current) {
         (Some((handle, _)), Some(binding)) => Receiver::node(handle, binding),

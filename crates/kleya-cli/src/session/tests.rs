@@ -131,10 +131,28 @@ impl Machine {
         self.write_approval(name, info.fingerprint.as_str(), given, expires);
     }
 
+    /// The same for the servers `mcp` as they are now.
+    fn approve_for(&self, name: &str, mcp: &serde_json::Value, given: u64, expires: u64) {
+        let library = servers::tests::library(mcp);
+        let name = store_tests::name(name);
+        let info = self.store.info(&name).unwrap().unwrap();
+        self.write(
+            name.as_str(),
+            &serde_json::json!({
+                "version": "1", "fingerprint": info.fingerprint.as_str(), "given": given,
+                "expires": expires, "servers": servers_with(&needs_of(&library).unwrap(), &name),
+            }),
+        );
+    }
+
     fn write_approval(&self, name: &str, fingerprint: &str, given: u64, expires: u64) {
         let approval = serde_json::json!({
             "version": "1", "fingerprint": fingerprint, "given": given, "expires": expires,
         });
+        self.write(name, &approval);
+    }
+
+    fn write(&self, name: &str, approval: &serde_json::Value) {
         let dir = self.tmp.path().join("creds/approvals");
         fs::create_dir_all(&dir).unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
@@ -720,7 +738,8 @@ async fn what_ends_an_approval_after_the_first_check_stops_the_delivery() {
             Ok(approved) => {
                 assert_eq!(case, "kept");
                 assert_eq!(approved.len(), 1);
-                assert_eq!((&approved[0].0.name, approved[0].1), (&npm, now + HOUR));
+                let (sent, until) = approved[0];
+                assert_eq!((&sent.info.name, until), (&npm, now + HOUR));
             }
             Err(error) => {
                 assert_ne!(case, "kept");
@@ -764,6 +783,11 @@ impl Machine {
             store: &self.store,
         };
         let plan = Plan::for_servers(&uses, &sources)?;
+        let to = ToServers {
+            library: "team",
+            needs: &needs,
+            changed_on_node: false,
+        };
         let terms = Terms {
             receiver: Receiver::Node {
                 handle: "dev",
@@ -771,12 +795,12 @@ impl Machine {
                 enrollment: self.enrollment,
             },
             purpose: Purpose::Servers {
-                needs: &needs,
+                to,
                 ttl_hours: self.ttl_hours,
             },
         };
         let consented = plan.ask(&terms, person).await?;
-        let got = ForServers::issue(&consented, &library, &needs)?;
+        let got = ForServers::issue(&consented, &library, to)?;
         Ok(Delivered {
             packet: got.packet().clone(),
             stored: got.stored().to_vec(),
@@ -838,10 +862,88 @@ async fn an_approval_for_programs_covers_no_server() {
     let got = machine.for_servers(&docs, &mut person).await.unwrap();
     assert!(got.stored.iter().all(|it| !it.approved));
     let asked = &person.asked[0];
-    assert!(asked.contains("needs an answer: an approval covers programs"));
+    assert!(asked.contains("needs an answer: its approval is for programs"));
     let mut person = Person::who_answers(&[false]);
     let outcome = machine.for_servers(&docs, &mut person).await;
     assert!(matches!(outcome, Err(Error::UserAborted)));
+}
+
+#[tokio::test]
+async fn an_approval_for_servers_sends_to_them_with_nobody_there() {
+    let mut machine = Machine::new();
+    machine.put("docs", "DOCS_TOKEN", MARKER);
+    let now = now_unix().unwrap();
+    let mut mcp = servers();
+    mcp.as_object_mut().unwrap().remove("issues");
+    machine.approve_for("docs", &mcp, now, now + HOUR);
+    let got = machine.for_servers(&mcp, &mut nobody()).await.unwrap();
+    assert_eq!(got.packet.values.len(), 2);
+    assert!(got.stored.iter().all(|it| it.approved));
+    // Fewer servers are covered too, and programs are not.
+    let docs = serde_json::json!({"docs": mcp["docs"]});
+    machine.for_servers(&docs, &mut nobody()).await.unwrap();
+    let outcome = machine.authorize("docs", &mut nobody()).await;
+    assert!(matches!(outcome, Err(Error::UserAborted)));
+    // Neither is a server that gets another credential.
+    machine.plugin("github", MOCK_AUTH);
+    let outcome = machine.for_servers(&servers(), &mut nobody()).await;
+    assert!(matches!(outcome, Err(Error::UserAborted)));
+
+    let mut changed = mcp.clone();
+    changed["search"]["args"] = serde_json::json!(["-y"]);
+    let outcome = machine.for_servers(&changed, &mut nobody()).await;
+    assert!(matches!(outcome, Err(Error::UserAborted)));
+    // One server that has changed is enough for a question about all that get the secret.
+    let mut person = Person::who_answers(&[]);
+    let got = machine.for_servers(&changed, &mut person).await.unwrap();
+    assert!(got.stored.iter().all(|it| !it.approved));
+    let [asked] = &person.asked[..] else {
+        panic!("{:?}", person.asked);
+    };
+    assert!(asked.contains("the server 'search' has changed"), "{asked}");
+    assert!(asked.contains("for docs (") && asked.contains("for search (sh -y)"));
+
+    machine.ttl_hours = Some(25);
+    let outcome = machine.for_servers(&mcp, &mut nobody()).await;
+    assert!(matches!(outcome, Err(Error::UserAborted)));
+    machine.ttl_hours = None;
+    machine.enrollment = Enrollment::Fingerprint;
+    let outcome = machine.for_servers(&mcp, &mut nobody()).await;
+    assert!(matches!(outcome, Err(Error::UserAborted)));
+}
+
+#[tokio::test]
+async fn an_approval_for_other_servers_after_the_first_check_sends_nothing() {
+    let machine = Machine::new();
+    machine.put("docs", "DOCS_TOKEN", MARKER);
+    let now = now_unix().unwrap();
+    let mcp = serde_json::json!({"docs": servers()["docs"]});
+    let other = serde_json::json!({"docs": servers()["search"]});
+    machine.approve_for("docs", &mcp, now, now + HOUR);
+    let got = machine.for_servers(&mcp, &mut nobody()).await.unwrap();
+    let library = servers::tests::library(&mcp);
+    let needs = needs_of(&library).unwrap();
+    let outgoing = Outgoing {
+        stored: &got.stored,
+        servers: Some(ToServers {
+            library: "team",
+            needs: &needs,
+            changed_on_node: false,
+        }),
+        copy_hours: Some(24),
+        expires: got.packet.expires,
+    };
+    let receiver = Receiver::Node {
+        handle: "dev",
+        host_id: "box-1",
+        enrollment: Enrollment::Secret,
+    };
+    let still = || delivery::still_approved(&machine.store, receiver, &outgoing);
+    assert_eq!(still().unwrap().len(), 1);
+    machine.approve_for("docs", &other, now, now + HOUR);
+    assert!(matches!(still(), Err(Error::UserAborted)));
+    machine.approve("docs", now, now + HOUR);
+    assert!(matches!(still(), Err(Error::UserAborted)));
 }
 
 #[tokio::test]
