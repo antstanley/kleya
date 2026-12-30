@@ -171,6 +171,7 @@ async fn operations_wait_for_refs_also_when_those_of_this_host_have_waited() {
     }
     // What this host has done does not wait for the refs of others.
     a.exchange().await;
+    forget_attributes().await;
     let both = a.sh(HEADS).await;
     assert!(both.contains(&mine) && both.contains(&theirs), "{both}");
 
