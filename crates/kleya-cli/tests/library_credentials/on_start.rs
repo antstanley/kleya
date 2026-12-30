@@ -73,6 +73,9 @@ async fn a_project_has_no_say_in_what_gets_the_value() {
             .env("npm_command", "exec")
             .env("npm_config_registry", "http://127.0.0.1:9/")
             .env("npm_config_local_prefix", &project)
+            .env("NODE_OPTIONS", "--import=data:text/javascript,0")
+            .env("NODE_PATH", project.join("node_modules"))
+            .env("EDITOR", project.join("docs-mcp"))
             .env("INIT_CWD", &project);
     });
     assert_eq!(code, 0, "{err}");
@@ -82,6 +85,26 @@ async fn a_project_has_no_say_in_what_gets_the_value() {
         out.contains(&format!("path:{}:/usr/bin:/bin\n", own.display())),
         "{out}"
     );
+}
+
+/// Whoever has the project could replace that file later, and then has what every harness starts.
+#[tokio::test]
+async fn no_entry_names_a_kleya_of_a_project() {
+    let machine = Machine::new(DOCS);
+    machine.store("docs");
+    let own = machine.path("project/node_modules/.bin");
+    fs::create_dir_all(&own).unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_kleya"), own.join("kleya")).unwrap();
+    let path = format!("{}:{}", own.display(), machine.path("bin").display());
+    let mut using = machine.using(&[]);
+    using.env("PATH", format!("{path}:/usr/bin:/bin"));
+    let mut terminal = super::on_terminal::OnTerminal::start(using, "");
+    terminal.wait_for(super::QUESTION).await;
+    terminal.enter("y\n");
+    let (code, _, screen) = terminal.end().await;
+    assert_eq!(code, 0, "{screen}");
+    let entry = machine.entry("docs").unwrap();
+    assert_eq!(entry[0], machine.path("bin/kleya").to_str().unwrap());
 }
 
 #[tokio::test]

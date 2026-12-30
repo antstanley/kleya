@@ -1,7 +1,7 @@
 //! Stored secrets for the MCP servers on this machine: which server can get one at each start, and
 //! the question about it. The value itself is only read by `kleya library start-server`.
 
-use super::{here::Machine, invalid, repository::is_program};
+use super::{here::Machine, invalid, repository::is_program, start::without_projects};
 use crate::{
     caller::Kleya,
     creds::{for_each_start, SecretInfo, SecretStore},
@@ -164,11 +164,9 @@ impl<'l> Startable<'l> {
         let needs = needs_of_some(library, |name, _| chosen.contains(name))?;
         let infos = infos.into_values().flatten();
         let infos = infos.filter(|info| needs.iter().any(|need| *need.secret() == info.name));
-        let without_directory = chosen.into_iter().filter(|name| {
-            let entry = &library.index().servers[*name];
-            let has_none = matches!(&entry.server.transport, Transport::Stdio { cwd: None, .. });
-            has_none && entry.plugin.is_none()
-        });
+        let without_directory = chosen
+            .into_iter()
+            .filter(|name| has_no_directory(library, name));
         Ok(Some(Self {
             infos: infos.collect(),
             without_directory: without_directory.collect(),
@@ -252,13 +250,26 @@ impl<'l> Startable<'l> {
 
     /// Say which servers do not start in the directory of the harness.
     pub fn tell_directories(&self) {
-        for name in &self.without_directory {
-            output::hint(format_args!(
-                "the server '{name}' starts in an empty directory, so that no file of a project \
-                 decides what gets its secret. It has to ask the harness for the project"
-            ));
-        }
+        self.without_directory
+            .iter()
+            .for_each(|name| tell_directory(name));
     }
+}
+
+/// Whether neither its definition nor a plugin says where the program of a server starts.
+pub(super) fn has_no_directory(library: &Library, name: &LibraryServerName) -> bool {
+    library.index().servers.get(name).is_some_and(|entry| {
+        let has_none = matches!(&entry.server.transport, Transport::Stdio { cwd: None, .. });
+        has_none && entry.plugin.is_none()
+    })
+}
+
+/// Say that a server does not start in the directory of the harness.
+pub(super) fn tell_directory(name: &LibraryServerName) {
+    output::hint(format_args!(
+        "the server '{name}' starts in an empty directory, so that no file of a project decides \
+         what gets its secret. It has to ask the harness for the project"
+    ));
 }
 
 /// One permission for each server of `needs`.
@@ -278,11 +289,12 @@ pub(super) fn permissions_of(needs: &[Need<'_>], from_environment: bool) -> Perm
 }
 
 /// The path of `kleya` for an entry: the one in `search_path`, whose links are not resolved, so
-/// that it is still right after an update. If that is another program, the path of this one.
+/// that it is still right after an update. If that is another program, the path of this one. A
+/// directory of a project does not count, because its owner could replace the program later.
 pub(super) fn path_of_kleya(search_path: &str) -> Result<String> {
     let own = std::env::current_exe()?;
     let real = own.canonicalize().unwrap_or_else(|_| own.clone());
-    let found = std::env::split_paths(search_path)
+    let found = std::env::split_paths(&without_projects(search_path.as_ref()))
         .filter(|directory| directory.is_absolute())
         .map(|directory| directory.join("kleya"))
         .find(|path| is_program(path));

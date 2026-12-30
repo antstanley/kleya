@@ -6,6 +6,7 @@ use crate::{
     change::record_in,
     contents::{Contents, Stored},
     failure, invalid,
+    lock::SharedLock,
     places::Places,
     private_dir::is_private,
     record::{Record, SetRecord},
@@ -27,6 +28,9 @@ use std::{
 pub const USER_SET: &str = "user";
 /// Hex digits of the 16 random bytes that name every other set.
 pub const SET_ID_DIGITS: usize = 32;
+
+/// Directory with the state of every `kleya library run`, below that for all sets.
+pub(crate) const RUNS: &str = "run";
 
 /// What the operator has allowed one server to get, at each start until the set or the server is
 /// changed.
@@ -220,6 +224,10 @@ pub fn allowed_start(
     for directory in [all, &state] {
         is_private(directory)?;
     }
+    if state.parent() == Some(all.join(RUNS).as_path()) && !SharedLock::is_held(&state)? {
+        // Nobody has removed it yet, for example because `kleya` was killed.
+        return Err(invalid("the harness of this run has ended"));
+    }
     let tree = Tree::open(&state)?;
     let record = record_in(&tree)?;
     let refused = |why: &str| invalid(&format!("the server '{server}' gets no secret: {why}"));
@@ -263,7 +271,7 @@ fn state_of(all: &Path, set: &str) -> Result<PathBuf> {
     let parents: &[PathBuf] = if set == USER_SET {
         &[all.to_path_buf()]
     } else if set.len() == SET_ID_DIGITS && set.bytes().all(is_digit) {
-        &["projects", "run"].map(|kind| all.join(kind))
+        &["projects", RUNS].map(|kind| all.join(kind))
     } else {
         return Err(invalid("this is no name of a set"));
     };

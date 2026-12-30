@@ -80,6 +80,7 @@ pub(super) async fn start(
     let ended = match ready {
         Ok(ready) => {
             given.tell_left_out(&ready.left_out, &secrets);
+            given.tell_directories();
             run((&program, args), ready, values, cancel).await
         }
         Err(error) => Err(error),

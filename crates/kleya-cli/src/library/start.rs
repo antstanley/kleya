@@ -21,6 +21,9 @@ use zeroize::Zeroizing;
 
 /// Each of these says that `npm`, `npx` or a program like them has started the harness.
 const NPM_MARKS: [&str; 2] = ["npm_command", "npm_lifecycle_event"];
+/// What such a program also sets from the files of a project. `node-options` in an `.npmrc` becomes
+/// `NODE_OPTIONS`, which can run code in the server.
+const NPM_SETS: [&str; 4] = ["EDITOR", "INIT_CWD", "NODE_OPTIONS", "NODE_PATH"];
 
 /// Replace this process by the server `server` of the set `set`. Returns only if that fails: with
 /// [`Error::UserAborted`] if macOS would have to ask, and otherwise with
@@ -113,7 +116,7 @@ impl Inherited {
                 names.push(name);
             }
         }
-        // `npx` in a project exports the registry of its `.npmrc`. Without it, the same name can
+        // `npx` in a project exports the settings of its `.npmrc`. Without it, the same name can
         // only be a setting of the operator.
         let is_below_npm = names
             .iter()
@@ -122,7 +125,7 @@ impl Inherited {
             let Some(name) = name.to_str() else {
                 return false;
             };
-            let is_from_npm = name == "INIT_CWD" || name.starts_with("npm_");
+            let is_from_npm = NPM_SETS.contains(&name) || name.starts_with("npm_");
             is_for_a_server(name) || is_below_npm && is_from_npm
         });
         Self {
@@ -134,7 +137,7 @@ impl Inherited {
 
 /// `search_path` without directories that depend on where the harness runs: relative ones, and
 /// those that `npm` adds for the packages of a project.
-fn without_projects(search_path: &OsStr) -> OsString {
+pub(super) fn without_projects(search_path: &OsStr) -> OsString {
     let kept = std::env::split_paths(search_path)
         .filter(|path| path.is_absolute() && !path.ends_with("node_modules/.bin"));
     // Each comes from such a list, so none has a colon.
@@ -146,7 +149,9 @@ fn find(program: &Program, search_path: &OsStr) -> Result<PathBuf> {
     if program.command.contains('/') {
         return Ok(PathBuf::from(&program.command));
     }
-    let mut paths = std::env::split_paths(search_path).map(|path| path.join(&program.command));
+    // Of an empty list, `split_paths` makes one entry for the current directory.
+    let directories = std::env::split_paths(search_path).filter(|path| path.is_absolute());
+    let mut paths = directories.map(|path| path.join(&program.command));
     let found = paths.find(|path: &PathBuf| is_program(Path::new(path)));
     found.ok_or_else(|| invalid(format!("the command '{}' is not in PATH", program.command)))
 }
@@ -181,7 +186,10 @@ mod tests {
             let names = [
                 "KLEYA_MCP_A__TOKEN",
                 "npm_config_registry",
+                "EDITOR",
                 "INIT_CWD",
+                "NODE_OPTIONS",
+                "NODE_PATH",
                 "HOME",
             ];
             let names = names
@@ -200,10 +208,34 @@ mod tests {
             let unwanted = [
                 "KLEYA_MCP_A__TOKEN",
                 "npm_config_registry",
+                "EDITOR",
                 "INIT_CWD",
+                "NODE_OPTIONS",
+                "NODE_PATH",
                 mark,
             ];
             assert_eq!(variables(&[mark]).unwanted, unwanted);
         }
+    }
+
+    #[test]
+    fn without_a_path_no_program_of_the_current_directory_is_found() {
+        // The tests of a crate run in its directory, which has this program.
+        let tmp = tempfile::Builder::new().tempfile_in(".").unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+        std::fs::set_permissions(tmp.path(), mode).unwrap();
+        let program = Program {
+            command: tmp.path().file_name().unwrap().to_str().unwrap().to_owned(),
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            secrets: Vec::new(),
+            directory: None,
+        };
+        for search_path in ["", ".", ":"] {
+            find(&program, search_path.as_ref()).unwrap_err();
+        }
+        let here = std::env::current_dir().unwrap();
+        let found = find(&program, here.as_os_str()).unwrap();
+        assert_eq!(found, here.join(&program.command));
     }
 }

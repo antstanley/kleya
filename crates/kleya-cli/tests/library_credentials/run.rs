@@ -8,7 +8,7 @@ const OTHERS: &str = "[mcp.web]\nurl = \"https://example.com/mcp\"\n\
                       bearer = { credential = \"web\" }\n\
                       harnesses = [\"claude-code\", \"codex\", \"opencode\"]\n\
                       [mcp.hub]\ncommand = \"docs-mcp\"\n\
-                      env = { TRACKER_KEY = { credential = \"github\" } }\n";
+                      env = { TRACKER_KEY = { credential = \"github\" }, TRACKER_URL = \"x\" }\n";
 /// A harness that shows its arguments and files, the names in its environment and their values if
 /// they are the right ones, and starts every program with a secret.
 const HARNESS: &str = r#"echo "args:$(tr '\0' ' ' < /proc/$$/cmdline)"
@@ -108,6 +108,14 @@ async fn a_harness_and_its_servers_get_both_kinds_for_one_process() {
         {
             assert!(!line.contains(MARKER), "{line}");
         }
+        // What the line of a server does not show is named before the question about it.
+        let rest = screen.find("  hub has the variable TRACKER_URL").unwrap();
+        assert!(rest < screen.find("Authorize github").unwrap(), "{screen}");
+        for name in ["docs", "hub"] {
+            let line = format!("the server '{name}' starts in an empty directory");
+            assert_eq!(screen.matches(&line).count(), 1, "{screen}");
+        }
+        assert!(!screen.contains("'web' starts in"), "{screen}");
         assert!(!out.contains("in a file"), "{out}");
         assert!(!screen.contains("is left out"), "{screen}");
         assert!(out.contains("\nhas web\n"), "{out}");
@@ -134,6 +142,48 @@ async fn a_harness_and_its_servers_get_both_kinds_for_one_process() {
         assert_eq!((code, out.as_str()), (2, ""), "{err}");
     }
     machine.only_in(&["docs", "web"]);
+}
+
+/// `kleya` cannot remove what it has written then.
+#[tokio::test]
+async fn a_permission_ends_with_the_harness_also_if_kleya_was_killed() {
+    let machine = machine(DOCS);
+    machine.store("docs");
+    // Without `kleya`, the harness still has the lock.
+    let script = "kill -9 $PPID; sleep 1; id=$(ls \"$HOME/.config/kleya/in-use/run\")\n\
+                  kleya library start-server $id docs > \"$HOME/got\" 2>&1\n";
+    machine.program("bin/claude", script);
+    let mut terminal = OnTerminal::start(starting(&machine, "claude"), "");
+    terminal.wait_for(QUESTION).await;
+    terminal.enter("y\n");
+    let runs = machine.state().join("run");
+    let library = machine.path("home/got");
+    let has_ended = || {
+        let got = std::fs::read_to_string(&library).unwrap_or_default();
+        got.contains("path:")
+    };
+    for _ in 0..600 {
+        if has_ended() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let got = std::fs::read_to_string(&library).unwrap();
+    assert!(got.contains(&format!("key:{MARKER}:")), "{got}");
+    let run = std::fs::read_dir(&runs).unwrap().next().unwrap().unwrap();
+    let id = run.file_name().into_string().unwrap();
+    let mut last = (0, String::new(), String::new());
+    for _ in 0..600 {
+        last = machine.run(&["library", "start-server", &id, "docs"]);
+        if last.0 != 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!((last.0, last.1.as_str()), (2, ""), "{}", last.2);
+    let why = "the harness of this run has ended";
+    assert!(last.2.contains(why), "{}", last.2);
+    assert!(run.path().exists());
 }
 
 #[tokio::test]

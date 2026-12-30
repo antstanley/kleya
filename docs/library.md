@@ -300,7 +300,7 @@ Allow this for user library 'team' until it is changed or removed? [y/N]
 - **You need a terminal.** Without one, or with any answer but yes, nothing is changed and the exit code is `10`.
 - **You are asked once for each server.** Kleya asks again if the command, the arguments, the variables, the directory or, for a plugin, a file of it changes. A new value with `kleya creds store` needs no question, only a restart of the harness. To take a secret back, run `kleya creds remove docs`, or `kleya library use --none`. A server that runs keeps what it has.
 - **The server starts in an empty directory,** unless it has a `cwd` or belongs to a plugin. Otherwise a repository that you have only cloned could put its own program in the place of the server and get the secret. A server that wants to know your project has to ask the harness for it, which MCP calls *roots*. stderr names each server that this applies to.
-- **Registries of a project do not count.** If you start your harness with `npx`, the server does not get the settings of npm from there. Your own `~/.npmrc` still counts.
+- **Registries of a project do not count.** If you start your harness with `npx`, the server does not get the settings of npm from there, and also no `NODE_OPTIONS`, `NODE_PATH` or `EDITOR`. Your own `~/.npmrc` still counts.
 
 `use` can give only stored secrets, and only to servers with a `command`. It leaves the others out and names the reason. For these, `kleya library run` is the way:
 
@@ -310,7 +310,7 @@ Allow this for user library 'team' until it is changed or removed? [y/N]
 | `github`, `aws` and other credentials that end by themselves, in `env` | Left out | Yes | Left out |
 | Any credential in a header or `bearer` | Left out | Yes | Left out |
 
-`run` asks each time, because its permission ends with the harness. In the last two rows, the harness itself holds the value while it runs, and its other servers and tools can read it. Without a terminal, or if you say no, nothing is started and the exit code is `10`.
+`run` asks each time, because its permission ends with the harness and the programs that it has started. In the last two rows, the harness itself holds the value while it runs, and its other servers and tools can read it. Without a terminal, or if you say no, nothing is started and the exit code is `10`.
 
 After an update of `kleya` on a Mac, macOS may have to ask you again. Until then, the servers do not start. Run `kleya library status --here` in a terminal window and allow it there.
 

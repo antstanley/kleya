@@ -242,8 +242,12 @@ pub(crate) fn table_of_servers<'s>(
 /// shows.
 pub(crate) fn rest_of_servers(secrets: &[SecretInfo], needs: &[Need<'_>]) -> Vec<String> {
     let is_named = |need: &&Need<'_>| secrets.iter().any(|it| it.name == *need.secret());
-    let own = needs.iter().filter(is_named);
-    let own = own.filter(|need| !need.rest.is_empty());
+    rest_of_needs(needs.iter().filter(is_named))
+}
+
+/// One line for each server of `needs` that has more than its command line or URL.
+pub(crate) fn rest_of_needs<'n>(needs: impl Iterator<Item = &'n Need<'n>>) -> Vec<String> {
+    let own = needs.filter(|need| !need.rest.is_empty());
     let mut rows: Vec<String> = own
         .map(|need| format!("  {} has {}", need.name, need.rest.join(", ")))
         .collect();

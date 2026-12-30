@@ -9,7 +9,7 @@ use crate::{
     contents::{mode, Contents},
     failure, invalid,
     lock::{HomeLock, Locking, SharedLock},
-    permissions::{needed, Allowed, Grants, NeededSecret},
+    permissions::{needed, Allowed, Grants, NeededSecret, RUNS},
     places::Places,
     plan,
     record::{Record, VERSION},
@@ -70,7 +70,7 @@ impl<'a> Runs<'a> {
     }
 
     fn directory(&self) -> PathBuf {
-        self.all.join("run")
+        self.all.join(RUNS)
     }
 
     fn state<'s>(&'s self, own: &'s Path) -> State<'s> {

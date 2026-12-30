@@ -1,6 +1,7 @@
 //! A Library for one process, which stays for as long as somebody uses it.
 
 use super::{user::Machine, *};
+use crate::lock::SharedLock;
 use std::process::{Child, Command, Stdio};
 
 const PATH: &str = "/bin:/usr/bin";
@@ -88,14 +89,20 @@ fn a_run_has_everything_and_goes_with_its_last_process() {
 
     // Before the harness is there, `kleya` alone keeps it.
     assert_eq!(tidy(&machine), ["a1"]);
+    assert!(SharedLock::is_held(&state).unwrap());
     let stranger = program();
     run.share().unwrap();
     let harness = program();
     drop(run);
     assert_eq!(tidy(&machine), ["a1"]);
     for (mut child, left) in [(stranger, vec!["a1"]), (harness, vec![])] {
+        assert!(SharedLock::is_held(&state).unwrap());
         drop(child.stdin.take());
         child.wait().unwrap();
+        // To ask does not take it.
+        for _ in 0..2 {
+            assert_eq!(SharedLock::is_held(&state).unwrap(), !left.is_empty());
+        }
         assert_eq!(tidy(&machine), left);
     }
     assert_eq!(machine.snapshot(), before);

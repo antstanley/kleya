@@ -44,7 +44,7 @@ A **set** is what one `use` installed. The user has at most one, and each projec
 
 Each set of a user or a project has the ownership record, the journal and the stored contents, that of the user `originals/`, and one with a secret also `library/start/`, the empty directory in which its [server starts](#credentials-for-mcp-servers). The record also has the path from which the Library was read, the harnesses, and the real path of each directory and file of a harness that a link or variable leads to. For a project, `project.json` beside it has the real path, device, inode and time of creation. It is there before the first file is in the project, and goes last, so that a set which was stopped is found. `in-use/` has a `.gitignore` with `*`, because `~/.config` is a repository for some operators and `originals/` can hold secrets. Directories have mode `0700` and files `0600`, or `0700` for programs. The places are the same on Linux and macOS. `use --none` removes the state, and every directory that `use` created and that is empty then. `in-use/created.json` lists those above the state, so that the last set removes what the first one created.
 
-**Lock.** A command that changes a set or reads one holds an exclusive `flock` on the home directory itself, and for a project also on its root, in this order. The search of a history comes before the locks, because it can take long. The lock leaves no file and ends with the process. A command waits up to `LIBRARY_LOCK_WAIT_SECONDS` and then exits `74` without a change. So does one on a file system without such locks. `status` takes no lock if there is no state, and creates nothing. `use` asks its question about secrets before it takes the lock, so nobody has to wait for the answer. `start-server` takes none, because the record is replaced in one step.
+**Lock.** A command that changes a set or reads one holds an exclusive `flock` on the home directory itself, and for a project also on its root, in this order. The search of a history comes before the locks, because it can take long. The lock leaves no file and ends with the process. A command waits up to `LIBRARY_LOCK_WAIT_SECONDS` and then exits `74` without a change. So does one on a file system without such locks. `status` takes no lock if there is no state, and creates nothing. `use` asks its question about secrets before it takes the lock, so nobody has to wait for the answer. `start-server` takes none, because the record is replaced in one step. For a run, it only looks whether somebody still has the lock of that run.
 
 For a request about a Library, `kleya-noded` takes the lock of its home directory too, so a Node and an operator who share an account exclude each other.
 
@@ -167,17 +167,17 @@ A server of the Library can name a [stored secret](../../11-credentials-and-sso.
 
 `start-server` writes nothing to stdout, which belongs to the server, never asks, and needs neither the configuration of Kleya nor a login. It forbids core dumps before it reads a secret, and removes every variable `KLEYA_MCP_…` that it was given. If something is missing or does not agree, or the Keychain would have to ask, it ends with a message on stderr, and the harness shows a server that did not start.
 
-The entry names `kleya` by the absolute path under which the `PATH` has it, without resolving links, so that an update keeps it valid and a harness that a desktop starts finds it. If the `kleya` on the `PATH` is another file than the one that runs, or none is there, it is the path of the one that runs. The record keeps it. If nothing is there any more, `status` lists the server under `missing_commands`.
+The entry names `kleya` by the absolute path under which the `PATH` has it, without resolving links, so that an update keeps it valid and a harness that a desktop starts finds it. Entries of the `PATH` that are relative or end in `node_modules/.bin` are skipped, because whoever has the project could replace the program there later. If the `kleya` on the `PATH` is another file than the one that runs, or none is there, it is the path of the one that runs. The record keeps it. If nothing is there any more, `status` lists the server under `missing_commands`.
 
 **Its directory.** A server that gets a secret and has no `cwd` starts in the empty private directory of its set, not in that of the harness. In a project, the files of the repository would otherwise decide what gets the secret: `npx` runs a package from `node_modules` there if name and version match, and an `.npmrc` there can name another registry. This also holds in a folder that the operator has not trusted, because a server of the user starts there too. A server learns the project from the harness, through the roots of MCP. stderr names each server to which this applies. A server of a plugin starts in the root of the plugin, as always. That is a part of the stored contents, which are checked.
 
 **Its `PATH` and the variables of npm.** An empty directory is not enough if `npx` or a script of `npm` has started the harness itself. The environment then has the registry and the directories of that project. `start-server` therefore
 
 - leaves out every entry of the `PATH` that is relative or ends in `node_modules/.bin`, both to find the program and in what the program gets,
-- removes `INIT_CWD` and every variable that begins with `npm_`, if `npm_command` or `npm_lifecycle_event` shows that npm has set them,
+- removes `INIT_CWD`, `NODE_OPTIONS`, `NODE_PATH`, `EDITOR` and every variable that begins with `npm_`, if `npm_command` or `npm_lifecycle_event` shows that npm has set them. A line `node-options` in the `.npmrc` of a project becomes `NODE_OPTIONS`, which can run code in the server,
 - starts the program by its absolute path, and sets `PWD` to its directory.
 
-A registry that the operator has set in `~/.npmrc` or in the environment of the shell still counts, except behind `npx`.
+A registry or `NODE_OPTIONS` that the operator has set in the environment of the shell still counts, except behind `npx`. `~/.npmrc` always counts.
 
 **The question.** `use` asks once for all secrets, before it changes anything:
 
@@ -201,7 +201,9 @@ The permission belongs to one set. It has the names of the secrets and the same 
 | `claude`, `opencode` 1 | Through `start-server`, as above | The harness gets it in the variable that a [Node](../../nodes/specs/06-library.md#credentials-for-mcp-servers) uses. `start-server` gives it to the server under its own name | The harness gets it in such a variable |
 | `codex` | Through `start-server`, as above | The server is left out | The server is left out |
 
-What the harness holds, its other servers and tools can read too, and the question says that it is sent to the harness. A run that would be refused anyway asks nothing. If a question is declined, or there is no terminal for it, no program is started (`10`).
+The permission of a run ends with [its last process](#starting-a-harness-without-files). `start-server` looks at the lock of the run, so it refuses also if `kleya` was killed and the files are still there.
+
+What the harness holds, its other servers and tools can read too, and the question says that it is sent to the harness. Before the questions about such values, stderr names what the line of a server does not show, such as its other variables and headers. A run that would be refused anyway asks nothing. If a question is declined, or there is no terminal for it, no program is started (`10`).
 
 **What this protects against.** A secret does not get into a file of a harness, an argument, a log or a repository, and a changed entry does not get it without a question. It is no protection from other programs of the same user. They can start the server, change the ownership record, or on Linux read the stored secret itself. So can every program that a repository makes a harness start. A server without a secret starts in the directory of the harness, and what is said above about `npx` holds for it as for every server that an operator enters by hand.
 

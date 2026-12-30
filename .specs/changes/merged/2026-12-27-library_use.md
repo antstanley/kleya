@@ -4,11 +4,12 @@
 
 `kleya library use NAME` will give the harnesses on the operator's own machine the skills, MCP servers and plugins of a Library, and `kleya library use --none` will take them away and bring back what was there before. With `--project`, the same will hold for one project only, so that two projects that are open at once have different sets. Neither will need a Node, a Space, `kleyad` or a cloud account. The code that applies a Library on a Node will move to a crate that `kleya` and `kleya-noded` share, so that both follow the same rules.
 
-> **As built.** The canonical pages are [Library of Skills, MCP Servers and Plugins](../../nodes/specs/06-library.md) and [Library on This Machine](../../cli/specs/04-local-library.md). Where a block below differs from them, they are right. Pull request 5 corrected three points:
+> **As built.** The canonical pages are [Library of Skills, MCP Servers and Plugins](../../nodes/specs/06-library.md) and [Library on This Machine](../../cli/specs/04-local-library.md). Where a block below differs from them, they are right. Pull request 5 corrected four points:
 >
-> - An empty directory alone does not keep a project away from a server with a secret. If `npx` or a script of npm has started the harness, its environment has the registry of the project and `node_modules/.bin` in the `PATH`. `start-server` removes both.
+> - An empty directory alone does not keep a project away from a server with a secret. If `npx` or a script of npm has started the harness, its environment has the registry and the `node-options` of the project, and `node_modules/.bin` in the `PATH`. `start-server` removes them.
 > - A server of a plugin without a `cwd` starts in the root of the plugin, not in the empty directory. That root is a part of the stored contents, which are checked.
 > - In `kleya library run`, a program with a value that is issued anew starts through `start-server` too. The harness has the value in a variable, but the program starts outside the project.
+> - `start-server` takes no lock, but for a run it looks whether the harness still has that of the run. Otherwise the permission would outlive a `kleya` that was killed.
 
 ---
 

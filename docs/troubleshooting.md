@@ -1048,6 +1048,8 @@ Nothing was started. If the reason is about the Library itself, see [`kleya libr
 - **`missing-command`:** If it names a server that you have allowed, `kleya` may have moved. Run `kleya library use` again with the same Library.
 - **`drifted`:** Files of the Library were changed. Run `kleya library use` with `--force`.
 
+A harness of `kleya library run` is not in `status`. `the harness of this run has ended` on stderr of the server means that a program used an entry of an earlier run. Start the harness again with `kleya library run`.
+
 **The server starts, but does not find your project, or a program.** A server with a secret starts in an empty directory. Give it the project with an argument or a `cwd`, if it does not ask the harness. Its `PATH` lacks relative entries and `node_modules/.bin`, so install the program elsewhere.
 
 ## The record of `kleya library use` cannot be read (exit `74`)

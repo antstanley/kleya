@@ -5,13 +5,16 @@
 
 use super::super::{
     here::Machine,
-    secrets::{is_for, path_of_kleya, permissions_of, Secrets, Startable},
+    secrets::{
+        has_no_directory, is_for, path_of_kleya, permissions_of, tell_directory, Secrets, Startable,
+    },
 };
 use crate::{
     creds::{can_be_stored, other_source},
     output,
     session::{
-        needs_of_some, AtTerminal, ForServers, Named, Need, Purpose, Receiver, Terms, ToServers,
+        needs_of_some, rest_of_needs, AtTerminal, ForServers, Named, Need, Purpose, Receiver,
+        Terms, ToServers,
     },
 };
 use kleya_core::{Result, SecretName};
@@ -168,9 +171,27 @@ impl<'l> Given<'l> {
             receiver: Receiver::ThisMachine,
             purpose: Purpose::Harness { to, program },
         };
+        // No question about these credentials shows it.
+        let rest = rest_of_needs(self.needs.iter());
+        if !rest.is_empty() {
+            output::hint("Look at these parts of the servers first in the Library:");
+            rest.iter().for_each(output::hint);
+        }
         let consented = plan.ask(&terms, &mut AtTerminal { cancel }).await?;
         let values = ForServers::issue(&consented, self.library, to)?;
         Ok(Some(Values(values.for_harness()?)))
+    }
+
+    /// Say which servers do not start in the directory of the harness.
+    pub fn tell_directories(&self) {
+        if let Some(startable) = &self.startable {
+            startable.tell_directories();
+        }
+        let needs = self.needs.iter().map(Need::server_name);
+        let names: BTreeSet<_> = needs
+            .filter(|name| has_no_directory(self.library, name))
+            .collect();
+        names.into_iter().for_each(tell_directory);
     }
 
     /// Say why each server without its credentials is left out.

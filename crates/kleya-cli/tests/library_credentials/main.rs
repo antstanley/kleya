@@ -37,7 +37,7 @@ echo "mode:$MODE"
 echo "in:$(pwd -P):$PWD"
 echo "args:$(tr '\0' ' ' < /proc/$$/cmdline)"
 echo "path:$PATH"
-env | grep -E '^(KLEYA_MCP_|npm_|INIT_CWD)' | sed 's/=.*//; s/^/has:/' | sort
+env | grep -E '^(KLEYA_MCP_|npm_|INIT_CWD|NODE_|EDITOR)' | sed 's/=.*//; s/^/has:/' | sort
 "#;
 
 /// Exit code, stdout and stderr.
