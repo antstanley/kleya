@@ -1,10 +1,13 @@
-//! How this host is: measured by `kleya` itself, with the code that a Node will use.
+//! How a host is. This one is measured by `kleya` itself, and a Node by its `kleya-noded` with the
+//! same code. What a Node says is a claim, so it is checked for values that no host can have.
 
-use super::report::{HostStatus, ProblemKind};
-use crate::space::size;
-use kleya_core::{limits::HEALTH_MEASURE_SECONDS, volume::VolumeSpace};
+use super::report::{cut, HostStatus, ProblemKind};
+use crate::{caller::Kleya, space::size};
+use kleya_core::{
+    limits::HEALTH_MEASURE_SECONDS, remote::NodeKind, util::shell_word, volume::VolumeSpace,
+};
 use kleya_ipc::store_place::answer_within;
-use node_core::health::{measure_system, measure_volumes, NodeHealth};
+use node_core::health::{measure_system, measure_volumes, NodeHealth, Readiness};
 use std::{io, path::PathBuf, time::Duration};
 
 const MEASURE: Duration = Duration::from_secs(HEALTH_MEASURE_SECONDS);
@@ -78,6 +81,61 @@ pub(super) fn judge(host: &mut HostStatus, (mut health, volumes): Measured, memo
     host.health = Some(health);
 }
 
+/// The Node that has measured itself.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Measurer<'a> {
+    /// The name that a command takes for it.
+    pub(super) name: &'a str,
+    pub(super) kind: NodeKind,
+}
+
+/// Add what a Node says about itself, and what of it needs attention.
+pub(super) fn judge_node(host: &mut HostStatus, node: Measurer<'_>, claimed: NodeHealth) {
+    let mut health = claimed.without_impossible();
+    for volume in &mut health.volumes {
+        volume.path = claim(&volume.path);
+    }
+    let reason = health.readiness.as_mut().and_then(|it| it.reason.as_mut());
+    if let Some(reason) = reason {
+        *reason = claim(reason);
+    }
+    let volumes = Some(std::mem::take(&mut health.volumes)).filter(|found| !found.is_empty());
+    let volumes = volumes.ok_or_else(|| io::Error::other("it gave no usable answer"));
+    match &health.readiness {
+        Some(readiness) if readiness.ready => {}
+        Some(readiness) => host.problem(ProblemKind::NotReady, not_ready(node, readiness)),
+        None => host.unknown(format!(
+            "whether it is ready, because its check took longer than {HEALTH_MEASURE_SECONDS} s"
+        )),
+    }
+    if health.sessions.is_none() {
+        host.unknown("how many programs run there".to_owned());
+    }
+    judge(host, (health, volumes), node.kind != NodeKind::Macos);
+}
+
+/// A text of a Node on one line, and cut.
+fn claim(text: &str) -> String {
+    cut(&text.replace(char::is_control, " "))
+}
+
+fn not_ready(node: Measurer<'_>, readiness: &Readiness) -> String {
+    let reason = readiness.reason.as_deref().unwrap_or("no reason given");
+    let look = format!(
+        "{Kleya} node exec {} --ignore-readiness --",
+        shell_word(node.name)
+    );
+    let look = if node.kind == NodeKind::AwsEc2 {
+        format!(
+            "To see the log of its first boot, run {look} sudo tail -n 50 \
+             /var/log/cloud-init-output.log"
+        )
+    } else {
+        format!("To look at it all the same, put a program behind {look}")
+    };
+    format!("the Node is not ready and refuses programs. Its reason: {reason}. {look}")
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -97,6 +155,7 @@ mod tests {
             }),
             processors: Some(4),
             load: Some(900.0),
+            ..NodeHealth::default()
         }
     }
 

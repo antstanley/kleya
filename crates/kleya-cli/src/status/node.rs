@@ -2,6 +2,7 @@
 
 use super::{
     advice::{about_absent, Place},
+    health::{judge_node, Measurer},
     hosts::{Machine, Paired},
     limited,
     report::{cut, HostStatus, ProblemKind, SpaceReport},
@@ -22,6 +23,7 @@ use kleya_core::{
 use kleya_ipc::{
     BusErrorCode, CapabilityDescriptor, CoreErrorCode, CoreFrame, HostBinding, RemoteCoreOptions,
 };
+use node_core::{NodeControlReply, NodeControlRequest};
 use space_core::{
     limits::IPC_VERSION_V1,
     model::{SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, SpaceName},
@@ -52,6 +54,8 @@ enum Awaited {
     /// Which daemons it has.
     Daemons,
     Spaces(VecDeque<SpaceName>),
+    /// How it is.
+    Health,
 }
 
 /// Ask `machine` for everything. What has arrived when its time is over counts, and the rest is
@@ -85,7 +89,12 @@ pub(super) async fn ask(asker: &Asker, machine: &Machine) -> HostStatus {
             for space in spaces {
                 host.space_unknown(&space, &format!("the Node {why}"));
             }
+            // It would have been asked after the Spaces.
+            if says_health(&host) {
+                health_unknown(&mut host, &format!("the Node {why}"));
+            }
         }
+        Awaited::Health => health_unknown(&mut host, &format!("the Node {why}")),
     }
     host
 }
@@ -196,7 +205,57 @@ async fn ask_daemons(
         );
         host.problem(ProblemKind::NodesStopped, text);
     }
-    ask_spaces(asker, paired, bus, &capabilities, host, awaited).await
+    ask_spaces(asker, paired, bus, &capabilities, host, awaited).await?;
+    // Last, because `kleyad` does not give up a request that the Node may act on, and does nothing
+    // else for this Node meanwhile. So a `kleya-noded` that hangs would hide the Spaces.
+    if says_health(host) {
+        *awaited = Awaited::Health;
+        ask_health(paired, bus, host).await?;
+    }
+    Ok(())
+}
+
+/// Whether the Node has a `kleya-noded` that this `kleya` understands.
+fn says_health(host: &HostStatus) -> bool {
+    host.noded_revision.as_deref() == Some(LOCAL_REVISION)
+}
+
+fn health_unknown(host: &mut HostStatus, why: &str) {
+    host.unknown(format!(
+        "how full its disk and memory are, and what runs there: {why}"
+    ));
+}
+
+/// Ask `kleya-noded` how the Node is.
+async fn ask_health(paired: &Paired, bus: &mut KleyadBus, host: &mut HostStatus) -> Result<()> {
+    let payload = serde_json::to_vec(&NodeControlRequest::Health {}).map_err(io::Error::other)?;
+    let frame = CoreFrame::CapabilityControl {
+        capability: CapabilityName::new("nodes")?,
+        instance: "default".to_owned(),
+        payload_b64: B64.encode(payload),
+    };
+    let payload_b64 = match send(bus, &paired.binding, frame).await? {
+        Ok(RemoteAnswer {
+            frame: CoreFrame::CapabilityControlReply { payload_b64 },
+            ..
+        }) => payload_b64,
+        other => {
+            health_unknown(host, &refusal(other));
+            return Ok(());
+        }
+    };
+    let answer = B64.decode(payload_b64).ok();
+    let answer = answer.and_then(|answer| serde_json::from_slice(&answer).ok());
+    let Some(NodeControlReply::Health { health, .. }) = answer else {
+        health_unknown(host, "the answer cannot be read");
+        return Ok(());
+    };
+    let node = Measurer {
+        name: &paired.name,
+        kind: paired.binding.node_kind,
+    };
+    judge_node(host, node, *health);
+    Ok(())
 }
 
 fn other_build(daemon: &str, revision: &str, update: &str) -> String {

@@ -50,10 +50,8 @@ pub(super) fn print(hosts: &[HostStatus], json: bool, now: u64) -> Result<()> {
     for host in hosts {
         let state = host.state().as_str();
         let [disk, memory, load] = columns(host.health.as_ref());
-        // The programs of a Node are not counted yet.
-        output::row(&[
-            &"host", &host.host, &state, &disk, &memory, &load, &NOT_KNOWN,
-        ])?;
+        let work = work(host.health.as_ref().and_then(|health| health.sessions));
+        output::row(&[&"host", &host.host, &state, &disk, &memory, &load, &work])?;
     }
     for host in hosts {
         for space in &host.spaces {
@@ -88,6 +86,16 @@ fn columns(health: Option<&NodeHealth>) -> [String; 3] {
         percent("memory", memory),
         load.unwrap_or_else(|| NOT_KNOWN.to_owned()),
     ]
+}
+
+/// The running work of a Node. This host does not count its own.
+fn work(sessions: Option<u64>) -> String {
+    match sessions {
+        None => NOT_KNOWN.to_owned(),
+        Some(0) => "idle".to_owned(),
+        Some(1) => "1 session".to_owned(),
+        Some(sessions) => format!("{sessions} sessions"),
+    }
 }
 
 /// How long the host has access to the Space.
@@ -176,6 +184,18 @@ mod tests {
         assert_eq!(columns(Some(&health))[2], "load 2.1/10");
         assert_eq!(columns(None), ["-", "-", "-"]);
         assert_eq!(columns(Some(&NodeHealth::default())), ["-", "-", "-"]);
+    }
+
+    #[test]
+    fn running_programs_are_counted() {
+        for (sessions, text) in [
+            (None, "-"),
+            (Some(0), "idle"),
+            (Some(1), "1 session"),
+            (Some(2), "2 sessions"),
+        ] {
+            assert_eq!(work(sessions), text);
+        }
     }
 
     #[test]

@@ -29,8 +29,8 @@ async fn problems_come_first_and_then_what_is_unknown_the_hosts_and_the_spaces()
         unknown\tdev-3\tdid not answer within 0 s. It may be starting, stopped or gone. 'kleya \
         terminate dev-3 --provider mock' with the --region and --profile of its launch removes the record if it is \
         gone, and asks before it ends one that is not\n\
-        host\tdev\tproblem\t-\t-\t-\t-\n\
-        host\tdev-2\tok\t-\t-\t-\t-\n\
+        host\tdev\tproblem\tdisk 22%\tmemory 13%\tload 0.1/8\tidle\n\
+        host\tdev-2\tok\tdisk 22%\tmemory 13%\tload 0.1/8\tidle\n\
         host\tdev-3\tunknown\t-\t-\t-\t-\n\
         space\tdev\twork\t1h 40m left\tmain clean\n";
     assert_eq!(out.stdout, expected);
@@ -76,10 +76,8 @@ async fn the_exit_code_and_the_document_say_the_same() {
     let space = &dev["spaces"][0];
     assert!(space["expires_at"].as_u64().unwrap() > now());
     assert_eq!(space["durability"]["workspaces"][0]["workspace"], "main");
-    assert!(
-        dev.get("health").is_none(),
-        "a Node does not measure itself yet"
-    );
+    let expected = serde_json::to_value(healthy()).unwrap();
+    assert_eq!(dev["health"], expected);
 }
 
 #[tokio::test]
@@ -438,4 +436,222 @@ async fn a_command_never_names_another_node() {
         text.contains("'kleya terminate i-1 --provider mock' with"),
         "{text}"
     );
+}
+
+/// What the Node `dev` says of itself, and what is shown of that.
+async fn status_of(answer: impl Fn() -> Answer + Send + Sync + 'static) -> (Out, Value) {
+    let user = User::new();
+    user.pair(&["dev"]);
+    let _kleyad = user.kleyad_of(move |_| answer(), |_, frame| well(frame));
+    let text = user.status(&["dev"]).await;
+    let json = user.status(&["dev", "--json"]).await;
+    assert_eq!(text.code, json.code);
+    let item = json.items().remove(0);
+    (text, item)
+}
+
+#[tokio::test]
+async fn a_full_disk_and_memory_and_running_programs_of_a_node_are_shown() {
+    let (out, dev) = status_of(|| {
+        let mut health = healthy();
+        health.volumes[0].free_bytes = 4 * GIB;
+        health.memory.as_mut().unwrap().used_bytes = 31 * GIB;
+        health.load = Some(14.2);
+        health.sessions = Some(3);
+        measured(&health)
+    })
+    .await;
+    assert_eq!(out.code, 1, "{out:?}");
+    let expected = "\
+        problem\tdev\tdisk of /home/kleya: 4.0 GiB of 100 GiB free. Delete what is not needed, \
+        for example the output of old builds\n\
+        problem\tdev\tmemory: 1.0 GiB of 32.0 GiB free. End programs that are not needed, before \
+        the system ends one\n\
+        host\tdev\tproblem\tdisk 96%\tmemory 97%\tload 14.2/8\t3 sessions\n";
+    assert_eq!(out.stdout, expected);
+    assert_eq!(kinds(&dev), ["disk", "memory"]);
+    assert_eq!(dev["health"]["sessions"], 3);
+}
+
+#[tokio::test]
+async fn full_memory_of_a_mac_is_no_problem() {
+    let user = User::new();
+    let mut mac = binding("mac", 0);
+    mac.node_kind = NodeKind::Macos;
+    user.save(&mac, None);
+    let full = || {
+        let mut health = healthy();
+        health.memory.as_mut().unwrap().used_bytes = 32 * GIB;
+        measured(&health)
+    };
+    let _kleyad = user.kleyad_of(move |_| full(), |_, frame| well(frame));
+    let out = user.status(&["mac"]).await;
+    assert_eq!(out.code, 0, "{out:?}");
+    assert!(out.stdout.contains("memory 100%"), "{out:?}");
+}
+
+#[tokio::test]
+async fn a_node_that_is_not_ready_is_a_problem_with_its_reason() {
+    for (length, is_cut) in [(199, false), (200, false), (201, true)] {
+        let (out, dev) = status_of(move || {
+            let mut health = healthy();
+            health.readiness = Some(Readiness {
+                ready: false,
+                reason: Some("é".repeat(length)),
+            });
+            measured(&health)
+        })
+        .await;
+        assert_eq!(out.code, 1, "{out:?}");
+        assert_eq!(kinds(&dev), ["not-ready"]);
+        let text = dev["problems"][0]["text"].as_str().unwrap();
+        let reason = dev["health"]["readiness"]["reason"].as_str().unwrap();
+        assert!(text.contains(&format!("Its reason: {reason}. ")), "{text}");
+        assert_eq!(reason.chars().count(), length.min(200));
+        assert_eq!(reason.contains('…'), is_cut);
+        assert!(
+            text.ends_with("behind kleya node exec dev --ignore-readiness --"),
+            "{text}"
+        );
+    }
+    let user = User::new();
+    let mut ec2 = binding("dev", 0);
+    ec2.node_kind = NodeKind::AwsEc2;
+    user.save(&ec2, None);
+    let refuses = || {
+        let mut health = healthy();
+        health.readiness = Some(Readiness {
+            ready: false,
+            reason: None,
+        });
+        measured(&health)
+    };
+    let _kleyad = user.kleyad_of(move |_| refuses(), |_, frame| well(frame));
+    let out = user.status(&["dev"]).await;
+    assert_eq!(
+        out.lines()[0][2],
+        "the Node is not ready and refuses programs. Its reason: no reason given. To see the log \
+         of its first boot, run kleya node exec dev --ignore-readiness -- sudo tail -n 50 \
+         /var/log/cloud-init-output.log"
+    );
+}
+
+/// Each line is a claim that no Node can have measured, and what is unknown because of it.
+#[tokio::test]
+async fn numbers_that_cannot_be_are_unknown_and_never_shown() {
+    let change = |path: &str, value: &str| {
+        let mut reply = serde_json::to_value(health_reply(&healthy())).unwrap();
+        *reply.pointer_mut(&format!("/health/{path}")).unwrap() =
+            serde_json::from_str(value).unwrap();
+        reply.to_string()
+    };
+    let volume = r#"{"path":"/a","device":1,"total_bytes":1,"free_bytes":1}"#;
+    let all = "how full its disk and memory are";
+    for (answer, unknown, column) in [
+        (change("volumes/0/free_bytes", "1e30"), all, 3),
+        (
+            change("volumes/0/free_bytes", "107374182401"),
+            "how full its volumes are",
+            3,
+        ),
+        (
+            change("volumes", &format!("[{volume},{volume},{volume}]")),
+            "how full its volumes are",
+            3,
+        ),
+        (change("volumes", "[]"), "how full its volumes are", 3),
+        (
+            change("memory/used_bytes", "34359738369"),
+            "how much of its memory is free",
+            4,
+        ),
+        (change("load", "-1.0"), "how busy it is", 5),
+        // So does Rust write a number that is none.
+        (change("load", "null"), "how busy it is", 5),
+        (change("readiness", "null"), "whether it is ready", 0),
+        (change("sessions", "null"), "how many programs run", 6),
+        (change("sessions", "-1"), all, 6),
+        (change("load", "1.0").replace(":1.0", ":NaN"), all, 5),
+        (r#"{"kind":"ok"}"#.to_owned(), all, 6),
+        (format!("{}{}", " ".repeat(48_000), "{}"), all, 6),
+        (String::new(), all, 6),
+    ] {
+        let shown: String = answer.trim().chars().take(400).collect();
+        let (out, dev) = status_of(move || noded_says(answer.as_bytes())).await;
+        assert_eq!(out.code, 74, "{shown}: {out:?}");
+        let lines = out.lines();
+        assert_eq!(lines.len(), 2, "one line for one cause: {out:?}");
+        assert!(lines[0][2].starts_with(unknown), "{shown}: {out:?}");
+        if column > 0 {
+            assert_eq!(lines[1][column], "-", "{shown}: {out:?}");
+        }
+        assert_eq!(dev["state"], "unknown");
+    }
+}
+
+#[tokio::test]
+async fn a_node_cannot_forge_a_line_with_a_path_or_a_reason() {
+    let (out, dev) = status_of(|| {
+        let mut health = healthy();
+        health.volumes[0].path = format!("/{HOSTILE}{}", "é".repeat(400));
+        health.volumes[0].free_bytes = 0;
+        health.readiness = Some(Readiness {
+            ready: false,
+            reason: Some(HOSTILE.into()),
+        });
+        measured(&health)
+    })
+    .await;
+    assert_eq!(out.code, 1, "{out:?}");
+    let lines = out.lines();
+    assert_eq!(lines.len(), 3, "{out:?}");
+    assert!(lines.iter().all(|line| line[1] == "dev"), "{out:?}");
+    assert!(lines[..2].iter().all(|line| line.len() == 3), "{out:?}");
+    assert!(!out.stdout.contains(['\u{1b}', '\u{202e}']), "{out:?}");
+    assert_eq!(kinds(&dev), ["not-ready", "disk"]);
+    let path = dev["health"]["volumes"][0]["path"].as_str().unwrap();
+    assert!(path.starts_with('/') && path.chars().count() <= 200);
+    assert!(!dev["health"].to_string().contains("\\n"), "{dev}");
+}
+
+#[tokio::test]
+async fn a_node_whose_noded_is_silent_or_of_another_build_shows_its_spaces() {
+    let user = User::new();
+    user.pair(&["dev", "old"]);
+    let _kleyad = user.kleyad_of(
+        |host| {
+            assert_ne!(host, "old", "it could not answer");
+            Answer::Silence
+        },
+        |host, frame| match (host, frame) {
+            ("old", CoreFrame::ListCapabilities) => says(CoreFrame::Capabilities {
+                capabilities: vec![
+                    CapabilityDescriptor {
+                        revision: "0123456789ab".into(),
+                        ..capability("nodes", "default")
+                    },
+                    capability("spaces", "work"),
+                ],
+            }),
+            (_, CoreFrame::ListCapabilities) => has_spaces(&["work"]),
+            (_, CoreFrame::CapabilityControl { .. }) => {
+                space_says(&space_status("work", 9 * HOUR + 50))
+            }
+            (_, frame) => well(frame),
+        },
+    );
+    let out = user.status(&["dev", "old"]).await;
+    assert_eq!(out.code, 1, "{out:?}");
+    let lines = out.lines();
+    assert_eq!(lines[0][..2], ["problem", "old"]);
+    assert!(
+        lines[1][2].ends_with("the Node did not answer within 15 s"),
+        "{out:?}"
+    );
+    assert_eq!(lines[2], ["host", "dev", "unknown", "-", "-", "-", "-"]);
+    assert_eq!(
+        lines[4],
+        ["space", "dev", "work", "9h 0m left", "main clean"]
+    );
+    assert_eq!(lines[5][1], "old");
 }

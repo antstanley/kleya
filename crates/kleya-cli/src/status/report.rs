@@ -25,6 +25,8 @@ pub(super) enum ProblemKind {
     Mount,
     /// A daemon is of another build, and refuses commands.
     Revision,
+    /// A Node refuses programs, for example because its first boot has failed.
+    NotReady,
     /// A Node cannot run programs, because `kleya-noded` is not there.
     NodesStopped,
 }

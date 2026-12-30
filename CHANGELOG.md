@@ -8,6 +8,7 @@
 
 ### Nodes
 
+- **`kleya status` shows how full each Node is:** its disk, its memory, its load and how many programs run there. A Node whose disk or memory is nearly full, or that is not ready, is a problem at the top, with what helps. Before, these columns were `-` for Nodes. In `--json`, a Node has `health` now, and `problems` can have the kind `not-ready`. Update your Nodes with `kleya node update`, because one of another version does not say this. See [See how all Nodes are](docs/nodes.md#see-how-all-nodes-are).
 - **`kleya launch --instance-type c7i.large` works without a setting for the image.** If you have set neither `ami_alias` nor `ami_id`, the image is the one for the architecture of the instance type. If you have set one that does not fit, the launch exits `2`, says which setting it is, and starts nothing. Before, AWS refused it with exit `70`. The same holds for `--dry-run`, and for a launch without binaries for the architecture.
 - **A spot Node that AWS took back is named as such.** If a command loses its connection to a Node, `kleya` asks the provider once what became of it, and the message says that the Node was stopped or terminated, and whether its spot capacity was taken back. Update `kleya` together with `kleya-node-aws`: an older `kleya` cannot read an answer about such a Node.
 - **The hint for a Node that does not answer names its provider**, as in `kleya list --provider aws`. Without `default_provider` in the configuration, the command as printed before did not work.

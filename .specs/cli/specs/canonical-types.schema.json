@@ -393,7 +393,7 @@
             "additionalProperties": false,
             "required": ["kind", "text"],
             "properties": {
-              "kind": { "enum": ["disk", "memory", "access-ends", "bucket", "edits", "mount", "revision", "nodes-stopped"] },
+              "kind": { "enum": ["disk", "memory", "access-ends", "bucket", "edits", "mount", "revision", "not-ready", "nodes-stopped"] },
               "space": { "$ref": "https://kleya.dev/schemas/spaces-canonical-types.schema.json#/$defs/SpaceName" },
               "text": { "type": "string", "minLength": 1 }
             }
@@ -401,7 +401,7 @@
         },
         "unknown": { "type": "array", "items": { "type": "string", "minLength": 1 }, "description": "What could not be asked, and why." },
         "kleyad_revision": { "type": "string" },
-        "health": { "$ref": "https://kleya.dev/schemas/nodes-canonical-types.schema.json#/$defs/NodeHealth", "description": "Only of this host." },
+        "health": { "$ref": "https://kleya.dev/schemas/nodes-canonical-types.schema.json#/$defs/NodeHealth" },
         "noded_revision": { "type": "string" },
         "spaces": {
           "type": "array",

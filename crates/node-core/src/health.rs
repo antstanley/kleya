@@ -1,6 +1,7 @@
 //! How a host is: how full its volumes and its memory are, and how busy it is.
 //!
-//! `kleya status` measures its own host with this. What cannot be read is absent, never `0`.
+//! `kleya status` measures its own host with this, and `kleya-noded` its Node. What cannot be read
+//! is absent, never `0`.
 
 use kleya_core::limits::STATUS_MEMORY_FREE_PERCENT_MIN;
 use kleya_core::volume::{is_below_percent, VolumeSpace};
@@ -11,6 +12,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Volumes that are measured: those of the home directory and `/tmp`.
+pub const HEALTH_VOLUMES_MAX: usize = 2;
 /// Most that is read of one file of the kernel (64 KiB).
 const KERNEL_FILE_BYTES_MAX: u64 = 64 * 1024;
 /// Control groups between that of this process and the root that are looked at.
@@ -43,6 +46,17 @@ impl MemoryUse {
         self.limit_bytes.saturating_sub(self.used_bytes)
     }
 
+    /// Whether these can be the values of a host. A group can use more than its limit for a
+    /// moment, for example after somebody has lowered that, and a machine cannot.
+    #[must_use]
+    pub const fn is_valid(&self) -> bool {
+        self.limit_bytes > 0
+            && match self.scope {
+                MemoryScope::Machine => self.used_bytes <= self.limit_bytes,
+                MemoryScope::Group => true,
+            }
+    }
+
     /// Whether so little is free that the kernel may soon end programs.
     #[must_use]
     pub fn is_nearly_full(&self) -> bool {
@@ -57,11 +71,23 @@ impl MemoryUse {
     }
 }
 
+/// Whether a Node accepts work, as it answers `Check`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Readiness {
+    /// Whether it does.
+    pub ready: bool,
+    /// Why not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// State of a host. An absent value is not known.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeHealth {
-    /// Volumes with the home directory and `/tmp`. One volume is listed once.
+    /// Volumes with the home directory and `/tmp`. One volume is listed once. There are none if
+    /// they could not be measured.
     pub volumes: Vec<VolumeSpace>,
     /// Memory, by the limit that is reached first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -72,6 +98,30 @@ pub struct NodeHealth {
     /// Programs that ran or waited to run, on average over one minute.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load: Option<f64>,
+    /// Whether the Node accepts work. Like all that follows, only `kleya-noded` says this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readiness: Option<Readiness>,
+    /// Programs that `kleya node exec`, `kleya node harness` and `kleya connect` have started and
+    /// that still run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions: Option<u64>,
+}
+
+impl NodeHealth {
+    /// Drop the values that no host can have, which another host may have sent. They are not
+    /// known then.
+    #[must_use]
+    pub fn without_impossible(mut self) -> Self {
+        let volumes = &self.volumes;
+        if volumes.len() > HEALTH_VOLUMES_MAX || !volumes.iter().all(VolumeSpace::is_valid) {
+            self.volumes.clear();
+        }
+        self.memory = self.memory.filter(MemoryUse::is_valid);
+        self.processors = self.processors.filter(|count| *count > 0);
+        self.load = self.load.filter(|load| is_load(*load));
+        debug_assert!(self.volumes.len() <= HEALTH_VOLUMES_MAX);
+        self
+    }
 }
 
 /// Measure everything but the volumes, which can make the caller wait.
@@ -83,6 +133,7 @@ pub fn measure_system() -> NodeHealth {
         memory: system::memory(),
         processors: processors.and_then(|count| u32::try_from(count.get()).ok()),
         load: system::load().filter(|load| is_load(*load)),
+        ..NodeHealth::default()
     }
 }
 
@@ -493,6 +544,60 @@ mod tests {
             (f64::INFINITY, false),
         ] {
             assert_eq!(is_load(load), expected, "{load}");
+        }
+    }
+
+    #[test]
+    fn what_no_host_can_have_is_not_known() {
+        let volume = |free_bytes| VolumeSpace {
+            path: "/tmp".into(),
+            device: 1,
+            total_bytes: 10,
+            free_bytes,
+        };
+        let memory = |scope, limit_bytes, used_bytes| MemoryUse {
+            scope,
+            limit_bytes,
+            used_bytes,
+        };
+        let (machine, group) = (MemoryScope::Machine, MemoryScope::Group);
+        let well = NodeHealth {
+            volumes: vec![volume(10), volume(0)],
+            memory: Some(memory(machine, 10, 10)),
+            processors: Some(1),
+            load: Some(0.0),
+            ..NodeHealth::default()
+        };
+        assert_eq!(well.clone().without_impossible(), well);
+        for volumes in [vec![volume(1), volume(11)], vec![volume(1); 3]] {
+            let health = NodeHealth {
+                volumes,
+                ..well.clone()
+            };
+            let left = health.without_impossible();
+            assert_eq!((left.volumes.len(), left.load), (0, Some(0.0)));
+        }
+        for (memory, is_kept) in [
+            (memory(machine, 10, 11), false),
+            (memory(machine, 0, 0), false),
+            (memory(group, 0, 0), false),
+            (memory(group, 10, 11), true),
+        ] {
+            let health = NodeHealth {
+                memory: Some(memory),
+                ..well.clone()
+            };
+            let left = health.without_impossible().memory;
+            assert_eq!(left.is_some(), is_kept, "{memory:?}");
+        }
+        for load in [-0.1, f64::NAN, f64::INFINITY] {
+            let health = NodeHealth {
+                processors: Some(0),
+                load: Some(load),
+                ..well.clone()
+            };
+            let left = health.without_impossible();
+            assert_eq!((left.load, left.processors), (None, None), "{load}");
         }
     }
 
