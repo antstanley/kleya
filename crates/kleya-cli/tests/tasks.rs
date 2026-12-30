@@ -697,8 +697,13 @@ async fn on_a_node_that_is_not_ready_only_a_start_is_refused() {
         assert_eq!(said.code, Some(code), "{args:?}: {}", said.err);
         if code == 0 {
             let (asked, _) = user.asked();
-            let ignores = |ignore_readiness| matches!(asked, NodeFrame::Start { ignore_readiness: it, .. } if it == ignore_readiness);
-            assert!(ignores(true), "{asked:?}");
+            let NodeFrame::Start {
+                ignore_readiness, ..
+            } = asked
+            else {
+                panic!("{asked:?}");
+            };
+            assert!(ignore_readiness);
         }
     }
 }

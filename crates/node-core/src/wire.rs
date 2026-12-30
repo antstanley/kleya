@@ -387,6 +387,26 @@ pub enum NodeRequest {
     },
 }
 
+fn validate_pty(pty: Option<TerminalSize>, zstd: bool) -> Result<()> {
+    let Some(size) = pty else {
+        return Ok(());
+    };
+    size.validate()?;
+    if zstd {
+        return Err(config_invalid(
+            "PTY sessions must not enable zstd compression",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_term(term: Option<&str>) -> Result<()> {
+    if term.is_some_and(|term| term.contains('\0')) {
+        return Err(config_invalid("TERM value must not contain NUL"));
+    }
+    Ok(())
+}
+
 impl NodeRequest {
     /// The secrets that this request asks for.
     #[must_use]
@@ -469,25 +489,12 @@ impl NodeRequest {
                 ..
             } => {
                 crate::validate_argv(argv.as_slice())?;
-                if let Some(size) = pty {
-                    size.validate()?;
-                    if *zstd {
-                        return Err(config_invalid(
-                            "PTY sessions must not enable zstd compression",
-                        ));
-                    }
-                }
-                if term.as_deref().is_some_and(|t| t.contains('\0')) {
-                    return Err(config_invalid("TERM value must not contain NUL"));
-                }
-                Ok(())
+                validate_pty(*pty, *zstd)?;
+                validate_term(term.as_deref())
             }
             Self::Shell { size, term, .. } => {
                 size.validate()?;
-                if term.as_deref().is_some_and(|t| t.contains('\0')) {
-                    return Err(config_invalid("TERM value must not contain NUL"));
-                }
-                Ok(())
+                validate_term(term.as_deref())
             }
             Self::Terminal { argv, .. } => crate::validate_argv(argv.as_slice()),
             Self::Fetch { path, resume, .. } => {
