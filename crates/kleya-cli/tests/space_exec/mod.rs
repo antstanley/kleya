@@ -573,3 +573,43 @@ async fn a_login_of_the_space_replaces_those_of_the_caller() {
         let _ = daemon.await;
     }
 }
+
+/// `kleya node harness --space` brings the variables of the preset `git` so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_author_that_the_caller_brings_is_not_called_invented() {
+    const FIELDS: [(&str, &str); 4] = [
+        ("GIT_AUTHOR_NAME", "kleya-space-main"),
+        ("GIT_AUTHOR_EMAIL", "main@demo.kleya.invalid"),
+        ("GIT_COMMITTER_NAME", "kleya-space-main"),
+        ("GIT_COMMITTER_EMAIL", "main@demo.kleya.invalid"),
+    ];
+    let mut host = Host::new(WorkspaceLeaseState::Held);
+    let owned = |(name, value): (&str, &str)| (name.to_owned(), value.to_owned());
+    host.synced = FIELDS.map(owned).into();
+    let daemon = host.serve();
+    for (brought, invented) in [(0, Some("author")), (2, Some("committer")), (4, None)] {
+        let mut args = vec!["exec", "--ws", "main"];
+        for (name, _) in &FIELDS[..brought] {
+            args.extend(["--own-variable", name]);
+        }
+        args.extend([
+            "demo",
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo \"$GIT_COMMITTER_NAME\"",
+        ]);
+        let mut command = host.space(&args);
+        for (name, _) in &FIELDS[..brought] {
+            command.env(name, "A");
+        }
+        let (code, stdout, stderr) = output(command).await;
+        assert_eq!(code, Some(0), "{stderr}");
+        assert_eq!(stdout == "A\n", brought == 4, "{stdout}");
+        match invented {
+            Some(role) => assert!(stderr.contains(&format!("invented {role} '")), "{stderr}"),
+            None => assert_eq!(stderr, "", "{brought}"),
+        }
+    }
+    daemon.abort();
+}

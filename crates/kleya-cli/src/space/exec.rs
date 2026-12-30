@@ -199,10 +199,12 @@ impl Target {
         };
         let current = std::env::current_dir().ok();
         let dir = enter::start_dir(&mountpoint, &self.space, &self.workspace, current)?;
-        if let Some(hint) = author::invented_hint(&env, &self.space, &self.workspace) {
+        let of_process = |name: &str| std::env::var(name).ok();
+        enter::keep_own(&mut env, own, of_process)?;
+        let of_program = |name: &str| env.get(name).cloned().or_else(|| of_process(name));
+        if let Some(hint) = author::invented_hint(of_program, &self.space, &self.workspace) {
             output::hint(hint);
         }
-        enter::keep_own(&mut env, own, |name| std::env::var(name).ok())?;
         let shell = if asked.is_empty() {
             enter::login_shell()
         } else {

@@ -663,7 +663,7 @@ jj git push --bookmark search   # signs the commit, and then pushes it
 
 1. The `git` preset, if you have synced it (`kleya space creds sync work --preset git`).
 2. `author_template` in `~/.config/kleya/spaces/<name>.json`, which `space init` writes. `{workspace}` in it becomes the name of the workspace.
-3. An invented one, `kleya-space-<ws> <<ws>@<space>.kleya.invalid>`. `space exec` then says so on stderr.
+3. An invented one, `kleya-space-<ws> <<ws>@<space>.kleya.invalid>`. `space exec` then says so on stderr, for each program that it starts.
 
 To give a Space that you made earlier an author, add `author_template` to that file and mount or attach the Space again. `space init` cannot do this, because it refuses a Space that exists.
 
