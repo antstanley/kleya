@@ -79,6 +79,8 @@ fn name(node: usize) -> String {
 /// What a Node does once it has read a request.
 #[derive(Clone)]
 enum Script {
+    /// The client asks for nothing and closes the session, because the Node is not ready.
+    Nothing,
     /// Send these frames.
     Say(Vec<NodeFrame>),
     /// Take the input, and then do that.
@@ -211,14 +213,12 @@ impl Kleyad {
         let _check: NodeFrame = read_frame(&mut control).await.ok()?;
         let node = &self.nodes[index];
         write_frame(&mut control, &node.ready).await.ok()?;
-        let start: NodeFrame = tokio::select! {
-            start = read_frame(&mut control) => start.ok()?,
-            // The client does not start anything on a Node that is not ready.
-            close = read_frame::<_, BusRequest>(bus) => {
-                assert!(matches!(close.ok()?, BusRequest::CloseSession { .. }));
-                return write_frame(bus, &BusResponse::Ok).await.ok();
-            }
-        };
+        if let Script::Nothing = node.script {
+            let close: BusRequest = read_frame(bus).await.ok()?;
+            assert!(matches!(close, BusRequest::CloseSession { .. }));
+            return write_frame(bus, &BusResponse::Ok).await.ok();
+        }
+        let start: NodeFrame = read_frame(&mut control).await.ok()?;
         let mut script = &node.script;
         let mut input = Vec::new();
         if let Script::Start(then) = script {
@@ -258,7 +258,7 @@ impl Kleyad {
                 write_frame(control, &NodeFrame::Task { task }).await.ok()?;
                 write_frame(control, &NodeFrame::finished(0)).await.ok()?;
             }
-            Script::Leave => {}
+            Script::Leave | Script::Nothing => {}
             Script::Silent => {
                 self.silent.notify_one();
                 pending::<()>().await;
@@ -688,7 +688,7 @@ async fn on_a_node_that_is_not_ready_only_a_start_is_refused() {
         (&["task", "remove", "box-00", ID], done(), 0),
         (
             &["node", "exec", "box-00", "--detach", "--", "true"],
-            done(),
+            Script::Nothing,
             8,
         ),
     ] {
