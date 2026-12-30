@@ -484,7 +484,7 @@ jj status; ls; jj bookmark list --all
 
 1. After each pull request, apply the blocks with its name to the canonical pages, and the Decisions with its name without that name, and set the `**Date:**` of the pages.
 2. There are no type changes.
-3. After J5, set `**Status:**` here to `Merged`, add `**Merged:**`, move this file to `.specs/changes/merged/`, and add one `../` to each of its relative links.
+3. When all of J0 to J5 are in `main`, whichever is the last, set `**Status:**` here to `Merged`, add `**Merged:**`, move this file to `.specs/changes/merged/`, and add one `../` to each of its relative links.
 4. Remove this file from the list in `.specs/README.md`, and add it under "Merged".
 
 ---

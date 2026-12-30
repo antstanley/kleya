@@ -330,11 +330,7 @@ impl SliceJob {
         };
         self.confirm(capture.until_ns, limited_by_area(&left_out))
             .await?;
-        memory.waiting = heads.map(|local| WaitingHeads {
-            until_ns: capture.until_ns,
-            local,
-            ..WaitingHeads::default()
-        });
+        memory.waiting = heads.map(|local| WaitingHeads::new(capture.until_ns, local));
         self.keep_content(memory).await?;
         let had_work = objects.is_published || names.is_published;
         let mut report = report_of(&objects, names, left_out, had_work, memory);
@@ -481,10 +477,7 @@ impl SliceJob {
         let names = self.follow_coord(files, &mut turn, &mut memory.ancestry);
         let names = names.await?;
         drop(turn);
-        memory.waiting = has_repo.then(|| WaitingHeads {
-            local: local.repository.heads,
-            ..WaitingHeads::default()
-        });
+        memory.waiting = has_repo.then(|| WaitingHeads::new(0, local.repository.heads));
         self.keep_content(memory).await?;
         let unpublished = limited_by_area(&names.unpublished);
         let mut report = report_of(&objects, names, unpublished, false, memory);

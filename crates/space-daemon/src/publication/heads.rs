@@ -50,6 +50,18 @@ pub struct WaitingHeads {
     pub lacks_refs: bool,
 }
 
+impl WaitingHeads {
+    /// The heads of this host, as a pass has read them at `until_ns`. What it finds out about the
+    /// refs and the bucket is noted later.
+    pub fn new(until_ns: u64, local: Ids) -> Self {
+        Self {
+            until_ns,
+            local,
+            ..Self::default()
+        }
+    }
+}
+
 /// How the heads were merged.
 #[derive(Debug, Clone, Default)]
 pub struct HeadsOutcome {

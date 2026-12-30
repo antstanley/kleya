@@ -1210,9 +1210,11 @@ mod tests {
     #[test]
     fn a_mark_of_jj_that_one_side_has_deleted_stays_on_the_other() {
         let mark = "refs/jj/keep/0123";
-        let both: [(&str, fn(&Case) -> RefMerge); 2] =
-            [("full", Case::merged), ("limited", Case::limited)];
-        for (access, merge) in both {
+        for access in ["full", "limited"] {
+            let merge = |case: &Case| match access {
+                "full" => case.merged(),
+                _ => case.limited(),
+            };
             // Deleted here: the store keeps it, and it does not come back.
             let here = Case::new(&[(mark, 1)], &[], &[(mark, 1)]);
             let merged = merge(&here);
