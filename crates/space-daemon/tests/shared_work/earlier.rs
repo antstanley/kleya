@@ -185,13 +185,13 @@ async fn what_an_earlier_version_has_shown_meanwhile_is_not_lost() {
     let new = b.sh(REFS).await;
     assert_ne!(old, new);
     // It has shown the new commit there, and left the new place alone.
-    let mut back = "cd repo/.git\n".to_owned();
-    for line in old.lines() {
+    let back = old.lines().map(|line| {
         let (name, oid) = line.split_once(' ').unwrap();
         let earlier = earlier(name);
-        back += &format!("git update-ref {earlier} {name}; git update-ref {name} {oid}\n");
-    }
-    b.sh(&back).await;
+        format!("git update-ref {earlier} {name}; git update-ref {name} {oid}")
+    });
+    let back = back.collect::<Vec<_>>().join("\n");
+    b.sh(&format!("cd repo/.git\n{back}")).await;
     let b = b.restart(&lab, &["agent-1", "agent-2"]).await;
     b.follow().await;
     b.prints(REFS, &new).await;
