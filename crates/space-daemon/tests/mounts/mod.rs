@@ -212,6 +212,7 @@ impl FakeMounts {
 
     /// Let the next `count` write-backs run at once, so that Linux tells each of them that something
     /// was refused.
+    #[cfg(target_os = "linux")]
     pub fn tell_the_next(&self, count: usize) {
         *self.told.lock().unwrap() = Some(Arc::new(tokio::sync::Barrier::new(count)));
     }
