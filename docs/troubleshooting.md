@@ -977,7 +977,7 @@ The `kleya-spaced` that you wanted to give access is newer than the `kleya` with
 
 ### `this kleya is outdated: Space '...' is used with a newer one`
 
-`kleya space gc`, `recover`, `revoke` and `rotate-keys` exit `2` and change nothing, because this `kleya` cannot tell what newer data refers to. `kleya space members` and a `recover` without a repair go on, and print this as a note: what they cannot read may be newer and not damaged. Run `kleya update` and repeat the command. Delete nothing before that.
+`kleya space gc`, `revoke`, `rotate-keys` and a `recover` with a repair exit `2` and change nothing, because this `kleya` cannot tell what newer data refers to. `kleya space members` and a `recover` without a repair go on, and print this as a note: what they cannot read may be newer and not damaged. Run `kleya update` and repeat the command. Delete nothing before that.
 
 ### `the local store at '...' cannot be used`
 

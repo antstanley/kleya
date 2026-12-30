@@ -55,3 +55,38 @@ pub(crate) fn verify_space_format(
         &record.signature,
     )
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// A signature alone is not enough: both the record and the key must be those of the Space.
+    #[test]
+    fn a_record_and_its_key_are_of_the_expected_space() {
+        let (root, other) = (
+            HybridSigningKeyPair::generate().unwrap(),
+            HybridSigningKeyPair::generate().unwrap(),
+        );
+        let signed = |signer: &HybridSigningKeyPair, space_id: SpaceId| {
+            let payload = payload(&space_id, 2).unwrap();
+            SpaceFormat {
+                space_id,
+                format: 2,
+                signature: signer.sign_record(FORMAT_RECORD_TAG, &payload).unwrap(),
+            }
+        };
+        let expected = root.space_id();
+        let check = |record: &SpaceFormat, key: &HybridSigningKeyPair| {
+            verify_space_format(record, &expected, key.public_key())
+        };
+        assert!(check(&signed(&root, expected), &root).is_ok());
+        for (record, key) in [
+            (signed(&root, other.space_id()), &root),
+            (signed(&other, expected), &other),
+        ] {
+            let refused = check(&record, key);
+            assert!(matches!(refused, Err(SpaceError::Unauthorized { .. })));
+        }
+    }
+}

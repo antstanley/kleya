@@ -14,7 +14,11 @@ use space_core::{
         KeyId, SharedPublicationState, SharedPublicationStatus, SpaceIpcErrorCode,
         SpaceIpcResponse, SpaceName,
     },
-    ports::ObjectStore as _,
+    ports::{ObjectStore as _, PutCondition},
+};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
 };
 
 const ATTACH: [&str; 7] = [
@@ -136,6 +140,38 @@ async fn a_format_that_cannot_be_stored_gives_no_grant() {
     let (out, grants) = give(&bench, &member, false).await;
     assert_eq!((out.exits(0).code, grants), (Some(0), 1));
     assert_eq!(bench.format().await, Some(SPACE_FORMAT));
+}
+
+/// In a bucket without anything of the Space, nothing is stored before the attach. If that
+/// succeeds, the daemon has stored something, and the format is raised right after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn in_an_empty_bucket_the_format_is_raised_after_the_attach() {
+    for (format, asked) in [(Some(SPACE_FORMAT), 2), (None, 1)] {
+        let bench = Bench::new().await;
+        let member = bench.member_with(format).await;
+        for (key, ..) in bench.objects().await {
+            bench.delete(&key).await;
+        }
+        let (disk, raises) = (Arc::clone(&bench.disk), Arc::new(AtomicUsize::new(0)));
+        let counted = Arc::clone(&raises);
+        bench.before_each(move |turn| {
+            let is_raise = turn.kind == "raise-format";
+            let number = counted.fetch_add(usize::from(is_raise), Ordering::SeqCst);
+            let disk = Arc::clone(&disk);
+            async move {
+                if is_raise && number > 0 {
+                    // What the daemon has stored during the attach.
+                    let any = PutCondition::Unconditional;
+                    disk.put("peers/new.sealed", vec![1], any).await.unwrap();
+                }
+                Fate::Answer
+            }
+        });
+        let (out, grants) = give(&bench, &member, false).await;
+        assert_eq!((out.exits(0).code, grants), (Some(0), 1));
+        assert_eq!(raises.load(Ordering::SeqCst), asked, "{format:?}");
+        assert_eq!(bench.format().await, format);
+    }
 }
 
 /// `kleya` stores signed records too, which hosts of an older format may not understand.
@@ -265,6 +301,7 @@ async fn members_shows_which_hosts_are_outdated() {
         "each host gets the new keys"
     );
     let out = show().await;
+    assert!(!out.stderr.contains("outdated"), "this kleya knows it");
     assert!(line(&out, &earlier).ends_with(" build=- format=1 outdated"));
     assert!(line(&out, &current).ends_with(" build=build-of-2 format=2"));
 

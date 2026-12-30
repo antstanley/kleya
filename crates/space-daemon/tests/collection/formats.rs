@@ -796,6 +796,38 @@ async fn a_host_stores_its_build_and_format_in_its_presence() {
             open_record(&lab.auth.keys, &key, PEER_PRESENCE_AAD, &bytes).unwrap();
         assert_eq!(presence.revision.as_deref(), Some(DAEMON_REVISION));
         assert_eq!(presence.format, Some(format));
+        // `kleya` raises the format to this one before it signs a grant.
+        let ipc_version = IPC_VERSION_V1;
+        let enrolled = host.ipc(SpaceIpcRequest::EnrollInfo { ipc_version }).await;
+        let SpaceIpcResponse::EnrollInfo { format: said, .. } = enrolled else {
+            panic!("expected enroll-info, got {enrolled:?}");
+        };
+        assert_eq!(said, Some(format));
     }
     stop_all([host, newer]).await;
+}
+
+/// Only a host whose copy is newer than the store writes the record.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_that_has_nothing_newer_only_reads_the_record() {
+    let lab = Lab::new(0xD9).await;
+    let host = newer_host(&lab).await;
+    let writes = || {
+        let requests = host.line.requests();
+        let on_record = requests
+            .iter()
+            .filter(|it| it.key == s3_keys::format_record());
+        on_record.filter(|it| it.op == Op::Put).count()
+    };
+    for format in [None, Some(SPACE_FORMAT), Some(NEWER)] {
+        raise(&lab, format).await.unwrap();
+        for _ in 0..2 {
+            host.exchange().await;
+        }
+        assert_eq!(writes(), 0, "{format:?}");
+    }
+    lab.disk.delete(s3_keys::format_record()).await.unwrap();
+    host.exchange().await;
+    assert_eq!(writes(), 1);
+    host.stop().await;
 }
