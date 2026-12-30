@@ -1012,6 +1012,7 @@ async fn full_cli_to_kleyad_to_noded_loopback_e2e() {
         run_dir: Some(node_run.clone()),
         system_node: false,
         helper: None,
+        task_starter: node_daemon::tasks::launch::TaskStarter::Process("/nonexistent".into()),
     };
     let noded_task = tokio::spawn(run_node_daemon(noded_opts, cancel.clone()));
     for _ in 0..60 {

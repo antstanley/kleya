@@ -17,7 +17,7 @@ use std::{
     process::Stdio,
     time::{SystemTime, UNIX_EPOCH},
 };
-use support::{noded, run_request, terminal_request, wait_for, Host};
+use support::{noded, op_id_of, run_request, task_request, terminal_request, wait_for, Host};
 
 const MARKER: &str = "marker-value-0815";
 const DOCS: &str = "KLEYA_MCP_DOCS__AUTHORIZATION";
@@ -335,4 +335,39 @@ async fn a_request_is_taken_up_to_its_limit() {
             assert!(noded.refusal(&request).await.contains("too large"));
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_of_a_harness_has_the_credentials_and_leaves_them_in_no_file() {
+    let noded = Noded::start().await;
+    let library = library("team");
+    noded.attach(&library).await;
+    noded.deliver(&library).await;
+    // The length says that the value is there, and the program waits while the files are read.
+    let script = "echo \"${#KLEYA_MCP_ISSUES__ISSUES_TOKEN}\"; read line; exec sleep 300";
+    for (harness, shown) in [(true, format!("{}\n", MARKER.len())), (false, "0\n".into())] {
+        let id = noded.host.next_task();
+        let mut request = task_request(&["/bin/sh", "-c", script], b"\n");
+        let NodeRequest::TaskStart { library_env, .. } = &mut request else {
+            unreachable!("it starts a task");
+        };
+        *library_env = harness;
+        let started = noded.host.ask_tasks(op_id_of(&id), request, b"\n").await;
+        assert_eq!(started.last, NodeFrame::finished(0));
+        let dir = noded.host.path("state/tasks").join(id.as_str());
+        let output = || fs::read_to_string(dir.join("stdout.0")).unwrap_or_default();
+        wait_for("the output", || output().ends_with('\n')).await;
+        assert_eq!(output(), shown);
+        for place in [dir, noded.host.path("run/tasks").join(id.as_str())] {
+            for entry in fs::read_dir(place).unwrap().flatten() {
+                // A socket cannot be read.
+                let text = fs::read(entry.path()).unwrap_or_default();
+                let text = String::from_utf8_lossy(&text).into_owned();
+                assert!(!text.contains(MARKER), "{}", entry.path().display());
+            }
+        }
+        noded.host.stop_task(&id).await;
+    }
+    let log = fs::read_to_string(noded.host.path("log")).unwrap();
+    assert!(!log.contains(MARKER));
 }

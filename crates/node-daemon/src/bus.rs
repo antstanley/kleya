@@ -10,6 +10,7 @@ use crate::{
         close_session_on_bus, library, sanitize_reason, serve_session, ControlChannel,
         SessionContext, SessionStreams,
     },
+    tasks::{launch::TaskStarter, Tasks},
     LOCAL_REVISION,
 };
 use kleya_core::{AlpnName, CapabilityName, IpcVersion, Result};
@@ -70,6 +71,8 @@ pub struct NodeDaemonOptions {
     /// Executable of `kleya-noded` through which programs are started, on Linux only. Without
     /// one they are started directly, and sessions have no control groups.
     pub helper: Option<PathBuf>,
+    /// How the supervisors of tasks are started.
+    pub task_starter: TaskStarter,
 }
 
 /// Compute jittered exponential reconnect backoff strictly within `200ms..=2000ms`.
@@ -212,6 +215,8 @@ pub async fn run_node_daemon(opts: NodeDaemonOptions, cancel: CancellationToken)
     let control_listener = PrivateUnixListener::bind(control_sock_path.clone())?;
 
     let programs = Programs::prepare(opts.helper.clone(), &opts.state_dir);
+    let tasks = Tasks::new(&opts.state_dir, &run_dir, opts.task_starter.clone());
+    tasks.tidy().await;
     let ctx = Arc::new(SessionContext {
         kleyad_sock: kleyad_sock.clone(),
         streams_sock: streams_sock.clone(),
@@ -223,6 +228,7 @@ pub async fn run_node_daemon(opts: NodeDaemonOptions, cancel: CancellationToken)
         programs,
         credentials: RunCredentials::default(),
         library_credentials: LibraryCredentials::default(),
+        tasks: Arc::new(tasks),
         last_refusal: Mutex::new(None),
     });
     let serve = serve_control_socket(control_listener, Arc::clone(&ctx), cancel.child_token());
@@ -378,6 +384,8 @@ async fn connect_and_serve(
                     },
                 );
                 let session_ctx = Arc::clone(&ctx);
+                // Now, because a revocation can arrive before the session has begun.
+                let pairing = ctx.tasks.pairing();
                 let sid = session_id.clone();
                 let ks = kleyad_sock.to_path_buf();
                 let ss = streams_sock.to_path_buf();
@@ -389,7 +397,7 @@ async fn connect_and_serve(
                         return;
                     };
                     let control = ControlChannel::new(ctrl_stream);
-                    let streams = SessionStreams::new(sid.clone(), ks.clone(), ss, uni_rx);
+                    let streams = SessionStreams::new(sid.clone(), pairing, ks.clone(), ss, uni_rx);
                     if let Err(err) = serve_session(session_ctx, control, streams).await {
                         tracing::debug!(session_id = %sid, error = %err, "node session ended");
                         close_session_on_bus(&ks, &sid).await;
@@ -406,6 +414,7 @@ async fn connect_and_serve(
                     dispatch_stream_ready(chan, streams_sock, direction, claim_token);
                 }
             }
+            BusResponse::ControllerRevoked => ctx.tasks.controller_revoked(),
             _ => {}
         }
     }

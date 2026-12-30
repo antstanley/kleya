@@ -174,6 +174,7 @@ impl Node {
             run_dir: Some(path("run")),
             system_node: false,
             helper: None,
+            task_starter: node_daemon::tasks::launch::TaskStarter::Process("/nonexistent".into()),
         };
         tokio::spawn(run_node_daemon(programs, cancel.clone()));
         let mut options = space_options(bench, tmp.path());

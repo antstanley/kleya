@@ -9,6 +9,7 @@ use crate::{
     programs::{Programs, Session},
     protocol, readiness,
     storage::{JobInput, MachineStore},
+    tasks::{Pairing, Tasks},
     terminal, LOCAL_REVISION,
 };
 use kleya_core::{
@@ -25,6 +26,7 @@ use node_core::{
     RemoteMachine, StreamRole, TerminalSize, FILE_MAX, FRAME_MAX,
 };
 pub(crate) mod library;
+mod tasks;
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -190,6 +192,8 @@ pub struct SessionContext {
     pub credentials: RunCredentials,
     /// Credentials for the servers of the attached Library.
     pub library_credentials: LibraryCredentials,
+    /// Programs that go on without a controller.
+    pub tasks: Arc<Tasks>,
     /// Why this Node was not ready at the last `Check`, or `None` if it was.
     pub last_refusal: Mutex<Option<String>>,
 }
@@ -235,6 +239,8 @@ impl SessionContext {
 /// demultiplexing inbound role-tagged uni streams delivered by the bus event loop.
 pub struct SessionStreams {
     session_id: String,
+    /// The pairing of the controller, which a revocation ends.
+    pairing: Pairing,
     kleyad_sock: PathBuf,
     streams_sock: PathBuf,
     inbound_uni: mpsc::Receiver<(StreamRole, UnixStream)>,
@@ -242,16 +248,18 @@ pub struct SessionStreams {
 }
 
 impl SessionStreams {
-    /// Construct a new stream bridge for `session_id`.
+    /// Construct a new stream bridge for `session_id`, which was opened during `pairing`.
     #[must_use]
     pub fn new(
         session_id: String,
+        pairing: Pairing,
         kleyad_sock: PathBuf,
         streams_sock: PathBuf,
         inbound_uni: mpsc::Receiver<(StreamRole, UnixStream)>,
     ) -> Self {
         Self {
             session_id,
+            pairing,
             kleyad_sock,
             streams_sock,
             inbound_uni,
@@ -396,11 +404,10 @@ enum Checked {
 impl Checked {
     /// Whether `request` may start.
     fn admits(self, request: &NodeRequest, ignore_readiness: bool) -> bool {
-        let examines = matches!(request, NodeRequest::Run { .. } | NodeRequest::Shell { .. });
         match self {
             Self::Not => false,
             Self::Ready => true,
-            Self::NotReady => ignore_readiness && examines,
+            Self::NotReady => ignore_readiness && request.can_ignore_readiness(),
         }
     }
 }
@@ -732,6 +739,8 @@ async fn execute(
         NodeRequest::LibraryAttach { .. }
         | NodeRequest::LibraryDetach { .. }
         | NodeRequest::LibraryStatus => library::execute(ctx, streams, request, op_id).await,
+        // It refuses what is not about tasks.
+        request => tasks::execute(ctx, control, streams, request, op_id).await,
     }
 }
 
@@ -999,7 +1008,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_program_or_shell_starts_on_a_node_that_is_not_ready() {
+    fn only_what_examines_a_node_starts_while_it_is_not_ready() {
         let argv = || node_core::RemoteArgv::new(vec!["x".into()]).unwrap();
         let run = NodeRequest::Run {
             argv: argv(),
@@ -1021,7 +1030,29 @@ mod tests {
             argv: argv(),
             credentials: None,
         };
-        for (request, examines) in [(run, true), (shell, true), (terminal, false)] {
+        let task = || node_core::TaskId::new("3fa91c02").unwrap();
+        let start = NodeRequest::TaskStart {
+            argv: argv(),
+            input: Payload::from_bytes(b"").unwrap(),
+            memory: None,
+            library_env: false,
+            note: crate::tasks::record::tests::note(),
+        };
+        let until = node_core::TaskUntil::Now;
+        let log = NodeRequest::TaskLog {
+            task: task(),
+            until,
+        };
+        for (request, examines) in [
+            (run, true),
+            (shell, true),
+            (terminal, false),
+            (start, false),
+            (NodeRequest::TaskList {}, true),
+            (log, true),
+            (NodeRequest::TaskStop { task: task() }, true),
+            (NodeRequest::TaskRemove { task: task() }, true),
+        ] {
             assert_eq!(Checked::NotReady.admits(&request, true), examines);
             assert!(!Checked::NotReady.admits(&request, false));
             assert!(Checked::Ready.admits(&request, false));

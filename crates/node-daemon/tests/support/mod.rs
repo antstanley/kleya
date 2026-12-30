@@ -10,7 +10,7 @@ use kleya_net::{
 };
 use node_core::{
     library::LibraryReport, NodeControlReply, NodeFrame, NodeRequest, Payload, RemoteArgv,
-    RunCredentialsId, StreamRole, TerminalSize,
+    RunCredentialsId, StreamRole, TaskId, TaskNote, TaskStatus, TaskUntil, TerminalSize,
 };
 use node_daemon::LOCAL_REVISION;
 use std::{
@@ -33,10 +33,10 @@ const OUTPUT_BYTES_MAX: usize = 1 << 20;
 
 /// What a program left behind.
 #[derive(Debug)]
+#[allow(dead_code)] // Not every test file reads all of it.
 pub struct Ended {
     pub frame: NodeFrame,
     pub stdout: String,
-    #[allow(dead_code)] // Not every test file reads it.
     pub stderr: String,
 }
 
@@ -78,7 +78,19 @@ pub struct Host {
     controller: iroh::Endpoint,
     _paired: (CoreRegistration, iroh::endpoint::Connection),
     cancel: CancellationToken,
+    serving: JoinHandle<kleya_core::Result<()>>,
     operations: AtomicU64,
+}
+
+/// What a Node has answered about tasks.
+#[derive(Debug)]
+#[allow(dead_code)] // Not every test file reads it.
+pub struct Answered {
+    /// How the tasks are.
+    pub tasks: Vec<TaskStatus>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub last: NodeFrame,
 }
 
 impl Drop for Host {
@@ -122,7 +134,7 @@ impl Host {
         let router = Arc::new(router);
         let server = BusServer::bind(&tmp.path().join("run"), Arc::clone(&router), None).unwrap();
         let cancel = CancellationToken::new();
-        tokio::spawn(server.run(cancel.clone()));
+        let serving = tokio::spawn(server.run(cancel.clone()));
 
         let identity = HostIdentity::generate_ephemeral().unwrap();
         let controller = bind_endpoint(identity.transport.clone(), core(), true);
@@ -139,8 +151,27 @@ impl Host {
             endpoint,
             controller,
             cancel,
+            serving,
             operations: AtomicU64::new(1),
         }
+    }
+
+    /// End the bus of `kleyad` with all sessions, and serve it again.
+    #[allow(dead_code)] // Not every test file does.
+    pub async fn restart_bus(&mut self) {
+        self.cancel.cancel();
+        (&mut self.serving).await.unwrap().unwrap();
+        let router = Arc::clone(&self.router);
+        let server = BusServer::bind(&self.path("run"), router, None).unwrap();
+        self.cancel = CancellationToken::new();
+        self.serving = tokio::spawn(server.run(self.cancel.clone()));
+        self.wait_until_registered(true).await;
+    }
+
+    /// The controller revokes the Node, as `kleyad` tells its capabilities.
+    #[allow(dead_code)] // Not every test file does.
+    pub fn revoke(&self) {
+        self.router.tell_controller_revoked();
     }
 
     pub fn path(&self, name: &str) -> PathBuf {
@@ -148,6 +179,7 @@ impl Host {
     }
 
     /// The arguments with which `kleya-noded` serves this host.
+    #[allow(dead_code)] // Not every test file does.
     pub fn serve_arguments(&self) -> Vec<String> {
         let path = |name: &str| self.path(name).to_str().unwrap().to_owned();
         let options = ["--state-dir", "--run-dir", "--home-dir"];
@@ -197,13 +229,7 @@ impl Host {
         }
     }
 
-    async fn session(
-        &self,
-    ) -> (
-        iroh::endpoint::Connection,
-        iroh::endpoint::SendStream,
-        iroh::endpoint::RecvStream,
-    ) {
+    async fn session(&self) -> Session {
         let alpn = AlpnName::node_v1();
         let connection = dial_alpn(&self.controller, self.endpoint.addr(), &alpn);
         let connection = connection.await.unwrap();
@@ -216,7 +242,8 @@ impl Host {
         rx.read_exact(&mut revision).await.unwrap();
         write_frame(&mut tx, &NodeFrame::Check).await.unwrap();
         let ready: NodeFrame = read_frame(&mut rx).await.unwrap();
-        assert_eq!(ready, NodeFrame::ready());
+        // A test of a Node that is not ready asks for that itself.
+        assert!(matches!(ready, NodeFrame::Ready { .. }), "{ready:?}");
         (connection, tx, rx)
     }
 
@@ -395,6 +422,83 @@ impl Host {
         read_frame(&mut rx).await.unwrap()
     }
 
+    /// The ID of the next task that is started.
+    #[allow(dead_code)] // Not every test file does.
+    pub fn next_task(&self) -> TaskId {
+        let number = self.operations.fetch_add(1, Ordering::Relaxed);
+        TaskId::new(format!("{number:08x}")).unwrap()
+    }
+
+    /// Send a request about tasks, and return everything that comes back.
+    #[allow(dead_code)] // Not every test file does.
+    pub async fn ask_tasks(&self, op_id: String, request: NodeRequest, input: &[u8]) -> Answered {
+        let session = self.session().await;
+        ask_tasks_in(session, op_id, request, input).await
+    }
+
+    /// Open a session now, and send a request about tasks in it later.
+    #[allow(dead_code)] // Not every test file does.
+    pub async fn task_session(&self) -> Session {
+        self.session().await
+    }
+
+    /// Start `argv` as a task, and return its ID and the answer.
+    #[allow(dead_code)] // Not every test file does.
+    pub async fn try_task(&self, argv: &[&str], input: &[u8]) -> (TaskId, NodeFrame) {
+        let id = self.next_task();
+        let request = task_request(argv, input);
+        let answered = self.ask_tasks(op_id_of(&id), request, input).await;
+        (id, answered.last)
+    }
+
+    /// Start `argv` as a task that must run.
+    #[allow(dead_code)] // Not every test file does.
+    pub async fn task(&self, argv: &[&str], input: &[u8]) -> TaskId {
+        let (id, last) = self.try_task(argv, input).await;
+        assert_eq!(last, NodeFrame::finished(0));
+        id
+    }
+
+    /// Send a request about a task that starts nothing.
+    #[allow(dead_code)] // Not every test file does.
+    pub async fn about_task(&self, request: NodeRequest) -> Answered {
+        let op_id = format!("{:064x}", self.operations.fetch_add(1, Ordering::Relaxed));
+        self.ask_tasks(op_id, request, b"").await
+    }
+
+    /// How all tasks are.
+    #[allow(dead_code)] // Not every test file does.
+    pub async fn tasks(&self) -> Vec<TaskStatus> {
+        let answered = self.about_task(NodeRequest::TaskList {}).await;
+        assert_eq!(answered.last, NodeFrame::finished(0));
+        answered.tasks
+    }
+
+    /// How one task is.
+    #[allow(dead_code)] // Not every test file does.
+    pub async fn task_status(&self, id: &TaskId) -> TaskStatus {
+        let found = self.tasks().await.into_iter().find(|task| task.id == *id);
+        found.expect("the task is there")
+    }
+
+    /// The output of a task, until it ends or as it is now.
+    #[allow(dead_code)] // Not every test file does.
+    pub async fn task_log(&self, id: &TaskId, until: TaskUntil) -> Answered {
+        let task = id.clone();
+        let answered = self.about_task(NodeRequest::TaskLog { task, until }).await;
+        assert_eq!(answered.last, NodeFrame::finished(0));
+        assert_eq!(answered.tasks.len(), 2);
+        answered
+    }
+
+    /// End a task.
+    #[allow(dead_code)] // Not every test file does.
+    pub async fn stop_task(&self, id: &TaskId) {
+        let task = id.clone();
+        let answered = self.about_task(NodeRequest::TaskStop { task }).await;
+        assert_eq!(answered.last, NodeFrame::finished(0));
+    }
+
     /// Send `payload` to the control socket, as `kleyad` does it for a controller.
     #[allow(dead_code)] // Not every test file does.
     pub async fn control(&self, payload: &[u8]) -> NodeControlReply {
@@ -403,6 +507,94 @@ impl Host {
         let socket = Path::new(&found.control_socket);
         let reply = forward_capability_control(socket, payload).await.unwrap();
         serde_json::from_slice(&reply).unwrap()
+    }
+}
+
+/// A connection, and the two directions of its control stream.
+pub type Session = (
+    iroh::endpoint::Connection,
+    iroh::endpoint::SendStream,
+    iroh::endpoint::RecvStream,
+);
+
+/// The operation that starts the task `id`.
+#[allow(dead_code)] // Not every test file does.
+pub fn op_id_of(id: &TaskId) -> String {
+    format!("{id}{:056}", 0)
+}
+
+/// Send a request about tasks in `session`, and return everything that comes back.
+#[allow(dead_code)] // Not every test file does.
+pub async fn ask_tasks_in(
+    (connection, mut tx, mut rx): Session,
+    id: String,
+    request: NodeRequest,
+    input: &[u8],
+) -> Answered {
+    let starts = matches!(request, NodeRequest::TaskStart { .. });
+    let logs = matches!(request, NodeRequest::TaskLog { .. });
+    let ignore_readiness = !starts;
+    let start = NodeFrame::Start {
+        id,
+        request,
+        ignore_readiness,
+    };
+    write_frame(&mut tx, &start).await.unwrap();
+    if starts {
+        let mut stream = connection.open_uni().await.unwrap();
+        stream.write_u8(StreamRole::Input.as_u8()).await.unwrap();
+        // A Node that refuses the start reads none of it.
+        let _ = stream.write_all(input).await;
+        let _ = stream.finish();
+    }
+    let mut answered = Answered {
+        tasks: Vec::new(),
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+        last: NodeFrame::Check,
+    };
+    loop {
+        let frame = tokio::time::timeout(2 * STEP_LIMIT, read_frame(&mut rx)).await;
+        match frame.expect("an answer").unwrap() {
+            NodeFrame::Task { task } => answered.tasks.push(task),
+            last => {
+                answered.last = last;
+                break;
+            }
+        }
+        if logs && answered.tasks.len() == 1 {
+            for _ in 0..2 {
+                let mut stream = connection.accept_uni().await.unwrap();
+                let role = StreamRole::from_u8(stream.read_u8().await.unwrap());
+                let bytes = stream.read_to_end(32 << 20).await.unwrap();
+                match role {
+                    Some(StreamRole::Output) => answered.stdout = bytes,
+                    Some(StreamRole::Stderr) => answered.stderr = bytes,
+                    other => panic!("unexpected stream {other:?}"),
+                }
+            }
+        }
+    }
+    connection.close(0u32.into(), b"done");
+    answered
+}
+
+/// The start of `argv` as a task.
+#[allow(dead_code)] // Not every test file does.
+pub fn task_request(argv: &[&str], input: &[u8]) -> NodeRequest {
+    NodeRequest::TaskStart {
+        argv: arguments(argv),
+        input: Payload::from_bytes(input).unwrap(),
+        memory: None,
+        library_env: false,
+        note: TaskNote {
+            argv: arguments(argv),
+            space: None,
+            ws: None,
+            memory: None,
+            input: !input.is_empty(),
+            harness: false,
+        },
     }
 }
 

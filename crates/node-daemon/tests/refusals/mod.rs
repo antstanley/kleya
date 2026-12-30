@@ -46,6 +46,9 @@ impl Lab {
             run_dir: None,
             system_node: false,
             helper: Some(env!("CARGO_BIN_EXE_kleya-noded").into()),
+            task_starter: node_daemon::tasks::launch::TaskStarter::Process(
+                env!("CARGO_BIN_EXE_kleya-noded").into(),
+            ),
         };
         let cancel = CancellationToken::new();
         let (bus, noded) = (cancel.clone(), cancel.clone());

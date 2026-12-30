@@ -173,7 +173,93 @@
             "force": { "type": "boolean" }
           }
         },
-        { "type": "object", "additionalProperties": false, "required": ["kind"], "properties": { "kind": { "const": "library-status" } } }
+        { "type": "object", "additionalProperties": false, "required": ["kind"], "properties": { "kind": { "const": "library-status" } } },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "argv", "input", "note"],
+          "properties": {
+            "kind": { "const": "task-start" },
+            "argv": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/RemoteArgv", "description": "The program as it is run." },
+            "input": { "$ref": "#/$defs/Payload" },
+            "memory": { "anyOf": [{ "type": "null" }, { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/MemorySize" }] },
+            "library_env": { "type": "boolean", "default": false, "description": "As in run." },
+            "note": { "$ref": "#/$defs/TaskNote" }
+          }
+        },
+        { "type": "object", "additionalProperties": false, "required": ["kind"], "properties": { "kind": { "const": "task-list" } } },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "task", "until"],
+          "properties": {
+            "kind": { "const": "task-log" },
+            "task": { "$ref": "#/$defs/TaskId" },
+            "until": { "enum": ["now", "follow"] }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "task"],
+          "properties": {
+            "kind": { "enum": ["task-stop", "task-remove"] },
+            "task": { "$ref": "#/$defs/TaskId" }
+          }
+        }
+      ]
+    },
+    "TaskId": { "type": "string", "pattern": "^[0-9a-f]{8}$", "description": "The first 8 digits of the ID of the start." },
+    "TaskNote": {
+      "description": "Written and read by kleya. kleya-noded only stores it. At most 16384 bytes.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["argv"],
+      "properties": {
+        "argv": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/RemoteArgv", "description": "The program as it was typed." },
+        "space": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,62}$" },
+        "ws": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$" },
+        "memory": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/MemorySize" },
+        "input": { "type": "boolean", "default": false, "description": "Whether the program got an input that is not empty." },
+        "harness": { "type": "boolean", "default": false, "description": "Whether kleya node harness started it." }
+      },
+      "dependentRequired": { "space": ["ws"], "ws": ["space"] }
+    },
+    "TaskOutput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bytes", "dropped"],
+      "properties": {
+        "bytes": { "type": "integer", "minimum": 0, "description": "All that the program wrote." },
+        "dropped": { "type": "integer", "minimum": 0, "description": "What is not kept of it." }
+      }
+    },
+    "TaskStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "state"],
+      "properties": {
+        "id": { "$ref": "#/$defs/TaskId" },
+        "state": { "enum": ["running", "ended", "lost", "unknown"] },
+        "status": { "type": "integer", "description": "Exactly with ended." },
+        "reason": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/RemoteReason", "description": "Only with lost, if it is known." },
+        "memory": { "$ref": "#/$defs/MemoryShortage" },
+        "started_seconds_ago": { "type": "integer", "minimum": 0 },
+        "output_seconds_ago": { "type": "integer", "minimum": 0, "description": "Absent if the program has written nothing." },
+        "stdout": { "$ref": "#/$defs/TaskOutput" },
+        "stderr": { "$ref": "#/$defs/TaskOutput" },
+        "note": { "$ref": "#/$defs/TaskNote" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "state": { "const": "unknown" } } },
+          "else": { "required": ["started_seconds_ago", "stdout", "stderr", "note"] }
+        },
+        {
+          "if": { "properties": { "state": { "const": "ended" } } },
+          "then": { "required": ["status"] },
+          "else": { "properties": { "status": false } }
+        }
       ]
     },
     "RunCredentialsId": {
@@ -282,7 +368,7 @@
             "kind": { "const": "start" },
             "id": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" },
             "request": { "$ref": "#/$defs/NodeRequest" },
-            "ignore_readiness": { "type": "boolean", "default": false, "description": "Run a program or shell although the Node is not ready." }
+            "ignore_readiness": { "type": "boolean", "default": false, "description": "Carry out run, shell, task-list, task-log, task-stop or task-remove although the Node is not ready." }
           }
         },
         { "type": "object", "additionalProperties": false, "required": ["kind", "step"], "properties": { "kind": { "const": "step" }, "step": { "type": "integer", "minimum": 0, "maximum": 65535 } } },
@@ -290,6 +376,7 @@
         { "type": "object", "additionalProperties": false, "required": ["kind", "status"], "properties": { "kind": { "const": "finished" }, "status": { "type": "integer" }, "memory": { "$ref": "#/$defs/MemoryShortage" } } },
         { "type": "object", "additionalProperties": false, "required": ["kind", "reference"], "properties": { "kind": { "const": "created" }, "reference": { "type": "string", "pattern": "\\S", "not": { "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]" } } } },
         { "type": "object", "additionalProperties": false, "required": ["kind", "reason"], "properties": { "kind": { "const": "invalid" }, "reason": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/RemoteReason" } } },
+        { "type": "object", "additionalProperties": false, "required": ["kind", "task"], "properties": { "kind": { "const": "task" }, "task": { "$ref": "#/$defs/TaskStatus" } } },
         { "type": "object", "additionalProperties": false, "required": ["kind", "reason"], "properties": { "kind": { "const": "failed" }, "reason": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/RemoteReason" } } },
         { "type": "object", "additionalProperties": false, "required": ["kind", "size"], "properties": { "kind": { "const": "resize" }, "size": { "$ref": "#/$defs/TerminalSize" } } },
         { "type": "object", "additionalProperties": false, "required": ["kind"], "properties": { "kind": { "const": "cancel" } } },

@@ -16,6 +16,7 @@ pub mod provider;
 pub mod replay;
 pub mod setup;
 pub mod shortage;
+pub mod task;
 pub mod wire;
 
 pub use backend::{
@@ -39,6 +40,7 @@ pub use setup::{
     SpaceAccess, SETUP_DETAIL_CHARS_MAX, SETUP_NEXT_MAX,
 };
 pub use shortage::{MemoryShortage, ShortageScope};
+pub use task::{TaskId, TaskNote, TaskOutput, TaskState, TaskStatus, TaskUntil, NO_SUCH_TASK};
 pub use wire::{
     NodeDaemonConfig, NodeFrame, NodeReadinessProbe, NodeRequest, Payload, StreamRole, Sum,
     TerminalSize, NODE_ALPN, STREAM_ROLE_FETCH, STREAM_ROLE_INPUT, STREAM_ROLE_JOB,
@@ -54,6 +56,7 @@ pub const FRAME_MAX: usize = kleya_core::remote::FRAME_MAX;
 const _: () = assert!(FRAME_MAX > 0);
 const _: () = assert!(FRAME_MAX <= FILE_MAX);
 const _: () = assert!(OP_RING_CAPACITY == 4096);
+const _: () = assert!(kleya_core::limits::TASK_INPUT_BYTES_MAX == FILE_MAX);
 
 /// Compute the 64-character lowercase hexadecimal BLAKE3 digest of `data`.
 #[must_use]

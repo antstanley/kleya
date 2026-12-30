@@ -19,6 +19,8 @@ pub mod programs;
 pub mod readiness;
 pub mod session;
 pub mod storage;
+pub mod task;
+pub mod tasks;
 pub mod terminal;
 
 use kleya_core::{Error, Result};

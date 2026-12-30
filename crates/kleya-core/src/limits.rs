@@ -348,6 +348,45 @@ const _: () = assert!(NODES_ASKED_AT_ONCE > 0 && NODES_ASKED_AT_ONCE < CORE_SETU
 const _: () = assert!(NODE_WAIT_HINT_SECONDS < NODES_ASKED_SECONDS);
 const _: () = assert!(HEALTH_MEASURE_SECONDS < NODES_ASKED_SECONDS);
 
+/// Largest input of a task in bytes. It is sent whole before the task starts.
+pub const TASK_INPUT_BYTES_MAX: usize = 1_048_576;
+/// Largest record of the command of a task, as JSON, in bytes.
+pub const TASK_NOTE_BYTES_MAX: usize = 16_384;
+/// Tasks of one Node that run at the same time.
+pub const TASKS_RUNNING_MAX: usize = 32;
+/// Tasks of one Node that have ended or are lost, and are kept.
+pub const TASKS_KEPT_MAX: usize = 64;
+/// Days for which a task that has ended or is lost is kept.
+pub const TASK_KEEP_DAYS: u64 = 7;
+/// Beginning of each stream of a task that is kept, in bytes.
+pub const TASK_LOG_HEAD_BYTES: u64 = 1_048_576;
+/// One of the two parts of the end of a stream that are kept, in bytes.
+pub const TASK_LOG_SEGMENT_BYTES: u64 = 8_388_608;
+/// Most that is kept of one stream of a task, and that `kleya` accepts of one that has not to be
+/// followed, in bytes.
+pub const TASK_LOG_BYTES_MAX: u64 = TASK_LOG_HEAD_BYTES + 2 * TASK_LOG_SEGMENT_BYTES;
+/// Time for the start of a task on the Node, until its program runs, in seconds.
+pub const TASK_START_SECONDS: u64 = 20;
+/// Time between `SIGTERM` and `SIGKILL` for the program of a task, in seconds.
+pub const TASK_STOP_GRACE_SECONDS: u64 = 10;
+/// Time for which systemd waits for the supervisor of a task that it ends, in seconds.
+pub const TASK_UNIT_STOP_SECONDS: u64 = 15;
+/// Time for which `kleya` waits for the answer to a request about a task, in seconds.
+pub const TASK_ANSWER_SECONDS: u64 = 60;
+/// Characters of a program that `kleya task list` shows.
+pub const TASK_PROGRAM_CHARS_SHOWN: usize = 60;
+/// Space for the fields of a frame beside the record and the program of a task, in bytes.
+const TASK_FRAME_REST_BYTES: usize = 8_192;
+
+// The program of a start is the one in the record.
+const _: () = assert!(2 * TASK_NOTE_BYTES_MAX + TASK_FRAME_REST_BYTES <= IPC_FRAME_BYTES_MAX);
+const _: () = assert!(REMOTE_REASON_CHARS_MAX * 12 < TASK_FRAME_REST_BYTES);
+const _: () = assert!(TASK_LOG_BYTES_MAX == 17 << 20);
+const _: () = assert!(TASKS_RUNNING_MAX > 0 && TASKS_RUNNING_MAX <= TASKS_KEPT_MAX);
+const _: () = assert!(TASK_KEEP_DAYS > 0 && TASK_PROGRAM_CHARS_SHOWN > 1);
+const _: () = assert!(TASK_STOP_GRACE_SECONDS < TASK_UNIT_STOP_SECONDS);
+const _: () = assert!(TASK_START_SECONDS + TASK_UNIT_STOP_SECONDS < TASK_ANSWER_SECONDS);
+
 #[cfg(test)]
 mod tests {
     use super::*;

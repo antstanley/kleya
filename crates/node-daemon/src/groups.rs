@@ -22,6 +22,10 @@ const LIMIT_FILE: &str = "memory.max";
 /// Says whether a process runs in a group or below it.
 const STATE_FILE: &str = "cgroup.events";
 const STATE_EMPTY: &str = "populated 0";
+/// Ends every process in a group and below it. Linux has it since 5.14.
+const KILL_FILE: &str = "cgroup.kill";
+/// Time in which the kernel removes the processes of a group that was ended.
+pub const SESSION_END_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Counters of a group without those of the groups below it. Linux has them since 5.2.
 const EVENTS_FILE: &str = "memory.events.local";
 /// The same with those of the groups below it, also of ones that are gone.
@@ -170,6 +174,19 @@ impl SessionGroup {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// End every process of the session, also those that have left its process group.
+    pub fn kill(&self) {
+        if let Err(error) = put(&self.path.join(KILL_FILE), "1") {
+            tracing::warn!(%error, "the processes of a session were not ended");
+        }
+    }
+
+    /// Whether no process of the session runs any more.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        is_empty(&self.path)
     }
 
     /// The processes of this session that the kernel has ended for lack of memory, if any.

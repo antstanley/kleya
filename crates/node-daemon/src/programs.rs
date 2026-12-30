@@ -26,6 +26,7 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
+    time::Duration,
 };
 use tempfile::NamedTempFile;
 
@@ -37,10 +38,17 @@ const STATUS_NOT_STARTED: u8 = 126;
 /// Steps that a report can name.
 const STEP_GROUP: &str = "group";
 const STEP_PROGRAM: &str = "program";
+// A step replaces the whole of it.
+const _: () = assert!(BEGUN.len() < STEP_GROUP.len() + 2);
 /// Beginning of the name of a report, which a daemon that is killed leaves behind.
 const REPORT_PREFIX: &str = "start-";
+/// What a report says until the program has replaced its helper. It has no space, so it is not a
+/// step.
+const BEGUN: &str = "begun";
 /// A report has the name of a step and an error number.
 const REPORT_BYTES_MAX: usize = 64;
+/// Time between two looks whether the processes of a session have ended.
+const SETTLE_POLL: Duration = Duration::from_millis(10);
 
 /// How this daemon starts programs.
 #[derive(Debug)]
@@ -165,6 +173,29 @@ impl Session {
         failure(&with_loss(&cause, &loss))
     }
 
+    /// End every process of the session, if it has a control group.
+    pub(crate) fn kill(&self) {
+        if let Some(group) = &self.group {
+            group.kill();
+        }
+    }
+
+    /// Wait until no process of the session runs any more, for at most `limit`. Without a control
+    /// group, nobody knows that.
+    pub(crate) async fn settle(&self, limit: Duration) {
+        let Some(group) = &self.group else {
+            return;
+        };
+        let emptied = async {
+            while !group.is_empty() {
+                tokio::time::sleep(SETTLE_POLL).await;
+            }
+        };
+        if tokio::time::timeout(limit, emptied).await.is_err() {
+            tracing::warn!("processes of a session did not end");
+        }
+    }
+
     fn shortage(&self) -> Option<MemoryShortage> {
         let memory = self.group.as_ref().and_then(SessionGroup::shortage);
         if let Some(memory) = &memory {
@@ -272,6 +303,33 @@ impl Program {
         env
     }
 
+    /// Whether the program has replaced the helper that starts it. A start without a helper had
+    /// failed at once.
+    ///
+    /// The helper holds a lock on the report, which the kernel lets go of when the program
+    /// replaces it, or when it ends.
+    pub(crate) fn has_begun(&self) -> io::Result<bool> {
+        let Some(report) = &self.report else {
+            return Ok(true);
+        };
+        let mut bytes = [0; REPORT_BYTES_MAX];
+        let length = report.as_file().read_at(&mut bytes, 0)?;
+        if &bytes[..length] != BEGUN.as_bytes() {
+            return Ok(false);
+        }
+        // Another open file, because this lock must not stay.
+        match fs::File::open(report.path()).map(|file| file.try_lock()) {
+            Ok(Ok(())) => {}
+            Ok(Err(fs::TryLockError::WouldBlock)) => return Ok(false),
+            // Only the program can have removed it.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+            Ok(Err(fs::TryLockError::Error(error))) | Err(error) => return Err(error),
+        }
+        // A helper that failed has said so before it let go.
+        let length = report.as_file().read_at(&mut bytes, 0)?;
+        Ok(&bytes[..length] == BEGUN.as_bytes())
+    }
+
     /// Let go of the secrets, which the program has by now.
     pub(crate) fn forget_secrets(&mut self) {
         self.library = None;
@@ -353,6 +411,8 @@ fn remove_reports(state_dir: &Path) {
 ///
 /// The error is written to `report`, or to stderr if there is none.
 pub fn enter(group: Option<&Path>, report: Option<&Path>, argv: &[OsString]) -> ExitCode {
+    // Open until the program replaces this process.
+    let begun = report.map(announce);
     let entered = group.map_or(Ok(()), groups::enter);
     let (step, error) = match (entered, argv.split_first()) {
         (Err(error), _) => (STEP_GROUP, error),
@@ -365,7 +425,10 @@ pub fn enter(group: Option<&Path>, report: Option<&Path>, argv: &[OsString]) -> 
     };
     let number = error.raw_os_error().unwrap_or_default();
     let line = format!("{step} {number}");
-    let written = report.is_some_and(|file| groups::put(file, &line).is_ok());
+    let written = begun.is_some_and(|file| {
+        let written = file.and_then(|file| file.write_all_at(line.as_bytes(), 0));
+        written.is_ok()
+    });
     if !written {
         tell(&error);
     }
@@ -374,6 +437,14 @@ pub fn enter(group: Option<&Path>, report: Option<&Path>, argv: &[OsString]) -> 
     } else {
         STATUS_NOT_STARTED
     })
+}
+
+/// Lock the report, and say in it that the helper runs. See [`Program::has_begun`].
+fn announce(report: &Path) -> io::Result<fs::File> {
+    let file = fs::File::options().write(true).open(report)?;
+    file.try_lock()?;
+    file.write_all_at(BEGUN.as_bytes(), 0)?;
+    Ok(file)
 }
 
 /// Say on the stderr of the session why its program was not started.

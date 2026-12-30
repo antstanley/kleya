@@ -4,14 +4,23 @@
 
 use clap::{Parser, Subcommand, ValueEnum};
 use kleya_core::display_text::{escape_panics, EscapedWriter};
-use node_core::{NodeDaemonConfig, NodeReadinessProbe};
+use node_core::{NodeDaemonConfig, NodeReadinessProbe, TaskId};
 use node_daemon::{
     bus::{run_node_daemon, NodeDaemonOptions},
     programs,
     storage::read_bounded,
+    task::{supervise, SupervisorOptions},
+    tasks::launch::{TaskStarter, TASK_COMMAND},
     LOCAL_REVISION,
 };
-use std::{ffi::OsString, path::PathBuf};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
+use tokio::{
+    runtime::{Builder, Runtime},
+    signal::unix::{signal, SignalKind},
+};
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
@@ -60,6 +69,18 @@ enum Command {
     },
     /// Print the running `kleya-noded` revision and exit.
     Revision,
+    /// Supervise one task. Only `kleya-noded` starts this, or systemd for it.
+    #[command(name = TASK_COMMAND, hide = true)]
+    Task {
+        /// Runtime directory of `kleya-noded`.
+        #[arg(long)]
+        run_dir: Option<PathBuf>,
+        /// Use Linux system Node socket defaults (`/run/kleya`).
+        #[arg(long)]
+        system_node: bool,
+        /// The task, which `kleya-noded` has to have announced.
+        id: TaskId,
+    },
     /// Start a program of a session. Only `kleya-noded` itself calls this.
     #[command(name = programs::ENTER_COMMAND, hide = true)]
     Enter {
@@ -82,6 +103,13 @@ const OWN_EXECUTABLE: &str = "/proc/self/exe";
 fn helper() -> Option<PathBuf> {
     let own = PathBuf::from(OWN_EXECUTABLE);
     (cfg!(target_os = "linux") && own.exists()).then_some(own)
+}
+
+/// The executable that supervises tasks. Elsewhere than on Linux it is the installed file.
+fn own_executable() -> PathBuf {
+    helper()
+        .or_else(|| std::env::current_exe().ok())
+        .unwrap_or_else(|| "kleya-noded".into())
 }
 
 fn default_home() -> PathBuf {
@@ -135,6 +163,7 @@ fn build_options(args: ServeArgs) -> kleya_core::Result<NodeDaemonOptions> {
         run_dir: args.run_dir,
         system_node: args.system_node,
         helper: helper(),
+        task_starter: TaskStarter::detect(own_executable()),
     })
 }
 
@@ -187,73 +216,100 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::FAILURE;
     }
 
-    let Command::Serve {
-        config,
-        state_dir,
-        run_dir,
-        kleyad_socket,
-        home_dir,
-        readiness,
-        system_node,
-    } = cli.command
-    else {
-        return std::process::ExitCode::SUCCESS;
-    };
+    match cli.command {
+        Command::Serve {
+            config,
+            state_dir,
+            run_dir,
+            kleyad_socket,
+            home_dir,
+            readiness,
+            system_node,
+        } => serve(ServeArgs {
+            config,
+            state_dir,
+            run_dir,
+            kleyad_socket,
+            home_dir,
+            readiness,
+            system_node,
+        }),
+        Command::Task {
+            run_dir,
+            system_node,
+            id,
+        } => run_task(run_dir.as_deref(), system_node, id),
+        Command::Revision | Command::Enter { .. } => std::process::ExitCode::SUCCESS,
+    }
+}
 
-    let opts = match build_options(ServeArgs {
-        config,
-        state_dir,
-        run_dir,
-        kleyad_socket,
-        home_dir,
-        readiness,
-        system_node,
-    }) {
-        Ok(opts) => opts,
-        Err(err) => {
-            tracing::error!(error = %err, "invalid node daemon config");
-            return std::process::ExitCode::FAILURE;
-        }
-    };
-
-    let rt = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(err) => {
-            tracing::error!(error = %err, "failed to construct Tokio runtime");
-            return std::process::ExitCode::FAILURE;
-        }
-    };
-
+/// Cancel the token that is returned at `SIGTERM` or Ctrl-C.
+fn told_to_end(runtime: &Runtime) -> CancellationToken {
     let cancel = CancellationToken::new();
-    let sig_cancel = cancel.clone();
-    rt.spawn(async move {
-        let ctrl_c = tokio::signal::ctrl_c();
-        let mut term =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    let told = cancel.clone();
+    let _in_runtime = runtime.enter();
+    // At once, so that a signal which comes early is not missed.
+    let mut term = signal(SignalKind::terminate()).ok();
+    runtime.spawn(async move {
+        let terminated = async {
+            match &mut term {
+                Some(term) => term.recv().await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
-            _ = ctrl_c => {}
-            () = async {
-                if let Some(ref mut s) = term {
-                    s.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {}
+            _ = tokio::signal::ctrl_c() => {}
+            _ = terminated => {}
         }
-        sig_cancel.cancel();
+        told.cancel();
     });
+    cancel
+}
 
-    let outcome = rt.block_on(run_node_daemon(opts, cancel));
-    let _ = node_daemon::process::settle(std::time::Duration::from_secs(6));
+/// Turn the end of a program of this binary into its status.
+fn exit_code(outcome: kleya_core::Result<()>, what: &str) -> std::process::ExitCode {
     match outcome {
         Ok(()) => std::process::ExitCode::SUCCESS,
-        Err(err) => {
-            tracing::error!(error = %err, "kleya-noded exited with error");
+        Err(error) => {
+            tracing::error!(%error, "{what}");
             std::process::ExitCode::FAILURE
         }
     }
+}
+
+fn serve(args: ServeArgs) -> std::process::ExitCode {
+    let opts = match build_options(args) {
+        Ok(opts) => opts,
+        Err(error) => return exit_code(Err(error), "invalid node daemon config"),
+    };
+    let built = Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build();
+    let runtime = match built {
+        Ok(runtime) => runtime,
+        Err(error) => return exit_code(Err(error.into()), "failed to construct Tokio runtime"),
+    };
+    let cancel = told_to_end(&runtime);
+    let outcome = runtime.block_on(run_node_daemon(opts, cancel));
+    let _ = node_daemon::process::settle(std::time::Duration::from_secs(6));
+    exit_code(outcome, "kleya-noded exited with error")
+}
+
+/// Supervise one task, with one thread.
+fn run_task(run_dir: Option<&Path>, system_node: bool, id: TaskId) -> std::process::ExitCode {
+    let outcome = kleya_ipc::resolve_runtime_dir(run_dir, system_node).and_then(|run_dir| {
+        let runtime = Builder::new_current_thread().enable_all().build()?;
+        let options = SupervisorOptions {
+            id,
+            run_dir,
+            helper: helper(),
+        };
+        let cancel = told_to_end(&runtime);
+        let outcome = runtime.block_on(supervise(options, cancel));
+        // Nothing that waits for a file may hold up the end.
+        runtime.shutdown_background();
+        outcome
+    });
+    exit_code(outcome, "the task did not start or cannot be recorded")
 }

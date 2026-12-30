@@ -3,7 +3,8 @@
 use crate::{
     blake3_hex, config_invalid, is_lower_hex_64,
     library::{LibraryPayload, LibraryReport},
-    MemoryShortage, RemoteArgv, RunCredentialsId, FILE_MAX, FRAME_MAX,
+    MemoryShortage, RemoteArgv, RunCredentialsId, TaskId, TaskNote, TaskStatus, TaskUntil,
+    FILE_MAX, FRAME_MAX,
 };
 use kleya_core::{limits::REMOTE_REASON_CHARS_MAX, remote::MemorySize, Result};
 use serde::{Deserialize, Serialize};
@@ -350,6 +351,40 @@ pub enum NodeRequest {
     },
     /// Compare the attached Library with the files on the Node.
     LibraryStatus,
+    /// Start a program that goes on without the controller.
+    TaskStart {
+        /// Direct executable and literal arguments.
+        argv: RemoteArgv,
+        /// Metadata for the `INPUT` stream, which is the whole input (`<= 1 MiB`).
+        input: Payload,
+        /// Memory that the task may use, in place of that of the machine settings.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        memory: Option<MemorySize>,
+        /// Add the credentials that the Node has for the MCP servers of its Library.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        library_env: bool,
+        /// What the Node keeps for the controller.
+        note: TaskNote,
+    },
+    /// Say how all tasks are.
+    TaskList {},
+    /// Send what is kept of the output of a task.
+    TaskLog {
+        /// The task.
+        task: TaskId,
+        /// How long to go on.
+        until: TaskUntil,
+    },
+    /// End a task and everything that it has started.
+    TaskStop {
+        /// The task.
+        task: TaskId,
+    },
+    /// Delete the output and the record of a task that does not run.
+    TaskRemove {
+        /// The task.
+        task: TaskId,
+    },
 }
 
 impl NodeRequest {
@@ -366,8 +401,28 @@ impl NodeRequest {
             | Self::Store { .. }
             | Self::LibraryAttach { .. }
             | Self::LibraryDetach { .. }
-            | Self::LibraryStatus => None,
+            | Self::LibraryStatus
+            | Self::TaskStart { .. }
+            | Self::TaskList {}
+            | Self::TaskLog { .. }
+            | Self::TaskStop { .. }
+            | Self::TaskRemove { .. } => None,
         }
+    }
+
+    /// Whether this request may start on a Node that is not ready, if its `Start` asks for that.
+    /// It then helps to examine the Node, or starts nothing.
+    #[must_use]
+    pub const fn can_ignore_readiness(&self) -> bool {
+        matches!(
+            self,
+            Self::Run { .. }
+                | Self::Shell { .. }
+                | Self::TaskList {}
+                | Self::TaskLog { .. }
+                | Self::TaskStop { .. }
+                | Self::TaskRemove { .. }
+        )
     }
 
     /// Validate request fields against protocol bounds.
@@ -379,7 +434,20 @@ impl NodeRequest {
     pub fn validate(&self) -> Result<()> {
         match self {
             Self::LibraryAttach { bundle, .. } => bundle.validate(),
-            Self::LibraryDetach { .. } | Self::LibraryStatus => Ok(()),
+            // An ID was checked when it was read.
+            Self::LibraryDetach { .. }
+            | Self::LibraryStatus
+            | Self::TaskList {}
+            | Self::TaskLog { .. }
+            | Self::TaskStop { .. }
+            | Self::TaskRemove { .. } => Ok(()),
+            Self::TaskStart {
+                argv, input, note, ..
+            } => {
+                crate::validate_argv(argv.as_slice())?;
+                input.validate()?;
+                note.validate()
+            }
             Self::Configure { document } => document.validate(),
             Self::Apply {
                 document, script, ..
@@ -534,10 +602,15 @@ pub enum NodeFrame {
         /// What the request did, and what is attached now.
         report: LibraryReport,
     },
+    /// Node says how one task is.
+    Task {
+        /// The task.
+        task: TaskStatus,
+    },
 }
 
 /// Check a reason that one end of a session gives the other.
-fn validate_reason(reason: &str) -> Result<()> {
+pub(crate) fn validate_reason(reason: &str) -> Result<()> {
     let chars = reason.chars().count();
     if chars == 0 || chars > REMOTE_REASON_CHARS_MAX || reason.chars().any(char::is_control) {
         return Err(config_invalid(
@@ -598,6 +671,7 @@ impl NodeFrame {
             Self::File { .. } => "file",
             Self::Sent { .. } => "sent",
             Self::Library { .. } => "library",
+            Self::Task { .. } => "task",
         }
     }
 
@@ -649,6 +723,7 @@ impl NodeFrame {
             }
             Self::Sent { sum } => sum.validate(),
             Self::Library { report } => report.validate(),
+            Self::Task { task } => task.validate(),
         }
     }
 
