@@ -593,9 +593,7 @@ impl KleyadBus {
     /// The configuration with which the provider of `binding` seals the secret of a Node that is
     /// not paired yet. `kleyad` pairs such a Node before it sends any frame.
     fn config_to_pair(&self, binding: &HostBinding) -> Option<serde_json::Value> {
-        let is_sealed =
-            binding.state == HostBindingState::Pending && binding.enrollment == Enrollment::Secret;
-        let config = self.config.as_deref().filter(|_| is_sealed)?;
+        let config = self.config.as_deref().filter(|_| is_sealed(binding))?;
         Some(build_provider_config(config, &binding.provider))
     }
 
@@ -614,6 +612,7 @@ impl KleyadBus {
             options.provider_config = self.config_to_pair(&binding);
         }
         let (node, provider) = (binding.host_id.clone(), binding.provider.clone());
+        let is_sealed = is_sealed(&binding);
         // A binary takes its time. Its Node has answered before.
         let hints = self.announces_waits && !frame.carries_binary();
         let request = BusRequest::RemoteCoreRequest {
@@ -642,6 +641,9 @@ impl KleyadBus {
                 if named && failure.code == BusErrorCode::NoAnswer {
                     failure.reason = no_answer(&name_of_node(&node), &provider, asked.elapsed());
                 }
+                if named && is_sealed && failure.code == BusErrorCode::Invalid {
+                    failure.reason = not_paired(&failure.reason, &provider);
+                }
                 Ok(Err(failure))
             }
             Ok(_) => Err(Error::Io(std::io::Error::other(
@@ -669,6 +671,20 @@ pub(crate) fn name_of_node(host_id: &str) -> String {
     let store = BindingStore::open_default();
     let name = store.and_then(|store| store.name_of(host_id));
     name.ok().flatten().unwrap_or_else(|| host_id.to_owned())
+}
+
+/// Whether the provider on this host has to seal a secret before `kleyad` can reach the Node.
+fn is_sealed(binding: &HostBinding) -> bool {
+    binding.state == HostBindingState::Pending && binding.enrollment == Enrollment::Secret
+}
+
+/// What to do if this host could not prepare the pairing with a Node that a launch left pending.
+fn not_paired(reason: &str, provider: &PluginName) -> String {
+    format!(
+        "{reason}. A launch has left this Node pending, so pairing needs access to the account of \
+         the provider: repeat the command with the --profile and --region of the launch, or set \
+         them as profile and region in [providers.{provider}]"
+    )
 }
 
 fn no_answer(node: &str, provider: &PluginName, waited: Duration) -> String {

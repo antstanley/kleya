@@ -10,6 +10,7 @@ use crate::{
 };
 use kleya_core::{
     limits::{CLOUD_INIT_TIMEOUT_SECONDS, LAUNCH_PROGRESS_SECONDS, REMOTE_REASON_CHARS_MAX},
+    util::abridged,
     Error, ParsedConfig, PluginName, Result,
 };
 use kleya_ipc::{BusErrorCode, CoreFrame, HostBinding, HostBindingState, RemoteCoreOptions};
@@ -44,7 +45,7 @@ impl fmt::Display for Clock {
 
 /// What is shown of a reason, which can come from another host.
 fn shortened(reason: &str) -> String {
-    reason.chars().take(REMOTE_REASON_CHARS_MAX).collect()
+    abridged(reason, REMOTE_REASON_CHARS_MAX)
 }
 
 /// Decides when a wait gets a line. It takes the time as an argument.

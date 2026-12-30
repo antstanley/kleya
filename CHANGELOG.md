@@ -13,6 +13,7 @@
 - **The hint for a Node that does not answer names its provider**, as in `kleya list --provider aws`. Without `default_provider` in the configuration, the command as printed before did not work.
 - **A launch says `the Node is still booting`** while the Node has not connected yet. Before, it said `no connection with the Node was reached in time`, which looked like an error in each launch that worked. If the Node never connects, the message at the end still has the reason.
 - **New Nodes get `jj` 0.48.0**, the version that Kleya is tested with. Before, a Node had whatever was newest on the day of its launch. On your own machine, your package manager decides as before.
+- **A command that cannot finish an interrupted launch says why.** If your cloud provider gives no access, the message names the cause and what to repeat, `--profile` and `--region` of the launch. Before, it said `unauthorized on kleyad bus`. Long messages of a provider now keep their end, where the cause is.
 
 ### Spaces
 

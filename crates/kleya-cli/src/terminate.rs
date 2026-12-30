@@ -22,6 +22,7 @@ use kleya_core::{
         TERMINATE_PROMPT_TIMEOUT_SECONDS, TERMINATE_RECHECK_SECONDS,
         TERMINATE_UNMOUNT_TIMEOUT_SECONDS,
     },
+    util::abridged,
     Error, ParsedConfig, PluginName, Result,
 };
 use kleya_ipc::{HostBinding, HostBindingState};
@@ -458,7 +459,7 @@ async fn force_all(
 
 /// A Space on the Node can send a reason of any length. It is escaped when it is printed.
 fn shortened(reason: &str) -> String {
-    reason.chars().take(REASON_CHARS_MAX).collect()
+    abridged(reason, REASON_CHARS_MAX)
 }
 
 fn loss_question(handle: &str, id: &str, unconfirmed: &[Unconfirmed]) -> String {

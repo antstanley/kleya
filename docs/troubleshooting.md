@@ -202,6 +202,16 @@ An `invalid NodeProviderResponse` comes from the provider plugin on your own hos
 
 ## AWS EC2 & KMS enrollment errors
 
+### A Node that a launch left pending
+
+If you interrupt `kleya launch` before the Node has connected, the next command for this Node pairs with it. That needs the same access to your cloud account as the launch. Without it, the command says:
+
+```text
+this host could not prepare the pairing with Node 'i-0123456789abcdef0': plugin aws failed (enrollment-seal): ...
+```
+
+Repeat the command with the `--profile` and `--region` of the launch, for example `kleya --profile launch --region eu-west-1 node exec dev -- true`. Once this has worked, the Node is paired and you can leave them out. To always use them, set `profile` and `region` in `[providers.aws]`.
+
 ### `secret enrollment needs …` (exit `2`)
 
 `kleya launch` defaults to `--enrollment secret`, which needs a KMS key and an instance profile in the account and region. Nothing was started. Either:

@@ -10,7 +10,11 @@ use kleya_ipc::{
     HostBindingState, NodeKind, PrivateUnixListener, KLEYAD_SOCKET_NAME,
 };
 use serde_json::{json, Value};
-use std::{fs, process::Stdio, time::Duration};
+use std::{
+    fs,
+    process::{Output, Stdio},
+    time::Duration,
+};
 use tokio::process::Command;
 
 const NODE: &str = "box-1";
@@ -48,6 +52,18 @@ fn binding(state: HostBindingState, enrollment: Enrollment) -> HostBinding {
 
 /// The provider configuration that `kleyad` gets from `kleya <args>`, for a Node in `binding`.
 async fn sent(binding: &HostBinding, args: &[&str]) -> Option<Value> {
+    let silent = (BusErrorCode::NoAnswer, "the Node is silent");
+    let (config, ended) = refused(binding, args, silent).await;
+    assert!(!ended.status.success(), "{args:?}");
+    config
+}
+
+/// The same, and how the command ends if `kleyad` refuses with `why`.
+async fn refused(
+    binding: &HostBinding,
+    args: &[&str],
+    why: (BusErrorCode, &str),
+) -> (Option<Value>, Output) {
     let tmp = tempfile::tempdir_in("/tmp").unwrap();
     let config = tmp.path().join("config.toml");
     let table = "[providers.mock]\nregion = 'lab-1'\nprofile = 'usual'\nsize = 3\n";
@@ -77,8 +93,8 @@ async fn sent(binding: &HostBinding, args: &[&str]) -> Option<Value> {
         let _hello: BusHello = read_frame(&mut bus).await.unwrap();
         let request: BusRequest = read_frame(&mut bus).await.unwrap();
         let refusal = BusResponse::Error {
-            code: BusErrorCode::NoAnswer,
-            reason: "the Node is silent".into(),
+            code: why.0,
+            reason: why.1.into(),
         };
         write_frame(&mut bus, &refusal).await.unwrap();
         let BusRequest::RemoteCoreRequest { options, .. } = request else {
@@ -88,8 +104,31 @@ async fn sent(binding: &HostBinding, args: &[&str]) -> Option<Value> {
     };
     let config = tokio::time::timeout(LIMIT, asked).await.unwrap();
     let ended = tokio::time::timeout(LIMIT, command.wait_with_output()).await;
-    assert!(!ended.unwrap().unwrap().status.success(), "{args:?}");
-    config
+    (config, ended.unwrap().unwrap())
+}
+
+#[tokio::test]
+async fn a_failed_preparation_says_the_cause_and_what_to_do() {
+    let pending = binding(HostBindingState::Pending, Enrollment::Secret);
+    let by_fingerprint = binding(HostBindingState::Pending, Enrollment::Fingerprint);
+    let cause = "plugin mock failed (enrollment-seal): no credentials";
+    let advice = "repeat the command with the --profile and --region of the launch, or set them \
+                  as profile and region in [providers.mock]";
+    let list: &[&str] = &["cap", "list", "--node", NODE];
+    for (binding, args, code, has_advice) in [
+        (&pending, EXEC, BusErrorCode::Invalid, true),
+        (&pending, list, BusErrorCode::Invalid, true),
+        (&pending, list, BusErrorCode::Unauthorized, false),
+        (&by_fingerprint, list, BusErrorCode::Invalid, false),
+    ] {
+        let (_, ended) = refused(binding, args, (code, cause)).await;
+        let said = String::from_utf8(ended.stderr).unwrap();
+        assert_eq!(ended.status.code(), Some(2), "{said}");
+        assert!(said.contains(cause), "{said}");
+        assert_eq!(said.contains(advice), has_advice, "{said}");
+        let is_blamed = code == BusErrorCode::Unauthorized;
+        assert_eq!(said.contains("unauthorized"), is_blamed, "{said}");
+    }
 }
 
 #[tokio::test]

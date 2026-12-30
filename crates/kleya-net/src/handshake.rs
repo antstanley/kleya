@@ -343,6 +343,14 @@ pub enum HandshakeFailure {
     Lost(Error),
     /// The peer did not prove that it is the bound Node, or this host could not check it.
     Refused(Error),
+    /// The provider on this host did not seal the secret for a Node that is not paired yet. The
+    /// Node was not asked.
+    Unsealed {
+        /// Node to pair with.
+        host_id: String,
+        /// Why the provider failed.
+        source: Error,
+    },
 }
 
 impl fmt::Display for HandshakeFailure {
@@ -358,6 +366,10 @@ impl fmt::Display for HandshakeFailure {
                  run: kleya node update {host_id}"
             ),
             Self::Lost(e) | Self::Refused(e) => e.fmt(f),
+            Self::Unsealed { host_id, source } => write!(
+                f,
+                "this host could not prepare the pairing with Node '{host_id}': {source}"
+            ),
         }
     }
 }
@@ -371,7 +383,9 @@ impl From<Error> for HandshakeFailure {
 impl From<HandshakeFailure> for Error {
     fn from(failure: HandshakeFailure) -> Self {
         match failure {
-            HandshakeFailure::Lost(e) | HandshakeFailure::Refused(e) => e,
+            HandshakeFailure::Lost(e)
+            | HandshakeFailure::Refused(e)
+            | HandshakeFailure::Unsealed { source: e, .. } => e,
             HandshakeFailure::RevisionMismatch { .. } => {
                 Self::Io(io::Error::other(failure.to_string()))
             }
@@ -531,7 +545,11 @@ async fn send_challenge_and_recv_proof<W: AsyncWrite + Unpin, R: AsyncRead + Unp
             controller: admission.binding.controller.as_str(),
             node_endpoint: peer_id.as_str(),
         };
-        let ciphertext = sealer.seal(&ctx, &secret).await?;
+        let sealed = sealer.seal(&ctx, &secret).await;
+        let ciphertext = sealed.map_err(|source| HandshakeFailure::Unsealed {
+            host_id: admission.binding.host_id.clone(),
+            source,
+        })?;
         (Some(secret), Some(STANDARD.encode(ciphertext)))
     } else {
         (None, None)
@@ -1588,6 +1606,58 @@ mod tests {
             assert!(matches!(c_res, Err(HandshakeFailure::Refused(_))));
             assert!(n_res.is_err());
         }
+        Ok(())
+    }
+
+    struct FailingSealer;
+
+    #[async_trait]
+    impl ControllerSealer for FailingSealer {
+        async fn seal(&self, _ctx: &SealContext<'_>, _secret: &[u8; 32]) -> Result<Vec<u8>> {
+            Err(Error::PluginFailed {
+                plugin: "aws".into(),
+                code: "enrollment-seal".into(),
+                message: "no credentials".into(),
+            })
+        }
+    }
+
+    /// The Node has refused nothing: this host could not ask it.
+    #[tokio::test]
+    async fn a_provider_that_seals_no_secret_is_not_called_a_refusal_of_the_node() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let records = TrustRecords::default();
+        let ctrl_id = HostIdentity::generate_ephemeral()?;
+        let node_id = HostIdentity::generate_ephemeral()?;
+        let mut cb = pending(&paired_bindings(&ctrl_id, &node_id)?);
+        cb.enrollment = Enrollment::Secret;
+        cb.delivery_key = Some("test-key".into());
+        let mut nb = cb.clone();
+        let host_id = cb.host_id.clone();
+        let (_s, _c, ctrl_conn, node_conn) = loopback_pair(&ctrl_id, &node_id).await?;
+        let ctrl_path = tmp.path().join("ctrl.json");
+        let mut adm = admission(&mut cb, records.at(&ctrl_path), None);
+        adm.sealer = Some(&FailingSealer);
+        let controller = async {
+            let result = controller_handshake(&ctrl_conn, &mut adm).await;
+            ctrl_conn.close(0u32.into(), b"over");
+            result
+        };
+        let node_path = tmp.path().join("node.json");
+        let record = records.at(&node_path);
+        let node = node_handshake(&node_conn, &node_id, &mut nb, record, "b", REV, None);
+        let (c_res, n_res) = tokio::join!(controller, node);
+        let Err(failure @ HandshakeFailure::Unsealed { .. }) = c_res else {
+            return Err(failure("the controller does not name the provider"));
+        };
+        assert_eq!(
+            failure.to_string(),
+            format!(
+                "this host could not prepare the pairing with Node '{host_id}': \
+                 plugin aws failed (enrollment-seal): no credentials"
+            )
+        );
+        assert!(n_res.is_err() && !ctrl_path.exists() && !node_path.exists());
         Ok(())
     }
 
