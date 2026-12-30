@@ -260,12 +260,11 @@ Links in the quoted text resolve from this file and are adjusted at the merge.
 >
 > All values of a packet are wiped at the earliest of their ends. For a stored secret, `creds sync` and `kleya library status` therefore show when the copy ends, not the secret.
 >
-> **Approval in advance.** `kleya creds approve NAME... --library LIBRARY [--hours HOURS]` allows `creds sync` to send stored secrets without a question, like [any approval](../11-credentials-and-sso.md) and with the same limits, but to the servers that the Library now has for each name. The question lists them as above. The approval keeps the name of each server and a digest of its whole definition: command, arguments, environment, directory, URL, headers and credentials, and for a server of a plugin also all files of the plugin.
+> **Approval in advance.** `kleya creds approve NAME... --library LIBRARY [--hours HOURS]` allows `creds sync` to send stored secrets without a question, like [any approval](../11-credentials-and-sso.md) and with the same limits, but to the servers that the Library now has for each name. The question lists them as above. The approval keeps the name of each server and a digest of its whole definition: command, arguments, environment, directory, URL, headers, credentials and harnesses, and for a server of a plugin also all files of the plugin.
 >
 > - At `creds sync`, every server that would get the secret has to be in the approval with the same digest. If one is new or has changed, the secret is not covered: on a terminal `creds sync` asks, and otherwise it sends nothing and exits `10` with the name of the server and the `approve` command. A Library that has changed in other places, or has fewer servers, does not matter.
 > - There is still one approval for each name. With `--library` it covers these servers and nothing else, and without it programs and no server. A new one replaces the earlier one. An operator who needs a value in both ways, or for two Libraries, stores it under two names.
 > - A name that the Library does not use, or an invalid Library, is refused (`2`). So is a preset that is issued anew, such as `github`. A Library that needs one of those is delivered with a person at the terminal.
-> - Until pull request 5, there is no `--library`, and `creds sync` always asks: an approval for programs covers no server.
 > - The digest does not cover a program that is on the Node already, one that a package registry delivers, or a file of a skill that an argument names. A skill or another server of a changed Library runs as the same user and can read the key of an approved server. The approval therefore prevents that a changed entry redirects a key. It is no protection from an author whose skills or servers the operator installs.
 >
 > **On the Node:**
@@ -823,7 +822,7 @@ Additions to `.specs/cli/specs/canonical-types.schema.json`. In what [Start an a
       }
     },
     "ServerApprovals": {
-      "$comment": "New. BLAKE3 digest of each server: of the canonical JSON of its entry in LibraryIndex, and for a server of a plugin then of the path, size, executable bit and bytes of each file of the plugin, in the order of the index and in the encoding of the bundle.",
+      "$comment": "New. BLAKE3 digest of the definition of each MCP server: of the length of {entry, files} as canonical JSON as four bytes, big-endian, of that JSON, and of the bytes of each file. entry is that of the server in LibraryIndex. files has the entries in LibraryIndex of all files of its plugin, in the order of the index, and is empty for a server of no plugin.",
       "type": "object",
       "minProperties": 1,
       "maxProperties": 32,
@@ -957,7 +956,7 @@ The blocks on stored secrets and approvals change text that [Start an agent on a
 - Step 5 of the orchestration page keeps everything that the other document adds to it. This one only adds the Library after `RemoteMachine`.
 - In `11-credentials-and-sso.md`, the sentence on the delivery of a `SessionPacket` names three receivers: `kleya-spaced`, `kleya-noded` for the programs of one command, and `kleya-noded` for the MCP servers of a Library.
 
-Pull request 2 has already applied its part to the protocol, machine settings, command tree, CLI surface, architecture and testing pages and to the schemas. Pull request 3 has applied `--library`, `--no-library` and `default_library` to the CLI surface, configuration, launch, orchestration, error and testing pages and to `Config`. The hint on `kleya library creds sync` in the CLI surface was left for pull request 4, because there was no such command before. Pull request 4 has applied its part to the protocol, process, command tree, CLI surface, launch, credentials and testing pages and to the schemas. The approval for servers is left for pull request 5: `kleya creds approve --library`, `ServerApprovals`, and `servers` in `SecretApproval` and `CredsStatus`. The credentials page says until then that no approval covers a server. Until `06-library.md` exists, these pages link to its block here.
+Pull request 2 has already applied its part to the protocol, machine settings, command tree, CLI surface, architecture and testing pages and to the schemas. Pull request 3 has applied `--library`, `--no-library` and `default_library` to the CLI surface, configuration, launch, orchestration, error and testing pages and to `Config`. The hint on `kleya library creds sync` in the CLI surface was left for pull request 4, because there was no such command before. Pull request 4 has applied its part to the protocol, process, command tree, CLI surface, launch, credentials and testing pages and to the schemas. Pull request 5 has applied the approval for servers to the command tree, CLI surface, credentials and testing pages, and `ServerApprovals`, `SecretApproval` and `CredsStatus` to the CLI schema. Until `06-library.md` exists, these pages link to its block here.
 
 1. Create `.specs/nodes/specs/06-library.md` from its block, with the links adjusted, and add it to `.specs/nodes/README.md` and to the specification map of `AGENTS.md`.
 2. Apply the other blocks to the pages named in [Affected spec pages](#affected-spec-pages), and set the date of each to the merge date.

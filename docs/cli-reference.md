@@ -935,19 +935,19 @@ Keeps [secrets](credentials.md#stored-secrets) on this machine for programs on N
 ```text
 kleya creds store <NAME> [--variable <VARIABLE>]
 kleya creds remove <NAME>
-kleya creds approve <NAME>... [--hours <HOURS>]
+kleya creds approve <NAME>... [--library <LIBRARY>] [--hours <HOURS>]
 kleya creds approve --end [<NAME>...]
 kleya creds status [<NAME>] [--json]
 ```
 
 - `store`: asks for the value on the terminal without showing it, or reads one line from stdin if that is not a terminal. Replaces a secret of the same name. `--variable` is the environment variable that programs get. Only `agent` has a default, `CLAUDE_CODE_OAUTH_TOKEN`. Prints the name, the variable and the fingerprint. Refused on a Node.
 - `remove`: deletes the secret from this machine, and succeeds if there is none. Nodes that got it keep it.
-- `approve`: asks once, and then lets Kleya send these stored secrets without a question to the Nodes that this machine has launched or launches, for `--hours` (1 to 168, 12 without it). See [Approving secrets in advance](credentials.md#approving-secrets-in-advance). Needs a terminal, and no option answers the question. Prints one line for each secret with the end. `--end` ends the approvals of these names, or all of them, and needs no terminal.
-- `status`: one line for each stored secret (`secret`, name, variable, fingerprint, `approved until ...` or `not approved`), then one for each delivery to a Node, the newest first (`sent`, time, Node, host ID, name, variable, fingerprint, `asked` or `approved`, and `copy until ...` or `one program`). `--json` emits `JsonData` with `secrets`, `deliveries` and `complete`, which is `false` if a part of the list of deliveries cannot be read.
+- `approve`: asks once, and then lets Kleya send these stored secrets without a question to the Nodes that this machine has launched or launches, for `--hours` (1 to 168, 12 without it). See [Approving secrets in advance](credentials.md#approving-secrets-in-advance). Needs a terminal, and no option answers the question. Prints one line for each secret with the end. With `--library`, the approval is for the MCP servers that this [Library](library.md#approve-servers-in-advance) has now for each secret, and for no program. `--end` ends the approvals of these names, or all of them, and needs no terminal.
+- `status`: one line for each stored secret (`secret`, name, variable, fingerprint, `approved until ...` or `not approved`, with the MCP servers if the approval is for some), then one for each delivery to a Node, the newest first (`sent`, time, Node, host ID, name, variable, fingerprint, `asked` or `approved`, and `copy until ...` or `one program`). `--json` emits `JsonData` with `secrets`, `deliveries` and `complete`. `approval` of a secret is `null` or has `expires`, and `servers` if it is for these servers and not for programs. `complete` is `false` if a part of the list of deliveries cannot be read.
 
 | Exit | Meaning |
 |---|---|
-| `2` | A name, variable or value that is not allowed, more than 64 secrets, `store` or `approve` on a Node, `approve` for a secret that is not stored here or that a plugin or binding supplies, `--hours` outside 1 to 168, or a file below `~/.config/kleya/creds/` that is not used. `status` prints the rest first |
+| `2` | A name, variable or value that is not allowed, more than 64 secrets, `store` or `approve` on a Node, `approve` for a secret that is not stored here or that a plugin or binding supplies, a Library that is not valid or does not use the secret, `--hours` outside 1 to 168, or a file below `~/.config/kleya/creds/` that is not used. `status` prints the rest first |
 | `10` | You interrupted the question for the value or the wait for another `kleya creds` command, or the Keychain did not give access. For `approve`: you declined, did not answer within 60 seconds, or there is no terminal |
 | `74` | A file or the Keychain cannot be read or written |
 
@@ -1033,7 +1033,7 @@ kleya library creds sync <LIBRARY> --node HANDLE [--ttl-hours HOURS]
 kleya library creds revoke --node HANDLE
 ```
 
-- `sync`: sends the credentials that the MCP servers of an attached Library name to one Node. It lists the servers, asks first and always needs a terminal: an approval in advance does not cover servers. All are sent or none. The Node must have the Library as it is on your machine. See [Send credentials to a Node](library.md#send-credentials-to-a-node).
+- `sync`: sends the credentials that the MCP servers of an attached Library name to one Node. It lists the servers and asks first. That needs a terminal, unless every credential is a stored secret that is [approved for these servers](library.md#approve-servers-in-advance). All are sent or none. The Node must have the Library as it is on your machine. See [Send credentials to a Node](library.md#send-credentials-to-a-node).
   - `--ttl-hours` (1 to 168): when the Node wipes them. Without it, that is after 24 hours if a stored secret is among them, and otherwise when the first of them ends. A credential that ends earlier ends all of them.
 - `revoke`: wipes them on the Node. Programs that run there keep what they got.
 
@@ -1041,7 +1041,7 @@ kleya library creds revoke --node HANDLE
 |---|---|
 | `0` | Sent or wiped. Also if the Library needs no credentials, or the Node had none |
 | `2` | The Library is not valid, the Node has another one or none, a credential has no source or a value that its place does not allow, or `--ttl-hours` is out of range. Nothing was sent |
-| `10` | You declined or interrupted a question, or there is no terminal. Nothing was sent |
+| `10` | You declined or interrupted a question, or there is no terminal and no approval for all of it. Nothing was sent |
 | `74` | The Node did not answer, or did not take or wipe the credentials |
 | `130` | Interrupted while it waited for the Node. If `sync` was already sending, stderr says how to wipe the credentials there |
 

@@ -706,6 +706,150 @@ async fn a_secret_that_changes_while_the_question_waits_is_not_approved() {
     }
 }
 
+const APPROVE_FOR: [&str; 5] = ["creds", "approve", "docs", "--library", "team"];
+
+impl Home {
+    /// Write the Library `team`, whose server `docs` has this path in its URL.
+    fn library(&self, path: &str) {
+        let root = self.path(".config/kleya/libraries/team");
+        fs::create_dir_all(&root).unwrap();
+        set_mode(&root, 0o700);
+        let manifest = format!(
+            "version = 1\nname = \"team\"\nharnesses = [\"codex\"]\n\
+             [mcp.docs]\nurl = \"https://mcp.example.com/{path}\"\n\
+             bearer = {{ credential = \"docs\" }}\n\
+             [mcp.issues]\ncommand = \"sh\"\nenv = {{ TOKEN = {{ credential = \"github\" }} }}\n\
+             [mcp.search]\ncommand = \"sh\"\nargs = [\"-x\"]\n\
+             env = {{ SEARCH_KEY = {{ credential = \"docs\" }} }}\n"
+        );
+        fs::write(root.join("library.toml"), manifest).unwrap();
+        set_mode(&root.join("library.toml"), 0o600);
+    }
+
+    /// The servers in the file of the approval, with their digests.
+    fn servers(&self, name: &str) -> serde_json::Value {
+        let file = fs::read(self.approval(name)).unwrap();
+        let file: serde_json::Value = serde_json::from_slice(&file).unwrap();
+        file["servers"].clone()
+    }
+}
+
+#[tokio::test]
+async fn an_approval_for_a_library_names_its_servers_and_replaces_the_other_kind() {
+    let home = Home::new();
+    home.store("docs", "DOCS_KEY");
+    home.library("one");
+    let (code, _, screen) = home.answer(&["creds", "approve", "docs"], "y\n").await;
+    assert_eq!(code, 0, "{screen}");
+
+    let mut approve = OnTerminal::start(home.command(&APPROVE_FOR), "");
+    approve.wait_for(LIMIT).await;
+    // The approval is for the servers of the question, whatever happens to the Library.
+    home.library("two");
+    approve.enter("y\n");
+    let (code, stdout, screen) = approve.end().await;
+    assert_eq!(code, 0, "{screen}");
+    for text in [
+        " UTC for programs, and a yes replaces that",
+        "Programs on these Nodes can read and keep these secrets",
+        "  for docs (https://mcp.example.com/one)",
+        "  for search (sh -x)",
+        "has launched or launches, for these servers as they are now, for 12 hours, until ",
+    ] {
+        assert!(screen.contains(text), "{text}: {screen}");
+    }
+    assert!(!screen.contains("issues") && !screen.contains("DOCS_KEY"));
+    assert!(!screen.contains(MARKER) && !stdout.contains(MARKER));
+    let servers = " UTC for the servers docs, search\n";
+    assert!(stdout.starts_with("approved docs until ") && stdout.ends_with(servers));
+    let first = home.servers("docs");
+    assert_eq!(first.as_object().unwrap().len(), 2);
+    assert!(!fs::read_to_string(home.approval("docs"))
+        .unwrap()
+        .contains(MARKER));
+
+    let out = home.run(&["creds", "status"], "").exits(0);
+    assert!(out.stdout.contains("\tapproved until "), "{out:?}");
+    assert!(out.stdout.ends_with(servers), "{out:?}");
+    let out = home.run(&["creds", "status", "--json"], "").exits(0);
+    let json: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+    let approval = &json["data"]["secrets"][0]["approval"];
+    assert_eq!(approval["servers"], serde_json::json!(["docs", "search"]));
+
+    // Only the server that has changed has another digest.
+    let (code, _, screen) = home.answer(&APPROVE_FOR, "y\n").await;
+    assert_eq!(code, 0, "{screen}");
+    assert!(
+        screen.contains("for the servers docs, search, and a yes"),
+        "{screen}"
+    );
+    let second = home.servers("docs");
+    assert_ne!(second["docs"], first["docs"]);
+    assert_eq!(second["search"], first["search"]);
+    for answer in ["n\n", "\n"] {
+        assert_eq!(home.answer(&APPROVE_FOR, answer).await.0, 10);
+        assert_eq!(home.servers("docs"), second);
+    }
+
+    let out = home.store("docs", "DOCS_KEY");
+    let again = "kleya creds approve docs --library <LIBRARY>";
+    assert!(out.stderr.contains(again), "{out:?}");
+    assert_eq!(home.approved("docs"), None);
+    let (code, _, screen) = home.answer(&["creds", "approve", "docs"], "y\n").await;
+    assert_eq!(code, 0, "{screen}");
+    assert_eq!(home.servers("docs"), serde_json::Value::Null);
+    let out = home.run(&["creds", "status", "--json"], "").exits(0);
+    let json: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+    let approval = json["data"]["secrets"][0]["approval"].as_object().unwrap();
+    assert_eq!(approval.keys().collect::<Vec<_>>(), ["expires"]);
+}
+
+#[test]
+fn what_a_library_does_not_allow_is_refused_before_a_question() {
+    let home = Home::new();
+    for name in ["docs", "npm", "agent"] {
+        home.store(
+            name,
+            if name == "agent" {
+                "OPENAI_API_KEY"
+            } else {
+                "A_KEY"
+            },
+        );
+    }
+    home.library("one");
+    let unused = "no server of the Library 'team' uses npm; nothing was approved";
+    for (args, words) in [
+        (&["npm", "--library", "team"][..], unused),
+        (&["docs", "npm", "--library", "team"], unused),
+        (&["agent", "--library", "team"], "uses agent;"),
+        (
+            &["github", "--library", "team"],
+            "github has sources of its own",
+        ),
+        (&["docs", "--library", "gone"], "gone"),
+        (
+            &["docs", "--library", "team", "--hours", "169"],
+            "1 to 168 hours",
+        ),
+        (
+            &["docs", "--end", "--library", "team"],
+            "cannot be used with",
+        ),
+    ] {
+        let args = [&["creds", "approve"], args].concat();
+        let out = home.run(&args, "y\n").exits(2);
+        assert!(out.stderr.contains(words), "{args:?}: {out:?}");
+        assert!(!out.has_marker(), "{out:?}");
+    }
+    let out = home.run(&APPROVE_FOR, "y\n").exits(10);
+    assert!(out.stderr.contains("only a person can approve"), "{out:?}");
+    let manifest = home.path(".config/kleya/libraries/team/library.toml");
+    fs::write(&manifest, "version = 2\n").unwrap();
+    home.run(&APPROVE_FOR, "y\n").exits(2);
+    assert!(!home.path(".config/kleya/creds/approvals").exists());
+}
+
 #[tokio::test]
 async fn no_answer_within_a_minute_means_no() {
     let home = Home::new();
