@@ -13,7 +13,7 @@ use std::sync::Arc;
 const SECOND_NAME_OF_A_CLIENT: &str = ".nfs000000000000002a00000001";
 
 struct Bench {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     vfs: SpaceVfs,
 }
 
@@ -29,7 +29,7 @@ impl Bench {
         for workspace in ["dev", "other"] {
             vfs.activate_workspace_lease(&name(workspace)).unwrap();
         }
-        Self { _dir: dir, vfs }
+        Self { dir, vfs }
     }
 
     fn dir(&self, path: &str) -> u64 {
@@ -54,6 +54,29 @@ impl Bench {
         let written = self.write(ino, FILE_BYTES_MAX, b"1").await;
         assert_eq!(written, Err(NfsStat3::FBig));
         ino
+    }
+
+    /// Lose what is written to `ino` before it is synced, so that the next sync fails.
+    async fn fail_the_disk(&self, ino: u64) {
+        let store = self.vfs.store();
+        let extents = || -> Vec<_> {
+            let files = std::fs::read_dir(store.upper_dir()).unwrap();
+            files.map(|file| file.unwrap().path()).collect()
+        };
+        let lost = self.dir.path().join("lost");
+        loop {
+            store.sync().unwrap();
+            let synced = extents();
+            self.write(ino, 0, b"1").await.unwrap();
+            let written = extents();
+            let unsynced = written.iter().find(|file| !synced.contains(file)).unwrap();
+            std::fs::rename(unsynced, &lost).unwrap();
+            if store.sync().is_err() {
+                return;
+            }
+            // The store had synced it by itself before that.
+            std::fs::rename(&lost, unsynced).unwrap();
+        }
     }
 
     fn paths(&self) -> Vec<String> {
@@ -109,6 +132,29 @@ async fn an_entry_says_which_file_and_why() {
 }
 
 /// The largest file and the first byte beyond it.
+/// After a failed sync the store takes nothing, whichever file it is.
+#[tokio::test]
+async fn a_failed_write_is_about_its_file_only_while_the_store_works() {
+    let bench = Bench::new();
+    let (first, second) = (
+        bench.create("ws/dev/a").await,
+        bench.create("ws/dev/b").await,
+    );
+    let nothing = WccData {
+        before: None,
+        after: None,
+    };
+    let note = |ino, stat| bench.vfs.note_write(ino, &Err((stat, nothing)));
+    note(first, NfsStat3::Io);
+    assert_eq!(bench.paths(), ["ws/dev/a"]);
+
+    bench.fail_the_disk(second).await;
+    note(second, NfsStat3::Io);
+    assert_eq!(bench.paths(), ["ws/dev/a"]);
+    note(second, NfsStat3::FBig);
+    assert_eq!(bench.paths().len(), 2);
+}
+
 #[tokio::test]
 async fn a_file_may_be_as_large_as_the_limit() {
     let bench = Bench::new();

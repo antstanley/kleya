@@ -214,6 +214,13 @@ mod tests {
     }
 
     #[test]
+    fn a_list_is_empty_only_without_named_and_uncounted_files() {
+        assert!(RefusedWrites::fitting(Vec::new(), 0).is_empty());
+        assert!(!RefusedWrites::fitting(numbered(1), 0).is_empty());
+        assert!(!RefusedWrites::fitting(Vec::new(), 1).is_empty());
+    }
+
+    #[test]
     fn an_entry_needs_a_path_a_count_and_times_in_order() {
         let changed = |change: fn(&mut RefusedWrite)| {
             let mut write = write("shared/a");

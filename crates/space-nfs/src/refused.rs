@@ -165,9 +165,27 @@ mod tests {
     const REASON: RefusedWriteReason = RefusedWriteReason::NoSpace;
 
     #[test]
+    fn only_some_refusals_leave_something_out() {
+        for (stat, reason) in [
+            (NfsStat3::RoFs, Some(RefusedWriteReason::ReadOnly)),
+            (NfsStat3::Acces, Some(RefusedWriteReason::ReadOnly)),
+            (NfsStat3::NoSpc, Some(RefusedWriteReason::NoSpace)),
+            (NfsStat3::FBig, Some(RefusedWriteReason::TooLarge)),
+            (NfsStat3::Io, Some(RefusedWriteReason::Failed)),
+            // The file is gone, or the system repeats the write.
+            (NfsStat3::Stale, None),
+            (NfsStat3::Jukebox, None),
+        ] {
+            assert_eq!(reason_of(stat), reason, "{stat:?}");
+        }
+    }
+
+    #[test]
     fn a_file_is_logged_at_first_and_then_once_in_a_while() {
         let files = RefusedFiles::default();
         let start = 5_000_000_000;
+        let pause = std::time::Duration::from_secs(REFUSED_WRITE_LOG_SECONDS);
+        assert_eq!(u128::from(LOG_PAUSE_NS), pause.as_nanos());
         assert_eq!(files.note(7, REASON, start), Some(1));
         assert_eq!(files.note(7, REASON, start + LOG_PAUSE_NS - 1), None);
         assert_eq!(files.note(8, REASON, start + 1), Some(1), "another file");
