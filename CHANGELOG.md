@@ -8,6 +8,7 @@
 
 ### Nodes
 
+- **`kleya status` shows how full each Node is:** its disk, its memory, its load and how many programs run there. A Node whose disk or memory is nearly full, or that is not ready, is a problem at the top, with what helps. Before, these columns were `-` for Nodes. In `--json`, a Node has `health` now, and `problems` can have the kind `not-ready`. Update your Nodes with `kleya node update`, because one of another version does not say this. See [See how all Nodes are](docs/nodes.md#see-how-all-nodes-are).
 - **`kleya launch --instance-type c7i.large` works without a setting for the image.** If you have set neither `ami_alias` nor `ami_id`, the image is the one for the architecture of the instance type. If you have set one that does not fit, the launch exits `2`, says which setting it is, and starts nothing. Before, AWS refused it with exit `70`. The same holds for `--dry-run`, and for a launch without binaries for the architecture.
 - **A spot Node that AWS took back is named as such.** If a command loses its connection to a Node, `kleya` asks the provider once what became of it, and the message says that the Node was stopped or terminated, and whether its spot capacity was taken back. Update `kleya` together with `kleya-node-aws`: an older `kleya` cannot read an answer about such a Node.
 - **The hint for a Node that does not answer names its provider**, as in `kleya list --provider aws`. Without `default_provider` in the configuration, the command as printed before did not work.
@@ -49,6 +50,7 @@
 
 ### Library
 
+- **`kleya status` says when the credentials for the MCP servers of a Library end** on a Node, from two hours before. Before, only `kleya library status` showed the time, and after the end the servers just had no login. The kind of the problem in `--json` is `credentials-end`. See [Send credentials to a Node](docs/library.md#send-credentials-to-a-node).
 - **MCP servers on a Node get their credentials.** `kleya library creds sync team --node dev` sends what the servers of an attached Library name, such as a token that you stored with `kleya creds store`. It lists each server with its URL or command and asks before it sends. The Node keeps the values in memory, for 24 hours or `--ttl-hours`, and gives them to what you start with `kleya node harness`, `kleya node terminal` and `kleya connect`. `kleya library creds revoke --node dev` wipes them. Update the Node first. See [Send credentials to a Node](docs/library.md#send-credentials-to-a-node).
 - **Approve the servers of a Library in advance.** `kleya creds approve docs --library team` lets `kleya library creds sync` send a stored secret for some hours with nobody at the terminal, for example to a Node that a script has launched. It holds only for the servers that the Library has now: if a server changes, there or on the Node, or another one gets the secret, Kleya asks again. A secret is approved either for servers or for programs. `kleya creds status` names the servers. An older `kleya` does not use such an approval and says so. See [Approve servers in advance](docs/library.md#approve-servers-in-advance).
 - **The list of deliveries has these secrets too**, with variables that begin with `KLEYA_MCP_`. An older `kleya` cannot read such a line and then says that the list is not complete.
@@ -89,6 +91,7 @@
 
 - **Two `kleya-noded` with the same home directory no longer change its Library at the same time.** `kleya-noded` now locks the home directory for `kleya library attach`, `detach` and `status`, and waits up to five seconds for others. Other commands do not wait. If it cannot get the lock, [repeat the command](docs/troubleshooting.md#kleya-library-attach-or-detach-is-refused-exit-2).
 - **A program names its commit again after `cargo mutants`.** If a copy of the sources was built with the same `CARGO_TARGET_DIR`, the next build named only the package version, and `kleya` refused to work with its own daemons.
+- **A readiness command that hangs leaves no process on the Node.** `kleya-noded` ended only the command itself after its time limit, and not what a shell had started for it, so each question to the Node left another process there. It ends all of them now.
 
 ## v0.1.0-rc.9
 

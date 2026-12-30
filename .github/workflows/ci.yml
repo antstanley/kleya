@@ -124,7 +124,9 @@ jobs:
         run: sudo mount -t tmpfs -o size=6g,mode=1777 tmpfs /tmp
       # One run of the suite, under nextest and its .config/nextest.toml,
       # that also measures coverage.
-      - run: cargo llvm-cov nextest --workspace --fail-under-lines 50
+      # Some tests kill a daemon, which can cut the file with its counts short. Such a file is only
+      # left out; without `--failure-mode all`, one of them fails the job after every test has passed.
+      - run: cargo llvm-cov nextest --workspace --fail-under-lines 50 --failure-mode all
         env:
           KLEYA_DIST_MANIFEST: ${{ runner.temp }}/dist-manifest.json
       - run: cargo deny check

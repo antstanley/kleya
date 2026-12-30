@@ -3,7 +3,9 @@
 
 use crate::{
     credentials::RunCredentials,
-    failure, invalid,
+    failure,
+    health::Health,
+    invalid,
     library_credentials::LibraryCredentials,
     programs::Programs,
     session::{
@@ -12,7 +14,7 @@ use crate::{
     },
     LOCAL_REVISION,
 };
-use kleya_core::{AlpnName, CapabilityName, IpcVersion, Result};
+use kleya_core::{limits::HEALTH_MEASURE_SECONDS, AlpnName, CapabilityName, IpcVersion, Result};
 use kleya_ipc::{
     claim_stream, ensure_capability_socket_dir, read_frame, resolve_runtime_dir, BusClient,
     BusClientKind, BusHello, BusRequest, BusResponse, CapabilityAuthPolicy, CapabilityDescriptor,
@@ -49,6 +51,7 @@ const LOCAL_CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 
 // A refusal has to arrive before the connection is given up.
 const _: () = assert!(LIBRARY_CONTROL_LOCK_SECONDS < LOCAL_CONTROL_TIMEOUT.as_secs());
+const _: () = assert!(HEALTH_MEASURE_SECONDS < LOCAL_CONTROL_TIMEOUT.as_secs());
 const _: () = assert!(RECONNECT_MIN.as_millis() == 200);
 const _: () = assert!(RECONNECT_MAX.as_millis() == 2000);
 
@@ -159,6 +162,7 @@ async fn answer_control(payload: Zeroizing<Vec<u8>>, ctx: &SessionContext) -> No
                 instance: CAPABILITY_INSTANCE.into(),
                 revision: LOCAL_REVISION.into(),
                 status: HEALTH_OK.into(),
+                health: Box::new(ctx.health.measure(ctx).await),
             }
         }
         Ok(NodeControlRequest::RunCredentials { id, packet }) => ctx.credentials.keep(id, packet),
@@ -223,6 +227,7 @@ pub async fn run_node_daemon(opts: NodeDaemonOptions, cancel: CancellationToken)
         programs,
         credentials: RunCredentials::default(),
         library_credentials: LibraryCredentials::default(),
+        health: Health::default(),
         last_refusal: Mutex::new(None),
     });
     let serve = serve_control_socket(control_listener, Arc::clone(&ctx), cancel.child_token());

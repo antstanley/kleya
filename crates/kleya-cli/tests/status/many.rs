@@ -40,7 +40,7 @@ fn gated(user: &User, count: usize, most: Arc<AtomicUsize>) -> Kleyad {
                             gate.open.close();
                         }
                         assert!(gate.open.acquire().await.is_err(), "it has no permits");
-                    } else {
+                    } else if frame == CoreFrame::ListCapabilities {
                         // This Node gives its place back after this answer at the earliest.
                         gate.asked.fetch_sub(1, Ordering::SeqCst);
                     }
@@ -115,10 +115,12 @@ async fn nodes_that_never_answer_are_named_once_and_hide_nothing() {
     let expected = "\
         unknown\thalf\tspace 'b': the Node did not answer within 15 s\n\
         unknown\thalf\tspace 'c': the Node did not answer within 15 s\n\
+        unknown\thalf\thow full its disk and memory are, and what runs there: the Node did not \
+        answer within 15 s\n\
         unknown\tsilent\tdid not answer within 15 s. It may be starting, stopped or gone. 'kleya \
         terminate silent --provider mock' with the --region and --profile of its launch removes the record if it \
         is gone, and asks before it ends one that is not\n\
-        host\tdev\tok\t-\t-\t-\t-\n\
+        host\tdev\tok\tdisk 22%\tmemory 13%\tload 0.1/8\tidle\n\
         host\thalf\tunknown\t-\t-\t-\t-\n\
         host\tsilent\tunknown\t-\t-\t-\t-\n";
     assert!(out.stdout.starts_with(expected), "{}", out.stdout);

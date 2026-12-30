@@ -134,7 +134,10 @@ kleya terminate <handle>   # interactive confirm on stderr; unmounts its Spaces 
 **Run `kleya status` before you start long work**, on the user's machine or on the Node where you work. Exit `0`: nothing needs attention. `1`: a `problem` line says what does and which command helps. `74`: something could not be asked, and an `unknown` line says what. In particular:
 
 - `access ends in ...`: edits written after that are not stored. Have the access renewed before a long run. On a Node, only the user's machine can do that, so ask the user. `kleya space attach` replaces the last grant: give the `--ws` or `--shared-write` that the Node should have, and do not choose more than the user agreed to.
-- `disk of ... free`: disk, memory and load are those of the machine that runs the command. To see your own on a Node, run it there. Delete only what you have made yourself, such as old build output.
+- `disk of ... free` and `memory: ... free`: the word after `problem` is the machine. On a Node, `kleya status` shows that Node. Delete only what you have made yourself, such as old build output, and end only programs that you have started.
+- `the credentials for the MCP servers of its Library end in ...`: `kleya library creds sync <library> --node <handle>` sends new ones and asks at a terminal, so ask the user in time. Do not revoke them to get rid of the line.
+- `the Node is not ready`: it refuses programs, and the line has the reason. See exit code `8`.
+- The last column of a `host` line, such as `3 sessions`, counts programs that `kleya` commands run on that Node, also those of others. Before a heavy build, prefer a Node that is `idle`.
 - `nothing complete from its bucket since ...`: on the user's machine, usually a login that has expired. The line names the command that renews it, such as `aws sso login --sso-session corp` or `aws login --profile dev`: ask the user to run it. The same helps with `the file with the AWS login is damaged`, from any command: do not edit or delete that file yourself. `repaired the file with the AWS login` needs nothing.
 - `did not answer`: do not run `kleya terminate` or `kleya node revoke` without asking. The Node may only be stopped.
 

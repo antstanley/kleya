@@ -132,7 +132,7 @@ Report exact checks run, gaps and residual state. Never suppress a failing check
   `cargo nextest run --workspace --no-fail-fast`.
 - [CI](../.github/workflows/ci.yml) checks that `Cargo.lock` is current and that the release binary table
   matches `dist manifest`, and runs workspace tests, formatting and Clippy,
-  `cargo deny check` and `cargo llvm-cov nextest --workspace --fail-under-lines 50`.
+  `cargo deny check` and `cargo llvm-cov nextest --workspace --fail-under-lines 50 --failure-mode all`.
   Skill packaging and the Windows session bridge have workflows of their own, run when their inputs change. Floci is non-blocking.
 - Review affected terminal journeys and document any verification gaps. For documentation changes,
   resolve links and check schema references against the implementation.

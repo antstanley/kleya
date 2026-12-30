@@ -243,13 +243,14 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["kind", "capability", "instance", "revision", "status"],
+          "required": ["kind", "capability", "instance", "revision", "status", "health"],
           "properties": {
             "kind": { "const": "health" },
             "capability": { "const": "nodes" },
             "instance": { "const": "default" },
             "revision": { "type": "string" },
-            "status": { "const": "ok" }
+            "status": { "const": "ok" },
+            "health": { "$ref": "#/$defs/NodeHealth" }
           }
         },
         {
@@ -736,12 +737,12 @@
     },
     "LibraryVariable": {"type": "string", "maxLength": 180, "pattern": "^KLEYA_MCP_[A-Z0-9_]+$"},
     "NodeHealth": {
-      "description": "State of a host when it was measured. An absent field is not known. kleya status measures its own host with this; Nodes do not send it yet.",
+      "description": "State of a host when it was measured. An absent field is not known. kleya status measures its own host with this, and leaves out readiness, sessions, library_credentials_expire_at and measured_at. kleya-noded sends all of it for its Node.",
       "type": "object",
       "additionalProperties": false,
       "required": ["volumes"],
       "properties": {
-        "volumes": {"description": "Those of the home directory and /tmp. One volume is listed once.", "type": "array", "maxItems": 2, "items": {"$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/VolumeSpace"}},
+        "volumes": {"description": "Those of the home directory and /tmp. One volume is listed once. Empty if they could not be measured.", "type": "array", "maxItems": 2, "items": {"$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/VolumeSpace"}},
         "memory": {
           "type": "object",
           "additionalProperties": false,
@@ -753,7 +754,20 @@
           }
         },
         "processors": {"type": "integer", "minimum": 1},
-        "load": {"description": "Average over one minute.", "type": "number", "minimum": 0}
+        "load": {"description": "Average over one minute.", "type": "number", "minimum": 0, "maximum": 4194304},
+        "readiness": {
+          "description": "Whether the Node accepts work, and why not.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["ready"],
+          "properties": {
+            "ready": {"type": "boolean"},
+            "reason": {"$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/RemoteReason"}
+          }
+        },
+        "sessions": {"description": "Programs that kleya node exec, kleya node harness and kleya connect have started and that still run.", "type": "integer", "minimum": 0, "maximum": 4194304},
+        "library_credentials_expire_at": {"description": "When the credentials for the MCP servers of the Library end or have ended, in seconds since 1970. Absent if the Node has got none, or if they were taken back.", "type": "integer", "minimum": 0},
+        "measured_at": {"description": "Clock of the Node at the time of this answer, in seconds since 1970. The Node ends its credentials by this clock.", "type": "integer", "minimum": 0}
       }
     }
   }

@@ -326,14 +326,24 @@ pub(crate) async fn check_takes_secrets(bus: &mut KleyadBus, binding: &HostBindi
     }
     // An older one says that all is well, whatever it is sent.
     let request = NodeControlRequest::Health {};
-    let answer = ask_noded(bus, binding, &request, "nothing was sent").await;
-    if matches!(answer, Ok(NodeControlReply::Health { .. })) {
+    let answer = ask_noded_raw(bus, binding, &request, "nothing was sent").await;
+    if answer.is_ok_and(|answer| is_health(&answer)) {
         return Ok(());
     }
     Err(io(&format!(
         "kleya-noded on this Node cannot take secrets; nothing was sent. Update it with {Kleya} \
          node update"
     )))
+}
+
+/// Whether `answer` is one to `health` of any build that can take secrets. What it says of the Node
+/// differs between builds, and nobody needs that here.
+fn is_health(answer: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Answer {
+        kind: String,
+    }
+    serde_json::from_slice(answer).is_ok_and(|it: Answer| it.kind == "health")
 }
 
 /// What follows for a command that starts a program.
@@ -355,6 +365,16 @@ pub(crate) async fn ask_noded(
     request: &NodeControlRequest,
     what_follows: &str,
 ) -> Result<NodeControlReply> {
+    let reply = ask_noded_raw(bus, binding, request, what_follows).await?;
+    serde_json::from_slice(&reply).map_err(|_| unreadable(what_follows))
+}
+
+async fn ask_noded_raw(
+    bus: &mut KleyadBus,
+    binding: &HostBinding,
+    request: &NodeControlRequest,
+    what_follows: &str,
+) -> Result<Vec<u8>> {
     // With all its room at the start, because growing leaves copies behind.
     let mut payload = Zeroizing::new(Vec::with_capacity(IPC_FRAME_BYTES_MAX));
     serde_json::to_writer(&mut *payload, request).map_err(|_| io("cannot encode the secrets"))?;
@@ -366,10 +386,8 @@ pub(crate) async fn ask_noded(
     };
     match bus.remote_core(binding.clone(), frame).await? {
         CoreFrame::CapabilityControlReply { payload_b64 } => {
-            let reply = B64
-                .decode(payload_b64)
-                .map_err(|_| unreadable(what_follows))?;
-            serde_json::from_slice(&reply).map_err(|_| unreadable(what_follows))
+            let reply = B64.decode(payload_b64);
+            reply.map_err(|_| unreadable(what_follows))
         }
         CoreFrame::Error { code, reason } => Err(map_core_error(code, &reason)),
         _ => Err(unreadable(what_follows)),
@@ -391,6 +409,24 @@ pub(crate) fn say_how_to_go_on(commands: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_node_of_another_build_can_take_secrets_whatever_it_says_of_itself() {
+        for (answer, expected) in [
+            // The last build whose answer does not say how the Node is.
+            (
+                r#"{"kind":"health","capability":"nodes","instance":"default","revision":"r","status":"ok"}"#,
+                true,
+            ),
+            (r#"{"kind":"health","something":{"new":1}}"#, true),
+            // The first ones, which said that all is well whatever they were sent.
+            (r#"{"capability":"nodes","status":"ok"}"#, false),
+            (r#"{"kind":"ok"}"#, false),
+            ("ok", false),
+        ] {
+            assert_eq!(is_health(answer.as_bytes()), expected, "{answer}");
+        }
+    }
 
     #[test]
     fn a_payload_leaves_room_for_what_is_around_it() {
