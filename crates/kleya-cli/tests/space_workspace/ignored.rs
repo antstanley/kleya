@@ -153,6 +153,8 @@ async fn files_that_are_in_commits_already_can_be_taken_out() {
             "git -C repo worktree add -q --orphan -b main ../ws/agent-1
              mv {LINK} {LINK}-kept; cd ws/agent-1; {LEFT_OUT}; rm .venv
              jj git init --colocate; jj commit -m one; jj bookmark create main -r @-
+             echo two > two; jj commit -m two; jj bookmark set main -r @-
+             echo three > three; jj describe -m three
              cd ../..; mv {LINK}-kept {LINK}"
         ))
         .await;
@@ -163,7 +165,14 @@ async fn files_that_are_in_commits_already_can_be_taken_out() {
         assert_eq!(host.files_of("main").await, before);
         host.prints("cd ws/agent-1; jj bookmark set main -r @-")
             .await;
-        assert_eq!(host.files_of("main").await, "mine\nsub/mine", "{shell}");
+        assert_eq!(
+            host.files_of("main").await,
+            "mine\nsub/mine\ntwo",
+            "{shell}"
+        );
+        // Nor does the commit have what the user is working on.
+        let current = "cd ws/agent-1; jj log --no-graph -r @ -T description; jj diff --name-only";
+        assert_eq!(host.prints(current).await, "three\nthree", "{shell}");
         // The files themselves are still there.
         host.prints("ls ws/agent-1/._x ws/agent-1/sub/._mine").await;
         host.end().await;

@@ -690,10 +690,12 @@ On a Mac, an earlier version of Kleya let `jj` add the files in which macOS keep
 ```bash
 cd ~/space/work/ws/agent-1
 jj file untrack 'glob:**/._*'
-jj commit -m "chore: remove attribute files of macOS"
+jj split -m "chore: remove attribute files of macOS" 'glob:**/._*'
 ```
 
-The files stay on your Mac, with the attributes. Earlier commits still have them. Then move your bookmark to the new commit, for example with `jj bookmark set main -r @-`. Do this in each branch that has such files, or merge the commit into it.
+The new commit has nothing else, and your other changes stay in the working copy. If there are none, `jj` warns that `All changes have been selected`, which is fine. Then move your bookmark to the new commit, for example with `jj bookmark set main -r @-`. Do this in each branch that has such files, or merge the commit into it.
+
+The files stay on your Mac, with the attributes. Earlier commits still have them, and if you go to such a commit and back, `jj` deletes the files with the attributes.
 
 If `jj` says that a file is `not ignored`, the Space is still mounted by the earlier version, the file is one that a `.gitignore` brings back, or `repo/.git/info/exclude` is a file of your own without the line `._*`. Add the line there, or to a `.gitignore`.
 
