@@ -52,7 +52,7 @@ const LOST_WORK: &str = "
     echo two > two.txt; git add two.txt; git commit -qm two
     echo mine > one.txt; echo '#!/bin/sh' > run; chmod 755 run; ln -s run link";
 
-const REFS: &str = "git -C repo/.git for-each-ref --format='%(refname)' 'refs/remotes/space/*@*'";
+const REFS: &str = "git -C repo/.git for-each-ref --format='%(refname)' 'refs/space/*@*'";
 
 /// Commits and artifacts that a host only shows go with the quarantine, so it is not deleted
 /// before they are in a branch and in `artifacts/`.
@@ -69,7 +69,7 @@ async fn merge_what_is_lost(host: &Host, listed: &QuarantineInfo) {
         assert!(reason.contains(lost), "{reason}");
     }
     let name = &listed.id.name;
-    let merge = format!("git -C repo/.git branch rescued 'refs/remotes/space/{name}/topic'");
+    let merge = format!("git -C repo/.git branch rescued 'refs/space/{name}/topic'");
     host.sh(&merge).await;
     let reason = refusal().await;
     assert!(reason.contains("has 2 commits"), "{reason}");
@@ -129,7 +129,7 @@ async fn programs_find_the_files_and_commits_of_a_quarantine() {
     let report = b.restore(&listed).await;
     assert_eq!((report.written, report.beside), (3, 1), "{report:?}");
     let commits = report.commits.expect("it has commits");
-    let place = format!("refs/remotes/space/{}/", listed.id.name);
+    let place = format!("refs/space/{}/", listed.id.name);
     assert_eq!((commits.refs, commits.problem), (place.clone(), None));
     b.prints(
         "cat ws/agent-1/one.txt; readlink ws/agent-1/link",
@@ -302,7 +302,7 @@ async fn a_quarantine_is_not_deleted_with_a_tag_that_is_nowhere_else() {
     b.restore(&listed).await;
     let shown = &listed.id.name;
     b.sh(&format!(
-        "git -C repo/.git branch main 'refs/remotes/space/{shown}/main'"
+        "git -C repo/.git branch main 'refs/space/{shown}/main'"
     ))
     .await;
     let SpaceIpcResponse::Error { reason, .. } = b.delete(&listed, false).await else {

@@ -295,14 +295,24 @@ jj git export
 This is how the work of a host appears that is limited to workspaces, such as a Node attached with `--ws`. What you commit in a workspace on one host appears in the repository of every other host that has the Space mounted, without a push or fetch. Look for it below the name of the workspace:
 
 ```bash
-git branch -r --list 'space/*'
-#   space/agent-1/feature    the branch `feature` of the host that holds `agent-1`
-#   space/agent-1/head       the commit that `agent-1` is at, with or without a branch
+git for-each-ref refs/space
+#   refs/space/agent-1/feature    the branch `feature` of the host that holds `agent-1`
+#   refs/space/agent-1/head       the commit that `agent-1` is at, with or without a branch
 git log space/agent-1/head
 git merge space/agent-1/feature
 ```
 
-With `jj`, run `jj git import` first. The bookmarks are then `agent-1/feature@space` and `agent-1/head@space`.
+Git takes `space/agent-1/feature` for short. `git branch -r` does not list these names, because they are no branches of a remote. `git log` shows them beside the commits with `--clear-decorations`.
+
+`jj` does not see the work of other hosts by itself. Make a branch of what you need, and it is a bookmark:
+
+```bash
+git branch feature-1 space/agent-1/feature
+jj git import                          # only in a workspace without a Git worktree
+jj new main feature-1 -m "merge"
+```
+
+Up to `v0.1.0-rc.9`, these commits were at `refs/remotes/space/`, and `jj` had them as `agent-1/feature@space`. Kleya moves them when you mount the Space with a newer version. Update all your hosts. A host with access to the whole Space must not go back to an older version, because that would share `refs/space/` as if it were your own work.
 
 - **It usually takes less than a minute.** The commit is stored with the next [flush of the workspace](#when-edits-are-stored), at the latest after about 30 seconds. Other hosts hear of it at once if they are connected, and otherwise look every 30 seconds. Large objects take as long as they need to download. If a Git command is changing branches on the other host at that moment, the commit appears there only after the next look, which can take more than a minute and a half in all.
 - **Such a host needs a workspace to share its commits.** One that has the Space mounted without a workspace sees the commits of others. Its own go out with the next workspace that it attaches.
@@ -339,15 +349,16 @@ It fetches nothing. The commits of the others appear in its repository by themse
 ```bash
 cd ~/space/work/ws/merge
 git switch main                    # in a Space that you use with Git only
-git branch -r --list 'space/*'
+git for-each-ref refs/space
 git merge space/agent-1/feature    # `main` then moves on every host
 ```
 
 With `jj`, also if you use Git beside it, do not switch to `main`:
 
 ```bash
+git branch feature-1 space/agent-1/feature   # a bookmark for `jj`
 jj git import
-jj new main agent-1/feature@space -m "merge"
+jj new main feature-1 -m "merge"
 jj bookmark set main
 jj git export
 ```

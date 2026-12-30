@@ -10,7 +10,7 @@
 
 use super::{
     repository::{find, SmallFiles},
-    tools::{RepoTools, UserConfig},
+    tools::{RepoTools, Unreachable, UserConfig},
 };
 use crate::limits::{JJ_POINTER_BYTES_MAX, JJ_SETTING_RETRY, JJ_SETTING_TIMEOUT};
 use space_core::{model::WorkspaceName, Result, SpaceError};
@@ -34,7 +34,11 @@ pub(crate) enum Files {
 
 /// What this daemon has done about the repositories since it was started.
 #[derive(Default)]
-pub(crate) struct JjSettings(BTreeMap<String, Known>);
+pub(crate) struct JjSettings {
+    known: BTreeMap<String, Known>,
+    /// Whether the last look found that `jj` hides no commits in any of the workspaces.
+    keeps_commits: bool,
+}
 
 /// How the last look at a repository ended.
 struct Known {
@@ -42,6 +46,8 @@ struct Known {
     id: Option<Vec<u8>>,
     /// Why the setting may be missing.
     problem: Option<String>,
+    /// Whether the user has chosen the other value.
+    hides_commits: bool,
     /// When to look again although the ID is the same.
     again_at: Option<Instant>,
 }
@@ -249,11 +255,17 @@ impl JjSettings {
     /// Ask about each repository again at the next look, also if its setting was there: the user
     /// may have deleted it with other files of the configuration directory.
     pub(crate) fn try_again(&mut self) {
-        self.0.clear();
+        self.known.clear();
+    }
+
+    /// Whether refs can go without `jj` hiding their commits. It is not known before the first
+    /// look has ended.
+    pub(crate) const fn keeps_commits(&self) -> bool {
+        self.keeps_commits
     }
 
     fn is_done(&self, repository: &JjRepository) -> bool {
-        self.0.get(&repository.path).is_some_and(|known| {
+        self.known.get(&repository.path).is_some_and(|known| {
             let is_settled = match known.again_at {
                 Some(again) => Instant::now() < again,
                 None => repository.old_settings.is_none(),
@@ -273,11 +285,15 @@ impl JjSettings {
     ) -> Option<String> {
         let tools = tools.clone().until(Instant::now() + JJ_SETTING_TIMEOUT);
         let (mut seen, mut first) = (BTreeSet::new(), None);
+        // If this is cut short, nobody knows.
+        self.keeps_commits = false;
+        let mut keeps_commits = true;
         for workspace in workspaces {
             let kept = self.keep_in(&tools, files, user, workspace).await;
             let problem = match kept {
                 Ok(Some(path)) => {
-                    let known = self.0.get(&path);
+                    let known = self.known.get(&path);
+                    keeps_commits &= known.is_some_and(|known| !known.hides_commits);
                     let problem = known.and_then(|known| known.problem.clone());
                     seen.insert(path);
                     problem
@@ -285,13 +301,15 @@ impl JjSettings {
                 Ok(None) => None,
                 Err(error) => Some(error.to_string()),
             };
+            keeps_commits &= problem.is_none();
             let is_said = |problem: &String| names_missing || problem != NOT_INSTALLED;
             if let Some(problem) = problem.filter(is_said) {
                 let place = format!("ws/{workspace}");
                 first.get_or_insert(format!("jj may hide commits in {place}: {problem}"));
             }
         }
-        self.0.retain(|path, _| seen.contains(path));
+        self.known.retain(|path, _| seen.contains(path));
+        self.keeps_commits = keeps_commits;
         first
     }
 
@@ -310,19 +328,20 @@ impl JjSettings {
         if self.is_done(&repository) {
             return Ok(Some(repository.path));
         }
-        let problem = match tools.keep_unreachable(workspace, user).await {
-            Ok(Ok(())) => None,
-            Ok(Err(reason)) => Some(reason),
-            Err(error) => Some(match error {
-                SpaceError::Io(error) => error.to_string(),
-                error => error.to_string(),
-            }),
+        let (hides_commits, problem) = match tools.keep_unreachable(workspace, user).await {
+            Ok(Ok(value)) => (value == Unreachable::Hidden, None),
+            Ok(Err(reason)) => (true, Some(reason)),
+            Err(SpaceError::Io(error)) => (true, Some(error.to_string())),
+            Err(error) => (true, Some(error.to_string())),
         };
         // `jj` has given it an ID if it had none.
         let after = files.repository(root, workspace).await?;
         let (id, old_settings) = after.map_or((None, None), |it| (it.config_id, it.old_settings));
         let path = repository.path;
         match &problem {
+            None if hides_commits => {
+                info!(%path, "jj hides the commits of refs that are gone, as the user has set it");
+            }
             None => info!(%path, "jj keeps the commits of refs that are gone"),
             Some(reason) if self.problem_at(&path) != Some(reason) => {
                 warn!(%path, %reason, "jj may hide the commits of refs that are gone");
@@ -334,14 +353,15 @@ impl JjSettings {
         let known = Known {
             id,
             problem,
+            hides_commits,
             again_at,
         };
-        self.0.insert(path.clone(), known);
+        self.known.insert(path.clone(), known);
         Ok(Some(path))
     }
 
     fn problem_at(&self, path: &str) -> Option<&String> {
-        self.0.get(path)?.problem.as_ref()
+        self.known.get(path)?.problem.as_ref()
     }
 }
 

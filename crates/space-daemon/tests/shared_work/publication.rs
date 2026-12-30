@@ -337,7 +337,7 @@ async fn a_publishing_holder_hands_a_contribution_on() {
     b.prints(HEAD, &first).await;
     b.prints("git -C ws/agent-1 status --porcelain", "?? two.txt")
         .await;
-    let shown = "refs/remotes/space/agent-1/head\nrefs/remotes/space/agent-1/main";
+    let shown = "refs/space/agent-1/head\nrefs/space/agent-1/main";
     b.prints(REFS, shown).await;
     b.prints(
         "ls artifacts; cat artifacts/.ws/agent-1/report.txt",
@@ -393,7 +393,7 @@ async fn a_contribution_ends_when_a_shared_branch_has_it() {
     let other = lab.publisher().await;
     other.exchange().await;
     other.follow().await;
-    let refs = "refs/heads/main\nrefs/remotes/space/agent-1/head\nrefs/remotes/space/agent-1/topic";
+    let refs = "refs/heads/main\nrefs/space/agent-1/head\nrefs/space/agent-1/topic";
     other.prints(REFS, refs).await;
     for host in [a, b, c, other] {
         host.stop().await;

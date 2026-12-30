@@ -97,6 +97,7 @@ async fn a_repository_is_looked_at_again_when_it_is_another_or_after_a_while() {
     let known = |id: Option<&str>, again_at| Known {
         id: id.map(|id| id.as_bytes().to_vec()),
         problem: None,
+        hides_commits: false,
         again_at,
     };
     let repository = |path: &str, id: Option<&str>| JjRepository {
@@ -105,9 +106,9 @@ async fn a_repository_is_looked_at_again_when_it_is_another_or_after_a_while() {
         old_settings: None,
     };
     let mut settings = JjSettings::default();
-    settings.0.insert("done".into(), known(Some("1"), None));
+    settings.known.insert("done".into(), known(Some("1"), None));
     let failed = known(None, Some(now + JJ_SETTING_RETRY));
-    settings.0.insert("failed".into(), failed);
+    settings.known.insert("failed".into(), failed);
     assert!(settings.is_done(&repository("done", Some("1"))));
     for other in [("done", Some("2")), ("done", None), ("new", Some("1"))] {
         assert!(!settings.is_done(&repository(other.0, other.1)));

@@ -568,7 +568,7 @@ fn a_directory_that_has_only_refs_of_the_daemon_stays() {
     let there = inode(&vfs, "repo/.git/refs/remotes").unwrap();
     // It is not on the disk any more, so no pass misses it there.
     assert_eq!(there.on_disk, None);
-    assert!(inode(&vfs, "repo/.git/refs/remotes/space/a/main").is_some());
+    assert!(inode(&vfs, "repo/.git/refs/space/a/main").is_some());
     assert!(is_invalid(remove()));
 
     // With something else in it, the store and the disk differ.

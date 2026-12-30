@@ -1,6 +1,6 @@
 # 01 — Domain Model
 
-**Status:** Draft · **Date:** 2026-12-29 · **Owner:** Ant Stanley · **Scope:** spaces
+**Status:** Draft · **Date:** 2026-12-30 · **Owner:** Ant Stanley · **Scope:** spaces
 
 **Read first:** [`../../01-domain-model.md`](../../01-domain-model.md) and [`canonical-types.schema.json`](canonical-types.schema.json).
 
@@ -411,7 +411,7 @@ A root that replaces a missing or refused one, whether a host or `recover` write
 | Hydrate file byte range | Local upper extent -> local NVMe chunk LRU -> shared chunk flight over ranked peers (`FETCH_CHUNKS`) and S3 (`PackletHeader` offset + `Range GET`) | `NFSPROC3_READ` |
 | List claims | S3 `LIST refs/claims/` + `GET` of changed records; announcements only start the check | `shared/claims/` lookups |
 | Reconcile `jj` operation heads | S3 `LIST refs/op_heads/` + `GET` of new records, plus local heads that are not published yet; announcements only start the check | `repo/.jj/repo/op_heads/heads/` lookups |
-| Show what other hosts contribute | S3 `LIST leases/` + `GET` of changed records and of the snapshots they name; announcements only start the check | `refs/remotes/space/` lookups |
+| Show what other hosts contribute | S3 `LIST leases/` + `GET` of changed records and of the snapshots they name; announcements only start the check | `refs/space/` lookups |
 
 ---
 

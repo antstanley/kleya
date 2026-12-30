@@ -1,6 +1,6 @@
 # 08 — Local Copy on Hosts without a Mount
 
-**Status:** Draft · **Date:** 2026-12-28 · **Owner:** Kleya maintainers · **Scope:** spaces
+**Status:** Draft · **Date:** 2026-12-30 · **Owner:** Kleya maintainers · **Scope:** spaces
 
 **Read first:** [`02-namespace-and-vcs.md`](02-namespace-and-vcs.md), [`03-sparse-storage-and-s3.md`](03-sparse-storage-and-s3.md#flush) and [`05-loopback-nfs-and-recovery.md`](05-loopback-nfs-and-recovery.md).
 
@@ -197,7 +197,7 @@ Each write to a settled file changes its time: the write-back has made its pages
 
 ### Git
 
-**The daemon never moves a branch that a program can have checked out.** It writes to the repository of the copy only new objects, `refs/remotes/space/`, `refs/remotes/space-shared/`, `kleya-space/allowed_signers`, and the branches that [come with a workspace](#copying-in). Everything else in `repo/.git/` goes from the disk to the store.
+**The daemon never moves a branch that a program can have checked out.** It writes to the repository of the copy only new objects, `refs/space/`, `refs/remotes/space-shared/`, `kleya-space/allowed_signers`, and the branches that [come with a workspace](#copying-in). Everything else in `repo/.git/` goes from the disk to the store.
 
 - **What others contribute** comes to the store as on a mount, and then to the disk: first the checked objects, then the refs. An object is written below `.kleya/new/` and gets its name with one rename, a pack before its index. It gets the time of that moment, so that `git gc` does not delete it as an old one before the refs are there. Objects wait while a workspace is being copied in. Git can delete a directory of `objects/` meanwhile, because it has packed all that was in it. The store keeps such a directory if an object waits in it, and the daemon makes it again.
 - **The daemon's refs** are changed by `git update-ref --stdin`, under Git's own locks: one transaction deletes, and a second one writes, because `a` can only take the place of `a/b` once that is gone. If Git has a lock, the change waits for the next look. The store has the right values, so the refs on the disk are compared with it each time the host looks for changes of others, at least every `SHARED_POLL_SECONDS`. That undoes what programs have changed there. Neither such a change nor one of `kleya-space/` is ever taken over. A file or link in the place of one of these directories is deleted, because Git would follow the link out of the copy. If `refs/` or `refs/remotes/` itself is a link or a file, it stays, no ref of others is written, and `status` says why. `git verify-commit` on such a host proves as little as the file it reads. `kleya space verify-commit` does not use it.

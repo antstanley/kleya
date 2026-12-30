@@ -31,10 +31,10 @@ use space_core::{
     merkle::SnapshotBundle,
     model::{Blake3Digest, InodePayload, UnpublishedArea, WorkspaceName},
     shared::{
-        classify_repo_path, conflict_copy, contributed_branches, encode_branches, read_refs,
-        resolve, shown_refs, take_over, take_passed_on, Ancestry, AncestryQuestion, Branches,
-        HeldRefs, LinkedFiles, Oid, PassedOn, PassedOnInput, RefFiles, RefName, RefValue, RepoPath,
-        TakeOver, TakeOverInput, LINKED_REPO, MANAGED_REMOTE,
+        classify_repo_path, conflict_copy, contributed_branches, encode_branches, is_managed,
+        read_refs, resolve, shown_refs, take_over, take_passed_on, Ancestry, AncestryQuestion,
+        Branches, HeldRefs, LinkedFiles, Oid, PassedOn, PassedOnInput, RefFiles, RefName, RefValue,
+        RepoPath, TakeOver, TakeOverInput, CONTRIBUTED_REFS, LINKED_REPO,
     },
     slices::CONTRIBUTED_ARTIFACTS,
     vcs::{canonical_worktree_backpointer, CANONICAL_WORKTREE_COMMONDIR, JJ_GIT_TARGET_POINTER},
@@ -596,7 +596,7 @@ pub(crate) fn local_refs(change: &SharedChange<'_>) -> Result<RefFiles> {
     for path in paths {
         let name = path.strip_prefix(&format!("{GIT_DIR}/"));
         let name = name.unwrap_or(&path).to_owned();
-        if !name.starts_with(MANAGED_REMOTE) {
+        if !is_managed(&name) {
             loose.extend(change.read(&path)?.map(|content| (name, content)));
         }
     }
@@ -842,8 +842,8 @@ fn take_rest(
         Some(root) => take_artifacts(change, bundle, root, &plan.author)?,
         None => BTreeMap::new(),
     };
-    change.remove(&format!("{GIT_DIR}/{MANAGED_REMOTE}/{workspace}"))?;
-    unpack_own_refs(change, &format!("{MANAGED_REMOTE}/{workspace}"))?;
+    change.remove(&format!("{GIT_DIR}/{CONTRIBUTED_REFS}/{workspace}"))?;
+    unpack_own_refs(change, &format!("{CONTRIBUTED_REFS}/{workspace}"))?;
     change.remove(&format!("{CONTRIBUTED_ARTIFACTS}/{workspace}"))?;
     Ok(conflicts)
 }
@@ -878,7 +878,7 @@ fn missing_refs(plan: &Plan) -> BTreeSet<RefName> {
             is_head.then_some("head")
         });
         below.and_then(|below| {
-            RefName::new(format!("{MANAGED_REMOTE}/{}/{below}", plan.workspace)).ok()
+            RefName::new(format!("{CONTRIBUTED_REFS}/{}/{below}", plan.workspace)).ok()
         })
     };
     plan.offered.missing.iter().filter_map(shown).collect()

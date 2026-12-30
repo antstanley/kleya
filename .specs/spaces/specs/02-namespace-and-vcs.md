@@ -1,6 +1,6 @@
 # 02 — Logical Namespace and Version Control Semantics
 
-**Status:** Draft · **Date:** 2026-12-29 · **Owner:** Ant Stanley · **Scope:** spaces
+**Status:** Draft · **Date:** 2026-12-30 · **Owner:** Ant Stanley · **Scope:** spaces
 
 Every host that can mount shows a Space as a single directory tree divided into the four consistency slices defined in [`01-domain-model.md`](01-domain-model.md) (see [`00-overview.md`](00-overview.md) for system shape). Slice rules align filesystem operations with Jujutsu (`jj`) and Git (`git`) on-disk invariants so concurrent multi-geo agents avoid lock contention and repository corruption.
 
@@ -23,7 +23,7 @@ Every host that can mount shows a Space as a single directory tree divided into 
 │   ├── .git/
 │   │   ├── objects/                   # Slice 1: UnionCas
 │   │   ├── refs/                      # Slice 2: Coord
-│   │   │   ├── remotes/space/<ws>/    # What other hosts contribute (written by kleya-spaced)
+│   │   │   ├── space/<ws>/            # What other hosts contribute (written by kleya-spaced)
 │   │   │   └── remotes/space-shared/  # Shared values that are not applied here (written by kleya-spaced)
 │   │   ├── packed-refs                # Slice 2: Coord
 │   │   ├── config                     # Host-local, with managed guardrails; remotes and tracking are Coord
@@ -91,8 +91,8 @@ Temporary files, `*.lock` files, commit-graphs, multi-pack indexes and `objects/
 | Data | Writer with an unlimited grant | Writer limited to workspaces |
 |---|---|---|
 | Git objects, including the commits that `jj` makes | Shared | Contributed, and visible to every host in the same place |
-| Git refs | Merged into the shared refs | Branches appear on other hosts as `refs/remotes/space/<ws>/<branch>`; tags and remote-tracking refs only move with the workspace; other refs stay local; shared refs do not move |
-| Current commit of the workspace | In `linked_tree` | Also appears on other hosts as `refs/remotes/space/<ws>/head` |
+| Git refs | Merged into the shared refs | Branches appear on other hosts as `refs/space/<ws>/<branch>`; tags and remote-tracking refs only move with the workspace; other refs stay local; shared refs do not move |
+| Current commit of the workspace | In `linked_tree` | Also appears on other hosts as `refs/space/<ws>/head` |
 | `jj` operations and bookmarks | Shared | Bookmarks appear on other hosts like branches; operations only move with the workspace |
 | Repository config | Shared keys | Stays local |
 | `artifacts/` | Shared | Appear on other hosts under `artifacts/.ws/<ws>/`. Replacing or removing a shared file returns `NFS3ERR_ROFS` |
@@ -119,7 +119,7 @@ A host with an unlimited grant compares each shared name with its **base**: the 
 
 **Git refs.** The second commit of a diverged branch is at `refs/heads/space-diverged/<branch>-<endpoint_short>`, and that of another ref at `refs/space-diverged/<name>-<endpoint_short>`. For `refs/remotes/` the stored value stands. A deletion on one side and a move on the other count as diverged, and so do names that Git cannot hold together, such as `feat` and `feat/x`. If a commit is missing, so that Git cannot say whether one contains the other, they count as diverged too, which loses nothing. If Git fails for another reason, the pass ends and is repeated. The host that made a copy removes it once the branch contains its commit. If a copy cannot be made, the ref it is for does not change.
 
-`kleya-spaced` never moves a branch that is checked out, or being rebased, in a workspace that this host leases, because the files and the index would no longer match it. The stored value appears at `refs/remotes/space-shared/<branch>` instead, and the user merges it or rebases onto it. Until then the next publication does not undo the stored value either. `refs/remotes/space/` and `refs/remotes/space-shared/` belong to `kleya-spaced`, which overwrites other changes there, and are never published. They are separate because a workspace and a branch may have the same name. The daemon takes Git's own `.lock` files into account: a locked ref waits for the next pass. Once the branch is free again, the next pass applies the shared value to it.
+`kleya-spaced` never moves a branch that is checked out, or being rebased, in a workspace that this host leases, because the files and the index would no longer match it. The stored value appears at `refs/remotes/space-shared/<branch>` instead, and the user merges it or rebases onto it. Until then the next publication does not undo the stored value either. `refs/space/`, `refs/remotes/space-shared/` and `refs/remotes/space/`, [where contributions were shown before](#contributions), belong to `kleya-spaced`, which overwrites other changes there, and are never published. The daemon takes Git's own `.lock` files into account: a locked ref waits for the next pass. Once the branch is free again, the next pass applies the shared value to it.
 
 **`jj`.** Operations and the heads of the commit tables are shared like files. The heads among the operations have a record each at `refs/op_heads/<op_mac>.sealed`. A new head is published once the leased `jj` workspaces are flushed in the state that it knows, so that no other host sees a working copy whose files are not stored. In a workspace that changes all the time, the heads wait for the flush of one state and are not put off by the next one. A host without any operation head has lost its repository and has not replaced the heads of others, and a record that does not count says nothing about its head: a host that has the operation stores the record again. Operations that two hosts ran at once are merged by `jj` itself in the next command. It can stop with an internal error if two operations have rebased the same commits in opposite directions, and then no command works in the repository any more. The daemon therefore first lets `jj` merge the heads in a copy, which has links to the operations and an empty Git repository that borrows the objects. If that fails, or the daemon finds no recent `jj`, the operations of the other host are not used here, and `status` names the reason. Both hosts keep their work, and the branches are merged as Git refs.
 
@@ -163,17 +163,19 @@ The one workspace is the first by name that the host leases, its grant permits, 
 
 | Contributed | Shown on other hosts |
 |---|---|
-| Branch or bookmark `<branch>` | `refs/remotes/space/<ws>/<branch>` |
-| Current commit | `refs/remotes/space/<ws>/head`, so work without a branch is visible too |
+| Branch or bookmark `<branch>` | `refs/space/<ws>/<branch>`, for Git `space/<ws>/<branch>` |
+| Current commit | `refs/space/<ws>/head`, so work without a branch is visible too |
 | Artifact `<key>` | `artifacts/.ws/<ws>/<key>`, read-only |
 
-A branch and a workspace may have the same name. `refs/remotes/space/` belongs to `kleya-spaced`, which replaces what programs change there. Nothing else in a snapshot is used, whatever a writer puts into it: no hook, config, tag or other ref of another host.
+`refs/space/` belongs to `kleya-spaced`, which replaces what programs change there. It is not below `refs/remotes/`, because `jj` would import what is there as remote bookmarks. These come and go with the work of others, fill the operation log, and make the unfinished commit of another host immutable. Nothing else in a snapshot is used, whatever a writer puts into it: no hook, config, tag or other ref of another host.
+
+**The earlier place.** Before, contributions were shown at `refs/remotes/space/`. When a daemon mounts the Space or prepares a local copy for the first time with a version that uses `refs/space/`, it copies all refs from there in one transaction, before a program can use the repository. That includes what a restored quarantine shows, which nothing would show again. Each later pass over the contributions deletes what is at the earlier place, in one transaction, or in one of Git in a local copy. It leaves the refs there while Git has locked one of them, and while `jj` would hide their commits in the repository of a held workspace: if the [managed setting](#jujutsu-jj-workspace-mechanics) could not be made, or if the user has set it to `true`. Only `refs/space/` is kept up to date meanwhile. If the two places differ when the refs go, the contribution of that workspace is looked at again, because an earlier version of the daemon can have run in between.
 
 - **When.** A host looks for changed leases when it mounts the Space, when it attaches a workspace, when a peer announces a snapshot or operation heads, and every `SHARED_POLL_SECONDS`. It lists `leases/` and reads only records whose ETag has changed, and of their snapshots only what is new in the contribution: never the list of the files in the workspace, and nothing more if the contribution is the one that it shows. What cannot be applied is tried again after 30 seconds, then after twice as long each time, up to 10 minutes. The kernel may show the older state for up to three seconds more.
 - **All or nothing.** A contribution counts as read only if everything that its writer has signed is there. If a [part](03-sparse-storage-and-s3.md#snapshots-in-parts) is missing, damaged or cannot be read, or if the snapshot says that it lacks its contribution, the host goes on to show what it did before, and `status` gives the reason. No branch or artifact disappears for such a reason: only a newer contribution that was read in full replaces what is shown. If the one that is lacking is gone for good, that is the first one that the next holder stores.
 - **Objects are checked first.** Git returns an object with the wrong content without an error. So the daemon downloads each contributed object in the background, checks that its content matches its name, and only then puts it into `repo/.git/objects/`. Packs go through `git index-pack`, which builds the index anew. An object that was made to share its SHA-1 name with another fails as well. An object or a pack that fails is left out. If it fails because of this host, for example because its disk is full, everything is tried again instead. Objects and packs larger than `CONTRIBUTED_OBJECT_MEMORY_BYTES` are downloaded on their own, while the host goes on to apply other contributions. Until they are there, `status` says so, and the branches that need them keep the last shown value.
 - **Then the refs.** A branch is shown only if every object it leads to is there. Otherwise the last shown value stays, and `status` reports the missing one. Refs, artifacts and the note of what was applied change in one transaction. If Git holds a lock on one of the refs, the change waits for the next attempt.
-- **Merging** `space/<ws>/<branch>` is an ordinary Git merge without a fetch. With `jj`, run `jj git import` first. The merged objects become part of the contribution of the host that merged them, which therefore does not depend on the other one.
+- **Merging** `space/<ws>/<branch>` is an ordinary Git merge without a fetch. With `jj`, make a branch of it first: `git branch <name> space/<ws>/<branch>`. In a workspace with a Git worktree the next `jj` command has it as a bookmark, and in one without, `jj git import` brings it. The merged objects become part of the contribution of the host that merged them, which therefore does not depend on the other one.
 
 **Moving a workspace.** A next holder that is limited to workspaces takes the contribution over as its own, in one transaction after the objects are there:
 
@@ -187,7 +189,7 @@ A next holder with an unlimited grant takes only the state in the worktree direc
 
 `status` lists the kept branches and artifacts until they are deleted. `kleya space ws attach` waits up to 8 seconds for the takeover, which otherwise ends in the background. Until it has ended, snapshots of the workspace repeat the contribution unchanged, so nothing is lost if this host stops or gives the workspace back.
 
-A host that lost a workspace keeps its refs and objects, and contributes them through the next one that it leases. The [quarantine](01-domain-model.md#lifecycle-workspace-lease-and-partition-fencing) has them as well, and [a restore](05-loopback-nfs-and-recovery.md#restoring-and-deleting-a-quarantine) shows them at `refs/remotes/space/<ws>@epoch-<E>/` and `artifacts/.ws/<ws>@epoch-<E>/`. No later contribution changes what is there. It goes when the quarantine is deleted.
+A host that lost a workspace keeps its refs and objects, and contributes them through the next one that it leases. The [quarantine](01-domain-model.md#lifecycle-workspace-lease-and-partition-fencing) has them as well, and [a restore](05-loopback-nfs-and-recovery.md#restoring-and-deleting-a-quarantine) shows them at `refs/space/<ws>@epoch-<E>/` and `artifacts/.ws/<ws>@epoch-<E>/`. No later contribution changes what is there. It goes when the quarantine is deleted.
 
 ---
 
@@ -253,7 +255,7 @@ When Git worktrees are enabled on a Space (`--vcs git` or `--vcs both`), `kleya-
 
 ### Merging Nodes
 
-An agent that merges the work of limited agents, such as an orchestrator or a merge queue, runs on a Node attached with [`--shared-write`](04-mesh-and-credentials.md#what-a-grant-for-a-node-allows), or on the owner's own machine. It fetches nothing: contributions are already present as `space/<ws>/<branch>` and `space/<ws>/head`. With `jj`, it runs `jj git import` first and then finds them as `<ws>/<branch>@space`. It merges them into a branch in its own workspace, and [publication](#shared-slices) moves the shared branch.
+An agent that merges the work of limited agents, such as an orchestrator or a merge queue, runs on a Node attached with [`--shared-write`](04-mesh-and-credentials.md#what-a-grant-for-a-node-allows), or on the owner's own machine. It fetches nothing: contributions are already present as `space/<ws>/<branch>` and `space/<ws>/head`. `git for-each-ref refs/space` lists them. With `jj`, it makes a branch of each with `git branch <name> space/<ws>/<branch>`, which is then a bookmark. It merges them into a branch in its own workspace, and [publication](#shared-slices) moves the shared branch.
 
 - **Give it a Node of its own.** Full access belongs to the Node, not to one process, so everything that uses the Space there has it.
 - **Do not build or test contributions there.** They come from agents with less access. Limited Nodes run them, and the merging agent acts on the results.
@@ -350,6 +352,7 @@ Before an NFS client replaces or removes a file that a program has open, it rena
 - *Note a claim before it is sent.* **Undo what no program was told of.** A creation that has failed for its program could otherwise block the task until the grant ends. The cost is two transactions of the local store for each claim.
 - *No commit is hidden because of a ref.* **A setting of `jj`, in every repository of a Space.** Refs and operations of several hosts cannot always arrive in an order that `jj` reads correctly: a branch that another host deletes, moves back or prunes looks the same in any order. The price is that commits of deleted branches stay visible until `jj abandon`.
 - *Tags and remote-tracking refs go along.* **To the next holder, not to every host.** The operations of `jj` name them, and a missing one deletes the bookmark. Others have no use for them.
+- *Contributions are no remote.* **`refs/space/`, not `refs/remotes/space/`.** `jj` has no setting that leaves out one remote at import. Git resolves `space/<ws>/<branch>` in both places. The cost is that `git branch -r` does not list them, and that `jj` needs a branch before it can use one.
 - *`jj` signs at the push.* **Not each snapshot.** Three commits with twelve edits took 15 signatures the other way, 3 more for one rebase, and 3 in all at the push. With a signature for each snapshot, not even `jj status` would work while the daemon cannot sign.
 - *Hold the reply for the Git lock.* **Wait instead of returning `NFS3ERR_JUKEBOX`.** Clients repeat after 4 to 16 s, which is most of `CLAIM_TIMEOUT_SECONDS`.
 - *Scratch in place, packages on the host.* **Ignored directories stay in the encrypted local upper store, and pnpm, uv and Cargo keep what they install or build in [host files](09-host-files.md).** Writing tens of thousands of files into the mount takes minutes. Each of the three has a setting for this. Kleya moves no directory by itself, because npm and `python -m venv` do not accept a link in its place, and Node.js looks for peer dependencies beside the real path of a package.

@@ -395,10 +395,11 @@ J3 and J4 depend on nothing and can start at once. The attribute files of macOS 
 
 **J2.** `contributed_branches` in [`contribution.rs`](../../crates/space-core/src/shared/contribution.rs) chooses the refs, and `shown_refs` there must go on to ignore the new ones. Their tips count as needed objects in [`repository.rs`](../../crates/space-daemon/src/contributions/repository.rs). Objects that were fetched on this host are contributed today, so the contribution should grow by the refs only. Measured with a remote of 5,000 branches: the first flush uploads 125 KB more and later ones nothing more, a flush takes 25 ms longer, and a new holder needs 1.5 seconds. Each remote-tracking ref that differs on the new holder costs one question to Git, 7 to 12 ms. `ANCESTRY_QUESTIONS_AT_ONCE` of them run at the same time, so a move with 500 such refs takes 2 seconds and not 6. In [`restore.rs`](../../crates/space-daemon/src/contributions/restore.rs), `restore` calls `restore_operations` before `change_until_done`. Split it: the files of operations and tables first, then the refs and the heads in one transaction. An earlier text had the heads in a transaction of their own after the refs. A daemon that is killed between the two would then have noted the contribution as taken without its operations.
 
-**J1.** `MANAGED_REMOTE` in [`refs.rs`](../../crates/space-core/src/shared/refs.rs) has the place. Changing the constant alone breaks three things:
+**J1.** `MANAGED_REMOTE` in [`refs.rs`](../../crates/space-core/src/shared/refs.rs) has the place. Changing the constant alone breaks four things:
 
-- `class` must know three managed places: `refs/space`, `refs/remotes/space-shared` and the old `refs/remotes/space`.
+- `class` must know three managed places, of which `MANAGED_REFS` is the list: `refs/space`, `refs/remotes/space-shared` and the old `refs/remotes/space`.
 - `repository.rs` (twice), `restore.rs` and [`contribute.rs`](../../crates/space-daemon/src/service/contribute.rs) test names with `starts_with(MANAGED_REMOTE)`, without a slash. That includes `space-shared` today and would include `refs/space-diverged/` afterwards. They need `class` or the list of the three.
+- A ref named `refs/space` itself, which any program can make, is in the way of the directory, as a file or in `packed-refs`. It is removed when something is shown.
 - `local_copy/rules.rs` in `space-core`, `OWN_REFS` in `local_copy/refs.rs` of `space-daemon`, `slices.rs` and tests name the place as text.
 
 The names that a snapshot has do not change, so hosts of both versions read each other's contributions (found by reading).
@@ -422,7 +423,9 @@ The names that a snapshot has do not change, so hosts of both versions read each
 
 ### Moving existing repositories
 
-When a daemon with J1 shows contributions for the first time, it writes the new refs and deletes the old ones in one Git transaction. It needs no `jj git import`: with J0's setting, `jj` drops the remote bookmarks `<ws>/<branch>@space` at its next import and hides no commit. If the setting could not be made, the old refs stay until it can be.
+A daemon with J1 copies all old refs to the new place when it mounts the Space or prepares a local copy for the first time, and notes that in the local store. Its passes over the contributions delete what is at the old place. It needs no `jj git import`: with J0's setting, `jj` drops the remote bookmarks `<ws>/<branch>@space` at its next import and hides no commit. If the setting could not be made, or if the user has set it to `true`, the old refs stay until it is `false`.
+
+An earlier draft moved the refs in one transaction when a contribution is shown. That would leave most of them behind: a daemon does not show again what has not changed since the last time, nor what a restored quarantine shows. And with a setting that is missing, nothing would say later which of the two places is the newer one.
 
 Hosts can be updated at different times. One with an old version goes on to use the old place in its own repository, and its operations go on to name `@space`, which does no harm on a host with J0. A host without J0 can lose files as today, so update every host of a Space to J0 soon. A host that goes back to a version without J1 shows both places, and would publish `refs/space/` as shared refs. So do not go back on a host with full access.
 
@@ -479,7 +482,7 @@ jj status; ls; jj bookmark list --all
 **Open questions**
 
 - *May Kleya set `git.abandon-unreachable-commits` in the user's configuration directory for repositories of a Space?* It is one setting for each repository, made with `jj`'s own command, and stays there after the Space is gone. **Recommendation:** yes. No other way was found that ends all eight cases.
-- *Is it acceptable that `git branch -r` no longer lists the work of others?* **Recommendation:** yes. `git for-each-ref refs/space` lists it, and no other place was found that `jj` leaves alone and Git resolves by the same short name. Since J0 ends the loss, J1 could also be dropped if this matters more than a quiet operation log.
+- *(Built as recommended with J1, not confirmed by the owner.) Is it acceptable that `git branch -r` no longer lists the work of others?* **Recommendation:** yes. `git for-each-ref refs/space` lists it, and no other place was found that `jj` leaves alone and Git resolves by the same short name. Since J0 ends the loss, J1 could also be dropped if this matters more than a quiet operation log.
 - *Should `jj` sign at the push or each snapshot?* **Recommendation:** at the push, with `jj sign` for work that is merged inside the Space. Whoever wants each snapshot signed can set `signing.behavior` for a command.
 - *Should the `jj` settings of the operator reach a Node?* Aliases and templates would be handy, but settings can name programs that a Node would run. **Recommendation:** not by Kleya. A `RemoteJob` can write `~/.config/jj/config.toml`, and name and email arrive already.
 - *Which version of `jj`, and where?* **Recommendation:** 0.48.0 on Nodes and in CI on Linux, the only one that was run here. Do not pin it on workstations, where the user's package manager decides: 0.39.0 or newer stays the condition, and 0.48.0 for checkouts that Kleya makes.

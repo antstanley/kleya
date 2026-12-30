@@ -67,8 +67,9 @@ pub use ref_merge::{
     RefMerge, RefMergeInput,
 };
 pub use refs::{
-    encode_refs, read_refs, resolve, HeldRefs, Oid, RefClass, RefFiles, RefMap, RefName, RefValue,
-    StoredRefs, MANAGED_REMOTE, SHOWN_REMOTE,
+    encode_refs, is_managed, read_refs, resolve, HeldRefs, Oid, RefClass, RefFiles, RefMap,
+    RefName, RefValue, StoredRefs, CONTRIBUTED_REFS, EARLIER_CONTRIBUTED_REFS, MANAGED_REFS,
+    SHOWN_REMOTE,
 };
 pub use repo_paths::{classify_repo_path, repository_blocker, PackPart, RepoPath};
 pub use take_over::{take_over, Branches, TakeOver, TakeOverInput};

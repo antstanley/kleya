@@ -15,7 +15,7 @@ use super::{
     classify_repo_path,
     ref_merge::copy_ref,
     refs::{clashes, resolve},
-    Oid, PackPart, RefFiles, RefMap, RefName, RefValue, RepoPath, MANAGED_REMOTE,
+    Oid, PackPart, RefFiles, RefMap, RefName, RefValue, RepoPath, CONTRIBUTED_REFS,
 };
 use crate::{
     artifacts::{is_transient, RESERVED_ARTIFACTS_DIR},
@@ -36,7 +36,7 @@ pub const LINKED_ARTIFACTS: &str = "artifacts";
 /// Path below [`LINKED_REPO`] of the contributed branches and of the refs for the next holder of the
 /// workspace, in the format of `packed-refs`.
 pub const LINKED_REFS: &str = ".git/packed-refs";
-/// Name below `refs/remotes/space/<ws>/` of the workspace's current commit.
+/// Name below `refs/space/<ws>/` of the workspace's current commit.
 const SHOWN_HEAD: &str = "head";
 /// Where Git keeps tags.
 const TAGS: &str = "refs/tags/";
@@ -329,7 +329,7 @@ impl ContributedBranches {
     }
 }
 
-/// Whether the name below `refs/remotes/space/<ws>/` is the one of the current commit, or one that
+/// Whether the name below `refs/space/<ws>/` is the one of the current commit, or one that
 /// Git cannot keep beside it.
 fn is_taken(branch: &str) -> bool {
     let rest = branch.strip_prefix(SHOWN_HEAD);
@@ -384,7 +384,7 @@ pub fn contributed_branches(files: &RefFiles) -> ContributedBranches {
     found
 }
 
-/// The refs below `refs/remotes/space/<place>/` for a contribution, by their full names. The place
+/// The refs below `refs/space/<place>/` for a contribution, by their full names. The place
 /// is the name of the workspace or of the quarantine that has it. Branches for which Git can hold
 /// no ref there are left out, and returned beside them.
 #[must_use]
@@ -395,12 +395,12 @@ pub fn shown_refs(
 ) -> (BTreeMap<RefName, Oid>, BTreeSet<String>) {
     let (mut shown, mut left_out) = (BTreeMap::new(), BTreeSet::new());
     if let Some(head) = head {
-        let name = format!("{MANAGED_REMOTE}/{place}/{SHOWN_HEAD}");
+        let name = format!("{CONTRIBUTED_REFS}/{place}/{SHOWN_HEAD}");
         shown.insert(RefName::unchecked(name), head);
     }
     for (name, oid) in branches {
         let below = name.branch().filter(|branch| !is_taken(branch));
-        let full = below.map(|branch| format!("{MANAGED_REMOTE}/{place}/{branch}"));
+        let full = below.map(|branch| format!("{CONTRIBUTED_REFS}/{place}/{branch}"));
         let full = full.and_then(|full| RefName::new(full).ok());
         if let Some(full) = full.filter(|full| !clashes(&shown, full.as_str())) {
             shown.insert(full, *oid);

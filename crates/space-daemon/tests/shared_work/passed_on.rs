@@ -56,7 +56,7 @@ async fn tags_and_remote_tracking_refs_go_to_the_next_holders_only() {
     assert_eq!(a.shared().await.unpublished, settings);
     other.follow().await;
     let all = "git -C repo/.git for-each-ref --format='%(refname)'";
-    let shown = "refs/remotes/space/agent-1/head\nrefs/remotes/space/agent-1/main";
+    let shown = "refs/space/agent-1/head\nrefs/space/agent-1/main";
     other.prints(all, shown).await;
 
     for (from, next) in [(&a, &b), (&b, &c)] {

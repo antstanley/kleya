@@ -1,5 +1,6 @@
 //! Ways in which `jj` hid commits and removed the files of an agent, because a Git ref that one of
-//! its operations names was gone. Each test here fails without the managed setting of `jj`.
+//! its operations names was gone. The tests here fail without the managed setting of `jj`, but for
+//! those of work that is only shown at `refs/space/`.
 //!
 //! Every workspace of `jj` has a Git worktree beside it, as `jj workspace add --colocate` makes it.
 //! There each command of `jj` compares the refs of Git with those that it knows.
@@ -28,8 +29,11 @@ const TWO_WORKSPACES: &str = "
     printf ../../../repo/.jj/repo > ../agent-1/.jj/repo
     jj -R ../agent-1 status --quiet";
 
+/// A choice of the user, which the daemon leaves as it is.
+pub(super) const HIDE_COMMITS: &str = "jj config set --repo git.abandon-unreachable-commits true";
+
 /// The owner, who has full access and works in `agent-2`, and a host that is limited to `agent-1`.
-async fn owner_and_limited(lab: &Lab) -> (Host, Host) {
+pub(super) async fn owner_and_limited(lab: &Lab) -> (Host, Host) {
     let (owner, limited) = (lab.publisher().await, lab.host_for(&["agent-1"]).await);
     owner.attach("agent-1", false).await;
     owner.attach("agent-2", false).await;
@@ -50,12 +54,18 @@ pub(super) async fn forget_attributes() {
 }
 
 impl Host {
-    async fn in_workspace(&self, script: &str) -> String {
+    pub(super) async fn in_workspace(&self, script: &str) -> String {
         self.sh(&format!("cd ws/agent-1\n{script}")).await
     }
 
+    /// The commit that `agent-1` is at.
+    pub(super) async fn current(&self) -> String {
+        self.in_workspace("jj log --no-graph -r @ -T commit_id")
+            .await
+    }
+
     /// Commit each of `files`, and leave an edit that is in no commit.
-    async fn work(&self, files: &[&str]) {
+    pub(super) async fn work(&self, files: &[&str]) {
         for file in files {
             let commit = format!("echo {file} > {file}; jj commit --quiet -m {file}");
             self.in_workspace(&commit).await;
@@ -65,7 +75,7 @@ impl Host {
     }
 
     /// Run `jj` several times, and expect that it hides no commit and removes none of `files`.
-    async fn loses_nothing(&self, files: &[&str]) {
+    pub(super) async fn loses_nothing(&self, files: &[&str]) {
         forget_attributes().await;
         for _ in 0..3 {
             let said = self.in_workspace("jj status 2>&1; jj log 2>&1").await;
@@ -97,27 +107,54 @@ impl Host {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn work_without_a_bookmark_stays_after_another_host_has_imported_it() {
-    if !can_mount() {
-        return;
-    }
-    let lab = Lab::new(0x81);
+/// Contributions are at a place that `jj` does not import, so even with the setting that hides
+/// commits nothing happens to them, and the operation log says nothing of the work of others.
+async fn others_work_without_a_bookmark(seed: u8, hides_commits: bool) {
+    let lab = Lab::new(seed);
     let (owner, limited) = owner_and_limited(&lab).await;
+    if hides_commits {
+        for (host, workspace) in [(&owner, "agent-2"), (&limited, "agent-1")] {
+            host.sh(&format!("cd ws/{workspace}; {HIDE_COMMITS}")).await;
+        }
+    }
     limited.work(&["one", "two"]).await;
     limited.publish("agent-1").await;
+    let operations = "cd ws/agent-2; jj status --quiet; jj op log --no-graph -T 'id ++ \"\n\"'";
+    let before = owner.sh(operations).await;
     owner.follow().await;
     forget_attributes().await;
-    let known = owner
-        .sh("cd ws/agent-2; jj bookmark list --all --quiet")
+    let head = limited.current().await;
+    let shown = "git -C ws/agent-2 rev-parse space/agent-1/head";
+    owner.prints(shown, &head).await;
+    assert_eq!(owner.sh(operations).await, before);
+    let known = owner.sh("cd ws/agent-2; jj bookmark list --all").await;
+    assert!(!known.contains("@space"), "{known}");
+
+    // A branch of it is a bookmark at the next command of `jj`, and can be merged.
+    owner
+        .sh("cd ws/agent-2; git branch theirs space/agent-1/head
+             jj new --quiet main theirs -m merge; test -f one -a -f two
+             jj commit --quiet -m next")
         .await;
-    assert!(known.contains("agent-1/head"), "{known}");
-    owner.sh("cd ws/agent-2; jj commit --quiet -m next").await;
     owner.exchange().await;
     limited.exchange_limited().await;
     limited.loses_nothing(&["one", "two"]).await;
     owner.stop().await;
     limited.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn work_without_a_bookmark_stays_after_another_host_has_used_it() {
+    if can_mount() {
+        others_work_without_a_bookmark(0x81, false).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn work_without_a_bookmark_stays_also_without_the_setting() {
+    if can_mount() {
+        others_work_without_a_bookmark(0x8a, true).await;
+    }
 }
 
 /// Push a bookmark to a remote on this machine, and go on.

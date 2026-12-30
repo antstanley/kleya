@@ -15,7 +15,7 @@ use crate::contributions::apply::{unpack_refs, GIT_DIR};
 use space_core::{
     limits::SHARED_REFS_BYTES_MAX,
     local_copy::DiskKind,
-    shared::{Branches, Oid, RefName, MANAGED_REMOTE, SHOWN_REMOTE},
+    shared::{is_managed, Branches, Oid, RefName, MANAGED_REFS},
     Result, SpaceError,
 };
 use space_nfs::{SharedChange, SpaceVfs, Staged};
@@ -25,8 +25,6 @@ use std::{
     path::Path,
 };
 
-/// Directories of refs that only the daemon writes.
-const OWN_REFS: [&str; 2] = [MANAGED_REMOTE, SHOWN_REMOTE];
 const SIGNERS_DIR: &str = "repo/.git/kleya-space";
 const SIGNERS: &str = "repo/.git/kleya-space/allowed_signers";
 const FILE_MODE: u32 = 0o644;
@@ -36,17 +34,13 @@ const REF_BYTES_MAX: u64 = 1_024;
 /// Whether only the daemon writes the ref `name`.
 #[must_use]
 pub fn is_own_ref(name: &str) -> bool {
-    let is_in = |dir: &&str| {
-        let below = name.strip_prefix(*dir);
-        below.is_some_and(|below| below.starts_with('/'))
-    };
-    OWN_REFS.iter().any(is_in)
+    is_managed(name) && !is_in_the_way(name)
 }
 
 /// Whether a ref with this name is in the place of a directory of the daemon. Git can then write
 /// no ref below it.
 fn is_in_the_way(name: &str) -> bool {
-    OWN_REFS.contains(&name)
+    MANAGED_REFS.contains(&name)
 }
 
 /// What Git has to change so that the disk has the refs of the daemon.
@@ -80,7 +74,7 @@ fn loose_value(content: &[u8]) -> Option<Oid> {
 /// bring older ones back into the list, because the disk still has them there.
 fn stored_refs(change: &SharedChange<'_>) -> Result<Branches> {
     let mut refs = Branches::new();
-    for dir in OWN_REFS {
+    for dir in MANAGED_REFS {
         for path in change.files(&format!("{GIT_DIR}/{dir}"))? {
             let name = path.strip_prefix(&format!("{GIT_DIR}/"));
             let name = name.and_then(|name| RefName::new(name).ok());
@@ -234,7 +228,7 @@ pub fn compare_refs(
     // Git moves refs from their files to the list, so the files are read first.
     let mut loose = BTreeMap::new();
     check_dirs_above(disk)?;
-    for dir in OWN_REFS {
+    for dir in MANAGED_REFS {
         clear_own_dir(disk, &format!("{GIT_DIR}/{dir}"))?;
         add_loose(disk, dir, &mut loose, &|| stop.check(clock()))?;
     }
@@ -301,8 +295,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_refs_below_both_remotes_are_those_of_the_daemon() {
+    fn only_refs_below_its_directories_are_those_of_the_daemon() {
         for (name, is_own) in [
+            ("refs/space/agent-1/main", true),
+            ("refs/space", false),
+            ("refs/space-diverged/tags/v1", false),
             ("refs/remotes/space/agent-1/main", true),
             ("refs/remotes/space-shared/main", true),
             ("refs/remotes/space/", true),

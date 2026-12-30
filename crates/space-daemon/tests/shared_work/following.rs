@@ -2,7 +2,7 @@
 
 use super::*;
 
-const MAIN: &str = "git -C repo/.git rev-parse refs/remotes/space/agent-1/main";
+const MAIN: &str = "git -C repo/.git rev-parse refs/space/agent-1/main";
 const COMMIT_TWO: &str = "cd ws/agent-1; echo two > two.txt; git add .; git commit -qm two";
 const CONFIG: &str = "git config --file repo/.git/config --list | sort";
 const HEAD: &str = "git -C ws/agent-1 rev-parse HEAD";
@@ -56,7 +56,7 @@ async fn branches_go_on_with_the_next_workspace_when_the_first_is_released() {
         a.publish(workspace).await;
     }
     b.follow().await;
-    let refs = "git -C repo/.git for-each-ref --format='%(refname:lstrip=3)'; ls artifacts/.ws";
+    let refs = "git -C repo/.git for-each-ref --format='%(refname:lstrip=2)'; ls artifacts/.ws";
     b.prints(refs, "agent-1/head\nagent-1/main\nagent-1").await;
 
     a.release("agent-1").await;
@@ -87,7 +87,7 @@ async fn a_ref_that_git_has_locked_is_left_for_the_next_look() {
     a.publish("agent-1").await;
     b.follow().await;
     b.prints(MAIN, &first).await;
-    let lock = "repo/.git/refs/remotes/space/agent-1/main.lock";
+    let lock = "repo/.git/refs/space/agent-1/main.lock";
     b.sh(&format!("mkdir -p $(dirname {lock}); : > {lock}"))
         .await;
     a.sh(COMMIT_TWO).await;
@@ -130,7 +130,7 @@ async fn contributions_that_cannot_be_applied_are_not_hidden_by_the_shared_data(
     );
     assert_eq!(after_a_pass().await.last_applied_at, Some(T0));
 
-    let lock = "repo/.git/refs/remotes/space/agent-1/main.lock";
+    let lock = "repo/.git/refs/space/agent-1/main.lock";
     b.sh(&format!("mkdir -p $(dirname {lock}); : > {lock}"))
         .await;
     a.sh(COMMIT_TWO).await;

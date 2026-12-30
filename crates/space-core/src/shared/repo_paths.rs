@@ -296,6 +296,7 @@ mod tests {
             "logs/refs/heads/main",
             "refs/heads/a.lock",
             "packed-refs.lock",
+            "refs/space/ws/main",
             "refs/remotes/space/ws/main",
             "FETCH_HEAD",
             "ORIG_HEAD",
