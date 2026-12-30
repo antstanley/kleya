@@ -146,7 +146,7 @@ async fn a_change_of_the_keys_raises_the_format_or_is_refused() {
     bench.once("raise-format", Fate::Offline);
     let before = bench.objects().await;
     bench.machine.run(&ROTATE).await.exits(74);
-    assert!(bench.objects().await == before);
+    assert_eq!(bench.objects().await, before);
     bench.clear();
     bench.machine.run(&ROTATE).await.exits(0);
     assert_eq!(bench.format().await, Some(SPACE_FORMAT));

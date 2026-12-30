@@ -212,7 +212,7 @@ async fn a_host_that_is_publishing_replaces_no_root_of_a_newer_one() {
         let (by_newer, publish) = publish_and_note(&newer);
         let is_reached = interrupt(&older, number, publish);
         let outcome = older.try_exchange().await;
-        let mut order = Order::None;
+        let mut turn = Order::None;
         if is_reached.load(Ordering::SeqCst) {
             assert_eq!(stored(&lab, "roots/").await, *by_newer.lock().unwrap());
             // From its next look on it says so, and still changes nothing.
@@ -222,15 +222,15 @@ async fn a_host_that_is_publishing_replaces_no_root_of_a_newer_one() {
             assert_eq!(stored(&lab, "roots/").await, *by_newer.lock().unwrap());
             let own = older.content_at("shared/older").await;
             assert_eq!(own, Some(b"older".into()));
-            order = Order::Harmless;
+            turn = Order::Harmless;
         }
-        if order == Order::None {
+        if turn == Order::None {
             outcome.unwrap();
         } else if outcome.is_err() {
-            order = Order::Refused;
+            turn = Order::Refused;
         }
         stop_all([older, newer]).await;
-        order
+        turn
     });
     assert!(refused.await > BOTH.len());
 }
@@ -243,24 +243,24 @@ async fn a_change_of_names_replaces_no_root_of_a_newer_host() {
         let (by_newer, publish) = publish_and_note(&newer);
         let is_reached = interrupt(&older, number, publish);
         let outcome = older.rename_shared("shared/file", "shared/moved").await;
-        let mut order = Order::None;
+        let mut turn = Order::None;
         if is_reached.load(Ordering::SeqCst) {
             assert_eq!(stored(&lab, "roots/").await, *by_newer.lock().unwrap());
             // Now also what it could decide by the root that it has seen last.
             older.line.clear();
             let made = older.ask(Ask::MakeDir("shared/dir")).await;
             assert_eq!(made, Err(NfsStat3::RoFs));
-            order = Order::Harmless;
+            turn = Order::Harmless;
         }
         match outcome {
             Ok(()) => {}
             Err(stat) => {
-                assert_eq!((stat, order), (NfsStat3::RoFs, Order::Harmless));
-                order = Order::Refused;
+                assert_eq!((stat, turn), (NfsStat3::RoFs, Order::Harmless));
+                turn = Order::Refused;
             }
         }
         stop_all([older, newer]).await;
-        order
+        turn
     });
     assert!(refused.await > 0);
 }
@@ -288,26 +288,26 @@ async fn a_claim_is_not_written_over_one_of_a_newer_host() {
             })
         });
         let outcome = claim(&older, "task").await;
-        let mut order = Order::None;
+        let mut turn = Order::None;
         if is_reached.load(Ordering::SeqCst) {
             let now = stored(&lab, "refs/claims/").await;
             assert_eq!(now, *by_newer.lock().unwrap(), "{number}");
             older.line.clear();
             let later = claim(&older, "other").await;
             assert_eq!(later, Err(NfsStat3::RoFs));
-            order = Order::Harmless;
+            turn = Order::Harmless;
         }
         match outcome {
             Ok(_) => {}
             Err(stat) => {
                 assert!([NfsStat3::RoFs, NfsStat3::Exist].contains(&stat));
-                assert_eq!(order, Order::Harmless);
-                order = Order::Refused;
+                assert_eq!(turn, Order::Harmless);
+                turn = Order::Refused;
             }
         }
         older.stop().await;
         Arc::into_inner(newer).unwrap().stop().await;
-        order
+        turn
     });
     assert!(refused.await > 0);
 }
@@ -741,8 +741,8 @@ async fn a_collection_deletes_nothing_once_a_newer_host_may_have_stored_somethin
     let collected = lab.gc_over(&line, false).await.unwrap();
     assert!(collected.deleted > 0);
     let requests = line.requests();
-    let deletes = |request: &Request| request.op == Op::Delete && !is_lock(request);
-    let first = requests.iter().position(deletes).unwrap();
+    let is_delete = |request: &Request| request.op == Op::Delete && !is_lock(request);
+    let first = requests.iter().position(is_delete).unwrap();
     // The last look at the format before the first deletion.
     let looks = |request: &Request| request.is(Op::Access, s3_keys::format_record());
     let checked = requests[..first].iter().rposition(looks).unwrap();
@@ -755,7 +755,7 @@ async fn a_collection_deletes_nothing_once_a_newer_host_may_have_stored_somethin
             move || async move { put_record(&other, NEWER).await },
         );
         is_refused(lab.gc_over(&line, false).await);
-        let deleted = line.requests().iter().filter(|it| deletes(it)).count();
+        let deleted = line.requests().iter().filter(|it| is_delete(it)).count();
         assert_eq!(deleted, 0, "{number}");
     }
 }

@@ -68,6 +68,10 @@ pub struct FormatFollower {
 impl FormatFollower {
     /// Follow the record of `space` that is saved at `path`, on a host that knows the format
     /// `known` and all before it.
+    ///
+    /// # Panics
+    ///
+    /// If `known` is 0, which is no format.
     #[must_use]
     pub fn new(path: PathBuf, space: SpaceName, known: u32) -> Self {
         assert!(known >= SPACE_FORMAT_FIRST);
@@ -123,6 +127,10 @@ impl FormatFollower {
     /// Read `format.signed`, and fail with `Outdated` if this host does not know the format.
     ///
     /// Also fails if the store cannot be reached, or if a new record cannot be saved.
+    ///
+    /// # Panics
+    ///
+    /// Never: that the format does not go down is an invariant of this type.
     pub async fn check(
         &self,
         store: &dyn ObjectStore,
