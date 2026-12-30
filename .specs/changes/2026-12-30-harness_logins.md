@@ -4,7 +4,7 @@
 
 An operator will store one login for each harness, under the name of the harness: `kleya creds store codex`. `kleya node harness dev -- codex …` then gives Codex its login without `--preset`, after the same question or approval as today. A program will be able to have the logins of several harnesses, so that an agent on a Node can start others there. The name `agent`, which stood for the login of whichever agent, goes.
 
-This is the third of three documents, after [Choose the harnesses and tools of a Node](2026-12-30-node_harnesses.md) and [Languages and terminal tools](2026-12-30-node_tools.md). It needs neither of them.
+This is the third of three documents, after [Choose the harnesses and tools of a Node](2026-12-30-node_harnesses.md) and [Languages and terminal tools](2026-12-30-node_tools.md). It needs neither of them, except for the lines that a launch prints.
 
 ---
 
@@ -12,7 +12,7 @@ This is the third of three documents, after [Choose the harnesses and tools of a
 
 A Node can soon have seven harnesses, but the rules for logins come from a time with one. `agent` has one value. The login of a second harness needs a name of its own and a variable that the operator has to know. And a program can never have two logins: Kleya refuses `--preset agent --preset codex`, also for a Space. An agent that hands work to another harness on its Node therefore cannot do so.
 
-The owner asked for "token/auth sharing for the harnesses and the orchestrator and the Nodes". This document reads it so:
+The owner asked for "token/auth sharing for the harnesses and the orchestrator and the Nodes". These words can mean several things. This document reads them so, and the first open question asks whether that is right:
 
 | Who | What they get |
 |---|---|
@@ -34,7 +34,7 @@ The owner asked for "token/auth sharing for the harnesses and the orchestrator a
 | [`spaces/specs/04-mesh-and-credentials.md`](../spaces/specs/04-mesh-and-credentials.md) | The list of presets |
 | [`spaces/specs/06-ipc-and-daemon.md`](../spaces/specs/06-ipc-and-daemon.md) | `exec` and `--own-variable` |
 
-User documentation in the same delivery: [`docs/credentials.md`](../../docs/credentials.md) with a section for each harness, [`docs/getting-started.md`](../../docs/getting-started.md), [`docs/nodes.md`](../../docs/nodes.md), [`docs/spaces.md`](../../docs/spaces.md), [`docs/library.md`](../../docs/library.md), [`docs/cli-reference.md`](../../docs/cli-reference.md), [`docs/e2e-aws.md`](../../docs/e2e-aws.md), and [`skills/using-kleya/SKILL.md`](../../skills/using-kleya/SKILL.md) with its evals. All of them use `--preset agent`.
+User documentation in the same delivery: [`docs/credentials.md`](../../docs/credentials.md) with a section for each harness, [`docs/getting-started.md`](../../docs/getting-started.md), [`docs/nodes.md`](../../docs/nodes.md), [`docs/spaces.md`](../../docs/spaces.md), [`docs/library.md`](../../docs/library.md), [`docs/configuration.md`](../../docs/configuration.md) (an example of a binding), [`docs/cli-reference.md`](../../docs/cli-reference.md), [`docs/e2e-aws.md`](../../docs/e2e-aws.md), and [`skills/using-kleya/SKILL.md`](../../skills/using-kleya/SKILL.md) with its evals. All of them name `agent`. Entries of the changelog stay as they are.
 
 ---
 
@@ -64,11 +64,12 @@ User documentation in the same delivery: [`docs/credentials.md`](../../docs/cred
 >
 > Another variable under one of the first five names is refused (`2`), because it is mostly a mistake.
 >
-> **By itself.** `kleya node harness HANDLE -- PROGRAM` behaves as if `--preset NAME` had been given, if `PROGRAM` is the program of a harness and a source for its login exists. That holds with `--pty`, with `--space`, and for a program with a path in front. The login is sent by the same rules as every secret: with an [approval](../11-credentials-and-sso.md#approval-in-advance) and a line on stderr, or after a question. Without a terminal and without an approval, nothing starts (`10`), and the message names `kleya creds approve` and `--no-login`.
+> **By itself.** `kleya node harness HANDLE -- PROGRAM` behaves as if `--preset NAME` had been given, if `PROGRAM` is the program of a harness and a source for its login exists: the plugin `kleya-auth-<name>`, a binding, or a stored secret. That holds with `--pty`, with `--space`, and for a program with a path in front. It does not hold for a harness behind another program, such as `env` or `bash -c`. The login is sent by the same rules as every secret: with an [approval](../11-credentials-and-sso.md#approval-in-advance) and a line on stderr, or after a question. Without a terminal and without an approval, nothing starts (`10`), and the message names `kleya creds approve` and `--no-login`.
 >
 > - **Without a stored login**, the harness starts all the same, and stderr says `no login for codex is stored here; it uses what it finds on the Node. Store one with: kleya creds store codex`.
-> - **`--no-login`** sends none, for a harness in which somebody has signed in on the Node.
-> - **A `--preset` of the same harness** or with a variable of its group (see below) takes the place of its own login.
+> - **`--no-login`** sends none, for a harness in which somebody has signed in on the Node. For a program that is no harness, it changes nothing.
+> - **With `KLEYA_SESSION_PROVIDER`**, nothing is sent by itself. That program claims to serve every name, so Kleya cannot tell whether it has this login. stderr says so and names `--preset codex`.
+> - **A `--preset` of the same harness**, with the same variable, or with a variable of its group (see below) takes the place of its own login.
 > - **Nothing else gets a login by itself.** `kleya node exec`, `kleya node apply`, `kleya node terminal`, `kleya connect` and the shell of a launch can start any program, so they get what `--preset` names: `kleya connect dev --preset claude-code`.
 >
 > **Several logins.** A program can have the logins of several harnesses. An operator who wants an agent to start others names theirs:
@@ -89,11 +90,11 @@ User documentation in the same delivery: [`docs/credentials.md`](../../docs/cred
 >
 > OpenCode with an Anthropic key and Claude Code with a subscription therefore cannot share one program. They run in two commands.
 >
-> **What is never copied.** A file with a login that a harness renews by itself, such as `~/.codex/auth.json`, `~/.grok/auth.json`, `~/.claude/.credentials.json` or the storage of Kiro. The harness replaces the token in it from time to time, and the copies on other machines then stop working, or end the original. Kleya reads none of these files. Where only such a login exists, the operator signs in on the Node, once for each Node: `codex login --device-auth`, `grok login --device-auth`, `kiro-cli login --use-device-flow` or `agy login --no-browser` in `kleya connect`. That login stays on the disk of the Node until the Node ends.
+> **What is never copied.** A file with a login that a harness renews by itself, such as `~/.codex/auth.json`, `~/.grok/auth.json`, `~/.claude/.credentials.json` or the storage of Kiro. The harness replaces the token in it from time to time, and a copy on another machine can then stop working. Kleya reads none of these files. Where only such a login exists, the operator signs in on the Node, once for each Node: `codex login --device-auth`, `grok login --device-auth`, `kiro-cli login --use-device-flow` or `agy login --no-browser` in `kleya connect`. That login stays on the disk of the Node until the Node ends.
 >
-> **Only the operator's machine sends logins.** `kleya creds store` is refused on a Node, and an agent there cannot send a login to another Node through Kleya. Approvals, the list of deliveries and the end of a login would otherwise say only half of the truth. An agent that starts work on several Nodes runs on the operator's machine.
+> **Only the operator's machine sends logins.** `kleya creds store` is refused on a Node, so an agent there has no stored login that it could send to another Node. Approvals, the list of deliveries and the end of a login would otherwise say only half of the truth. An agent that starts work on several Nodes runs on the operator's machine.
 >
-> **What separates harnesses on a Node.** Not much. A harness that starts by itself has only its own login in its environment, so it does not print or use another by accident. But all programs on a Node run as the same user, and each can read the environment of the others. Who must not see a login must not run on that Node.
+> **What separates harnesses on a Node.** Not much. A harness that starts by itself has only its own login in its environment, so it does not print or use another by accident. Everything that it starts, such as a build script of the repository, inherits that login. And all programs on a Node run as the same user, and each can read the environment of the others. Who must not see a login must not run on that Node.
 
 ### `.specs/11-credentials-and-sso.md` → table of presets (Remove)
 
@@ -278,44 +279,50 @@ In [`nodes/specs/canonical-types.schema.json`](../nodes/specs/canonical-types.sc
 
 Once, on their own machine, the operator runs `kleya creds store claude-code`, `kleya creds approve claude-code` and `kleya creds remove agent`, and writes `claude-code` where a script has `agent`. A secret that is still stored as `agent` is an ordinary one: `--preset agent` goes on working with it, but no harness gets it by itself.
 
+A script that starts a harness without `--preset` can now end with `10`, if a login is stored and not approved. Until now, the harness started without it. `kleya creds approve` or `--no-login` helps, and the release notes say so.
+
 ### What each vendor offers
 
 Read on 2026-12-30. No login was used or tried for this document.
 
 | Harness | Login for a Node | Valid | Limits, and what is not known |
 |---|---|---|---|
-| Claude Code | [`claude setup-token`](https://code.claude.com/docs/en/authentication), made for scripts and machines without a browser. Pro, Max, Ultra, Team or Enterprise | One year | Not for `--bare`. Whether several machines may use one token at once is not stated. See the first open question |
+| Claude Code | [`claude setup-token`](https://code.claude.com/docs/en/authentication), made for scripts and machines without a browser. Pro, Max, Ultra, Team or Enterprise | One year | Not for `--bare`. Whether several machines may use one token at once is not stated. See the open questions |
 | | `ANTHROPIC_API_KEY`, paid by use | Until it is deleted | The first interactive start asks once whether to use it |
-| Codex | [`CODEX_API_KEY`](https://learn.chatgpt.com/docs/non-interactive-mode), paid by use | Until it is deleted | Documented for `codex exec` and `codex review`, not for the interactive program |
-| | [`CODEX_ACCESS_TOKEN`](https://learn.chatgpt.com/docs/enterprise/access-tokens.md), for a subscription | 1 to 90 days, chosen by the operator | Only ChatGPT Business and Enterprise. Meant for trusted scripts and private runners |
-| | `codex login --device-auth` on the Node, a beta | Renews itself | The vendor says of `auth.json`: ["Do not share the same file"](https://learn.chatgpt.com/docs/auth/ci-cd-auth.md) between machines |
+| Codex | [`CODEX_API_KEY`](https://learn.chatgpt.com/docs/non-interactive-mode), paid by use | Until it is deleted | Documented for `codex exec`, `codex review`, the TypeScript SDK and `codex exec-server --remote`, not for the interactive program. The page asks to "make sure no untrusted code runs in the same process environment" |
+| | [`CODEX_ACCESS_TOKEN`](https://learn.chatgpt.com/docs/enterprise/access-tokens.md), for a subscription | At least one day, chosen by the operator. The page suggests 7 to 90 days | Only ChatGPT Business and Enterprise. "Use access tokens only on trusted runners" |
+| | `codex login --device-auth` on the Node, a beta | Renews itself | The vendor says of `auth.json`: ["Do not share the same file across concurrent jobs or multiple machines"](https://learn.chatgpt.com/docs/auth/ci-cd-auth.md) |
 | Grok Build | [`XAI_API_KEY`](https://docs.grok.com/build/enterprise), paid by use | Until it is deleted | A sign-in on the Node wins over the key |
-| Kiro | [`KIRO_API_KEY`](https://kiro.dev/docs/getting-started/authentication.md), for a paid subscription | Until it is deleted | Only with `--no-interactive`. An administrator may have to allow it |
-| Antigravity | [`GEMINI_API_KEY`](https://antigravity.google/docs/cli/headless.md), paid by use | Until it is deleted | Needs the setting above. With the setting and without a key it does not start. A Google plan only with `agy login --no-browser` on the Node |
+| Kiro | [`KIRO_API_KEY`](https://kiro.dev/docs/getting-started/authentication.md), for a paid subscription | Until it is deleted | Only with `--no-interactive`. A sign-in on the Node wins over the key. An administrator may have to allow it |
+| Antigravity | [`GEMINI_API_KEY`](https://antigravity.google/docs/install.md), paid by use | Until it is deleted | Needs the setting above. With the setting and without a key it does not start. A Google plan only with `agy login --no-browser` on the Node |
 | OpenCode | The [key of a provider](https://opencode.ai/docs/cli/providers/) | As the provider says | An account saved on the Node wins. A running background service keeps its old environment |
-| OMP | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and others | As the provider says | |
+| OMP | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and others | As the provider says | The README lists the providers. Which variable each reads was not verified |
 
 An operator with a ChatGPT Plus or Pro subscription therefore has no login for Codex that Kleya can send. The documentation says so in its first lines on Codex.
 
 ### Entry points
 
+- `HarnessId` moves to `kleya-core`, as the [first document](2026-12-30-node_harnesses.md#entry-points) describes, because `secrets.rs` is there and `node-core` depends on it. The program names move with it. Whichever document comes first does this.
 - [`secrets.rs`](../../crates/kleya-core/src/secrets.rs): `AGENT_PRESET` and `AGENT_VARIABLES` become a table of harnesses with their variables, and the two groups. `check_for_run` and `other_logins` in [`packet.rs`](../../crates/kleya-core/src/secrets/packet.rs) look at groups.
-- [`session.rs`](../../crates/kleya-cli/src/session.rs), [`plan.rs`](../../crates/kleya-cli/src/session/plan.rs) and [`creds.rs`](../../crates/kleya-cli/src/creds.rs): `agent` goes, and the login of a harness is one more entry of the plan. Everything after that, such as the question, the approval and the delivery, stays as it is.
+- [`session.rs`](../../crates/kleya-cli/src/session.rs), [`plan.rs`](../../crates/kleya-cli/src/session/plan.rs) and [`creds.rs`](../../crates/kleya-cli/src/creds.rs): `agent` goes, and the login of a harness is one more entry of the plan. `find_source` in `plan.rs` says whether there is a source. The login check of `Taken::add` looks at groups. Everything after that, such as the question, the approval and the delivery, stays as it is.
 - [`enter.rs`](../../crates/kleya-cli/src/space/enter.rs): `keep_own` with groups.
-- The program names of the harnesses come from `HarnessId`. The [first document](2026-12-30-node_harnesses.md#implementation-notes) needs them too, and whichever comes first adds them.
+- [`sources.rs`](../../crates/kleya-core/src/sources.rs): `valid_identity` and `compatible` lose their case for `agent`.
+- [`server.rs`](../../crates/node-core/src/library/server.rs) of `node-core` refuses the names of harnesses as credentials of a server.
 - [`kleya-session.ps1`](../../tools/windows-session/kleya-session.ps1), the signed helper on Windows, accepts only the names of presets. It is not changed: a login of a harness is stored with `kleya creds store` there too. The helper goes on accepting `agent`, which nothing asks for any more.
 
 ### Pull requests
 
 1. **Groups in place of one login**, in `kleya`, `kleya-noded` and `kleya-spaced`. Several logins for one program and one Space work.
 2. **Names of harnesses**, with their variables. `agent` goes, in the code, all documents and the skill.
-3. **The login by itself**, `--no-login`, and the lines of a launch.
+3. **The login by itself**, and `--no-login`. The lines of a launch come with this one or with pull request 4 of the [first document](2026-12-30-node_harnesses.md#pull-requests), whichever is later.
+
+Each can be released alone. After the first one, `agent` still works, and after the second one, each login has its name but needs `--preset`.
 
 ### Tests
 
 - Each harness: stored without and with `--variable`, with a wrong one, and `opencode` without one.
 - Pairs: two variables of one group from two names, from a name and its own login, from the command and the Space, from the machine document and the command. One variable of each group together.
-- `kleya node harness`: stored and approved; stored without an approval, with and without a terminal; not stored; `--no-login`; `--preset` of the same harness; `/home/…/bin/codex`; a program that only begins with `codex`; `--space` with a packet that has another login of the group. With `kleya node exec -- codex`, nothing is sent.
+- `kleya node harness`: stored and approved; stored without an approval, with and without a terminal; not stored; `--no-login`; `--preset` of the same harness; `--preset` of another name with the same variable; `KLEYA_SESSION_PROVIDER` with and without `--preset`; a plugin and a binding; `/home/…/bin/codex`; a program that only begins with `codex`; `--space` with a packet that has another login of the group. With `kleya node exec -- codex`, nothing is sent.
 - A delivery by itself is in `kleya creds status` like any other, and its value is in no output, argument, log or file.
 - Launch: the lines for a login that is stored, approved, missing or ended, with `--dry-run`, and nothing is sent.
 - A Library server that names `codex` as its credential is refused.
@@ -332,7 +339,7 @@ An operator with a ChatGPT Plus or Pro subscription therefore has no login for C
 What this means for other proposed changes:
 
 - **[Start an agent on a Node in one step](2026-12-26-node_agents.md)** brought `agent`. Its decision "Two logins: two names, and one for each program" is replaced. An entry of its `required_presets`, which is not built yet, takes the place of a harness's own login if it is in the same group.
-- **[Let agents go on without the caller](2026-12-26-node_agent_jobs.md)**: `kleya node harness --detach` gets the login by itself too, and needs an approval as described there. `kleya task resume` does not know the harness, so its login is named with `--preset`.
+- **[Let agents go on without the caller](2026-12-26-node_agent_jobs.md)**: `kleya node harness --detach` gets the login by itself too, and needs an approval as described there. `kleya task resume` does not know the harness, so its login is named with `--preset`. Its examples with `agent` become `claude-code`.
 - **[Attach a Library](2026-12-26-node_library.md)** refuses `agent` and `git` as credentials of a server. The names of harnesses take the place of `agent`.
 - **[Serve OMP and Kiro from a Library](2026-12-27-library_harnesses.md)** has `kleya creds store kiro --variable KIRO_API_KEY` as an example. It goes on working.
 
@@ -342,12 +349,11 @@ What this means for other proposed changes:
 
 **Assumptions**
 
-- The owner's words about sharing mean what the table under [Motivation](#motivation) says.
 - Vendors keep the variables in this document. A change of a name needs a release of Kleya, and until then `NAME=VARIABLE` in `--preset` helps.
 
 **Decisions**
 
-- *Sharing.* **One login for each harness, for hands, commands, tasks and agents that start agents.** The owner decided this.
+- *Sharing.* **One login for each harness, for people, commands, tasks and agents that start agents.** The owner asked for sharing between harnesses, orchestrator and Nodes.
 - *The name of the harness.* **No second word for the same thing.** Who writes `--harness codex` can guess `creds store codex`.
 - *The login by itself.* **Only for `kleya node harness`, and only for its own harness.** There, the command says which program will read it. In a shell or job, Kleya would have to send every login to everything.
 - *Consent.* **As for every secret.** The harness that is named says what is meant, but a question or an approval still says yes.
@@ -356,7 +362,8 @@ What this means for other proposed changes:
 
 **Open questions**
 
-- *May Kleya keep the token of a Claude subscription?* The [terms](https://code.claude.com/docs/en/legal-and-compliance) say that "developers may not collect, store, or intermediate Claude.ai credentials or session tokens", and that a sign-in must go through Anthropic's own flow. They also allow users to run the unchanged program with their own subscription. Kleya has no service that sees the token: the operator makes it with Anthropic's command and keeps it on their own machine. Kleya does this already today. *Recommendation:* keep it, name `ANTHROPIC_API_KEY` as the other way in the documentation, and let the owner ask Anthropic, since this is a question of law and not of design.
-- *Several Nodes with one subscription at the same time?* No vendor's page that was read forbids it for its token, but Anthropic's limits assume "ordinary, individual usage". *Recommendation:* the documentation says this and suggests an API key for many Nodes.
+- *Is this what the owner means by sharing with "the orchestrator"?* The table under [Motivation](#motivation) reads it as an agent on the operator's machine, and as a harness on a Node that starts others there. It does not read it as an agent on one Node that sends logins to other Nodes. *Recommendation:* keep this reading. Otherwise one Node could hand every login to machines that the operator has not approved.
+- *May Kleya keep the token of a Claude subscription?* Anthropic's [page on legal questions](https://code.claude.com/docs/en/legal-and-compliance) says to developers of products: "developers may not collect, store, or intermediate Claude.ai credentials or session tokens — sign-in to a Claude account must complete through Anthropic's own flow." It also says that this does not "prevent an end user from signing in to the unmodified Claude Code binary with their own Claude subscription". The [page on authentication](https://code.claude.com/docs/en/authentication) says of the token from `claude setup-token`: "set it as the `CLAUDE_CODE_OAUTH_TOKEN` environment variable wherever you want to authenticate". Neither page says whether a program on the operator's own machine that keeps this token and sets the variable is meant by the first sentence. Kleya does this already today, and no service of Kleya sees the token. *Recommendation:* keep it, name `ANTHROPIC_API_KEY` as the other way in the documentation, and let the owner ask Anthropic, since this is a question of law and not of design.
+- *Several Nodes with one subscription at the same time?* The pages that were read do not say whether one token may be used on several machines at once. Anthropic's says: "Advertised usage limits for Pro, Max, and Ultra plans assume ordinary, individual usage of Claude Code and the Agent SDK." *Recommendation:* the documentation quotes this and suggests an API key for many Nodes.
 - *Should Kleya write `modelProvider` for Antigravity?* *Recommendation:* no. With the setting, Antigravity does not start without a key, and signing in with a Google plan would no longer work.
 - *Should the shell of a launch get the logins of its harnesses?* *Recommendation:* no, for the reason above. `--preset` is one word for each.

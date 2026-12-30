@@ -4,7 +4,7 @@
 
 A Node will get Node.js, Python, Go, Java, .NET, Ruby, Rust or PHP by name, and also GitHub CLI, the C and C++ build tools, the terminal definition of Ghostty, and Rex. [mise](https://mise.jdx.dev) installs every language for which it has ready-made programs. PHP, for which it has none, comes from `dnf`. Nothing is compiled on a Node.
 
-This is the second of three documents. [Choose the harnesses and tools of a Node](2026-12-30-node_harnesses.md) says how a tool is chosen, installed and repaired. This one only lists the tools and what is special about each.
+This is the second of three documents. [Choose the harnesses and tools of a Node](2026-12-30-node_harnesses.md) says how a tool is chosen, installed and repaired. This one only lists the tools and what is special about each. The two become part of the spec pages together.
 
 ---
 
@@ -40,7 +40,7 @@ User documentation in the same delivery: [`docs/nodes.md`](../../docs/nodes.md),
 > | `python` | Python with `pip` | 3.14 | mise | `python@3.12` |
 > | `go` | Go | 1.27 | mise | `go@1.26` |
 > | `java` | Eclipse Temurin JDK | 25 | mise | `java@21` |
-> | `dotnet` | .NET SDK | 10 | mise, and `libicu` from `dnf` | `dotnet@8` |
+> | `dotnet` | .NET SDK | 10 | mise, and `libicu` from `dnf` | `dotnet@11` |
 > | `ruby` | Ruby with Bundler | 4.0 | mise | `ruby@3.4` |
 > | `rust` | Rust with `cargo`, `clippy` and `rustfmt` | stable | `rustup`; brings `build-tools` | `rust@1.100` |
 > | `php` | PHP for the command line, common extensions, Composer | 8.5 | `dnf` | `php@8.1` to `php@8.6` |
@@ -50,7 +50,7 @@ User documentation in the same delivery: [`docs/nodes.md`](../../docs/nodes.md),
 > | `ghostty` | Terminal definition `xterm-ghostty` | pinned | Kleya itself | None |
 > | `rex` | [Rex](https://www.superlogical.com/rex) | pinned | archive | None |
 >
-> A default is the newest version with long-term support, or for a language without that the newest minor version that has been out for some weeks. It changes with a release of Kleya. `24` means the newest 24.x.y that is at least a day old, which is a rule of mise.
+> A default is the newest version with long-term support. For a language without that, it is the newest minor version that has been out for at least three months. Two follow another rule: Node.js stays at 24 as today (see the open questions), and Rust follows its stable channel. A default changes only with a release of Kleya. `24` means the newest 24.x.y that is at least a day old, which is a rule of mise.
 >
 > **Which source.** mise, if it has ready-made programs of the language for Amazon Linux 2023 on x86_64 and arm64. Otherwise the package of the distribution. No block compiles a language. The list of names is fixed in Kleya, and a name from outside, such as another plugin of mise, is refused.
 >
@@ -69,10 +69,13 @@ User documentation in the same delivery: [`docs/nodes.md`](../../docs/nodes.md),
 > | `disable_backends = ["asdf", "vfox"]` | Plugins of these two kinds run scripts from other repositories, and the one for PHP compiles it |
 > | `untrusted_config = "skip"` for shims | See the table below |
 > | `cli_telemetry_optout = true` for .NET | An agent cannot be asked |
+> | `set_gobin = false` for Go | mise otherwise sets `GOBIN` to the directory of one version of Go, which is on no `PATH` |
+>
+> A Node of an earlier release has `node` in `kleya.toml`. The block first moves this line to `kleya-nodejs.toml`, so that its Node.js stays.
 >
 > mise reads `/etc/mise` with the lowest precedence, so a setting or version in `~/.config/mise/config.toml` replaces that of Kleya, and Kleya writes no configuration of mise in the home directory.
 >
-> **What is checked.** mise compares Node.js, Go and Java with the digest that the vendor or its catalog publishes, and Python and Ruby with the attestation of their builds on GitHub. .NET is installed by the script of Microsoft, which mise downloads. No check of a digest was found there, so only the connection protects it.
+> **What is checked.** mise compares Node.js, Go and Java with the digest that the vendor or its catalog publishes, and Python and Ruby with the attestation of their builds on GitHub. .NET is installed by the script of Microsoft, which mise downloads. The script compares only the size of what it downloads, so the connection to Microsoft alone protects .NET.
 >
 > **Versions of a project.** A program that is started through a shim reads `mise.toml` and `.tool-versions` in its working directory and the directories above it:
 >
@@ -88,10 +91,14 @@ User documentation in the same delivery: [`docs/nodes.md`](../../docs/nodes.md),
 >
 > A repository can thus make the Node download a version, up to 700 MB for a .NET SDK, but only of a language whose shim exists.
 >
+> **Trust.** Commands that run code of the project by intent, such as `mise install` and `mise run`, trust its configuration by themselves. With `CI` set, every use of mise does, also a shim: `CI=1 node` runs what the `mise.toml` of the repository says. Kleya sets no `CI` and never runs `mise trust` in a repository, but a user, a machine document or an agent can. mise records trust on the host and by path, so each host of a Space decides for itself. Trust in the main checkout of a repository also holds in its Git worktrees.
+>
+> **Where the files are.** Languages, shims, caches and records of trust are in `~/.local/share/mise`, `~/.cache/mise` and `~/.local/state/mise`, outside of every mount. mise writes into a project only for `mise use` and `mise lock`, and into a `mise.lock` that is there already when it installs a version.
+>
 > **Special cases.**
 >
 > - **Python.** The image has its own `/usr/bin/python3`, and the shims come last on the `PATH`. The block therefore links `python`, `python3`, `pip` and `pip3` from `~/.local/bin` to the shims. Programs of the system name `/usr/bin/python3` in full and do not change.
-> - **Go.** `go install` puts programs into `~/.local/bin`, because the block sets `GOBIN` with `go env -w` if the user has not set it. They would otherwise be on no `PATH`.
+> - **Go.** `go install` puts programs into `~/.local/bin`, because the block sets `GOBIN` with `go env -w`, unless the user has set it there. This works only with the setting `set_gobin` above.
 > - **Java.** `JAVA_HOME` is not set for all programs, because it would win over the version of a project. Maven and Gradle find `java` on the `PATH`, and mise sets `JAVA_HOME` for what it starts itself. Who needs a fixed one writes it into `env` of the [machine document](../nodes/specs/02-machine-and-jobs.md). Maven and Gradle are not installed: projects bring them as `mvnw` and `gradlew`.
 > - **.NET.** All SDKs share one directory. The block writes it into `/etc/dotnet/install_location`, where a compiled program looks for its runtime.
 > - **Extensions in C.** Gems, Python packages and Node.js modules with C code that have no ready-made build need `build-tools`. It is not added by itself, because most projects do without it.
@@ -102,14 +109,14 @@ User documentation in the same delivery: [`docs/nodes.md`](../../docs/nodes.md),
 >
 > ### Languages from `dnf`
 >
-> `php` installs `php<version>-cli` with the extensions `mbstring`, `xml`, `intl`, `pdo`, `mysqlnd`, `pgsql`, `zip`, `bcmath`, `sodium` and `process`, and `composer`. Up to 8.4, `opcache` is a package too. PHP 8.5 and later contain it. `dnf` checks the signature of each package.
+> `php` installs `php<version>-cli` with the extensions `mbstring`, `xml`, `intl`, `pdo`, `mysqlnd`, `pgsql`, `zip`, `bcmath`, `sodium` and `process`, and `composer`. Amazon Linux 2023 has no `sodium` for PHP 8.1, so `php@8.1` comes without it. Up to 8.4, `opcache` is a package too. PHP 8.5 and later contain it. `dnf` checks the signature of each package.
 >
 > - **Versions.** Those that Amazon Linux 2023 has. Another one is refused by `kleya` (`2`) before anything is launched: `php 7.4 is not in Amazon Linux 2023. It has 8.1, 8.2, 8.3, 8.4, 8.5 and 8.6`. The full version is that of the package, so `php@8.4.2` is refused too.
 > - **One version for each Node.** The packages of two versions exclude each other. If another one is there, the block fails and names the `dnf` command that removes it. Two projects with different versions need two Nodes or containers.
 >
 > ### Ghostty
 >
-> `ghostty` writes the definition of `xterm-ghostty` into `~/.terminfo` with `tic`, which the image has through Git. It needs neither `sudo` nor a package. Without it, a Node shows Ghostty as [`xterm-256color`](../nodes/specs/03-process-io-and-terminals.md#environment-of-programs), in which most things work; missing are for example coloured and curly underlines. Shells and programs that run already keep their `TERM`, and new ones get the right one. Programs that are started with `sudo` do not find it, because `root` has another home directory: `sudo TERM=xterm-256color vim …`.
+> `ghostty` writes the definition of `xterm-ghostty` into `~/.terminfo` with `tic`. A launched Node has `tic`, because the packages of Git bring `ncurses`. On a host without it, the block fails and names the package. It needs no `sudo`. On a Node without this block, Ghostty is treated as [`xterm-256color`](../nodes/specs/03-process-io-and-terminals.md#environment-of-programs), in which most things work; missing are for example coloured and curly underlines. Shells and programs that run already keep their `TERM`, and new ones get the right one. Programs that are started with `sudo` do not find it, because `root` has another home directory: `sudo TERM=xterm-256color vim …`.
 >
 > ### Rex
 >
@@ -117,8 +124,8 @@ User documentation in the same delivery: [`docs/nodes.md`](../../docs/nodes.md),
 >
 > - **Looking into a session.** `kleya node exec dev -- rex ls` lists the sessions, `rex capture -s ID` prints the screen of one, and `rex send --submit -s ID 'TEXT'` types into it. Rex has no command that shows a whole session inside another terminal. That takes its app.
 > - **How long a session lives.** The server belongs to the control group of `kleya-noded`. It survives the end of a connection, and ends when `kleya-noded` restarts or is updated.
-> - **From the Rex app.** The app connects over SSH, which is off on a launched Node, so it cannot reach the Node through Kleya.
-> - **Terms.** Rex is not open source. Its [licence agreement](https://www.superlogical.com/terms) is accepted by installing it. Who names `rex` does that. Kleya hands on no copy, and downloads it from the vendor to the Node.
+> - **From the Rex app.** The app connects over SSH, which is off on a launched Node, or over a listener such as Tailscale, which the operator would have to set up. It cannot reach the Node through Kleya.
+> - **Terms.** Rex is not open source. Its [licence agreement](https://www.superlogical.com/terms) says: "By downloading, installing or using the Software, you have indicated that you understand this Agreement and accept all of its terms." Who names `rex` does that. Kleya hands on no copy, and the Node downloads it from the vendor.
 
 ### `.specs/nodes/specs/02-machine-and-jobs.md` → Terminal adapters (`TerminalAdapter`) (Add, at the end)
 
@@ -168,10 +175,12 @@ Checked on 2026-12-30 with the documentation and release lists of mise and the p
 | Java | Yes, [several vendors](https://mise.jdx.dev/lang/java.html) | 140 MB, 316 MB | Corretto 11, 17, 21 to 27 | mise |
 | .NET | Yes, [Microsoft's script](https://mise.jdx.dev/lang/dotnet.html) | 235 MB, 677 MB | 6, 8 to 11 | mise |
 | Ruby | Yes, [`jdx/ruby`](https://mise.jdx.dev/lang/ruby.html), built for old versions of glibc | 120 MB, 422 MB | 3.2, 3.4, 4.0 | mise |
-| Rust | mise calls `rustup` | 120 MB | 1 version | `rustup` directly |
+| Rust | mise calls `rustup` | 120 MB | 1.100 | `rustup` directly, see the open questions |
 | PHP | No. Both plugins, [asdf-php](https://github.com/mise-plugins/asdf-php) and [vfox-php](https://github.com/mise-plugins/vfox-php), compile it | Under 30 MB, about 110 MB | 8.1 to 8.6 | `dnf` |
 
-A default Node has a disk of 100 GiB. On the smallest one, 8 GiB, two languages and two harnesses can already be too much, and the installation then says so before it begins.
+A default Node has a disk of 100 GiB. On the smallest one, 8 GiB, two languages and two harnesses can already be too much, and the installation then says so before it begins. The first language also brings mise itself.
+
+The ready-made programs run with glibc 2.34, which Amazon Linux 2023 has. Those of Python and Ruby need 2.17, .NET 2.27 and Node.js 2.28. Go needs none. What Temurin needs was not looked up, so the container shows it. With `compile = false`, mise has no way left to compile Node.js, Python or Ruby. For Go, Java and .NET it has no such way at all.
 
 ### Other tools
 
@@ -182,7 +191,7 @@ A default Node has a disk of 100 GiB. On the smallest one, 8 GiB, two languages 
 | `rust` | `rustup-init` 1.29.4 | | `static.rust-lang.org`, with digest |
 | `build-tools` | | 94 MB, 312 MB unpacked | `dnf` |
 | `rex` | 1.0.1 | 19 MB | [Vendor's release list](https://blob.superlogical.com/api/releases/rex/stable), with digest. The address has the commit, so it does not change |
-| `mise` | 2026.12.19 | 80 MB | As today |
+| `mise` | 2026.12.19 | 80 MB, 211 MB unpacked | GitHub release, with digest, as today |
 
 ### Entry points
 
@@ -192,18 +201,21 @@ A default Node has a disk of 100 GiB. On the smallest one, 8 GiB, two languages 
 
 ### Pull requests
 
-They follow pull request 3 of the first document:
+They are part of the [list in the first document](2026-12-30-node_harnesses.md#pull-requests), and each can be released:
 
-1. `python`, `go`, `java`, `dotnet`, `ruby`, `php` and `build-tools`, with the settings of mise and the joint call of `dnf`.
-2. `rust` and `gh`.
-3. `ghostty` and `rex`, with the adapter.
+| There | Blocks | Also |
+|---|---|---|
+| 2 | `nodejs`, `uv` | The settings of mise and the move of the old file |
+| 3 | `python`, `rust`, `gh`, `build-tools`, `ghostty` | The joint call of `dnf` |
+| 6 | `go`, `java`, `dotnet`, `ruby`, `php` | |
+| 6, on its own | `rex` | The adapter |
 
 ### Tests
 
 - Snapshots of each block, of all languages together, and of two languages with packages: one call of `dnf`.
-- In the container on both architectures: the version command of each language, and a small program that is built and run. `go install`, `gem install` of a gem in Ruby, `composer --version`, a compiled .NET program started by its path, `python3` in a login shell and from `kleya-noded`.
+- In the container on both architectures: the version command of each language, and a small program that is built and run. `go install` through the shim puts its program into `~/.local/bin`; `gem install` of a gem in Ruby, `composer --version`, a compiled .NET program started by its path, `python3` in a login shell and from `kleya-noded`.
 - A repository with `.tool-versions` for a version without a ready-made program, for PHP, and for a second version of an installed language. None starts a compiler.
-- A second run with another version; `php@8.4` where 8.5 is; a host without `dnf`, and one without `sudo`.
+- A second run with another version, and one without a version, which changes nothing; a Node with the `kleya.toml` of an earlier release keeps its Node.js when `python` is added; `php@8.4` where 8.5 is; a host without `dnf`, and one without `sudo`.
 - Versions: `java@21`, `java@21.0.2`, `php@8.5`, `php@8.7`, `php@8.4.2`, `uv@0.14`, `java@temurin-21`.
 - The adapter: no document and no `rex`, no document with `rex`, a document with another terminal.
 - By hand, on a Node: a session of Rex, read and written after the connection has ended, and a terminal in Ghostty before and after the block.
@@ -212,7 +224,7 @@ They follow pull request 3 of the first document:
 
 ## Merge plan
 
-1. Merge together with or after [the first document](2026-12-30-node_harnesses.md#merge-plan), which creates the page.
+1. Merge together with [the first document](2026-12-30-node_harnesses.md#merge-plan), which creates the page and removes the section on Node.js from `05-bootstrap-rendering.md`. Its decisions *Source of Node.js*, *Version of mise*, *Untrusted configuration* and *Node.js without a binary* move to the new page.
 2. Apply the blocks and adjust the links inside of the new page to its place.
 3. Set the status here to `Merged`, move this file to `merged/`, adjust its links, and move its entry in `.specs/README.md`.
 
@@ -225,16 +237,16 @@ They follow pull request 3 of the first document:
 
 **Assumptions**
 
-- mise reads every file in `/etc/mise/conf.d/`, and a link in `~/.local/bin` to a shim works like the shim. Both are checked in the container before the blocks are merged.
+- mise reads every file in `/etc/mise/conf.d/`, as [its documentation](https://mise.jdx.dev/configuration.html) says. A link in `~/.local/bin` to a shim works like the shim, as its source says. Both are also tried in the container before the blocks are merged.
+- The hosts from which mise gets its lists can be reached, above all `mise-versions.jdx.dev`. For most languages it asks the vendor if this one does not answer, but not for the list of Python builds.
 - `java@25` without a vendor means Temurin in the block, whatever the default of mise is.
 - Rex was not started on a Node for this document. What it says about Rex comes from its documentation and its installer.
 
 **Decisions**
 
-- *Source of the languages.* **mise where it has ready-made programs, `dnf` for the others.** The owner decided this. Nothing is compiled on a Node.
+- *Source of the languages.* **mise where it has ready-made programs, `dnf` for the others.** The owner decided this. Nothing is compiled on a Node. Rust is the exception, see the open questions.
 - *Which languages.* **Node.js, Python, Go, Java, .NET, PHP, Ruby and Rust, all by choice.** The owner decided this.
-- *Ghostty and Rex.* **Ordinary tools, off by default.** The owner decided this.
-- *Rust without mise.* **`rustup` directly.** mise would only call it, and projects write `rust-toolchain.toml`.
+- *Ghostty and Rex.* **Ordinary tools, off by default.** The owner asked for both as options. That they are off by default follows from the owner's wish for headless Nodes.
 - *Vendor of Java.* **Temurin.** Amazon Corretto is as good, but projects and CI outside of AWS mostly name Temurin. A version with a vendor in `mise.toml` of a project works.
 - *Composer, but not Maven or Gradle.* **What a project cannot bring itself.** `mvnw` and `gradlew` are in the repository. Composer has nothing like it.
 - *`build-tools` in place of the group "Development Tools".* **Three packages.** The group also has editors, version control and tools to build packages.
@@ -243,7 +255,8 @@ They follow pull request 3 of the first document:
 
 **Open questions**
 
-- *.NET without a digest?* mise runs a script that Microsoft serves. The packages of `dnf` are signed and about as large, but a project could not bring a version that Amazon Linux lacks. *Recommendation:* mise, by the rule of the owner. If the missing check is a reason against it, .NET is the one language to move to `dnf`.
-- *Node.js 24 or 26?* Both have long-term support. *Recommendation:* 24 as today, and 26 in a pull request of its own.
+- *Rust from `rustup`, and neither from mise nor from `dnf`?* The owner's rule names only these two. mise installs Rust by calling `rustup`, so it would be one more layer. `dnf` has one version, 1.100. Projects name theirs in `rust-toolchain.toml`, which only `rustup` reads. *Recommendation:* `rustup` directly.
+- *.NET without a digest?* mise runs a script that Microsoft serves, and nobody checks a digest. The packages of `dnf` are signed and about half as large, 100 MB to download and 360 MB on the disk, for .NET 6 and 8 to 11. But a project could then not bring a version that Amazon Linux lacks. *Recommendation:* mise, by the rule of the owner. If the missing check is a reason against it, .NET is the one language to move to `dnf`.
+- *Node.js 24 or 26?* Both have long-term support, 24 until April 2028 and 26 until April 2029. *Recommendation:* 24 as today, and 26 in a pull request of its own.
 - *Should `gh` be a default tool?* See the [first document](2026-12-30-node_harnesses.md#assumptions-and-open-questions).
 - *Is Rex worth a block while its app cannot reach the Node?* A session then survives a connection, but can only be read and written with `rex capture` and `rex send`. *Recommendation:* yes. It is a pinned file and a default adapter, and costs nothing for those who do not name it.
