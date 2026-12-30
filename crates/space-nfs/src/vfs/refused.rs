@@ -72,7 +72,7 @@ impl SpaceVfs {
 
     /// The path that stands for a file that a restore has replaced. It gets a name again if a
     /// program has written to it since.
-    fn replaced_path(&self, ino: u64) -> Option<String> {
+    pub(super) fn replaced_path(&self, ino: u64) -> Option<String> {
         let is_replaced = |path: &String| path.ends_with(NO_NAME);
         self.names_of(ino).into_iter().find(is_replaced)
     }
