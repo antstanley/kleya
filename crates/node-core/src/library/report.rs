@@ -2,8 +2,8 @@
 
 use super::{
     limits::{
-        LIBRARY_CREDENTIAL_VALUES_MAX, LIBRARY_REPORT_ITEMS_MAX, LIBRARY_REPORT_ITEM_BYTES_MAX,
-        LIBRARY_SERVERS_MAX,
+        LIBRARY_CREDENTIAL_VALUES_MAX, LIBRARY_LOOSE_FILES_MAX, LIBRARY_REPORT_ITEMS_MAX,
+        LIBRARY_REPORT_ITEM_BYTES_MAX, LIBRARY_SERVERS_MAX,
     },
     names::{LibraryServerName, LibraryVariable},
 };
@@ -122,6 +122,9 @@ pub struct LibraryReport {
     pub credentials_needed: Vec<LibraryVariable>,
     /// When the credentials expire, in Unix seconds.
     pub credentials_expire: Option<u64>,
+    /// Configuration files with a comment, a trailing comma or a byte order mark, for which an
+    /// engine of their harness ignores all of the file.
+    pub loose_files: Vec<String>,
 }
 
 impl LibraryReport {
@@ -136,6 +139,7 @@ impl LibraryReport {
             || shown > self.items_total
             || self.missing_commands.len() > LIBRARY_SERVERS_MAX
             || self.credentials_needed.len() > LIBRARY_CREDENTIAL_VALUES_MAX
+            || self.loose_files.len() > LIBRARY_LOOSE_FILES_MAX
         {
             return Err(config_invalid("a list in the Library report is too long"));
         }
@@ -144,9 +148,15 @@ impl LibraryReport {
                 "the Library report needs a name and a digest",
             ));
         }
+        let is_shown = |path: &String| {
+            (1..=LIBRARY_REPORT_ITEM_BYTES_MAX).contains(&path.len())
+                && path.bytes().all(|b| matches!(b, b' '..=b'~'))
+        };
+        if !self.loose_files.iter().all(is_shown) {
+            return Err(config_invalid("a file in the Library report is invalid"));
+        }
         let valid = |item: &LibraryItem| {
-            (1..=LIBRARY_REPORT_ITEM_BYTES_MAX).contains(&item.item.len())
-                && item.item.bytes().all(|b| matches!(b, b' '..=b'~'))
+            is_shown(&item.item)
                 && item.cause.is_some() == (item.state == LibraryItemState::Conflict)
         };
         if !self.items.iter().all(valid) {
@@ -176,6 +186,7 @@ mod tests {
             missing_commands: Vec::new(),
             credentials_needed: Vec::new(),
             credentials_expire: None,
+            loose_files: Vec::new(),
         }
     }
 
@@ -199,6 +210,17 @@ mod tests {
             of_credentials.credentials_needed = vec![variable.clone(); count];
             assert_eq!(of_servers.validate().is_ok(), valid);
             assert_eq!(of_credentials.validate().is_ok(), valid);
+        }
+        for (count, length, valid) in [
+            (6, 160, true),
+            (7, 160, true),
+            (8, 160, false),
+            (1, 0, false),
+            (1, 161, false),
+        ] {
+            let mut loose = report(0, 1);
+            loose.loose_files = vec!["a".repeat(length); count];
+            assert_eq!(loose.validate().is_ok(), valid, "{count} {length}");
         }
     }
 

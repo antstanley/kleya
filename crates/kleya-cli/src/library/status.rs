@@ -308,11 +308,28 @@ impl LibraryNodeStatus {
         self.advise();
     }
 
+    /// Warn on stderr of configuration files that are in place, but that a harness ignores.
+    pub fn warn_of_loose_files(&self) {
+        let files = self.report.iter().flat_map(|report| &report.loose_files);
+        for file in files {
+            let home = if file.starts_with('/') { "" } else { "~/" };
+            let place = self.node.as_ref();
+            let place = place.map_or_default(|node| format!(" on node '{node}'"));
+            output::hint(format_args!(
+                "warning: {home}{file}{place} has a comment, a trailing comma or a byte order \
+                 mark, so Kiro CLI ignores all of it with its engine V2, which it uses for \
+                 --no-interactive, and starts none of the servers in it. Remove them from the \
+                 file, or run Kiro with --v3"
+            ));
+        }
+    }
+
     /// Say on stderr what the operator can do about this Node.
     pub fn advise(&self) {
         let Some(report) = &self.report else {
             return;
         };
+        self.warn_of_loose_files();
         let node = self.name();
         let has = |state| report.items.iter().any(|item| item.state == state);
         if report.outcome == LibraryOutcome::Refused {

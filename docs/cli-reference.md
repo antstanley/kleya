@@ -1014,7 +1014,7 @@ Install, update or remove the Library of paired Nodes, one after another. Repeat
 | `--force` | Also overwrite or remove what was changed on the Node since Kleya wrote it. Never anything that Kleya did not write |
 | `--json` | Print `JsonList` |
 
-Each Node gets a row `<node>`, `planned`, `unchanged`, `changed`, `refused` or `failed`, and the name and digest of the Library that it has now, or the reason of a failure. Rows with `create`, `update`, `remove`, `modified`, `missing`, `conflict` (with a reason), `missing-command` and `missing-credential` follow.
+Each Node gets a row `<node>`, `planned`, `unchanged`, `changed`, `refused` or `failed`, and the name and digest of the Library that it has now, or the reason of a failure. Rows with `create`, `update`, `remove`, `modified`, `missing`, `conflict` (with a reason), `missing-command` and `missing-credential` follow. A warning on stderr names an `mcp.json` that [a run of Kiro can ignore](library.md#kiro).
 
 | Exit | Meaning |
 |---|---|
@@ -1034,7 +1034,7 @@ kleya library status [<LIBRARY>] [--here] [--node HANDLE...] [--json]
 
 Shows this machine and every paired Node, or with `--here` only this machine, or with `--node` only the named Nodes, as `current`, `outdated`, `drifted`, `unknown`, `none` or `unreachable`, with the rows of `attach` for what is wrong. See the [Library Guide](library.md#status). Exits `0` if all are `current` with nothing missing, `74` if one is `unreachable`, and otherwise `1`. A Node without a Library counts only if you name it, and this machine only with `--here`. Without a paired Node, no daemon is started.
 
-`--json` of `use`, `attach`, `detach` and `status` emits items with `place` (`machine` or `node`), `node` (null for this machine), `path` (the home directory of this machine, null for a Node), `state` (null for a change that was not made), `report` (null if there is none) and `reason`.
+`--json` of `use`, `attach`, `detach` and `status` emits items with `place` (`machine` or `node`), `node` (null for this machine), `path` (the home directory of this machine, null for a Node), `state` (null for a change that was not made), `report` (null if there is none) and `reason`. `report.loose_files` lists each `mcp.json` that a run of Kiro can ignore.
 
 ---
 

@@ -329,6 +329,7 @@ impl<'a> UserSet<'a> {
         let files: BTreeSet<String> = next.paths().map(str::to_owned).collect();
         plan.items.extend(conflicts);
         let outcome = outcome_of(old.as_ref(), &next, &plan, request.options.dry_run);
+        let loose_files = plan::loose_files(&store.home, &next)?;
         let (mut attached, mut outdated) = (old.clone(), BTreeSet::new());
         if has_moved && outcome == LibraryOutcome::Unchanged {
             self.store.disk().save(old.as_ref())?;
@@ -349,6 +350,7 @@ impl<'a> UserSet<'a> {
             (attached, outdated) = installed?;
         }
         let mut report = report(outcome, attached.as_ref(), &plan.items);
+        report.loose_files = loose_files;
         self.add_needs(&mut report, library, &harnesses, around.search_path);
         let mut used = self.used(report, library, &harnesses, &resolved);
         used.outdated = self.paths(&outdated);
@@ -434,6 +436,7 @@ impl<'a> UserSet<'a> {
             }
         }
         let mut report = report(LibraryOutcome::Status, Some(&record), &plan.items);
+        report.loose_files = plan::loose_files(&store.home, &record)?;
         let mut left_out = Vec::new();
         if let Stored::Whole(library) = store.contents().load(&record.digest)? {
             // A Library that this version refuses is one that it would write differently.

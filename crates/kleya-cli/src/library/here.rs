@@ -182,6 +182,7 @@ pub(super) async fn change(args: &LibraryUseArgs, cancel: &CancellationToken) ->
     } else {
         result.print_change()?;
     }
+    result.warn_of_loose_files();
     if let Some(used) = &used {
         advise(used, &machine, args);
     }

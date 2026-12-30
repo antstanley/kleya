@@ -32,6 +32,7 @@ fn report(outcome: LibraryOutcome, library: Option<&Library>) -> LibraryReport {
         missing_commands: Vec::new(),
         credentials_needed: Vec::new(),
         credentials_expire: None,
+        loose_files: Vec::new(),
     }
 }
 

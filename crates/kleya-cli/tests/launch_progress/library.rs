@@ -31,7 +31,7 @@ fn report(digest: Option<&Blake3Digest>, outcome: &str) -> serde_json::Value {
     json!({
         "name": digest.map(|_| "team"), "digest": digest, "outcome": outcome, "stale": false,
         "items": [], "items_total": 0, "missing_commands": [], "credentials_needed": [],
-        "credentials_expire": null,
+        "credentials_expire": null, "loose_files": [],
     })
 }
 

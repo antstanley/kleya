@@ -917,6 +917,10 @@ The message names the file or entry and the rule. The [Library Guide](library.md
 - **`omp leaves out the header …, because it is empty`:** Give the header a value, or give the server a `harnesses` list without `omp`.
 - **`antigravity reads only literal headers`:** Give the server a `harnesses` list without `antigravity`. If Antigravity CLI needs it too, add a second server with a `command` and `harnesses = ["antigravity"]`, which gets the credential in `env`.
 
+## Kiro does not start the servers of a Library
+
+If `kleya library status` warns that `mcp.json` has a comment, a trailing comma or a byte order mark, remove that from the file. The engine V2 of Kiro CLI, which it uses for `--no-interactive`, ignores all of such a file and does not say so. `--v3` reads it. See [Kiro](library.md#kiro).
+
 ## `kleya library attach` or `detach` is refused (exit `2`)
 
 Nothing was changed on that Node. Each `conflict` row names the item and the reason:
