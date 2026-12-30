@@ -786,6 +786,7 @@ impl Machine {
         let to = ToServers {
             library: "team",
             needs: &needs,
+            changed_on_node: false,
         };
         let terms = Terms {
             receiver: Receiver::Node {
@@ -927,6 +928,7 @@ async fn an_approval_for_other_servers_after_the_first_check_sends_nothing() {
         servers: Some(ToServers {
             library: "team",
             needs: &needs,
+            changed_on_node: false,
         }),
         copy_hours: Some(24),
         expires: got.packet.expires,

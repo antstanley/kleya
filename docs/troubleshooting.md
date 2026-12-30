@@ -159,6 +159,7 @@ A command with `--preset`, and `kleya library creds sync`, asks before it sends,
 | The Node was enrolled by hand, or is this machine | Repeat the command at a terminal. An approval covers only Nodes that this machine launched and that enrolled by themselves |
 | The copy would be kept for more than 24 hours | Use a shorter `--ttl-hours`, or repeat the command at a terminal |
 | The approval is for programs, and the secret for the MCP servers of a Library, or the other way round | Run the `kleya creds approve` of the message at a terminal. It replaces the approval, so store the secret under two names if you need both |
+| Somebody has changed files of the Library on the Node | Look at them with `kleya library status --node dev`. Attach the Library again with `--force`, or repeat the command at a terminal |
 | An MCP server has changed since, or is not in the approval | Look at it with `kleya library check`. Then run the `kleya creds approve ... --library` of the message at a terminal |
 | It comes from another source, such as `gh` or a plugin | Repeat the command at a terminal |
 | The clock shows a time before the approval was given | Set the clock right, or approve again |

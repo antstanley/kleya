@@ -14,8 +14,8 @@ use kleya_core::{util::shell_word, Blake3Digest, Error, SecretName};
 use kleya_ipc::HostBinding;
 use node_core::{
     library::{
-        limits::LIBRARY_CONTROL_BYTES_MAX, Library, LibraryPacket, LibraryServer,
-        LibraryServerName, LibraryVariable, ServerCredential, Transport,
+        limits::LIBRARY_CONTROL_BYTES_MAX, IndexedServer, Library, LibraryPacket, LibraryServer,
+        LibraryServerName, LibraryVariable, ServerCredential, Setting as LibrarySetting, Transport,
     },
     NodeControlReply, NodeControlRequest,
 };
@@ -52,6 +52,8 @@ pub struct Need<'a> {
     credential: ServerCredential<'a>,
     /// Its command or URL, as the operator reads it.
     shown: String,
+    /// What else its definition has.
+    rest: Vec<String>,
 }
 
 /// What the servers of `library` need, in the order of the servers.
@@ -76,6 +78,7 @@ pub(crate) fn needs_of(library: &Library) -> Result<Vec<Need<'_>>> {
                 digest: digest.clone(),
                 credential,
                 shown: shown(&entry.server),
+                rest: rest(entry),
             });
         }
     }
@@ -113,6 +116,41 @@ fn shown(server: &LibraryServer) -> String {
     }
     let begin: String = whole.chars().take(SHOWN_CHARS_MAX).collect();
     format!("{begin}… cut, see kleya library check")
+}
+
+/// What a definition has beside the command line or URL and the credentials, by name. A value can
+/// be long, and that of a header is shown nowhere.
+fn rest(entry: &IndexedServer) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut add = |what: &str, name: &str, value: &LibrarySetting| {
+        if value.credential().is_none() {
+            parts.push(format!("the {what} {name}"));
+        }
+    };
+    match &entry.server.transport {
+        Transport::Stdio {
+            env, cwd, floating, ..
+        } => {
+            for (name, value) in env {
+                add("variable", name.as_str(), value);
+            }
+            if let Some(cwd) = cwd {
+                parts.push(format!("the directory {}", shell_word(cwd)));
+            }
+            if *floating {
+                parts.push("a program without an exact version".to_owned());
+            }
+        }
+        Transport::Http { headers, .. } => {
+            for (name, value) in headers {
+                add("header", name.as_str(), value);
+            }
+        }
+    }
+    if let Some(plugin) = &entry.plugin {
+        parts.push(format!("the files of the plugin {plugin}"));
+    }
+    parts
 }
 
 impl Need<'_> {
@@ -181,12 +219,29 @@ pub(crate) fn table_of_servers<'s>(
     rows
 }
 
+/// One line for each server that gets one of `secrets` and has more than [`table_of_servers`]
+/// shows.
+pub(crate) fn rest_of_servers(secrets: &[SecretInfo], needs: &[Need<'_>]) -> Vec<String> {
+    let is_named = |need: &&Need<'_>| secrets.iter().any(|it| it.name == *need.secret());
+    let own = needs.iter().filter(is_named);
+    let own = own.filter(|need| !need.rest.is_empty());
+    let mut rows: Vec<String> = own
+        .map(|need| format!("  {} has {}", need.name, need.rest.join(", ")))
+        .collect();
+    // The needs of one server follow each other.
+    rows.dedup();
+    rows
+}
+
 /// The servers of a Library as the receivers of stored secrets.
 #[derive(Debug, Clone, Copy)]
 pub struct ToServers<'a> {
     /// The Library, as the operator named it.
     pub library: &'a str,
     pub needs: &'a [Need<'a>],
+    /// Whether somebody has changed on the Node what Kleya wrote there. A server can then be
+    /// another one than in the Library.
+    pub changed_on_node: bool,
 }
 
 impl ToServers<'_> {
@@ -347,6 +402,7 @@ pub(crate) enum Taken {
 #[allow(clippy::unwrap_used)]
 pub(super) mod tests {
     use super::*;
+    use crate::creds::store_tests;
     use node_core::library::{assemble, LibrarySources};
 
     /// A Library with the servers `mcp`.
@@ -388,6 +444,40 @@ pub(super) mod tests {
         let library = with_argument("a b) and other (sh");
         let server = needs_of(&library).unwrap()[0].server();
         assert_eq!(server, "issues (sh 'a b) and other (sh')");
+    }
+
+    #[test]
+    fn what_a_line_does_not_show_of_a_server_is_named() {
+        let library = library(&serde_json::json!({
+            "docs": {"url": "https://a.example", "bearer": {"credential": "docs"},
+                "headers": {"X-Key": {"credential": "docs"}, "X-Mode": "public-value"}},
+            "other": {"command": "sh", "cwd": "o",
+                "env": {"KEY": {"credential": "npm"}}},
+            "plain": {"command": "sh", "env": {"KEY": {"credential": "docs"}}},
+            "tool": {"command": "npx", "args": ["tool"], "cwd": "my work", "floating": true,
+                "env": {"HOST": "public-value", "KEY": {"credential": "docs"}}},
+        }));
+        let mut needs = needs_of(&library).unwrap();
+        let docs = |name| {
+            let tmp = tempfile::tempdir().unwrap();
+            let store = SecretStore::at(tmp.path().join("creds"), None);
+            let (value, variable) = (store_tests::value("marker"), store_tests::variable("A_KEY"));
+            store.store(&store_tests::name(name), variable, value, 7)
+        };
+        let secrets = [docs("docs").unwrap()];
+        let expected = [
+            "  docs has the header X-Mode",
+            "  tool has the variable HOST, the directory 'my work', a program without an exact \
+             version",
+        ];
+        assert_eq!(rest_of_servers(&secrets, &needs), expected);
+        needs.retain(|need| need.name.as_str() == "plain");
+        assert!(rest_of_servers(&secrets, &needs).is_empty());
+
+        let mut entry = library.index().servers.values().next().unwrap().clone();
+        entry.plugin = Some(node_core::library::LibraryLabel::new("p").unwrap());
+        let of_plugin = ["the header X-Mode", "the files of the plugin p"];
+        assert_eq!(rest(&entry), of_plugin);
     }
 
     #[test]

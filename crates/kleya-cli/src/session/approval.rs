@@ -46,6 +46,8 @@ pub(super) enum Reason {
         changed: Vec<LibraryServerName>,
         added: Vec<LibraryServerName>,
     },
+    /// The servers on the Node can be others than those of the approval.
+    ChangedOnNode,
 }
 
 /// No approval covers a delivery.
@@ -98,6 +100,10 @@ impl fmt::Display for Reason {
                     .map(|name| format!("the server '{name}' is not in its approval"));
                 f.write_str(&changed.chain(added).collect::<Vec<_>>().join(", and "))
             }
+            Self::ChangedOnNode => f.write_str(
+                "somebody has changed files of the Library on the Node, and an approval covers \
+                 only servers as they are in the Library",
+            ),
         }
     }
 }
@@ -106,7 +112,7 @@ impl NotCovered {
     /// What the operator can do about it, for the servers of `library` if there is one.
     pub(super) fn way_out(&self, info: &SecretInfo, library: Option<&str>) -> String {
         let one = match self.reason {
-            Reason::ThisMachine | Reason::EnrolledByHand => {
+            Reason::ThisMachine | Reason::EnrolledByHand | Reason::ChangedOnNode => {
                 return "The operator can repeat the command at a terminal".to_owned();
             }
             Reason::LongCopy => {
@@ -214,6 +220,9 @@ fn decide(
     let wanted = what.servers.map(|it| it.of(&info.name));
     if let Some(reason) = for_others(approval.servers(), wanted.as_ref()) {
         return refuse(reason);
+    }
+    if what.servers.is_some_and(|it| it.changed_on_node) {
+        return refuse(Reason::ChangedOnNode);
     }
     if what.copy_until.is_some_and(|until| until > copy_max) {
         return refuse(Reason::SetBack);
@@ -459,6 +468,7 @@ mod tests {
         let to = ToServers {
             library: "team",
             needs: &needs,
+            changed_on_node: false,
         };
         let what = Use {
             servers: Some(to),
@@ -493,5 +503,18 @@ mod tests {
         assert_eq!(of(with(launched, 25, GIVEN), GIVEN), Reason::LongCopy);
         let late = with(launched, 24, GIVEN + COPY + 1);
         assert_eq!(of(late, GIVEN), Reason::SetBack);
+        let changed = Use {
+            servers: Some(ToServers {
+                changed_on_node: true,
+                ..to
+            }),
+            ..what
+        };
+        let refused = decide(&info("a"), &found, changed, GIVEN).unwrap_err();
+        assert_eq!(refused.reason, Reason::ChangedOnNode);
+        assert!(refused.was_approved);
+        // Another approval would not help.
+        let way_out = refused.way_out(&info("a"), Some("team"));
+        assert!(!way_out.contains("approve"), "{way_out}");
     }
 }

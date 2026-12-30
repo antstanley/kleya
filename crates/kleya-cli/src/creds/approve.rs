@@ -9,8 +9,9 @@ use super::{
 use crate::{
     caller::Kleya,
     dispatch::{ask_within, can_ask, Answer},
+    launch_rest::operand,
     library, output,
-    session::{self, needs_of, servers_with, table_of_servers, Need},
+    session::{self, needs_of, rest_of_servers, servers_with, table_of_servers, Need},
 };
 use kleya_core::{
     limits::{APPROVAL_HOURS, APPROVAL_PROMPT_SECONDS},
@@ -57,6 +58,8 @@ enum Takers<'a> {
     Programs,
     Servers {
         library: &'a Library,
+        /// The Library, as the operator named it.
+        named: &'a str,
         needs: &'a [Need<'a>],
     },
 }
@@ -64,7 +67,7 @@ enum Takers<'a> {
 impl Takers<'_> {
     /// The servers that may get `name`, or `None` for programs.
     fn servers_with(&self, name: &SecretName) -> Result<Option<ServerDigests>> {
-        let Self::Servers { library, needs } = self else {
+        let Self::Servers { library, needs, .. } = self else {
             return Ok(None);
         };
         let servers = servers_with(needs, name);
@@ -97,17 +100,18 @@ pub(super) async fn give(
         ));
     }
     // Once: the question and the approval are both about what is read here.
-    let library = library.map(library::load).transpose()?;
-    let needs = match &library {
+    let read = library.map(library::load).transpose()?;
+    let needs = match &read {
         Some((library, _)) => needs_of(library)?,
         None => Vec::new(),
     };
-    let takers = match &library {
-        Some((library, _)) => Takers::Servers {
+    let takers = match (&read, library) {
+        (Some((library, _)), Some(named)) => Takers::Servers {
             library,
+            named,
             needs: &needs,
         },
-        None => Takers::Programs,
+        _ => Takers::Programs,
     };
     give_to(takers, &names, hours.unwrap_or(APPROVAL_HOURS), cfg, cancel).await
 }
@@ -183,6 +187,9 @@ async fn ask(
     for line in lines {
         output::hint(line);
     }
+    if let Takers::Servers { needs, named, .. } = takers {
+        say_rest(&rest_of_servers(infos, needs), named);
+    }
     let unit = if hours == 1 { "hour" } else { "hours" };
     let until = utc_minutes(until);
     let question = format!(
@@ -198,6 +205,21 @@ async fn ask(
         Answer::No | Answer::Cancelled | Answer::NotAsked => {}
     }
     Err(Error::UserAborted)
+}
+
+/// Name what else the approval fixes, because a variable or a file can send a secret elsewhere too.
+fn say_rest(rest: &[String], library: &str) {
+    if rest.is_empty() {
+        return;
+    }
+    output::hint(format_args!(
+        "The approval is for these parts of them too. Look at them first in the Library, or with \
+         {Kleya} library check {}:",
+        operand(library)
+    ));
+    for line in rest {
+        output::hint(line);
+    }
 }
 
 /// Refuse what the operator has not seen: another value, an end that has passed while the machine

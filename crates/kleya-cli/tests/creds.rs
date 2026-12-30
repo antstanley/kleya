@@ -720,7 +720,7 @@ impl Home {
              bearer = {{ credential = \"docs\" }}\n\
              [mcp.issues]\ncommand = \"sh\"\nenv = {{ TOKEN = {{ credential = \"github\" }} }}\n\
              [mcp.search]\ncommand = \"sh\"\nargs = [\"-x\"]\n\
-             env = {{ SEARCH_KEY = {{ credential = \"docs\" }} }}\n"
+             env = {{ SEARCH_HOST = \"a.example\", SEARCH_KEY = {{ credential = \"docs\" }} }}\n"
         );
         fs::write(root.join("library.toml"), manifest).unwrap();
         set_mode(&root.join("library.toml"), 0o600);
@@ -754,6 +754,8 @@ async fn an_approval_for_a_library_names_its_servers_and_replaces_the_other_kind
         "Programs on these Nodes can read and keep these secrets",
         "  for docs (https://mcp.example.com/one)",
         "  for search (sh -x)",
+        "Look at them first in the Library, or with kleya library check team:",
+        "  search has the variable SEARCH_HOST",
         "has launched or launches, for these servers as they are now, for 12 hours, until ",
     ] {
         assert!(screen.contains(text), "{text}: {screen}");

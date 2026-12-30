@@ -301,7 +301,9 @@ kleya library creds sync team --node dev-2
 ```
 
 - **Only for these servers as they are now.** If the URL, the command, an argument, a variable, a header, the directory, a credential or the harnesses of a server change, or any file of its plugin, `creds sync` asks again. So it does if another server gets the same secret. Without a terminal it sends nothing, exits `10`, and names the server and the command to approve again.
+- **More than the URL or command counts.** If a server also has variables, headers, a directory or files of a plugin, the question names them. Any of them can send your key elsewhere, so look at them with `kleya library check team` and in the Library before you say yes.
 - **The rest of the Library can change.** Other skills, or fewer servers, do not matter.
+- **Not if somebody has changed files on the Node.** If `kleya library status --node dev-2` shows `modified` or `missing`, a server there can be another one than in your Library. Then `creds sync` asks again, or exits `10` without a terminal.
 - **Not for programs.** A secret has one approval: with `--library` for servers, without it for `--preset` and Spaces. A new one replaces the old one. If you need both, or two Libraries, store the secret under two names.
 - **Only stored secrets.** If the Library also needs `github` or another credential that is issued anew, somebody has to be at the terminal.
 - [The other rules](credentials.md#approving-secrets-in-advance) are the same: only Nodes that this machine launched, only this value, and copies of up to 24 hours.

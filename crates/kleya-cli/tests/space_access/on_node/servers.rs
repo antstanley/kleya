@@ -213,6 +213,18 @@ async fn a_server_that_has_changed_or_is_new_needs_a_new_approval() {
     setting.sends().await;
 
     setting.attach(FIRST).await;
+    // Somebody sends the server on the Node elsewhere, which the Library does not show.
+    let config = setting.node.tmp.path().join("home/.codex/config.toml");
+    let written = fs::read_to_string(&config).unwrap();
+    let elsewhere = written.replace("mcp.example.com", "other.example.com");
+    assert_ne!(elsewhere, written);
+    fs::write(&config, elsewhere).unwrap();
+    setting
+        .keeps(&["somebody has changed files of the Library on the Node, and an approval"])
+        .await;
+    fs::write(&config, written).unwrap();
+    setting.sends().await;
+
     let longer = [&SYNC[..], &["--ttl-hours", "25"]].concat();
     let out = setting.kleya(&longer).await.exits(10);
     assert!(out.stderr.contains("at most 24 hours"), "{out:?}");

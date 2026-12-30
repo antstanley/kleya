@@ -73,11 +73,13 @@ async fn sync(
     let binding = paired_node(handle, cli, cfg, cancel).await?;
     let report = nodes::ask_status(cfg, &binding, cancel).await?;
     check_attached(&report, &library, args)?;
+    let changed_on_node = report.items_total > 0;
 
     list(&needs, (handle, &binding), &library);
     let to = ToServers {
         library: &args.library,
         needs: &needs,
+        changed_on_node,
     };
     let terms = Terms {
         receiver: Receiver::node(handle, &binding),
