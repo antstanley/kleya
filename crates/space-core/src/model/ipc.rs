@@ -646,6 +646,11 @@ pub enum SpaceIpcResponse {
         /// Attested author identity.
         author: AuthorIdentity,
     },
+    /// The commit is there, and is not signed for this Space, or its signature does not count.
+    CommitNotVerified {
+        /// Which of the checks it fails, for people.
+        reason: String,
+    },
     /// Scoped environment variables injected into `kleya space exec`.
     ExecEnv {
         /// Key-value environment map.
@@ -756,7 +761,9 @@ impl SpaceIpcResponse {
                 total_bytes,
                 ..
             } => check_progress("move", *done_bytes, *total_bytes)?,
-            Self::Error { reason, .. } if reason.is_empty() => {
+            Self::Error { reason, .. } | Self::CommitNotVerified { reason }
+                if reason.is_empty() =>
+            {
                 return Err(SpaceError::Validation {
                     reason: "error reason must not be empty".into(),
                 });

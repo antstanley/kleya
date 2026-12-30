@@ -418,11 +418,12 @@ async fn commits_count_if_their_attestation_was_stored_before_the_revocation() {
         }
         for (rev, verifies) in [(&old, !is_late), (&between, true), (&new, true)] {
             let answer = machine.ask_current(|m, state| verify(m, state, rev)).await;
-            let is_verified = matches!(
-                &answer,
-                Ok(WorkerResponse::CommitVerified { verified: true, .. })
-            );
-            assert_eq!(is_verified, verifies, "{rev} {is_late}: {answer:?}");
+            let is_expected = match &answer {
+                Ok(WorkerResponse::CommitVerified { verified, .. }) => *verified && verifies,
+                Ok(WorkerResponse::CommitNotVerified { .. }) => !verifies,
+                _ => false,
+            };
+            assert!(is_expected, "{rev} {is_late}: {answer:?}");
         }
     }
 

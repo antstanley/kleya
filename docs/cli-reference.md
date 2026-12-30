@@ -762,7 +762,14 @@ kleya space creds revoke <NAME> [--node <NODE>]
 kleya space verify-commit <NAME> <REV> [--json]
 ```
 
-Checks who signed a commit of Git or `jj`. The Space need not be mounted. Exits `0` if verified, `1` if not verified. `--json` emits `JsonData` (`verified`, `cert_id`, `author`).
+Checks who signed a commit of Git or `jj`. The Space need not be mounted. `--json` emits `JsonData` (`verified`, `cert_id`, `author`, `reason`).
+
+| Exit | Meaning |
+|---|---|
+| `0` | Verified: the commit was signed in this Space, under a grant that counted. `reason` is `null` |
+| `1` | Not verified. stdout has `verified=false reason=<why>`: the commit is not signed, was not signed in this Space, or its signature does not count, for example because its attestation reached the bucket too late. `cert_id` and `author` are `null` |
+| `3` | There is no such commit |
+| `74` | It could not be checked, for example because the bucket does not answer |
 
 ### `kleya space sign-commit`
 

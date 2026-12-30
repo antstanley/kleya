@@ -1977,6 +1977,7 @@
             "author": { "$ref": "#/$defs/AuthorIdentity" }
           }
         },
+        { "type": "object", "additionalProperties": false, "required": ["kind", "reason"], "properties": { "kind": { "const": "commit-not-verified" }, "reason": { "type": "string", "minLength": 1, "description": "Which check the commit fails." } } },
         { "type": "object", "additionalProperties": false, "required": ["kind", "state"], "properties": { "kind": { "const": "ws-lease" }, "state": { "$ref": "#/$defs/WorkspaceLeaseState" } } },
         {
           "type": "object",
@@ -2405,6 +2406,7 @@
             "author": { "$ref": "#/$defs/AuthorIdentity" }
           }
         },
+        { "type": "object", "additionalProperties": false, "required": ["kind", "reason"], "properties": { "kind": { "const": "commit-not-verified" }, "reason": { "type": "string", "minLength": 1, "description": "Which check the commit fails." } } },
         {
           "type": "object",
           "additionalProperties": false,

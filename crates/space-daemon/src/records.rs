@@ -227,10 +227,60 @@ impl CommitRecords for S3CommitRecords<'_> {
     }
 }
 
+/// What the checks of a commit have shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommitVerdict {
+    /// It was signed in this Space, under a grant that counted.
+    Verified {
+        /// Certificate of the key that signed it.
+        cert_id: Blake3Digest,
+        /// Author that the certificate names.
+        author: AuthorIdentity,
+    },
+    /// It was not, or nothing shows that it was.
+    NotVerified {
+        /// The check that it fails.
+        reason: String,
+    },
+}
+
+/// Whether `err` says that a commit fails a check, and not that the check could not be made.
+const fn is_verdict(err: &SpaceError) -> bool {
+    matches!(
+        err,
+        SpaceError::IntegrityMismatch { .. }
+            | SpaceError::RecordTimeRejected { .. }
+            | SpaceError::GrantExpired { .. }
+            | SpaceError::GrantRevoked { .. }
+            | SpaceError::Unauthorized { .. }
+            | SpaceError::Validation { .. }
+            | SpaceError::Crypto { .. }
+    )
+}
+
 /// Verify a signed commit object end to end: `CommitSigningCert` chain to the `SpaceId`,
 /// `CommitAttestation` under the commit key, and the embedded `SSHSIG` over payload `P`.
 /// The certificate and the attestation are each judged at their own time.
+///
+/// Fails only if the checks could not be made, for example because the store does not answer.
 pub async fn verify_commit_object(
+    raw: &[u8],
+    space_id: &SpaceId,
+    root_public_key: &HybridSigningPublicKey,
+    access: &Revocations,
+    records: &dyn CommitRecords,
+) -> Result<CommitVerdict> {
+    match check_commit_object(raw, space_id, root_public_key, access, records).await {
+        Ok((cert_id, author)) => Ok(CommitVerdict::Verified { cert_id, author }),
+        Err(SpaceError::SignatureInvalid { reason }) => Ok(CommitVerdict::NotVerified { reason }),
+        Err(err) if is_verdict(&err) => Ok(CommitVerdict::NotVerified {
+            reason: err.to_string(),
+        }),
+        Err(err) => Err(err),
+    }
+}
+
+async fn check_commit_object(
     raw: &[u8],
     space_id: &SpaceId,
     root_public_key: &HybridSigningPublicKey,
@@ -239,19 +289,19 @@ pub async fn verify_commit_object(
 ) -> Result<(Blake3Digest, AuthorIdentity)> {
     let (payload, sshsig) = split_signed_commit(raw)?;
     let payload_blake3 = Blake3Digest::hash(&payload);
-    let (att, att_time) =
-        records
-            .attestation(&payload_blake3)
-            .await?
-            .ok_or_else(|| SpaceError::NotFound {
-                key: format!("commit attestation {payload_blake3}"),
-            })?;
+    let (att, att_time) = records.attestation(&payload_blake3).await?.ok_or_else(|| {
+        SpaceError::SignatureInvalid {
+            reason: "the Space has no attestation of this commit. It was not signed in this \
+                         Space, or its attestation is not stored yet or was too late"
+                .into(),
+        }
+    })?;
     let (cert, cert_time) =
         records
             .cert(&att.cert_id)
             .await?
-            .ok_or_else(|| SpaceError::NotFound {
-                key: format!("commit signing cert {}", att.cert_id),
+            .ok_or_else(|| SpaceError::SignatureInvalid {
+                reason: format!("the Space has no certificate {} for its key", att.cert_id),
             })?;
     // Git strips the trailing newline of the signature buffer on some versions.
     let trimmed = sshsig.trim_end_matches('\n').to_owned();
