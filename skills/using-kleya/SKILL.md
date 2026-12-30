@@ -474,6 +474,7 @@ kleya node exec dev -- kleya space ws attach work agent-2     # each further wor
 
 - Repeat every `--ws` of `grant.workspaces`, or `--shared-write` if `grant.shared_write` was `true`, and `--site` and `--lease-mode`. Add `--no-mount` if `mounted` was `false`. The access lasts 24 hours without `--grant-ttl-hours`.
 - Do not use `kleya cap update spaces --node dev` instead. It fails from a Mac to a Linux Node, and leaves an old `kleya` there, which may not understand the new `kleya-spaced`.
+- On the Node, `kleya update` also asks for a restart of `kleyad` and a `kleya node update`. Both are done already, so do neither.
 - If `kleya update` fails on the Node, the Space goes on with the old program and nothing is lost. Do not unmount it. Tell the user, and offer a new Node.
 
 Send again what was only in memory, with the user at a terminal unless they have approved it in advance: `kleya library creds sync <library> --node dev` and `kleya space creds sync work --preset <name> [--node dev]`. Then start the harnesses again.

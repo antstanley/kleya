@@ -971,7 +971,7 @@ Your edits are not yet safely in the bucket. They are kept on this host. In a mo
 `kleya` and the `kleya-spaced` of the Space are of different versions, and one of them does not know what the other has sent. Most often you have run `kleya update` while the Space was mounted: the mount goes on with the program that it was started with. Most commands work all the same, and only this one does not. Your edits are safe.
 
 - **On your machine,** end the programs that use the mount, run `kleya space unmount <NAME>`, and mount the Space again with the options that you used before.
-- **For a Node,** run the three commands of the message on your machine. They send the new program to the Node, unmount the Space there and attach it again. The new attach replaces the last grant, so repeat each `--ws`, or `--shared-write`. The program has to be built for the Node, so the first command fails from a Mac to a Node with Linux. [Launch such a Node again](getting-started.md#6-update-kleya) instead.
+- **For a Node,** run the three commands of the message on your machine. They send the new program to the Node, unmount the Space there and attach it again. The new attach replaces the last grant, so repeat each `--ws`, or `--shared-write`. The program has to be built for the Node, so the first command fails from a Mac to a Node with Linux. Let [the Node download it](getting-started.md#6-update-kleya) instead, and go on with the second.
 - **If the message says that what was asked may have been done,** look before you repeat the command, for example with `kleya space status <NAME>`.
 - **If it still fails after a new mount,** your `kleya` is the older one. Run `kleya update`.
 

@@ -563,7 +563,7 @@ kleya node harness dev --pty --space work --ws agent-1 -- claude
 
 The harness, and the shell that `launch --connect` opens, run in `ws/agent-1` of the Space on the Node, with its [credentials](#space-credentials-kleya-space-creds) and [author](#author-of-commits). Both do what [`kleya space exec`](#programs-in-a-workspace) does there with `--no-watch`. A `RemoteJob` runs outside of the workspace.
 
-A Node that was launched with an earlier release refuses this, because `kleya node update` does not replace the `kleya` of its programs. Launch it again.
+A Node that was launched with an earlier release refuses this, because `kleya node update` does not replace the `kleya` of its programs. Let the Node [update that itself](getting-started.md#6-update-kleya).
 
 The harness goes on under the grant that the Node has if that is live and allows what you ask for. stderr then says what it allows, which can be more than you asked for, and when it ends. Otherwise the Node gets a new one for 24 hours.
 
