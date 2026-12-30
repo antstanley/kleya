@@ -272,10 +272,37 @@ async fn a_link_in_the_state_of_a_worktree_does_not_move() {
         .await;
     b.sh("cd ws/agent-1; echo two > two.txt; git add .; git commit -qm two")
         .await;
-    b.prints("find repo/.git -type l | wc -l | tr -d ' '", "0")
-        .await;
+    // The only one is what the host has made itself.
+    b.prints(
+        "find repo/.git -type l",
+        "repo/.git/worktrees/agent-1/info/exclude",
+    )
+    .await;
     b.stop().await;
     a.stop().await;
+}
+
+/// Git says of the tree without entries that it is there, whether it is or not. `jj` makes a commit
+/// with it in each new repository.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_empty_tree_reaches_the_next_host() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0x9D);
+    let (a, b) = (lab.host().await, lab.host().await);
+    a.attach("agent-1", false).await;
+    a.sh("git -C repo worktree add -q --orphan -b main ../ws/agent-1
+          cd ws/agent-1; jj git init --quiet --colocate
+          echo one > one.txt; jj commit --quiet -m one; jj bookmark create --quiet main -r @-")
+        .await;
+    let check = "git -C repo fsck --strict --no-dangling";
+    a.sh(check).await;
+    a.release("agent-1").await;
+    b.attach("agent-1", false).await;
+    b.sh(check).await;
+    a.stop().await;
+    b.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
