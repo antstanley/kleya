@@ -509,7 +509,7 @@ If the line begins with `unknown` and says that no reason is known, the machine 
 
 ### `commits of '...' are missing here and in the shared data`
 
-`kleya space status` says this with `state=incomplete`, and `kleya status` says `it cannot show all shared branches`. A branch or tag is there, but some of its commits are not in the bucket. This host shows the other branches, and none that lacks commits. New operations of `jj` from other hosts wait until the commits are there. Your files are not affected.
+`kleya space status` says this with `state=incomplete`, and `kleya status` says `it cannot show all shared branches`. A branch or tag is there, but some of its commits are not in the bucket. This host shows the other branches, and none that lacks commits. New operations of `jj` from other hosts wait until the commits are there, but for a name in `refs/jj/keep/` only if `jj` needs its commit. Your files are not affected.
 
 A host with access to the whole Space that still has these commits publishes them by itself:
 
@@ -540,6 +540,10 @@ If it stays, a Git command was killed and has left its lock. Make sure that no `
 ```bash
 rm -f ~/space/work/repo/.git/refs/heads/main.lock ~/space/work/repo/.git/packed-refs.lock
 ```
+
+### `jj cannot use the operations of other hosts here, so they wait`
+
+Commits that `jj` has marked on another host are missing here, and `jj` could not load the new operations in a copy without them. Your own work with `jj` goes on. Kleya looks for all shared files again by itself, so the message normally goes at the next look, after 30 seconds at the latest. If it stays, no mounted host may have the commits: do what [`commits of '...' are missing here`](#commits-of--are-missing-here-and-in-the-shared-data) says.
 
 ### `snapshot CBOR exceeds limit`
 

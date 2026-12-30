@@ -102,11 +102,11 @@ With J5, current text:
 
 Becomes:
 
-> If that fails, or the daemon finds no recent `jj`, the operations of the other host are not used here, and `status` names the reason. Operation heads of other hosts also wait for the next pass if this one could not apply a shared ref, because Git had locked it, a commit was missing, or the ref had changed meanwhile. Otherwise `jj` would take the bookmark of that ref for one that was deleted or moved back. They do not wait for a branch that is in use here, which can take any time. The heads of this host are published all the same. `status` names a ref that is locked, and the lock file to delete if a Git command has left it.
+> If that fails, or the daemon finds no recent `jj`, the operations of the other host are not used here, and `status` names the reason. Operation heads of other hosts also wait for the next pass if this one could not apply a shared ref, because Git had locked it, a commit was missing, or the ref had changed meanwhile. Otherwise `jj` would take the bookmark of that ref for one that was deleted or moved back. A ref in `refs/jj/keep/` whose commit is missing holds them up only if `jj` cannot load them without it: nobody can delete such a ref from the shared data, and no operation may need it any more. They do not wait for a branch that is in use here, which can take any time. The heads of this host are published all the same. `status` names a ref that is locked, and the lock file to delete if a Git command has left it.
 
 At the end of the paragraph "**Git refs.**", as a paragraph of its own [J5]:
 
-> **Marks of `jj`.** Refs in `refs/jj/keep/` are an exception to the table: they are only added, like objects. A ref in `refs/jj/keep/` that is deleted on one host, as `jj util gc` does, stays in the shared data and on the others, because their workspaces can need its commit. It does not come back on the host that has deleted it, unless that host reads all shared data anew. If a daemon of an earlier version has deleted one from the shared data, a host with full access that has it publishes it again, and a limited one contributes it.
+> **Marks of `jj`.** Refs in `refs/jj/keep/` are an exception to the table: they are only added, like objects. A ref in `refs/jj/keep/` that is deleted on one host, as `jj util gc` does, stays in the shared data and on the others, because their workspaces can need its commit. On the host that has deleted it, it comes back when new operation heads of other hosts arrive there, because these can name its commit, or when that host reads all shared data anew. If the commit is gone too, `jj` first tries to load the new heads in a copy. Only if it cannot, the host looks for all shared files again, and the heads wait until the commit is there. If a daemon of an earlier version has deleted one from the shared data, a host with full access that has it publishes it again, and a limited one contributes it. A list of refs takes at most `SHARED_REFS_BYTES_MAX`, which is enough for about 700,000 marks. The [listing of `union-cas`](03-sparse-storage-and-s3.md#shared-slice-publication), which keeps the commits, ends at about 800,000.
 
 In the table of what is published, in the row of `.git/refs/`, with J5, current text:
 
@@ -425,10 +425,11 @@ The names that a snapshot has do not change, so hosts of both versions read each
 
 **J4.** Line 40 of [`setup_devbox.sh.j2`](../../../crates/kleya-bootstrap-assets/assets/setup_devbox.sh.j2) becomes `jj-cli@<version>`, and `cargo install jj-cli` in [`ci.yml`](../../../.github/workflows/ci.yml) gets `--version`. The macOS jobs go on with `brew install jj`, which cannot install an older version, and so show early what a new one breaks.
 
-**J5.** `try_heads` in [`heads.rs`](../../../crates/space-daemon/src/publication/heads.rs) returns early for fewer than two heads, so the rule cannot be a part of the trial: most new heads just follow the last one. Three things that an earlier text did not say:
+**J5.** `try_heads` in [`heads.rs`](../../../crates/space-daemon/src/publication/heads.rs) returns early for fewer than two heads, so the rule cannot be a part of the trial: most new heads just follow the last one. Four things that an earlier text did not say:
 
 - The rule for `refs/jj/keep/` belongs to the shared slices and not to contributions, where a missing ref never deletes one. The shared data keeps the ref too. If it did not, a host that mounts the Space later would lack it. The list of refs therefore only grows, by about 100 bytes for each commit of `jj`, less than the commit itself takes in `union-cas`, which only grows as well.
 - A host with full access publishes heads that have waited for a flush at the start of the next pass, before that pass looks at the refs. It took the heads of others from the bucket at the same moment, so these came before their refs. It now uses the heads that it had read before the last look at the refs.
+- `jj util gc` on a host deletes the marks that the operations there do not need. An operation that comes later can need one of them, and `git gc --prune=now` would then delete its commit: `jj` stopped with `Object … not found` in every command. So new heads bring these marks back.
 - A lock that a killed Git command has left would hold up the operations of other hosts for good without a word. So `status` names it.
 
 ### Guides and messages
