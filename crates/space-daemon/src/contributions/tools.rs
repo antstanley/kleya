@@ -5,7 +5,7 @@
 //! user and without hooks, and see nothing of the environment of the daemon.
 
 use super::jj_setting::{may_ask, Unasked, NOT_INSTALLED};
-use crate::limits::{CONNECTIVITY_CHECKS_MAX, GIT_TIMEOUT, JJ_LINKS_MAX};
+use crate::limits::{CONNECTIVITY_CHECKS_MAX, GIT_TIMEOUT, JJ_LINKS_MAX, JJ_SETTING_PAUSE};
 use space_core::{
     limits::{JJ_VERSION_MIN, REPO_TOOL_OUTPUT_BYTES_MAX},
     model::WorkspaceName,
@@ -58,6 +58,22 @@ pub(super) enum Unreachable {
     Kept,
     /// The user has set it so.
     Hidden,
+}
+
+/// Why a command about settings has printed nothing.
+enum Failed {
+    /// `jj` has ended with this error.
+    Reported(String),
+    /// It is not there, or did not end in time.
+    NoAnswer(String),
+}
+
+impl Failed {
+    fn into_reason(self) -> String {
+        match self {
+            Self::Reported(reason) | Self::NoAnswer(reason) => reason,
+        }
+    }
 }
 
 /// How often it is made if it is not there afterwards. When the user changes settings at the same
@@ -970,7 +986,7 @@ impl RepoTools {
             "name ++ \"=\" ++ value ++ \"\\n\"",
         ];
         for attempt in 0..=SETTING_ATTEMPTS {
-            let asked = match self.run_setting(config("list", &shown)).await? {
+            let asked = match self.run_setting(|| config("list", &shown)).await? {
                 Ok(printed) => printed,
                 Err(reason) => return Ok(Err(reason)),
             };
@@ -981,8 +997,11 @@ impl RepoTools {
                 Some(_) => return Ok(Ok(Unreachable::Hidden)),
             }
             if attempt < SETTING_ATTEMPTS {
-                let mut set = config("set", &[]);
-                set.arg("false");
+                let set = || {
+                    let mut set = config("set", &[]);
+                    set.arg("false");
+                    set
+                };
                 if let Err(reason) = self.run_setting(set).await? {
                     return Ok(Err(reason));
                 }
@@ -1012,20 +1031,40 @@ impl RepoTools {
         command
     }
 
-    /// Run a `command` about settings, and return what it prints or why it has failed.
-    async fn run_setting(&self, command: Command) -> Result<std::result::Result<Vec<u8>, String>> {
+    /// Run a `command` about settings, and return what it prints or why it has failed. An error that
+    /// `jj` itself reports counts only if it does so twice.
+    async fn run_setting(
+        &self,
+        command: impl Fn() -> Command,
+    ) -> Result<std::result::Result<Vec<u8>, String>> {
+        match self.run_setting_once(command()).await? {
+            Err(Failed::Reported(_)) => {}
+            ended => return Ok(ended.map_err(Failed::into_reason)),
+        }
+        tokio::time::sleep(JJ_SETTING_PAUSE).await;
+        let ended = self.run_setting_once(command()).await?;
+        Ok(ended.map_err(Failed::into_reason))
+    }
+
+    async fn run_setting_once(
+        &self,
+        command: Command,
+    ) -> Result<std::result::Result<Vec<u8>, Failed>> {
         let finished = match self.run_with(command, b"").await {
-            Err(error) if is_not_installed(&error) => return Ok(Err(NOT_INSTALLED.to_owned())),
+            Err(error) if is_not_installed(&error) => {
+                return Ok(Err(Failed::NoAnswer(NOT_INSTALLED.to_owned())));
+            }
             Err(_) if self.until.is_some_and(|until| Instant::now() >= until) => {
                 let seconds = self.limit.as_secs();
-                return Ok(Err(format!("jj has not answered within {seconds} seconds")));
+                let reason = format!("jj has not answered within {seconds} seconds");
+                return Ok(Err(Failed::NoAnswer(reason)));
             }
             finished => finished?,
         };
         if finished.status.success() {
             return Ok(Ok(finished.stdout));
         }
-        Ok(Err(errors_of(&finished.stderr)))
+        Ok(Err(Failed::Reported(errors_of(&finished.stderr))))
     }
 
     /// Whether the `jj` of [`Self::jj`] may open the repository through `workspace`.

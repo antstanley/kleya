@@ -2,18 +2,23 @@
 
 use super::{
     bases::{read, update, update_alone, OPERATION_HEADS},
-    coord::add_head,
+    coord::{add_head, CoordOutcome},
     slice::SliceJob,
 };
 use crate::{
-    contributions::{repository::find, restore::operation_heads, trial::Trial},
+    contributions::{
+        apply::{is_locked, locked_ref, pack_refs},
+        repository::find,
+        restore::{local_refs, operation_heads},
+        trial::Trial,
+    },
     limits::{ANNOUNCED_REMOVALS_MAX, JJ_HEADS_MAX},
 };
 use space_core::{
     crypto::{s3_keys, SpaceDomainKeys},
     model::{Blake3Digest, ControlFrame, OpId},
     op_heads::OpHeadManager,
-    shared::{merge_heads, Bases, Head, HeadMerge},
+    shared::{merge_heads, Bases, Branches, Head, HeadMerge, RefName},
     vcs::JJ_GIT_TARGET_POINTER,
     Result, SpaceError,
 };
@@ -36,6 +41,52 @@ pub struct HeadsMemory {
     refused: BTreeMap<Ids, String>,
 }
 
+/// Heads that wait until the workspaces are flushed as they were when a pass read them.
+#[derive(Debug, Clone, Default)]
+pub struct WaitingHeads {
+    /// That time.
+    pub until_ns: u64,
+    /// The heads of this host.
+    pub local: Ids,
+    /// Those that the bucket had before the pass looked at the refs. The refs of later ones may
+    /// not be here.
+    pub stored: Ids,
+    /// Whether refs are still to come that the pass could not apply.
+    pub lacks_refs: bool,
+    /// Whether commits are missing that `jj` has marked on other hosts.
+    pub lacks_marked_commits: bool,
+    /// Marks of `jj` that were deleted here and that new operations can need.
+    pub deleted_marks: Branches,
+}
+
+impl WaitingHeads {
+    /// The heads of this host, as a pass has read them at `until_ns`. What it finds out about the
+    /// refs and the bucket is noted later.
+    pub fn new(until_ns: u64, local: Ids) -> Self {
+        Self {
+            until_ns,
+            local,
+            ..Self::default()
+        }
+    }
+
+    /// Note what the pass could do with the refs.
+    pub fn note_refs(&mut self, refs: &CoordOutcome) {
+        self.lacks_refs = refs.lacks_refs();
+        self.lacks_marked_commits = refs.lacks_marked_commits();
+        self.deleted_marks.clone_from(&refs.deleted_marks);
+    }
+}
+
+/// What became of the heads in the repository of this host.
+enum Applied {
+    Done,
+    /// `jj` has changed something meanwhile.
+    Changed,
+    /// Git has locked this mark, or the list of refs.
+    Locked(RefName),
+}
+
 /// How the heads were merged.
 #[derive(Debug, Clone, Default)]
 pub struct HeadsOutcome {
@@ -45,6 +96,8 @@ pub struct HeadsOutcome {
     pub is_waiting: bool,
     /// Operations of other hosts that are not here.
     pub missing: Ids,
+    /// Whether `jj` cannot use them here, probably because commits are missing.
+    pub lacks_commits: bool,
 }
 
 impl HeadsMemory {
@@ -94,14 +147,16 @@ impl SliceJob {
         Ok(heads.filter_map(|(_, id)| id.clone().ok()).collect())
     }
 
-    /// Merge the heads of this host, which are `local`, with the `stored` ones.
+    /// Merge the heads of this host with the stored ones. Those of others wait while refs are
+    /// still to come: `jj` would take a bookmark whose ref is missing or old for one that was
+    /// deleted or moved back.
     pub(super) async fn merge_heads(
         &self,
         view: &StoreView,
-        local: &Ids,
-        stored: &Ids,
+        waiting: &WaitingHeads,
         memory: &mut HeadsMemory,
     ) -> Result<HeadsOutcome> {
+        let (local, stored) = (&waiting.local, &waiting.stored);
         let mut bases: HeadBases = read(self.vfs().store(), OPERATION_HEADS)?;
         for id in memory.refused_among(local, &self.domain_keys) {
             // Whoever replaces a head deletes its record. One that does not count says nothing.
@@ -125,25 +180,56 @@ impl SliceJob {
         let missing = self.missing_operations(&merge.add).await?;
         if !missing.is_empty() {
             return Ok(HeadsOutcome {
-                problem: None,
                 is_waiting: true,
                 missing,
-            });
-        }
-        if let Some(problem) = self.try_heads(view, local, &merge, memory).await? {
-            // Nothing is removed either: the store keeps both sides, and so does this host.
-            return Ok(HeadsOutcome {
-                problem: Some(problem),
                 ..HeadsOutcome::default()
             });
         }
-        let before = local.clone();
-        let is_done = self
-            .blocking(move |vfs| apply_heads(vfs, &before, &merge))
-            .await?;
+        if waiting.lacks_refs {
+            return Ok(HeadsOutcome {
+                is_waiting: true,
+                ..HeadsOutcome::default()
+            });
+        }
+        self.use_heads(view, waiting, merge, memory).await
+    }
+
+    /// Put what `merge` found into the repository of this host, if `jj` can use it.
+    async fn use_heads(
+        &self,
+        view: &StoreView,
+        waiting: &WaitingHeads,
+        merge: HeadMerge<String>,
+        memory: &mut HeadsMemory,
+    ) -> Result<HeadsOutcome> {
+        // New operations can name a commit whose mark `jj util gc` has deleted here before they
+        // came. Without it, Git would delete the commit.
+        let (mut marks, mut lacks_commits) = (Branches::new(), false);
+        if !merge.add.is_empty() {
+            let complete = self.applier.complete(waiting.deleted_marks.clone());
+            let (here, gone) = complete.await?;
+            lacks_commits = waiting.lacks_marked_commits || !gone.is_empty();
+            marks = here;
+        }
+        let tried = self.try_heads(view, &waiting.local, &merge, (memory, lacks_commits));
+        if let Some(problem) = tried.await? {
+            // Nothing is removed either: the store keeps both sides, and so does this host.
+            return Ok(HeadsOutcome {
+                problem: Some(problem),
+                lacks_commits,
+                ..HeadsOutcome::default()
+            });
+        }
+        let before = waiting.local.clone();
+        let applied = self.blocking(move |vfs| apply_heads(vfs, &before, &merge, marks));
+        let applied = applied.await?;
         crash_point();
         Ok(HeadsOutcome {
-            is_waiting: !is_done,
+            is_waiting: !matches!(applied, Applied::Done),
+            problem: match &applied {
+                Applied::Locked(name) => Some(locked_ref(name)),
+                Applied::Done | Applied::Changed => None,
+            },
             ..HeadsOutcome::default()
         })
     }
@@ -202,13 +288,15 @@ impl SliceJob {
         Ok(())
     }
 
-    /// Why `jj` could not open the repository with the merged heads, if it could not.
+    /// Why `jj` could not open the repository with the merged heads, if it could not. One head
+    /// needs no merge, and is only tried if this host `lacks_commits` that it may name. They can
+    /// still come, so that answer is not kept.
     async fn try_heads(
         &self,
         view: &StoreView,
         local: &Ids,
         merge: &HeadMerge<String>,
-        memory: &mut HeadsMemory,
+        (memory, lacks_commits): (&mut HeadsMemory, bool),
     ) -> Result<Option<String>> {
         let heads: Ids = local.difference(&merge.remove).cloned().collect();
         let heads: Ids = heads.union(&merge.add).cloned().collect();
@@ -217,7 +305,8 @@ impl SliceJob {
                 "jj has more than {JJ_HEADS_MAX} concurrent operations"
             )));
         }
-        if heads.len() < 2 {
+        let is_merge = heads.len() > 1;
+        if heads.is_empty() || !is_merge && !lacks_commits {
             return Ok(None);
         }
         if let Some(reason) = memory.refused.get(&heads) {
@@ -226,6 +315,9 @@ impl SliceJob {
         // Users can have another `jj` than this process, or install it later. So these wait until
         // it can be asked, or until another host has merged them.
         if let Err(reason) = self.applier.tools.check_jj().await? {
+            if !is_merge {
+                return Ok(None);
+            }
             return Ok(Some(format!(
                 "concurrent operations of jj wait until they can be merged: {reason}"
             )));
@@ -234,6 +326,11 @@ impl SliceJob {
         let Err(reason) = trial.run().await? else {
             return Ok(None);
         };
+        if lacks_commits {
+            return Ok(Some(format!(
+                "jj cannot use the operations of other hosts here, so they wait: {reason}"
+            )));
+        }
         let reason = format!(
             "jj cannot merge the operations of other hosts with those of this one, so they are \
              set aside: {reason}"
@@ -248,8 +345,15 @@ pub(super) fn operation_path(id: &str) -> String {
     format!(".jj/repo/op_store/operations/{id}")
 }
 
-/// Add heads, and then remove others. Returns `false` if `jj` has changed them since `before`.
-fn apply_heads(vfs: &SpaceVfs, before: &Ids, merge: &HeadMerge<String>) -> Result<bool> {
+/// Add heads with the `marks` that this host lacks, and then remove others, unless `jj` has changed
+/// the heads since `before`.
+fn apply_heads(
+    vfs: &SpaceVfs,
+    before: &Ids,
+    merge: &HeadMerge<String>,
+    mut marks: Branches,
+) -> Result<Applied> {
+    let mut locked = None;
     let changed = vfs.change_shared(|change| {
         if operation_heads(change)? != *before {
             return Ok(None);
@@ -258,6 +362,19 @@ fn apply_heads(vfs: &SpaceVfs, before: &Ids, merge: &HeadMerge<String>) -> Resul
             if !change.exists(&format!("repo/{}", operation_path(id)))? {
                 return Ok(None);
             }
+        }
+        if !marks.is_empty() {
+            let here = local_refs(change)?.refs;
+            marks.retain(|name, _| !here.contains_key(name));
+        }
+        for name in marks.keys() {
+            if is_locked(change, [name.as_str()])? {
+                locked = Some(name.clone());
+                return Ok(None);
+            }
+        }
+        if !marks.is_empty() {
+            pack_refs(change, &marks, &BTreeMap::new())?;
         }
         let target = format!("{JJ_REPO}/store/git_target");
         if !change.exists(&target)? {
@@ -281,5 +398,9 @@ fn apply_heads(vfs: &SpaceVfs, before: &Ids, merge: &HeadMerge<String>) -> Resul
         })
         .map(Some)
     });
-    Ok(changed?.is_some())
+    Ok(match (changed?, locked) {
+        (Some(()), _) => Applied::Done,
+        (None, Some(name)) => Applied::Locked(name),
+        (None, None) => Applied::Changed,
+    })
 }

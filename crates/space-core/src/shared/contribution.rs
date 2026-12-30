@@ -14,7 +14,7 @@
 use super::{
     classify_repo_path,
     ref_merge::copy_ref,
-    refs::{clashes, resolve},
+    refs::{clashes, resolve, JJ_KEPT},
     Oid, PackPart, RefFiles, RefMap, RefName, RefValue, RepoPath, CONTRIBUTED_REFS,
 };
 use crate::{
@@ -42,8 +42,6 @@ const SHOWN_HEAD: &str = "head";
 const TAGS: &str = "refs/tags/";
 /// Where Git keeps what it knows of the refs of remotes.
 const REMOTES: &str = "refs/remotes/";
-/// Where `jj` names each of its commits, so that Git does not delete it: `refs/jj/keep/<commit>`.
-const JJ_KEPT: &str = "refs/jj/keep/";
 
 /// A contributed Git pack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

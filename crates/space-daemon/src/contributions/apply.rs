@@ -167,6 +167,15 @@ pub(crate) fn missing_commits(name: &RefName) -> String {
     )
 }
 
+/// Says that the shared ref `name` waits, because Git has locked it or the list of refs.
+pub(crate) fn locked_ref(name: &RefName) -> String {
+    format!(
+        "the shared '{name}' is not applied, because a Git command has locked it, and new \
+         operations of jj wait for it. If no such command is running, delete \
+         'repo/.git/{name}.lock' and 'repo/.git/packed-refs.lock'"
+    )
+}
+
 /// How a file of a snapshot is stored.
 struct Stored {
     payload: InodePayload,
@@ -1088,7 +1097,7 @@ pub(crate) fn change_refs(
 /// names there. Thousands of files would take longer to write and to read.
 ///
 /// `peeled` has what each object leads to that a tag can be.
-pub(super) fn pack_refs(
+pub(crate) fn pack_refs(
     change: &mut SharedChange<'_>,
     refs: &Branches,
     peeled: &BTreeMap<Oid, Oid>,
