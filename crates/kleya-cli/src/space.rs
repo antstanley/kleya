@@ -1014,16 +1014,22 @@ fn build_attach_grant_request(
     enrolled: SpaceIpcResponse,
     options: &AttachOptions,
 ) -> Result<(SpaceGrant, SpaceIpcRequest)> {
-    let SpaceIpcResponse::EnrollInfo {
-        endpoint_id,
-        member_public_key,
-        mlkem768_encaps_key_b64,
-        ..
-    } = enrolled
-    else {
-        return Err(Error::Io(io::Error::other(
-            "expected EnrollInfo response from kleya-spaced",
-        )));
+    let (endpoint_id, member_public_key, mlkem768_encaps_key_b64) = match enrolled {
+        SpaceIpcResponse::EnrollInfo {
+            endpoint_id,
+            member_public_key,
+            mlkem768_encaps_key_b64,
+            ..
+        } => (endpoint_id, member_public_key, mlkem768_encaps_key_b64),
+        SpaceIpcResponse::Error { code, reason } => {
+            let space = owner.config.space_name.as_str();
+            return Err(map_space_ipc_error(code, space, None, reason));
+        }
+        _ => {
+            return Err(Error::Io(io::Error::other(
+                "expected EnrollInfo response from kleya-spaced",
+            )))
+        }
     };
     let now = now_unix()?;
     let ttl_secs = options

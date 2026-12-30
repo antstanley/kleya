@@ -64,6 +64,7 @@
 - **`kleya space status` says `state=incomplete`** in place of `clean` if commits of shared branches are missing on this host, and what to do. `last_applied` stays at the time when everything was there, and `kleya status` reports a problem after five minutes. A script that waits for `clean` should end at `incomplete` too, because nothing of this host waits then. An older `kleya` cannot read the new state, so update your own machine before the Nodes. See [Troubleshooting](docs/troubleshooting.md#commits-of--are-missing-here-and-in-the-shared-data).
 - A copy of a diverged branch whose commits are missing no longer keeps other branches from moving.
 - **`kleya space attach --copy` names the commands that help** if the `kleya-spaced` on the Node is too old for local copies. Before, it named `kleya node update`, which does not replace that program.
+- **`kleya space attach` and `mount` say why the `kleya-spaced` of a Space gives no keys for a grant**, with the exit code for that reason. Before, they said only `expected EnrollInfo response from kleya-spaced`.
 
 ### Fixed: Nodes
 

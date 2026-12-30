@@ -168,6 +168,10 @@ async fn serve_kleyad(
                 lookups.fetch_add(1, Ordering::SeqCst);
                 reply(CoreFrame::Capabilities { capabilities })
             }
+            BusRequest::RemoteCoreRequest {
+                frame: CoreFrame::EnableCapability { .. },
+                ..
+            } => reply(CoreFrame::Ok),
             other => panic!("unexpected request {other:?}"),
         };
         let is_lookup = !matches!(
@@ -347,6 +351,31 @@ async fn an_attach_goes_on_with_a_node_whose_status_cannot_be_read() {
     let out = out.exits(0);
     assert!(names_both(&out) && out.stderr.contains("so it gets a new grant"));
     assert_eq!(asked.grants.len(), 1);
+}
+
+/// The reason is not hidden, and the daemon of this host is not taken for that of the Node.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_attach_says_why_the_daemon_does_not_enroll() {
+    let bench = Bench::new().await;
+    let member = bench.member().await;
+    let machine = &bench.machine;
+    machine.bind("box-1", &member, HostBindingState::Paired);
+    let attach = ["attach", "alpha", "--node", "box-1", "--ws", "main"];
+    let same = Listed::Build(LOCAL_REVISION);
+    // The build is looked up for the status and for the enrollment.
+    for (reason, listed, code, lookups) in [
+        ("no identity", Listed::Build(OTHER), 2, 0),
+        (UNKNOWN, same, 2, 2),
+        (UNKNOWN, Listed::Build(OTHER), 74, 2),
+    ] {
+        let daemons = Daemons::start(machine, &invalid(reason), Some(listed));
+        let out = machine.run(&attach).await.exits(code);
+        assert_eq!(names_both(&out), code == 74, "{out:?}");
+        assert!(code == 74 || out.stderr.contains(reason), "{out:?}");
+        assert!(!out.stderr.contains("expected EnrollInfo"), "{out:?}");
+        assert_eq!(daemons.lookups(), lookups, "{out:?}");
+        daemons.stop().await;
+    }
 }
 
 /// `kleya node update` does not send `kleya-spaced`, so it would change nothing here.
