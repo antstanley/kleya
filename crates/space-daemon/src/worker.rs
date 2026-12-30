@@ -9,8 +9,8 @@ use crate::{
     gc::run_gc,
     prefix::{first_in_use, state_for},
     records::{
-        open_manifest, put_sealed, read_commit_object, verify_commit_object, S3CommitRecords,
-        MANIFEST_AAD,
+        open_manifest, put_sealed, read_commit_object, verify_commit_object, CommitVerdict,
+        S3CommitRecords, MANIFEST_AAD,
     },
     recover::{recover_check, recover_copied},
     repair::{plan_lease_repair, repair_lease, RepairRequest},
@@ -386,7 +386,7 @@ async fn run_verify_commit(
         store: &opened.store,
         authority,
     };
-    let (cert_id, author) = verify_commit_object(
+    let verdict = verify_commit_object(
         &raw,
         &authority.space_id,
         authority.root_public_key,
@@ -394,10 +394,13 @@ async fn run_verify_commit(
         &records,
     )
     .await?;
-    Ok(WorkerResponse::CommitVerified {
-        verified: true,
-        cert_id,
-        author,
+    Ok(match verdict {
+        CommitVerdict::Verified { cert_id, author } => WorkerResponse::CommitVerified {
+            verified: true,
+            cert_id,
+            author,
+        },
+        CommitVerdict::NotVerified { reason } => WorkerResponse::CommitNotVerified { reason },
     })
 }
 

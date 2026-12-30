@@ -232,7 +232,8 @@ impl S3ObjectStore {
         }))
     }
 
-    /// Map a failed `GetObject` onto `Ok(None)` for a missing object, or a storage error.
+    /// Map a failed `GetObject` onto `Ok(None)` for a missing object, or a storage error. A bucket
+    /// that is not there says nothing about the object.
     fn found(
         &self,
         sent: std::result::Result<GetObjectOutput, GetFailure>,
@@ -240,8 +241,9 @@ impl S3ObjectStore {
         match sent {
             Ok(resp) => Ok(Some(resp)),
             Err(err)
-                if http_status(&err) == Some(404)
-                    || matches!(service_error_code(&err), Some("NoSuchKey" | "NotFound")) =>
+                if service_error_code(&err) != Some("NoSuchBucket")
+                    && (http_status(&err) == Some(404)
+                        || matches!(service_error_code(&err), Some("NoSuchKey" | "NotFound"))) =>
             {
                 Ok(None)
             }

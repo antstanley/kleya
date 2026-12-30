@@ -252,6 +252,7 @@ pub(super) async fn change(args: &LibraryUseArgs, cancel: &CancellationToken) ->
     } else {
         result.print_change()?;
     }
+    result.warn_of_loose_files();
     match &done {
         Some(done) if done.path.is_some() => advice::on_project(done, args.none),
         Some(done) => advise(&done.used, &machine, args),

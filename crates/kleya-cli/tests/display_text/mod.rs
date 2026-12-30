@@ -556,6 +556,42 @@ async fn the_author_of_a_verified_commit_is_escaped() {
     assert!(out.contains(READABLE) && out.contains("\\u202e"), "{out}");
 }
 
+/// Its reason can name objects of the bucket.
+#[tokio::test]
+async fn a_commit_that_is_not_verified_ends_with_1_and_its_reason() {
+    let host = Host::new();
+    let reason = hostile();
+    let refused = SpaceIpcResponse::CommitNotVerified {
+        reason: reason.clone(),
+    };
+    let args = ["space", "verify-commit", "demo", "HEAD"];
+    let (code, out, err) = host.ask_space(value(&refused), &args).await;
+    assert_eq!((code, out.lines().count(), err.as_str()), (1, 1, ""));
+    assert_safe(&out);
+    assert!(
+        out.starts_with("verified=false reason=") && out.contains(READABLE),
+        "{out}"
+    );
+    let args = ["space", "verify-commit", "demo", "HEAD", "--json"];
+    let (code, out, _) = host.ask_space(value(&refused), &args).await;
+    let told: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let expected = json!({
+        "verified": false, "cert_id": null, "author": null, "reason": reason,
+    });
+    assert_eq!((code, &told["data"]), (1, &expected));
+
+    // What could not be checked is no verdict.
+    for (code, exit) in [
+        (SpaceIpcErrorCode::Io, 74),
+        (SpaceIpcErrorCode::NotFound, 3),
+    ] {
+        let reason = "no commit".into();
+        let failed = SpaceIpcResponse::Error { code, reason };
+        let (code, out, _) = host.ask_space(value(&failed), &args).await;
+        assert_eq!((code, out.as_str()), (exit, ""));
+    }
+}
+
 #[tokio::test]
 async fn an_invalid_reply_of_a_space_is_neither_quoted_nor_taken_for_a_stopped_one() {
     let host = Host::new();

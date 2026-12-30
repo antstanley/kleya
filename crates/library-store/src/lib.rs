@@ -170,6 +170,7 @@ impl<'a> LibraryStore<'a> {
         plan.items.extend(conflicts);
         plan.compare_machine(library, &next, machine);
         let outcome = outcome_of(old.as_ref(), &next, &plan, options.dry_run);
+        let loose_files = plan::loose_files(&self.home, &next)?;
         let mut attached = old.clone();
         if outcome == LibraryOutcome::Changed {
             let seen = std::mem::take(&mut plan.seen);
@@ -178,6 +179,7 @@ impl<'a> LibraryStore<'a> {
                 .0;
         }
         let mut report = report(outcome, attached.as_ref(), &plan.items);
+        report.loose_files = loose_files;
         self.add_needs(&mut report, library, path);
         Ok(report)
     }
@@ -249,6 +251,7 @@ impl<'a> LibraryStore<'a> {
         };
         let plan = self.compare(Some(&record), Some(&record), false)?;
         let mut report = report(LibraryOutcome::Status, Some(&record), &plan.items);
+        report.loose_files = plan::loose_files(&self.home, &record)?;
         if let Stored::Whole(library) = self.contents().load(&record.digest)? {
             // A Library that this version refuses is one that it would write differently.
             report.stale = self
@@ -483,6 +486,7 @@ fn report(outcome: LibraryOutcome, attached: Option<&Record>, items: &Items) -> 
         missing_commands: Vec::new(),
         credentials_needed: Vec::new(),
         credentials_expire: None,
+        loose_files: Vec::new(),
     }
 }
 

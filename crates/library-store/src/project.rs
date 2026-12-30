@@ -382,6 +382,7 @@ impl<'a> ProjectSet<'a> {
         }
         let mut report = report(LibraryOutcome::Status, Some(&whole), &plan.items);
         report.stale = stale;
+        report.loose_files = plan::loose_project_files(&store.home, &record)?;
         if let Stored::Whole(library) = &stored {
             store.add_needs_here(&mut report, library, &set.harnesses, around.search_path);
         }

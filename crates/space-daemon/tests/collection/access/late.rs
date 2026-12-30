@@ -418,13 +418,41 @@ async fn commits_count_if_their_attestation_was_stored_before_the_revocation() {
         }
         for (rev, verifies) in [(&old, !is_late), (&between, true), (&new, true)] {
             let answer = machine.ask_current(|m, state| verify(m, state, rev)).await;
-            let is_verified = matches!(
-                &answer,
-                Ok(WorkerResponse::CommitVerified { verified: true, .. })
-            );
-            assert_eq!(is_verified, verifies, "{rev} {is_late}: {answer:?}");
+            let is_expected = match &answer {
+                Ok(WorkerResponse::CommitVerified { verified, .. }) => *verified && verifies,
+                Ok(WorkerResponse::CommitNotVerified { .. }) => !verifies,
+                _ => false,
+            };
+            assert!(is_expected, "{rev} {is_late}: {answer:?}");
         }
     }
+
+    // A verdict of a moment ago is none if the access record was replaced meanwhile.
+    let mut number = 0;
+    loop {
+        let state = machine.current().await.unwrap();
+        let (other, hit) = (Machine::new(&lab), Arc::new(Mutex::new(false)));
+        let was_hit = Arc::clone(&hit);
+        machine.line.before(number, move || async move {
+            let mut other = other;
+            other.publish(None, true).await.unwrap();
+            *was_hit.lock().unwrap() = true;
+        });
+        let answer = machine.ask(verify(&machine, &state, &old)).await.unwrap();
+        if !*hit.lock().unwrap() {
+            assert!(
+                matches!(answer, WorkerResponse::CommitNotVerified { .. }),
+                "{answer:?}"
+            );
+            break;
+        }
+        assert!(
+            matches!(answer, WorkerResponse::AccessChanged { .. }),
+            "at {number}: {answer:?}"
+        );
+        number += 1;
+    }
+    assert!(number > 2, "{number}");
 
     // Git is told the earlier end of the old key, and the certificates' own end of the new ones.
     let ends = |text: &str| -> Vec<String> {
