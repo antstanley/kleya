@@ -1,6 +1,6 @@
 # Change: Update all of Kleya on a Node with one command
 
-**Status:** Proposed · **Date:** 2026-12-30 · **Owner:** Kleya maintainers · **Target:** cli, core
+**Status:** Accepted · **Date:** 2026-12-30 · **Owner:** Kleya maintainers · **Target:** cli, core
 
 `kleya node update HANDLE` will bring every Kleya binary that a Node has to the build of this `kleya`, and not only `kleyad` and `kleya-noded`. The Node will say which system it has and which binaries. `kleya` will then download the files for it from its own release, check them, and push only those that differ. So a Mac can update a Linux Node without any option. For a development build, `--from DIR` names a directory with the binaries. The command shows a plan and asks before it changes anything. It never ends a mounted Space: it says which ones go on with the earlier `kleya-spaced`, and how to move them.
 
@@ -10,7 +10,7 @@
 
 `kleya node update` replaces two of the binaries on a Node. The `kleya` that programs on the Node use stays at the build of the launch, and so does `kleya-spaced`. Some features then fail until the Node is launched again, such as [secrets for a program](../11-credentials-and-sso.md#secrets-for-programs) with `--space`, and a Space gets a newer `kleya-spaced` only with a second command.
 
-Both commands send files from the operator's own machine. On a Mac these do not run on a Linux Node. The operator has to download two archives, unpack them and name each file. For `kleya-spaced` there is not even an option, so `kleya cap update spaces --node` fails from a Mac. All of this happens after each `kleya update`, because a Node of another build refuses every other command.
+Both commands send files from the operator's own machine. On a Mac these do not run on a Linux Node. The operator has to download two archives, unpack them and name each file. For `kleya-spaced` there is not even an option, so `kleya cap update spaces --node` fails from a Mac. With a further command, `kleya node exec HANDLE -- kleya update`, the Node can fetch its `kleya` and `kleya-spaced` itself, if it reaches the release server. All of this happens after each `kleya update`, because a Node of another build refuses every other command.
 
 ---
 
@@ -529,7 +529,7 @@ Overlaps with other change specs. None has to come first:
 
 - **[Notice hosts of a Space with an older Kleya](2026-12-30-space_versions.md)** prints `kleya cap update spaces --node <node>` for an outdated Space on a Node, in the block on `outdated` and in the errors that name both builds. With pull request 2 this becomes `kleya node update <node>`. The rest of its three commands stays. That spec also records the decision of the owner that led to this one. Whichever is merged second changes the text and the code. How hosts of different builds treat each other is settled there and not here.
 - **[Let agents go on without the caller](2026-12-26-node_agent_jobs.md)** quotes "Restarting `kleyad` ends open sessions on the Node. Mounted Spaces keep running." and adds that tasks go on. If this change is merged first, that sentence belongs in "Programs and Spaces during the update", and the question names only programs that are no tasks. Its supervisor is the file of `kleya-noded`, which a running task keeps.
-- **[Keep a lack of memory inside one session](2026-12-26-node_session_limits.md)** asks whether `kleya node update` should bring units too. See the open question below.
+- **[Keep a lack of memory inside one session](2026-12-26-node_session_limits.md)** asks whether `kleya node update` should bring units too. See the decision below.
 - **[Say what a launch waits for](2026-12-26-launch_progress.md)** and **[See the state of all Nodes at once](2026-12-26-node_health.md)** name `kleya node update` in messages that stay right. Both use `Park`, whose answer only gets a field.
 - **[Shared cache of compiled results](2026-12-26-spaces_cache.md)** and **[Start an agent on a Node in one step](2026-12-26-node_agents.md)** say that a Node keeps the `kleya` of its launch. After pull request 2 an update is enough. So does the guide in **[AWS resource setup](2026-12-26-aws_resource_setup.md)**, on launching development builds.
 - **[More AWS compute backends](2026-12-26-aws_compute_backends.md)** runs units without systemd. There `kleyad` asks its supervisor whether it has the unit of `kleya-noded`, and gives no `refusal` if it has. Its copy of `kleyad` that belongs to root is not updated, as that spec says.
@@ -556,10 +556,11 @@ Overlaps with other change specs. None has to come first:
 - *All six release binaries.* **Also `kleya-node-aws`, if it is there.** A machine that is a Node and a workstation would otherwise have a new `kleya` and an old plugin, which refuse each other.
 - *Nothing is installed that was not there.* **An update adds no capability.** What a Node can do is chosen at its launch.
 - *Downloads are not kept.* **A temporary directory.** A repeated command needs only what still differs.
+- *Mounted Spaces.* **The command prints how to remount them, and does not do it.** The owner agreed. To do it, `kleya` would have to know the options of the last attach, and may not take them from the Node, whose answer is only a claim.
+- *One Node at a time.* **No option for all paired Nodes yet.** The owner agreed. It would have to be settled what happens with Nodes that do not answer or have ended, whether one question is enough for all, and what the exit code says if some fail. A loop in the shell with `--yes` does it, and `kleya status` shows which Nodes are left. If it comes, it should follow the rules of [`kleya terminate --ended`](2026-12-30-ended_nodes.md).
+- *Units, the sudo rule and the restore scripts.* **They stay.** They are written at the first boot and belong to root, and `kleyad` may not write them. A change that needs a new unit says so in the changelog, and the Node is launched again. A second right as root on each Node is too much for this.
+- *Compression.* **Binaries travel as they are, until it is measured.** The archives of a release have less than a third of the size of the files. The last check on a real Node measures the time. `kleya/node/1` has zstd already, and the receiver of `kleyad` would need a limit on the unpacked size.
 
 **Open questions**
 
-- *Should there be an option that remounts Spaces?* It would unmount each Space of the Node, stop if that fails, and attach it again with a new grant. For this `kleya` has to know the options of the last attach, and may not take them from the Node, whose answer is only a claim. *Recommendation:* not in this change. The two commands are printed, and an operator who has to run them often will say so.
-- *Should one command update all paired Nodes?* Pushing is the smaller part. It has to be settled what happens with Nodes that do not answer or have ended, whether one question is enough for all, and what the exit code says if some fail. *Recommendation:* not in this change. A loop in the shell with `--yes` does it, and `kleya status` shows which Nodes are left. If it comes, it should follow the rules of [`kleya terminate --ended`](2026-12-30-ended_nodes.md).
-- *Should the update also bring systemd units, the sudo rule and the restore scripts?* They are written at the first boot and belong to root, and `kleyad` may not write them. *Recommendation:* no. A change that needs a new unit says so in the changelog, and the Node is launched again. A second right as root on each Node is too much for this.
-- *Should binaries travel compressed?* The archives of a release have less than a third of the size of the files. *Recommendation:* measure first, with the last check on a real Node. `kleya/node/1` has zstd already, and the receiver of `kleyad` would need a limit on the unpacked size.
+- None.
