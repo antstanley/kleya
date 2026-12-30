@@ -188,6 +188,7 @@ impl Host {
             heartbeats_on_request: false,
             flushes_in_background: is_live,
             follows_contributions: is_live,
+            space_format: space_core::limits::SPACE_FORMAT,
             cache_home: Some(home.path().join("cache")),
         };
         let daemon = start(options, CancellationToken::new()).unwrap();

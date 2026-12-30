@@ -81,6 +81,8 @@ fn next_after(error: &SpaceError, attempt: u32) -> Next {
         SpaceError::GrantRevoked { .. }
         | SpaceError::GrantExpired { .. }
         | SpaceError::Unauthorized { .. } => Next::Refuse(NfsStat3::Acces),
+        // As on a host whose grant is limited, until Kleya is updated here.
+        SpaceError::Outdated(_) => Next::Refuse(NfsStat3::RoFs),
         SpaceError::AccessChanged | SpaceError::UnknownKeyId { .. } => Next::ReadAccess,
         // What another host has stored can be read at once. If several go on writing, each of
         // them waits for a random time.
@@ -222,6 +224,10 @@ impl NameCalls {
             };
             let pause = match next_after(&error, attempt) {
                 Next::Refuse(stat) => {
+                    if matches!(error, SpaceError::Outdated(_)) {
+                        // The next pass has the workspaces take over what waits.
+                        daemon.publications.ask();
+                    }
                     warn!(%error, "a change in shared/ failed");
                     return refused(stat);
                 }

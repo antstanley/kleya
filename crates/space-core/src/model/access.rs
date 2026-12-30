@@ -304,6 +304,11 @@ pub struct AccessMember {
     pub expires_at: u64,
     /// Generation that it holds.
     pub key_id: KeyId,
+    /// Build of its `kleya-spaced`, if it says so.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub revision: Option<String>,
+    /// Newest format of the shared data that it knows. The first one if it does not say so.
+    pub format: u32,
 }
 
 /// One live member, as listed by `kleya space members --json`.
@@ -325,4 +330,11 @@ pub struct SpaceMember {
     pub expires_at: u64,
     /// Whether it holds the current keys.
     pub current_keys: bool,
+    /// Build of its `kleya-spaced`, if it says so.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub revision: Option<String>,
+    /// Newest format of the shared data that it knows. The first one if it does not say so.
+    pub format: u32,
+    /// Whether that is lower than the format of the Space.
+    pub outdated: bool,
 }

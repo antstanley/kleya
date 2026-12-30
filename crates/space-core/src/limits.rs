@@ -502,6 +502,31 @@ pub const EPOCH_DIGITS_MAX: usize = 20;
 /// seconds since its last write (1 day).
 pub const ARTIFACT_STAGED_AGE_MAX_SECONDS: u64 = 86_400;
 
+/// Newest format of the data that hosts of a Space store for each other which this build knows.
+///
+/// A change raises it by one if a host without the change could lose, hide, damage or wrongly
+/// publish something. "Data that hosts share" in `.specs/development-guidelines.md` has the rule.
+///
+/// | Format | Raised by |
+/// |---|---|
+/// | 1 | v0.1.0-rc.9 and before |
+/// | 2 | Everything between v0.1.0-rc.9 and this record |
+///
+/// What a host with an older format would do with data of a newer one:
+///
+/// - 2: publish the work of other hosts, which is at `refs/space/` now, as its own. Leave tags and
+///   remote-tracking refs of a workspace behind. Delete refs that keep commits which `jj` on
+///   another host still needs. Not read a presence with `revision` and `format`.
+pub const SPACE_FORMAT: u32 = 2;
+/// Longest `revision` in a presence, in bytes of printable ASCII.
+pub const PEER_REVISION_BYTES_MAX: usize = 64;
+/// Format of a Space without a `SpaceFormat` record.
+pub const SPACE_FORMAT_FIRST: u32 = 1;
+/// Largest `format.signed` that is read, in bytes (16 KiB).
+pub const FORMAT_RECORD_BYTES_MAX: usize = 16_384;
+/// Attempts to raise the format of a Space when another change comes first.
+pub const FORMAT_ATTEMPTS_MAX: u32 = 5;
+
 /// Longest path of the signing program in an `exec-env` request, in bytes (`PATH_MAX` of Linux).
 pub const SIGN_PROGRAM_BYTES_MAX: usize = 4096;
 
@@ -605,6 +630,9 @@ const _: () = assert!(PACKLET_PREFIX_BYTES == 4 + 4 + AEAD_SALT_BYTES + KEY_ID_B
 // A host that polls notices a change before a record it could have signed meanwhile is too old.
 const _: () = assert!(ACCESS_POLL_SECONDS < RECORD_TIME_SKEW_SECONDS);
 const _: () = assert!(ACCESS_BRANCHES_MAX < KEY_GENERATIONS_MAX);
+const _: () = assert!(SPACE_FORMAT > SPACE_FORMAT_FIRST);
+// The store may cut off a longer object after `ACCESS_RECORD_BYTES_MAX`.
+const _: () = assert!(FORMAT_RECORD_BYTES_MAX < ACCESS_RECORD_BYTES_MAX);
 // Each generation can have its entry, and there is room for several recoveries.
 const _: () = assert!(KEY_GENERATIONS_MAX + 4 * (ACCESS_REMOVED_MAX + 1) <= ACCESS_REVOCATIONS_MAX);
 const _: () = assert!(REF_COMPONENT_BYTES_MAX + ".lock".len() == FILE_NAME_BYTES_MAX);

@@ -39,7 +39,7 @@ fn marked(slice: SharedSlice, mark: RootMark) -> Ask {
 }
 
 impl Lab {
-    async fn ask_roots_over(
+    pub(super) async fn ask_roots_over(
         &self,
         line: &Arc<Line>,
         ask: Ask,

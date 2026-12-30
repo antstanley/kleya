@@ -3,6 +3,7 @@
 use crate::bindings::is_manual;
 use crate::bus::state_at;
 use crate::caller::Kleya;
+use crate::space::Program;
 use kleya_core::{util::shell_word, PluginName};
 use space_core::model::SpaceName;
 use std::fmt::Write as _;
@@ -28,6 +29,8 @@ pub(super) struct Place<'a> {
     /// Where the daemon of this host says that the Space was mounted, if not at the usual place.
     pub(super) mountpoint: Option<&'a str>,
     pub(super) form: Form,
+    /// Whether the host can run the programs of this one. True for this host.
+    pub(super) runs_ours: bool,
 }
 
 impl Place<'_> {
@@ -62,6 +65,33 @@ impl Place<'_> {
             (_, false) => "ask its owner to run kleya space attach for this host again, \
                            with all options that it had"
                 .to_owned(),
+        }
+    }
+
+    /// How the host gets a newer `kleya-spaced` for `space`. `changes_wait` says whether it has
+    /// shared changes, without which a plain unmount fails.
+    pub(super) fn update(&self, space: &SpaceName, changes_wait: bool) -> String {
+        let option = if changes_wait { " --offline" } else { "" };
+        match (self.node, self.is_configured) {
+            (Some(node), true) => {
+                let runs_ours = self.runs_ours;
+                let update = Program { node, runs_ours }.command();
+                let node = shell_word(node);
+                format!(
+                    "To update it, run {update}, then {Kleya} node exec {node} -- kleya space \
+                     unmount {space}{option}, then {}",
+                    self.renew(space).trim_start_matches("run ")
+                )
+            }
+            (None, true) => format!(
+                "To update it, run {Kleya} update, then {Kleya} space unmount {space}{option}, \
+                 then {}",
+                self.renew(space).trim_start_matches("run ")
+            ),
+            (_, false) => format!(
+                "To update it, {}, after an update of Kleya there",
+                self.renew(space)
+            ),
         }
     }
 
@@ -114,6 +144,7 @@ mod tests {
             is_configured: false,
             mountpoint: None,
             form: Form::Mounted,
+            runs_ours: true,
         };
         assert_eq!(place.space_command("status", &space), None);
         assert!(!place.renew(&space).contains("work"));
@@ -142,6 +173,7 @@ mod tests {
             is_configured: true,
             mountpoint: None,
             form: Form::Copied,
+            runs_ours: true,
         };
         assert_eq!(
             place(Some("dev")).renew(&space),
@@ -161,6 +193,7 @@ mod tests {
             is_configured: true,
             mountpoint,
             form: Form::Mounted,
+            runs_ours: true,
         };
         assert_eq!(place(None).renew(&space), "run kleya space mount work");
         let elsewhere = place(Some("/mnt/my work")).renew(&space);
@@ -168,6 +201,25 @@ mod tests {
             elsewhere,
             "run kleya space mount work --mountpoint '/mnt/my work'"
         );
+    }
+
+    #[test]
+    fn a_node_of_another_system_fetches_its_update_itself() {
+        let space = SpaceName::new("work").unwrap();
+        let place = Place {
+            node: Some("dev"),
+            is_configured: true,
+            mountpoint: None,
+            form: Form::Mounted,
+            runs_ours: false,
+        };
+        let text = place.update(&space, true);
+        let commands = format!(
+            "run kleya node exec dev -- kleya update --yes --version {}, then kleya node exec dev \
+             -- kleya space unmount work --offline, then kleya space attach work --node dev",
+            env!("CARGO_PKG_VERSION")
+        );
+        assert!(text.contains(&commands), "{text}");
     }
 
     #[test]

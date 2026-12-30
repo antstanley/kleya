@@ -221,7 +221,7 @@ A failure concerns its workspace alone, and the Space is mounted all the same. `
 
 ## Place of the local store
 
-`<state_dir>/<space>/` is at the same path for every program that the owner starts. It holds the lock, `lease-marks.json`, `access.signed` and `store-location.json` ([`StoreLocation`](canonical-types.schema.json)). Only `store/` can lie elsewhere. The marks outlive a store and protect against an older bucket, so they do not depend on a disk that can be unplugged. The keys of the Space are in its key store and never move.
+`<state_dir>/<space>/` is at the same path for every program that the owner starts. It holds the lock, `lease-marks.json`, `access.signed`, `format.signed` and `store-location.json` ([`StoreLocation`](canonical-types.schema.json)). Only `store/` can lie elsewhere. The marks outlive a store and protect against an older bucket, so they do not depend on a disk that can be unplugged. The keys of the Space are in its key store and never move.
 
 The store is in `<dir>/<space>/store/`. `<dir>` is `store_dir` of the [configuration](../../03-configuration.md#canonical-schema), and `<state_dir>` without one. `<dir>/<space>/` is the **place** of the store, and `<state_dir>/<space>/` the default place. A `store_dir` that names `<state_dir>` means the default place as well, so that one Space can stay there while the others do not.
 

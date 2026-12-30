@@ -719,9 +719,9 @@ async fn a_store_that_stops_answering_ends_a_collection() {
         );
         assert!(err.to_string().contains("no answer within 60 s"), "{err}");
         // One renewal, one more before a deletion is sent again, and the release. Afterwards the
-        // worker looks for a newer access record that would explain the failure.
+        // worker looks for a newer access record and a newer format, which would explain it.
         let limit = GIT_LOCK_RENEW_SECONDS + 3 * RECORD_PUT_TIMEOUT_SECONDS;
-        let limit = Duration::from_secs(limit) + ACCESS_READ_TIMEOUT;
+        let limit = Duration::from_secs(limit) + 2 * ACCESS_READ_TIMEOUT;
         assert!(started.elapsed() <= limit, "{op:?}");
     }
 }

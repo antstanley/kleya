@@ -111,6 +111,7 @@ async fn repair(
     findings.iter().for_each(output::hint);
     confirm_on_terminal(describe_question(&plans, name), cancel).await?;
 
+    owner.raise_own_format(cancel).await?;
     let current = owner.current(cancel).await?;
     let confirmed = root_plans_digest(&plans).map_err(map_space_err)?;
     let request = request(owner, current, options, Some(confirmed))?;

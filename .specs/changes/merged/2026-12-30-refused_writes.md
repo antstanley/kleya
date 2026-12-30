@@ -195,7 +195,7 @@ The variants `status` and `unmounted` of `SpaceIpcResponse` get two optional pro
 2. Fold the Type changes into the schema of the spaces.
 3. Set the status here to `Merged`, add the date, move this file to `merged/`, adjust its links, and move its entry in `.specs/README.md`.
 
-- **[See the state of all Nodes at once](../2026-12-26-node_health.md)** and [Notice hosts of a Space with an older Kleya](https://github.com/antstanley/kleya/pull/162) change other rows of the table of problems. The order does not matter.
+- **[See the state of all Nodes at once](../2026-12-26-node_health.md)** and [Notice hosts of a Space with an older Kleya](2026-12-30-space_versions.md) change other rows of the table of problems. The order does not matter.
 
 ---
 

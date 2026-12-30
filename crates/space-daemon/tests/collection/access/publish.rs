@@ -525,6 +525,7 @@ async fn store_presence(
         vec![],
         key_id,
         encaps_key,
+        None,
         lab.clock.now_unix(),
     );
     let key = s3_keys::peer_presence(&auth.keys, &endpoint);

@@ -395,6 +395,8 @@ kleya space attach work --node dev --ws agent-1
 
 If the Node cannot download the files, launch it again instead.
 
+If several machines share a Space, begin with the one that has its root key. [Update the hosts of a Space](spaces.md#update-the-hosts-of-a-space) says why, and what happens on a machine that is still old.
+
 ## Next steps
 
 - [Nodes](nodes.md): larger machines, jobs, memory limits, and more about your own machines

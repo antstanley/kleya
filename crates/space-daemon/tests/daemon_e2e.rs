@@ -317,6 +317,7 @@ fn spawn_daemon(
         heartbeats_on_request: false,
         flushes_in_background: false,
         follows_contributions: false,
+        space_format: space_core::limits::SPACE_FORMAT,
     };
     start(opts, CancellationToken::new()).unwrap()
 }
@@ -1432,6 +1433,7 @@ fn daemon_options(
         clock,
         flushes_in_background: false,
         follows_contributions: false,
+        space_format: space_core::limits::SPACE_FORMAT,
         heartbeats_on_request: true,
     }
 }
@@ -2119,6 +2121,7 @@ async fn duplicate_space_daemon_lock_peer_presence_cleanup_and_reader_gc_rejecte
         heartbeats_on_request: false,
         flushes_in_background: false,
         follows_contributions: false,
+        space_format: space_core::limits::SPACE_FORMAT,
     };
     assert!(start(dup_opts, CancellationToken::new()).is_err());
 

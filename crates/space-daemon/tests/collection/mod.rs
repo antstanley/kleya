@@ -15,7 +15,7 @@ use space_core::{
         HybridSigningKeyPair, SpaceDomainKeys,
     },
     fakes::{FakeClock, InMemoryObjectStore},
-    limits::{GC_GRANT_TTL_SECONDS, IPC_VERSION_V1, RECORD_TIME_SKEW_SECONDS},
+    limits::{GC_GRANT_TTL_SECONDS, IPC_VERSION_V1, RECORD_TIME_SKEW_SECONDS, SPACE_FORMAT},
     lost_files::SnapshotTree,
     merkle::{decode_snapshot, empty_workspace_digest, hash_directory, SnapshotBundle},
     model::{
@@ -62,6 +62,7 @@ mod copies;
 mod costs;
 mod endings;
 mod flush;
+mod formats;
 mod gc;
 mod heartbeats;
 mod kept;
@@ -368,6 +369,7 @@ impl Lab {
             limited_to: Vec::new(),
             mountpoint: None,
             mounts: Arc::default(),
+            format: SPACE_FORMAT,
         }
     }
 
@@ -816,6 +818,8 @@ struct Host {
     /// Where it says that the Space is mounted. Without that it shows no contributions.
     mountpoint: Option<String>,
     mounts: Arc<FakeMounts>,
+    /// Newest format of the shared data that its daemon knows.
+    format: u32,
 }
 
 impl Host {
@@ -832,6 +836,7 @@ impl Host {
         self.mounts = Arc::clone(&mounts);
         let mut options = daemon_options("alpha", (run_dir, &state), store, clock, mounts);
         options.heartbeats_on_request = !self.beats_by_itself;
+        options.space_format = self.format;
         self.daemon = Some(run::start(options, CancellationToken::new()).unwrap());
     }
 

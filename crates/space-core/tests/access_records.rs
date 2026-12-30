@@ -89,9 +89,13 @@ fn the_root_signature_covers_the_site_of_a_grant() {
     // A grant without a label does not mention one, and cannot be given one.
     let plain = sign(None);
     check(&plain).unwrap();
-    assert!(!serde_json::to_string(&plain).unwrap().contains("site"));
+    // By the names of the fields: the base64 of a signature can have any four letters.
+    let stored = serde_json::to_value(&plain).unwrap();
+    assert!(stored.get("member").is_some() && stored.get("site").is_none());
     let encoded = canonical_cbor(&plain).unwrap();
-    assert!(!encoded.windows(4).any(|part| part == b"site"));
+    let signed: ciborium::Value = ciborium::from_reader(encoded.as_slice()).unwrap();
+    let mut names = signed.as_map().unwrap().iter().map(|(name, _)| name);
+    assert!(names.all(|name| name.as_text().is_some_and(|name| name != "site")));
     let forged = SpaceGrant {
         site: Some(home),
         ..plain

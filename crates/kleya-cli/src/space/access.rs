@@ -109,6 +109,7 @@ pub(super) async fn run_members(
         revoked: None,
     };
     let (heads, reading) = owner.read(query, Some(cancel)).await?;
+    let format = owner.read_format(cancel).await?;
     let current = owner.current_of(&heads)?.state.key_id();
     let member = |found: &AccessMember| SpaceMember {
         endpoint_id: found.endpoint_id,
@@ -118,6 +119,9 @@ pub(super) async fn run_members(
         shared_write: found.role == GrantRole::Writer && found.workspaces.is_empty(),
         expires_at: found.expires_at,
         current_keys: found.key_id == current && found.member_keys_digest.is_some(),
+        revision: found.revision.clone(),
+        format: found.format,
+        outdated: found.format < format,
     };
     let members: Vec<SpaceMember> = reading.members.iter().map(member).collect();
     if json {
@@ -149,12 +153,16 @@ pub(super) async fn run_members(
 fn print_member(member: &SpaceMember) -> Result<()> {
     let workspaces = describe_access(&member.workspaces, member.role);
     output::line(format_args!(
-        "member={} node={} role={} workspaces={workspaces} expires={} current_keys={}",
+        "member={} node={} role={} workspaces={workspaces} expires={} current_keys={} build={} \
+         format={}{}",
         member.endpoint_id,
         member.node.as_deref().unwrap_or("-"),
         member.role.as_str(),
         utc(member.expires_at),
-        member.current_keys
+        member.current_keys,
+        member.revision.as_deref().unwrap_or("-"),
+        member.format,
+        if member.outdated { " outdated" } else { "" }
     ))
 }
 
@@ -519,6 +527,7 @@ impl<'a> Command<'a> {
         if cancel.is_cancelled() {
             return Ok(Attempt::Interrupted);
         }
+        self.owner.raise_own_format(cancel).await?;
         let request = self.replacement(heads, reading, &record)?;
         self.stage = Stage::Storing;
         // From here on the worker is not interrupted, because the write may already be on its way.

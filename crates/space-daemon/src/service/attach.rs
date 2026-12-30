@@ -21,7 +21,7 @@ use crate::{
     peers::PeerSource,
     prefix::first_in_use,
     records::read_manifest,
-    snapshot_sync::{load_snapshot, LoadedSnapshot, SnapshotSource},
+    snapshot_sync::{empty_workspace_digest, load_snapshot, LoadedSnapshot, SnapshotSource},
     sources::S3Access,
     store_time::SampledStore,
     wire::PeerAuth,
@@ -341,11 +341,16 @@ impl SpaceDaemon {
             .await?;
         let presence_updated_at = self.announce_grant(&grant, &source).await?;
         let followed = self.access.refresh(&source).await?;
+        self.read_format(&source).await?;
         let subkeys = self.current_keys(&grant, subkeys, &followed)?;
         let store = Arc::clone(&source.store);
-        let settings = self.load_settings(&config, &subkeys, store.as_ref());
+        let settings = self.load_settings(&config, &subkeys, store.as_ref()).await;
+        if settings.is_err() {
+            // A manifest that this host cannot read may be newer, and the user has to hear that.
+            source.check_format().await?;
+        }
         Ok(Access {
-            settings: settings.await?,
+            settings: settings?,
             config,
             grant,
             subkeys,
@@ -428,7 +433,21 @@ impl SpaceDaemon {
             space_id: config.space_id,
             root_public_key: subkeys.root_public_key.clone(),
             keys: subkeys.domain_keys.clone(),
+            format: Arc::clone(&self.format),
         }))
+    }
+
+    /// Read the format of the Space for a new attach. A host that is outdated is attached too,
+    /// because it goes on with its own work.
+    async fn read_format(&self, source: &AccessSource) -> Result<()> {
+        source.format.load(&source.root_public_key).await?;
+        match source.check_format().await {
+            Err(SpaceError::Outdated(outdated)) => {
+                warn!(%outdated, "this host shares nothing");
+                Ok(())
+            }
+            checked => checked,
+        }
     }
 
     /// Check a grant by the copy of the access record that this host has.
@@ -915,6 +934,10 @@ impl SpaceDaemon {
         if attached.config.commit_signing {
             let epoch = lease.lease().epoch;
             commit_signer = Some(self.mint_commit_signer(attached, workspace, epoch).await?);
+        }
+        if lease.lease().root_snapshot != empty_workspace_digest() {
+            // Another host may have stored a snapshot after the lease was looked at first.
+            attached.source.check_format().await?;
         }
         let authority = attached.authority(&attached.subkeys);
         let store = attached.store.as_ref();

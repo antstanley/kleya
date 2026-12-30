@@ -5,7 +5,7 @@
 //! `03-sparse-storage-and-s3.md` asks of a host whose copy differs from what the store has. It
 //! never needs the daemon's state, so that the record is also read while a flush is running.
 
-use crate::{lease_marks::replace_file, limits::ACCESS_READ_TIMEOUT};
+use crate::{format::FormatFollower, lease_marks::replace_file, limits::ACCESS_READ_TIMEOUT};
 use space_core::{
     access::{
         read_saved_access, AccessOrder, AccessState, AccessStep, KnownAccess, Revocations,
@@ -112,6 +112,17 @@ pub struct AccessSource {
     pub root_public_key: HybridSigningPublicKey,
     /// Keys of any generation; only `k_name` is used.
     pub keys: SpaceDomainKeys,
+    /// The format of the Space.
+    pub format: Arc<FormatFollower>,
+}
+
+impl AccessSource {
+    /// Fail with `Outdated` if the Space has a newer format than this host knows. Whoever has read
+    /// what other hosts have stored calls this afterwards, and only then uses it.
+    pub async fn check_format(&self) -> Result<()> {
+        let store = self.store.as_ref();
+        self.format.check(store, &self.root_public_key).await
+    }
 }
 
 /// The access record that this host follows, and the object it was compared with.
@@ -339,7 +350,7 @@ impl AccessFollower {
         let copy = before.as_ref().and_then(|followed| followed.state.record());
         let accepted = AccessState::accept(copy, &stored, None, &source.keys);
         let (etag, settled) = self
-            .carry_out(store, &stored, &accepted.state, &accepted.step)
+            .carry_out(source, &stored, &accepted.state, &accepted.step)
             .await?;
         let now = Arc::new(Followed {
             state: accepted.state,
@@ -360,11 +371,12 @@ impl AccessFollower {
     /// `access.signed` afterwards, and whether nothing is left to do.
     async fn carry_out(
         &self,
-        store: &dyn ObjectStore,
+        source: &AccessSource,
         stored: &StoredAccess,
         state: &AccessState,
         step: &AccessStep,
     ) -> Result<(Option<String>, bool)> {
+        let store = source.store.as_ref();
         let etag = stored.etag().map(str::to_owned);
         let Some(record) = state.record() else {
             if let AccessStep::WarnUnusable { reason } = step {
@@ -380,6 +392,11 @@ impl AccessFollower {
                 Ok((etag, true))
             }
             AccessStep::PutBack(condition) => {
+                if let Err(error) = source.check_format().await {
+                    // What this host cannot read may be newer, and is not replaced.
+                    warn!(%error, "the access record is not stored again");
+                    return Ok((etag, false));
+                }
                 match put_back(store, record, condition.clone()).await {
                     Ok(etag) => Ok((Some(etag), true)),
                     Err(err) => {

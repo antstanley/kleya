@@ -1,5 +1,5 @@
 //! One-shot, unmounted `kleya-spaced worker` operations (`init-check`, `init`, `gc`, `recover`,
-//! `members`, `revoke`, `rotate-keys`, `verify-commit`).
+//! `members`, `revoke`, `rotate-keys`, `verify-commit`, and `raise-format` before a grant).
 //!
 //! Reads one [`WorkerRequest`] JSON document from stdin and writes one [`WorkerResponse`]
 //! JSON document to stdout so the `kleya` CLI never links `aws-sdk-s3` or `redb`.
@@ -41,6 +41,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zeroize::Zeroizing;
 
 mod access;
+mod format;
 mod generations;
 mod open;
 mod search;
@@ -48,7 +49,8 @@ mod survey;
 mod writers;
 
 use access::{access_read, access_replace, decode_branches, AccessContext, Replacement};
-use open::{check_root_key, OpenedSpace};
+use format::{may_harm, FormatRule};
+use open::{check_root_key, OpenedSpace, WatchedStore};
 use search::{access_search, SearchRequest};
 
 /// Execute one [`WorkerRequest`] from stdin, writing a single [`WorkerResponse`] JSON line
@@ -128,10 +130,37 @@ pub async fn execute_worker(
 ) -> Result<WorkerResponse> {
     req.validate()?;
     let store = store_override.as_ref();
+    if matches!(
+        req,
+        WorkerRequest::InitCheck { .. } | WorkerRequest::Init { .. }
+    ) {
+        return run_init_request(&req, store).await;
+    }
+    let format = FormatRule::of(&req, state_dir)?;
+    let (config, subkeys) = req.space();
+    check_root_key(config, subkeys)?;
+    let store = build_object_store(config, subkeys, store).await?;
+    if let WorkerRequest::RaiseFormat { record, .. } = req {
+        let record = record.map(|record| *record);
+        return format.raise(store.as_ref(), record).await;
+    }
+    let store = Arc::new(WatchedStore::new(store, format));
+    if !may_harm(&req) {
+        return run_request(req, store, state_dir).await;
+    }
+    // Before anything is read that this program would take for damaged, or the lock is taken.
+    store.check_format().await?;
+    let outcome = Box::pin(run_request(req, Arc::clone(&store), state_dir)).await;
+    store.explain(outcome).await
+}
+
+/// Execute a request that begins with the access record.
+async fn run_request(
+    req: WorkerRequest,
+    store: Arc<WatchedStore>,
+    state_dir: &Path,
+) -> Result<WorkerResponse> {
     match req {
-        WorkerRequest::InitCheck { .. } | WorkerRequest::Init { .. } => {
-            run_init_request(&req, store).await
-        }
         WorkerRequest::AccessRead {
             config,
             subkeys,
@@ -140,9 +169,8 @@ pub async fn execute_worker(
             with_members,
             revoked,
         } => {
-            let context = AccessContext::open(&config, &subkeys, &branches, store, state_dir);
-            let copy = copy.map(|copy| *copy);
-            access_read(&context.await?, copy, with_members, revoked).await
+            let context = AccessContext::open(&config, &subkeys, &branches, store, state_dir)?;
+            access_read(&context, copy.map(|copy| *copy), with_members, revoked).await
         }
         WorkerRequest::AccessSearch {
             config,
@@ -152,13 +180,13 @@ pub async fn execute_worker(
             candidates,
             removed,
         } => {
-            let context = AccessContext::open(&config, &subkeys, &branches, store, state_dir);
+            let context = AccessContext::open(&config, &subkeys, &branches, store, state_dir)?;
             let request = SearchRequest {
                 copy: copy.map(|copy| *copy),
                 candidates: decode_branches(&candidates)?,
                 removed: &removed,
             };
-            Box::pin(access_search(&context.await?, request)).await
+            Box::pin(access_search(&context, request)).await
         }
         WorkerRequest::AccessReplace {
             config,
@@ -169,14 +197,14 @@ pub async fn execute_worker(
             authority,
             allow_undelivered,
         } => {
-            let context = AccessContext::open(&config, &subkeys, &branches, store, state_dir);
+            let context = AccessContext::open(&config, &subkeys, &branches, store, state_dir)?;
             let replacement = Replacement {
                 record: *record,
                 if_match,
                 authority: *authority,
                 allow_undelivered,
             };
-            access_replace(&context.await?, replacement).await
+            access_replace(&context, replacement).await
         }
         other => {
             let (config, subkeys) = other.space();
@@ -199,9 +227,9 @@ async fn run_opened(
 ) -> Result<WorkerResponse> {
     match req {
         WorkerRequest::Gc { dry_run, lock, .. } => {
-            let marks = opened.marks(state_dir)?;
-            let (store, authority) = (&opened.store, opened.authority());
-            run_gc(store, authority, &marks, *dry_run, lock.as_deref()).await
+            let (marks, authority) = (opened.marks(state_dir)?, opened.authority());
+            let (store, lock) = (opened.store.as_ref(), lock.as_deref());
+            run_gc(store, authority, &marks, *dry_run, lock).await
         }
         WorkerRequest::VerifyCommit { repo_path, rev, .. } => {
             run_verify_commit(opened, Path::new(repo_path), rev).await
@@ -254,7 +282,8 @@ async fn run_opened(
         | WorkerRequest::Init { .. }
         | WorkerRequest::AccessRead { .. }
         | WorkerRequest::AccessSearch { .. }
-        | WorkerRequest::AccessReplace { .. } => Err(SpaceError::Validation {
+        | WorkerRequest::AccessReplace { .. }
+        | WorkerRequest::RaiseFormat { .. } => Err(SpaceError::Validation {
             reason: "this request does not start from the current access record".into(),
         }),
     }
@@ -388,7 +417,7 @@ async fn run_verify_commit(
     let raw = read_commit_object(&place, repo_path, rev).await?;
     let authority = opened.authority();
     let records = S3CommitRecords {
-        store: &opened.store,
+        store: opened.store.as_ref(),
         authority,
     };
     let verdict = verify_commit_object(

@@ -120,6 +120,8 @@ mod tests {
             workspaces: vec![],
             expires_at: 1,
             key_id: KeyId::FIRST,
+            revision: None,
+            format: 1,
         }
     }
 

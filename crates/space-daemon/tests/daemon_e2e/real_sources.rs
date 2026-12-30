@@ -142,6 +142,7 @@ impl World {
         let daemons = [0, 1].map(|n: usize| {
             let options = DaemonOptions {
                 follows_contributions: false,
+                space_format: space_core::limits::SPACE_FORMAT,
                 space: SpaceName::new("alpha").unwrap(),
                 run_dir: hosts[n].run_dir.clone(),
                 state_dir: dirs[n].path().join("state"),

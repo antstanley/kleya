@@ -497,9 +497,12 @@ async fn recover_changes_nothing_on_store_errors() {
     for number in 0..planning {
         fail_at(number);
         let answer = lab.ask_over(&line, state, options, None).await;
-        if number + 1 == planning {
-            // The last look for a newer access record. The plan stands without it.
-            assert!(line.requests()[number].is(Op::Access, s3_keys::access()));
+        if number + 2 >= planning {
+            // The last looks for a newer access record and a newer format. The plan stands
+            // without them.
+            let last = [s3_keys::access(), s3_keys::format_record()];
+            let asked = last[number + 2 - planning];
+            assert!(line.requests()[number].is(Op::Access, asked));
             into_plan(answer.unwrap());
         } else {
             worker_io(&answer.unwrap_err());

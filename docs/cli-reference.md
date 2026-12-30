@@ -186,7 +186,7 @@ Shows how this host and all paired Nodes are now, or only the Nodes named. It ne
 | `problem` | Host, and what needs attention with the command that helps |
 | `unknown` | Host, and what could not be asked and why |
 | `host` | Host, `ok`, `problem` or `unknown`, disk used, memory used, load and processors, and for a Node the number of programs that `kleya node exec`, `kleya node harness` and `kleya connect` have started and that still run, or `idle`. This host has `-` there |
-| `space` | Host, Space, how long the access lasts, and the workspaces with their state. `ended` means that the access has ended and edits may still be on the host, `stopped` that only a local store is there and no daemon |
+| `space` | Host, Space, how long the access lasts, and the workspaces with their state. `ended` means that the access has ended and edits may still be on the host, `stopped` that only a local store is there and no daemon. `shared data outdated` at the end means that [Kleya has to be updated there](spaces.md#update-the-hosts-of-a-space) |
 
 `-` is a value that is not known or does not apply. The lines come in this order, with this host first.
 
@@ -201,7 +201,7 @@ These are problems:
 | `bucket` | A Space has heard nothing complete from its bucket for five minutes, and reports an error or misses commits |
 | `edits` | Edits are not stored: a workspace is `failing`, `paused`, `fenced` or `suspended`, shared data is `failing`, edits are in quarantine and not restored, or a Space without access may have some |
 | `mount` | A Space is not mounted where it was, or a mount hangs |
-| `revision` | `kleyad` or `kleya-noded` is of another build than this `kleya` and refuses commands |
+| `revision` | `kleyad` or `kleya-noded` is of another build than this `kleya` and refuses commands, or the Kleya of a host is [too old for a Space](spaces.md#update-the-hosts-of-a-space) |
 | `not-ready` | The Node refuses programs, for example because its first boot runs or has failed. The text has the reason |
 | `nodes-stopped` | `kleya-noded` does not run on the Node |
 
@@ -872,12 +872,14 @@ The check reads two small ranges of every packlet and no file content: about 262
 kleya space members <NAME> [--json]
 ```
 
-Lists the hosts that have access to a Space: endpoint ID, Node name if this machine has paired the host, role, workspaces that it may change (`shared-write` for the whole Space), expiry of the grant, and whether the host has the current keys. Needs the root key; the Space need not be mounted. At most 256 hosts are listed, then the total. `--json` emits `JsonList`.
+Lists the hosts that have access to a Space: endpoint ID, Node name if this machine has paired the host, role, workspaces that it may change (`shared-write` for the whole Space), expiry of the grant, whether the host has the current keys, and the build and format of its `kleya-spaced`. Needs the root key; the Space need not be mounted. At most 256 hosts are listed, then the total. `--json` emits `JsonList`.
 
 ```text
-member=3f9c0a…e1 node=dev role=writer workspaces=agent-1 expires=2026-12-23T14:02:11Z current_keys=true
+member=3f9c0a…e1 node=dev role=writer workspaces=agent-1 expires=2026-12-23T14:02:11Z current_keys=true build=0a1b2c3d4e5f format=2
 members=1 listed=1
 ```
+
+`outdated` at the end of a line means that the Space has a newer format than that host, so [update Kleya there](spaces.md#update-the-hosts-of-a-space). `build=- format=1` is a host with `v0.1.0-rc.9` or older, which does not notice that it is outdated, or one that has not said it. Each host says this about itself, so do not take it as proof.
 
 | Exit code | Meaning |
 |---|---|
@@ -1201,7 +1203,7 @@ kleya-spaced revision
 ```
 
 - `serve`: Serves one Space over loopback `NFSv3`, `kleyad` capability routing (`kleya/space/1`), and local `<run_dir>/caps/spaces/<space>.sock`. Default `state_dir`: `/var/lib/kleya/spaces` (`--system-node`), or `$HOME/.config/kleya/spaces`. The encrypted local store is in `<state_dir>/<space>/store/`, or where `<state_dir>/<space>/store-location.json` says. Exits `1` if it ends and [keeps the store](spaces.md#what-stays-on-a-host), so that systemd starts it again on a Node.
-- `worker`: Executes one unmounted S3 operation (`init-check`, `init`, `gc`, `recover`, `verify-commit`, or what `members`, `revoke`, `rotate-keys` and `recover --lost-record` need: `access-read`, `access-search` and `access-replace`) over stdin/stdout JSON.
+- `worker`: Executes one unmounted S3 operation (`init-check`, `init`, `gc`, `recover`, `verify-commit`, or what `members`, `revoke`, `rotate-keys` and `recover --lost-record` need: `access-read`, `access-search`, `access-replace` and `raise-format`) over stdin/stdout JSON.
 - `revision`: Prints the daemon build revision.
 
 ### `kleya-node-aws` (AWS EC2 compute provider plugin)

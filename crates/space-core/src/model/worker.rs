@@ -14,6 +14,7 @@ use crate::{
     model::{
         access::{BranchKey, SpaceAccess, UndeliveredMember},
         access_search::{AccessFound, RemovedMember},
+        format::SpaceFormat,
         identifiers::{AuthorIdentity, Blake3Digest, IrohEndpointId, WorkspaceName},
         init_state::{InitState, LayoutName},
         ipc::SpaceIpcErrorCode,
@@ -238,6 +239,17 @@ pub enum WorkerRequest {
         /// Accept members that cannot get keys. One that can still stops the write.
         allow_undelivered: bool,
     },
+    /// Raise the format of the Space, or only read it.
+    RaiseFormat {
+        /// Public Space configuration.
+        config: Box<SpaceConfig>,
+        /// Keys of any generation. Only the root key and the credentials are used.
+        subkeys: Box<AttachSubkeys>,
+        /// Record to store, or `None` to only read. One that is not higher than the stored one
+        /// changes nothing.
+        #[serde(deserialize_with = "Option::deserialize")]
+        record: Option<Box<SpaceFormat>>,
+    },
 }
 
 /// What the operator has confirmed. The worker writes only if the plan it makes again, while it
@@ -293,6 +305,9 @@ impl WorkerRequest {
                 config, subkeys, ..
             }
             | Self::AccessReplace {
+                config, subkeys, ..
+            }
+            | Self::RaiseFormat {
                 config, subkeys, ..
             } => (config, subkeys),
         }
@@ -392,6 +407,10 @@ impl WorkerRequest {
                 config.validate()?;
                 validate_branches(branches)?;
                 validate_access_replace(authority, if_match.as_deref())?;
+            }
+            Self::RaiseFormat { config, record, .. } => {
+                config.validate()?;
+                record.as_ref().map_or(Ok(()), |it| it.validate())?;
             }
         }
         Ok(())
@@ -827,6 +846,11 @@ pub enum WorkerResponse {
         #[serde(deserialize_with = "Option::deserialize")]
         undelivered_total: Option<usize>,
     },
+    /// Reply to `raise-format`.
+    FormatState {
+        /// Format of the Space afterwards, at least `1`.
+        format: u32,
+    },
     /// Reply to `init-check`, and to `init` if the manifest that is stored is not the one that was
     /// sent: `Occupied` for one of another root key, `Complete` for one with other settings.
     InitState {
@@ -836,8 +860,8 @@ pub enum WorkerResponse {
         #[serde(deserialize_with = "Option::deserialize")]
         found: Option<LayoutName>,
     },
-    /// Reply to any request except `init-check` and `init` whose keys are not those of the
-    /// current records, or that was overtaken before it changed anything.
+    /// Reply to any request except `init-check`, `init` and `raise-format` whose keys are not those
+    /// of the current records, or that was overtaken before it changed anything.
     AccessChanged {
         /// The records that are left, none in the first generation.
         records: Vec<SpaceAccess>,

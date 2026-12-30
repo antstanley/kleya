@@ -10,7 +10,7 @@ use kleya_ipc::{
     close_inherited_fds, forbid_core_dumps, keep_own_search_path, resolve_runtime_dir,
     spaces_state_dir,
 };
-use space_core::{model::SpaceName, ports::SystemClock, SpaceError};
+use space_core::{limits::SPACE_FORMAT, model::SpaceName, ports::SystemClock, SpaceError};
 use space_daemon::{
     bus::KleyadSockets,
     limits::{DAEMON_REVISION, LAST_WRITE_BACK_TIMEOUT},
@@ -188,6 +188,7 @@ fn main() -> ExitCode {
                     heartbeats_on_request: false,
                     flushes_in_background: true,
                     follows_contributions: true,
+                    space_format: SPACE_FORMAT,
                 })
                 .await
             }

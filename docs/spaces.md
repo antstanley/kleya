@@ -654,7 +654,7 @@ kleya space members work
 kleya space members work --json
 ```
 
-This lists each host whose grant is still good, with its Node name if you have paired it, its role and workspaces, when its grant expires, and whether it has the current keys. A host that has unmounted the Space is not listed, even if its grant has not expired. If a record cannot be read that may belong to such a host, the command names it and exits `1`.
+This lists each host whose grant is still good, with its Node name if you have paired it, its role and workspaces, when its grant expires, whether it has the current keys, and which build of `kleya-spaced` it runs. `outdated` stands behind a host that [has to be updated](#update-the-hosts-of-a-space). A host that has unmounted the Space is not listed, even if its grant has not expired. If a record cannot be read that may belong to such a host, the command names it and exits `1`.
 
 ### Changing the keys
 
@@ -995,6 +995,32 @@ Copying objects gives them a new modification time, so hosts refuse them until y
 4. Run `kleya space recover work --copied`, then mount or attach the Space again on each host.
 
 All objects must have been copied within seven days. S3 replication keeps the original times and needs no recovery.
+
+## Update the hosts of a Space
+
+A Space records which **format** its shared data has: the branches, `jj` operations, artifacts and `shared/` that all hosts store together. A newer version of Kleya can raise it. A host whose `kleya-spaced` is older than the format is **outdated**.
+
+**Update in this order:**
+
+1. The machine with the root key, with [`kleya update`](getting-started.md#6-update-kleya). It gives all others their access, so they cannot be newer than it is.
+2. Every other host. Update it, then unmount the Space there and mount it again: an open Space goes on with the old program until then. For a Node, run these three commands after [`kleya node update`](getting-started.md#6-update-kleya), the first one with the version that your machine has now, and the last one with the options that it had before:
+   ```bash
+   kleya node exec dev -- kleya update --yes --version <VERSION>
+   kleya node exec dev -- kleya space unmount work
+   kleya space attach work --node dev --ws agent-1
+   ```
+
+The first newer host that you mount or attach raises the format. You do not have to do anything for that, and it cannot be lowered again.
+
+**What happens on an outdated host.** Nothing is lost there:
+
+- Your workspaces go on. Edits are stored, leases are renewed, and your commits reach the other hosts at [`refs/space/<ws>/`](#commits-of-other-hosts).
+- Shared branches, artifacts and `shared/` stay as they were. The host takes nothing new from others and stores nothing for them. What you change there waits on the host, and is shared once it is updated. A branch that another host has moved meanwhile is [kept twice](#branches-that-all-hosts-share), as after working offline.
+- It cannot take over a workspace, restore a quarantine of another host, or take a new [claim](#claiming-tasks-in-sharedclaims).
+
+`kleya space members work` on the machine with the root key shows the build and format of every host, and `outdated` behind those that are too old. `kleya space status` on such a host shows `state=outdated` for the shared data, with the commands that help. [`kleya status`](cli-reference.md#kleya-status) shows it as a problem, for all hosts at once.
+
+**A host with `v0.1.0-rc.9` or older does not notice** that it is outdated, and can damage shared branches of newer hosts. `kleya` gives it no new access once the format was raised, but a host that is mounted at that time goes on until its grant expires. So update all hosts together, or [end the access](#removing-a-member) of one that you cannot update.
 
 ## Garbage collection, unmounting, and daemon lifecycle
 

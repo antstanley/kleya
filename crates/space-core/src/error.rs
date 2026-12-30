@@ -1,6 +1,7 @@
 //! Typed error enum and exit-code mapping for `kleya-space`.
 
 use crate::{
+    format::Outdated,
     limits::RECORD_TIME_SKEW_SECONDS,
     model::{KeyId, LeaseMark, NamedRootMark, RootMark, SharedSlice, SpaceName, WorkspaceName},
 };
@@ -200,6 +201,25 @@ pub enum SpaceError {
     #[error("the access record was replaced during the operation; run the command again")]
     AccessChanged,
 
+    /// This host may not use the data that newer hosts share.
+    #[error("{0}")]
+    Outdated(Box<Outdated>),
+
+    /// The `kleya` of a worker request is older than what the Space is used with.
+    #[error(
+        "this kleya is outdated: Space '{space}' is used with a newer one, whose data this one \
+         could damage (format {format}, this kleya has {known}). Nothing was changed. Update it \
+         with `kleya update`, and repeat the command"
+    )]
+    OutdatedCommand {
+        /// Space handle.
+        space: SpaceName,
+        /// Format of the Space.
+        format: u32,
+        /// Newest format that this build knows.
+        known: u32,
+    },
+
     /// A signed record was refused because of the time at which it was made or stored.
     #[error("record '{key}' refused: {reason}; check the Space with `kleya space recover`")]
     RecordTimeRejected {
@@ -385,6 +405,8 @@ impl SpaceError {
             | Self::GrantExpired { .. }
             | Self::GrantRevoked { .. }
             | Self::AccessRecordRejected { .. }
+            | Self::Outdated(_)
+            | Self::OutdatedCommand { .. }
             | Self::KeysNotDelivered { .. }
             | Self::RecordTimeRejected { .. }
             | Self::LeaseRolledBack { .. }

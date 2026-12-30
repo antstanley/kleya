@@ -62,19 +62,25 @@ pub fn placing_daemon(machine: &Machine) -> tokio::task::JoinHandle<()> {
     })
 }
 
-fn local_daemon(machine: &Machine, answer: SpaceIpcResponse) -> tokio::task::JoinHandle<()> {
+pub fn local_daemon(machine: &Machine, answer: SpaceIpcResponse) -> tokio::task::JoinHandle<()> {
     let spaces = CapabilityName::new("spaces").unwrap();
     let path = capability_socket_path(&machine.path("run"), &spaces, "alpha").unwrap();
     let listener = PrivateUnixListener::bind(path).unwrap();
+    let no_mount = SpaceIpcResponse::Error {
+        code: SpaceIpcErrorCode::Invalid,
+        reason: "this Space has no mount".into(),
+    };
     tokio::spawn(async move {
         loop {
             let mut stream = listener.accept().await;
             let request: SpaceIpcRequest = read_frame(&mut stream).await.unwrap();
-            assert!(matches!(
-                request,
-                SpaceIpcRequest::RefreshAccess { .. } | SpaceIpcRequest::Status { .. }
-            ));
-            write_frame(&mut stream, &answer).await.unwrap();
+            let answer = match &request {
+                SpaceIpcRequest::RefreshAccess { .. } | SpaceIpcRequest::Status { .. } => &answer,
+                // `status` asks for them afterwards, and does without.
+                SpaceIpcRequest::Checkouts { .. } => &no_mount,
+                _ => panic!("unexpected request {request:?}"),
+            };
+            write_frame(&mut stream, answer).await.unwrap();
         }
     })
 }
@@ -190,7 +196,7 @@ pub fn not_attached() -> BusResponse {
 
 /// Run `kleya space mount` with a daemon that refuses the first `refusals` grants, and do
 /// `between` before each refusal. Returns the grants too.
-async fn mount<F: std::future::Future<Output = ()>>(
+pub async fn mount<F: std::future::Future<Output = ()>>(
     bench: &Bench,
     member: &Member,
     refusals: usize,

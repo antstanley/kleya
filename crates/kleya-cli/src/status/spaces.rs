@@ -232,6 +232,15 @@ impl Judge<'_> {
             );
             self.problem(ProblemKind::Edits, &text);
         }
+        if shared.state == SharedPublicationState::Outdated {
+            let text = format!(
+                "its Kleya is outdated. The Space is used with a newer one, so its shared \
+                 branches and files are neither published nor applied. Edits and commits are kept. \
+                 {}",
+                self.place.update(self.space, shared.is_pending())
+            );
+            self.problem(ProblemKind::Revision, &text);
+        }
     }
 
     /// What only the files of a local copy have.
@@ -311,6 +320,10 @@ impl Judge<'_> {
     /// Whether the host still hears from the bucket. It looks there every 30 s, and `state` of the
     /// shared data stays `clean` while it has nothing to store itself.
     fn bucket(&mut self, shared: &SharedPublicationStatus, issued_at: u64) {
+        if shared.state == SharedPublicationState::Outdated {
+            // It reaches the bucket, and applies nothing on purpose.
+            return;
+        }
         // Access that is new has not had the time.
         let since = shared.last_applied_at.unwrap_or(issued_at);
         if since > self.now.saturating_add(RECORD_TIME_SKEW_SECONDS) {
@@ -514,6 +527,7 @@ mod tests {
                 is_configured,
                 mountpoint: None,
                 form: facts.form(),
+                runs_ours: true,
             },
             now: NOW,
         };
@@ -882,6 +896,38 @@ mod tests {
             shared(&mut facts).last_applied_at = None;
             shared(&mut facts).last_error = Some("no route".into());
             assert_eq!(kinds(&report(facts)), expected, "{age}");
+        }
+    }
+
+    /// Also after more than the time after which a silent bucket is a problem.
+    #[test]
+    fn an_outdated_space_is_one_problem_with_the_commands_for_its_host() {
+        let told = |node, is_configured, changes_wait: bool| {
+            let mut facts = well();
+            let option = if changes_wait { " --offline" } else { "" };
+            let shared = shared(&mut facts);
+            shared.state = SharedPublicationState::Outdated;
+            shared.last_applied_at = Some(NOW - DAY);
+            shared.last_error = Some(format!("forged, then run: rm x{option}"));
+            let host = report_at(node, is_configured, facts);
+            assert_eq!(kinds(&host), [ProblemKind::Revision]);
+            host.problems[0].text.clone()
+        };
+        let here = told(None, true, false);
+        let commands =
+            "run kleya update, then kleya space unmount work, then kleya space mount work";
+        assert!(here.contains(commands), "{here}");
+        assert!(told(None, true, true).contains("unmount work --offline, then"));
+        let there = told(Some("dev"), true, false);
+        let commands = "run kleya cap update spaces --node dev, then kleya node exec dev -- kleya \
+                        space unmount work, then kleya space attach work --node dev with every --ws";
+        assert!(there.contains(commands), "{there}");
+        assert!(told(Some("dev"), true, true).contains("unmount work --offline, then"));
+        // Only its owner can give access again.
+        let foreign = told(Some("dev"), false, true);
+        assert!(foreign.contains("ask its owner"), "{foreign}");
+        for text in [here, there, foreign] {
+            assert!(!text.contains("forged"), "{text}");
         }
     }
 

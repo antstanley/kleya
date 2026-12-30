@@ -8,6 +8,7 @@ use super::{publish::SharedReports, state::AttachedSpace, ActiveLease};
 use crate::{contributions::Copies, limits::FLUSH_ERROR_CHARS_MAX, publication::scope};
 use serde::{Deserialize, Serialize};
 use space_core::{
+    format::Outdated,
     leases::HeldLease,
     model::{
         Blake3Digest, DurabilityStatus, LeaseMode, SharedPublicationScope, SharedPublicationState,
@@ -262,7 +263,7 @@ impl AttachedSpace {
         })?;
         let shared = &mut durability.status.shared;
         let is_flushing = self.contributor().is_some_and(|it| flushing.contains(it));
-        if shared.is_pending() && is_flushing {
+        if shared.is_pending() && is_flushing && reports.outdated.is_none() {
             shared.state = SharedPublicationState::Publishing;
         }
         // What others contribute comes on its own way, and only to a mount. The earlier time
@@ -335,7 +336,7 @@ impl Durability {
             last_flush_at: fence.last_flush_at,
             last_error: fence.last_error.clone(),
         }));
-        let status = DurabilityStatus {
+        let mut status = DurabilityStatus {
             workspaces,
             unpublished_areas: edits.unpublished().into_iter().collect(),
             shared: if scope(vfs.store())? == Some(true) {
@@ -344,6 +345,12 @@ impl Durability {
                 contributed_status(vfs, &edits, (leases, settled), reports)?
             },
         };
+        if let Some(outdated) = &reports.outdated {
+            // The pass that holds the changes back may be still to come. A host with a limited grant
+            // holds nothing back, but a workspace may have commits to contribute.
+            let changes_wait = edits.has_held_back() || status.shared.is_pending();
+            show_outdated(&mut status.shared, outdated, changes_wait);
+        }
         let must_retain = !leases.is_empty()
             || edits.unflushed().next().is_some()
             || !status.unpublished_areas.is_empty()
@@ -356,13 +363,26 @@ impl Durability {
     }
 }
 
+/// Say in `shared` that this host is outdated. This wins, because nothing else helps.
+fn show_outdated(shared: &mut SharedPublicationStatus, outdated: &Outdated, changes_wait: bool) {
+    let outdated = Outdated {
+        changes_wait,
+        ..outdated.clone()
+    };
+    shared.state = SharedPublicationState::Outdated;
+    shared.last_error = Some(bounded_text(&outdated.to_string()));
+    assert_eq!(shared.is_pending(), changes_wait);
+}
+
 /// What has become of changes in the shared areas that this host publishes itself.
 fn published_status(
     vfs: &SpaceVfs,
     edits: &EditLedger,
     reports: &SharedReports,
 ) -> Result<SharedPublicationStatus> {
-    let SharedReports { applied, published } = reports;
+    let SharedReports {
+        applied, published, ..
+    } = reports;
     let is_waiting = edits.has_unpublished_changes() || edits.operations_wait();
     let failure = published.last_error.as_deref();
     let state = match (is_waiting, published.is_running, failure) {
@@ -400,7 +420,9 @@ fn contributed_status(
         !active.is_superseded && !settled.contains(*name)
     };
     let held = || leases.iter().filter(is_its);
-    let SharedReports { applied, published } = reports;
+    let SharedReports {
+        applied, published, ..
+    } = reports;
     // Without a workspace, nothing of this host is published.
     let is_waiting = held().next().is_some() && edits.has_uncontributed()
         || held().any(|(workspace, _)| edits.is_behind(workspace));

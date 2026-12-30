@@ -8,7 +8,8 @@ use crate::{
         ED25519_PUB_BYTES, ED25519_SIG_B64_LEN, ED25519_SIG_BYTES, FILE_BYTES_MAX,
         INLINE_FILE_B64_MAX, INLINE_FILE_BYTES_MAX, LISTING_PARTS_MAX, ML_DSA_65_PUB_B64_LEN,
         ML_DSA_65_PUB_BYTES, ML_DSA_65_SIG_B64_LEN, ML_DSA_65_SIG_BYTES, PACKLET_PREFIX_BYTES,
-        STORE_COPIES_MAX, STORE_COPY_WINDOW_SECONDS_MAX,
+        PEER_REVISION_BYTES_MAX, SPACE_FORMAT_FIRST, STORE_COPIES_MAX,
+        STORE_COPY_WINDOW_SECONDS_MAX,
     },
     model::{
         host_files::HostFilesConfig,
@@ -513,6 +514,15 @@ impl SpaceGrant {
     }
 }
 
+/// What a host says about its `kleya-spaced`. It is for display: a host could say anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostBuild {
+    /// Revision of the build, 1 to 64 printable ASCII characters without spaces.
+    pub revision: String,
+    /// Newest format of the shared data that it knows, at least 1.
+    pub format: u32,
+}
+
 /// Per-node encrypted peer discovery record from `peers/<endpoint_mac>.sealed`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -539,10 +549,37 @@ pub struct PeerPresence {
     /// Base64 of the daemon's `ML-KEM-768` encapsulation key, for receiving new keys (1,580
     /// chars).
     pub mlkem768_encaps_key_b64: String,
+    /// Build of its `kleya-spaced`. A host from before format 2 does not say it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    /// Newest format of the shared data that it knows. A host from before format 2 does not say it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<u32>,
     /// Unix update timestamp.
     pub updated_at: u64,
     /// Member hybrid signature.
     pub signature: HybridSignature,
+}
+
+impl PeerPresence {
+    /// Validate what the host says about its build.
+    pub fn validate_build(&self) -> Result<()> {
+        let revision = self.revision.as_deref().map_or(&b"-"[..], str::as_bytes);
+        let is_valid = (1..=PEER_REVISION_BYTES_MAX).contains(&revision.len())
+            && revision.iter().all(u8::is_ascii_graphic)
+            && self
+                .format
+                .is_none_or(|format| format >= SPACE_FORMAT_FIRST);
+        if is_valid {
+            return Ok(());
+        }
+        Err(SpaceError::Validation {
+            reason: format!(
+                "PeerPresence needs a revision of 1 to {PEER_REVISION_BYTES_MAX} printable ASCII \
+                 characters and a format of at least {SPACE_FORMAT_FIRST}"
+            ),
+        })
+    }
 }
 
 /// Persistent S3 CAS workspace lease record from `leases/ws-<ws_mac>.sealed`.

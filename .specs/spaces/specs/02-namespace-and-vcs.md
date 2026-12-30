@@ -144,6 +144,16 @@ Without the import, `jj git export` refuses the bookmark with `Ref was in a conf
 
 A new grant that no longer covers shared data takes effect after the changes until then are published. If that fails, unpublished commits and artifacts become contributions, and other unpublished changes stay local and are reported. If a new grant covers it, what the host contributed until then is published as shared.
 
+**An outdated host.** If the Space has a higher [format](03-sparse-storage-and-s3.md#format-of-the-shared-data) than the `kleya-spaced` of a host, that host takes nothing from the others any more and gives them only what is its own:
+
+- It publishes and applies nothing in the shared slices, and stores and deletes no operation heads. Refs, artifacts and `shared/` stay there as they were last applied. Edits of files in `shared/` wait on the host.
+- In `shared/`, whatever [the store decides](#coordination-in-shared) fails with `NFS3ERR_ROFS`, as on a host with a limited grant, and so does a new claim. A claim that the host holds can still be changed and released.
+- It goes on to show the contributions that it has shown, takes no newer ones, takes none over, and restores no quarantine of another host.
+- It attaches no workspace that exists and that it does not hold, because what is stored there may be of the new format.
+- The workspaces that it holds go on: files are flushed, leases are renewed, and its commits travel as a contribution with each workspace, which a newer host can read. A workspace that a newer host takes over meanwhile is fenced, and its edits go to quarantine as usual.
+
+Once its Kleya is updated, it goes on as after a break: what it changed meanwhile is compared with the bases and published or kept beside the stored values.
+
 ---
 
 ## Contributions

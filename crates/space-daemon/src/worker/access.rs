@@ -14,7 +14,6 @@ use crate::{
     lease_marks::{JointMarks, LeaseMarksFile},
     records::read_manifest,
     recover::reason_of,
-    service::build_object_store,
     worker::escape_control,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -61,11 +60,11 @@ pub(super) struct StoredRecords {
 }
 
 impl<'a> AccessContext<'a> {
-    pub(super) async fn open(
+    pub(super) fn open(
         config: &'a SpaceConfig,
         subkeys: &'a AttachSubkeys,
         branches: &[BranchKey],
-        store_override: Option<&Arc<dyn ObjectStore>>,
+        store: Arc<dyn ObjectStore>,
         state_dir: &'a Path,
     ) -> Result<Self> {
         check_root_key(config, subkeys)?;
@@ -76,7 +75,7 @@ impl<'a> AccessContext<'a> {
             subkeys,
             keys,
             branch_ids: branches.iter().map(|branch| branch.key_id).collect(),
-            store: build_object_store(config, subkeys, store_override).await?,
+            store,
             state_dir,
         })
     }

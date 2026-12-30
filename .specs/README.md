@@ -58,11 +58,11 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 - [One login for each harness](changes/2026-12-30-harness_logins.md)
 - [Serve OMP and Kiro from a Library, and complete Antigravity](changes/2026-12-27-library_harnesses.md)
 - [Start the servers of a Library that get a secret outside the project, on Nodes too](changes/2026-12-30-library_server_directory.md)
-- [Notice hosts of a Space with an older Kleya, and keep them from harming the others](changes/2026-12-30-space_versions.md)
 - [Update all of Kleya on a Node with one command](changes/2026-12-30-node_update_all.md)
 
 ### Merged
 
+- [Notice hosts of a Space with an older Kleya, and keep them from harming the others](changes/merged/2026-12-30-space_versions.md)
 - [Name the writes that a Space has refused](changes/merged/2026-12-30-refused_writes.md)
 - [Keep the file with the AWS login whole](changes/merged/2026-12-30-aws_login_file.md)
 - [Use a Library on the operator's own machine and in one project](changes/merged/2026-12-27-library_use.md)

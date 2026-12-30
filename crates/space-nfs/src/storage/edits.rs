@@ -67,6 +67,11 @@ pub struct EditLedger {
     taken_over: BTreeMap<WorkspaceName, u64>,
     /// Whether operations of `jj` wait that are not published before the workspaces are flushed.
     operations_wait: bool,
+    /// Areas with changes that the shared roots get once this host is no longer outdated. Until
+    /// then the snapshots of its workspaces hold what they can of them. `None` unless the host is
+    /// outdated.
+    #[serde(default)]
+    held_back: Option<BTreeSet<UnpublishedArea>>,
 }
 
 /// Areas that a snapshot of a workspace holds.
@@ -92,7 +97,11 @@ impl EditLedger {
     /// Note a change by a client, and return whether that changes any mark.
     pub fn mark(&mut self, mark: &EditMark) -> bool {
         match mark {
-            EditMark::Area(area) => self.areas.insert(*area, None) != Some(None),
+            EditMark::Area(area) => {
+                let held_back = self.held_back.as_mut().filter(|_| SHARED.contains(area));
+                let is_held_back = held_back.is_some_and(|held| held.insert(*area));
+                (self.areas.insert(*area, None) != Some(None)) | is_held_back
+            }
             EditMark::Workspace(workspace) => {
                 let never_flushed = WorkspaceEdits {
                     state: EditState::Clean,
@@ -260,12 +269,46 @@ impl EditLedger {
         for captured in self.areas.values_mut() {
             *captured = None;
         }
+        for area in self.held_back.take().unwrap_or_default() {
+            self.areas.insert(area, None);
+        }
         let waited = std::mem::take(&mut self.operations_wait);
         for area in CONTRIBUTED {
             if writes_shared || waited && area == UnpublishedArea::Repo {
                 self.areas.insert(area, None);
             }
         }
+    }
+
+    /// Have the snapshots of a workspace hold the shared areas as well, because this host may not
+    /// write the shared roots until Kleya is updated here. Whatever these lack then, and all that
+    /// changes meanwhile, goes on waiting for them. Returns whether that is new.
+    ///
+    /// [`EditLedger::change_keeper`] ends it.
+    pub fn hold_back(&mut self) -> bool {
+        if self.held_back.is_some() {
+            return false;
+        }
+        let mut held: BTreeSet<UnpublishedArea> = self.areas.keys().copied().collect();
+        held.retain(|area| SHARED.contains(area));
+        if self.operations_wait {
+            held.insert(UnpublishedArea::Repo);
+        }
+        self.change_keeper(false);
+        self.held_back = Some(held);
+        true
+    }
+
+    /// Whether the shared roots have to wait until Kleya is updated here.
+    #[must_use]
+    pub const fn holds_back(&self) -> bool {
+        self.held_back.is_some()
+    }
+
+    /// Whether there is anything that waits for that.
+    #[must_use]
+    pub fn has_held_back(&self) -> bool {
+        self.held_back.as_ref().is_some_and(|held| !held.is_empty())
     }
 
     /// Note whether operations of `jj` wait for the workspaces. Returns whether that is new.
@@ -390,6 +433,7 @@ impl EditLedger {
         if self.operations_wait {
             areas.insert(UnpublishedArea::Repo);
         }
+        areas.extend(self.held_back.iter().flatten());
         areas
     }
 }
@@ -664,6 +708,88 @@ mod tests {
         assert!(ledger.mark(&EditMark::Area(UnpublishedArea::Shared)));
         assert_eq!(ledger.unpublished().len(), 2);
         assert_eq!(ledger.unflushed().count(), 0);
+    }
+
+    /// Every order of seven events around an outdated host. What it has stored with a workspace does
+    /// not count for the roots, also after the daemon was started again.
+    #[test]
+    fn what_an_outdated_host_changes_waits_for_the_roots() {
+        const EVENTS: u32 = 7;
+        const AREAS: [UnpublishedArea; 2] = [UnpublishedArea::Repo, UnpublishedArea::Shared];
+        let name = ws();
+        for order in 0..6_u32.pow(EVENTS) {
+            let mut ledger = EditLedger::default();
+            let (mut changed, mut stored, mut captured) = ([0; 2], [0; 2], (0, [0; 2]));
+            let mut rest = order;
+            for at in 1..=EVENTS {
+                let ns = u64::from(at);
+                match rest % 6 {
+                    area @ 0..=1 => {
+                        ledger.mark(&EditMark::Area(AREAS[area as usize]));
+                        changed[area as usize] = at;
+                    }
+                    2 if !ledger.holds_back() => {
+                        ledger.capture_for_roots(ns);
+                        captured = (ns, changed);
+                    }
+                    // A pass that began before the host knew may still end afterwards.
+                    3 => {
+                        ledger.confirm_for_roots(captured.0, BTreeSet::new());
+                        stored = [0, 1].map(|area| captured.1[area].max(stored[area]));
+                    }
+                    4 if ledger.holds_back() => {
+                        ledger.capture_areas(&name, ns);
+                        ledger.confirm_areas(&name, ns, BTreeSet::new());
+                    }
+                    5 if ledger.holds_back() => {
+                        ledger.change_keeper(true);
+                        assert!(!ledger.holds_back() && !ledger.has_held_back());
+                    }
+                    5 => {
+                        assert!(ledger.hold_back() && !ledger.hold_back());
+                        let mut saved = Vec::new();
+                        ciborium::into_writer(&ledger, &mut saved).unwrap();
+                        ledger = ciborium::from_reader(saved.as_slice()).unwrap();
+                    }
+                    _ => {}
+                }
+                rest /= 6;
+                let waiting = ledger.unpublished();
+                for (area, (changed, stored)) in AREAS.iter().zip(changed.iter().zip(stored)) {
+                    let is_safe = waiting.contains(area) || *changed == stored;
+                    assert!(is_safe, "{order}: {area:?}");
+                }
+            }
+        }
+    }
+
+    /// Local data is never published, so it does not wait for anything.
+    #[test]
+    fn a_host_without_shared_changes_holds_nothing_back() {
+        let mut ledger = EditLedger::default();
+        ledger.mark(&EditMark::Area(UnpublishedArea::Quarantine));
+        assert!(ledger.hold_back());
+        assert!(ledger.holds_back() && !ledger.has_held_back());
+        ledger.mark(&EditMark::Area(UnpublishedArea::Quarantine));
+        assert!(!ledger.has_held_back());
+        assert!(ledger.mark(&EditMark::Area(UnpublishedArea::Artifacts)));
+        assert!(ledger.has_held_back());
+        ledger.change_keeper(true);
+        assert!(ledger.unpublished().contains(&UnpublishedArea::Artifacts));
+
+        // Operations of `jj` that waited for a flush go on waiting.
+        let mut ledger = EditLedger::default();
+        ledger.set_operations_wait(true);
+        ledger.hold_back();
+        assert_eq!(ledger.unpublished(), [UnpublishedArea::Repo].into());
+        // The ledger of an earlier version has no such field.
+        let mut earlier = ciborium::Value::serialized(&EditLedger::default()).unwrap();
+        let fields = earlier.as_map_mut().unwrap();
+        let before = fields.len();
+        fields.retain(|(name, _)| name.as_text() != Some("held_back"));
+        assert_eq!(fields.len() + 1, before);
+        let read: EditLedger = earlier.deserialized().unwrap();
+        assert!(!read.holds_back());
     }
 
     /// Every order of seven events on an area that the shared roots and a workspace take turns to

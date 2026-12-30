@@ -251,9 +251,10 @@ pub mod s3_keys {
     ///
     /// A prefix without any of them is empty, whatever else is there. `init` depends on it, so a
     /// new kind of object needs its name here. The names of earlier releases stay.
-    pub const SPACE_LAYOUT_NAMES: [&str; 12] = [
+    pub const SPACE_LAYOUT_NAMES: [&str; 13] = [
         manifest(),
         access(),
+        format_record(),
         ACCESS_HELD_PREFIX,
         "roots/",
         PEERS_PREFIX,
@@ -276,6 +277,12 @@ pub mod s3_keys {
     #[must_use]
     pub const fn access() -> &'static str {
         "access.signed"
+    }
+
+    /// `format.signed`
+    #[must_use]
+    pub const fn format_record() -> &'static str {
+        "format.signed"
     }
 
     /// `access-held/<key_id>.signed`
@@ -409,6 +416,7 @@ mod tests {
         let root = |slice| s3_keys::slice_root(slice).unwrap().to_owned();
         vec![
             ("access", s3_keys::access().into()),
+            ("format_record", s3_keys::format_record().into()),
             ("access_held", s3_keys::access_held(&KeyId::FIRST)),
             ("manifest", s3_keys::manifest().into()),
             ("slice_root", root(SliceKind::UnionCas)),

@@ -41,6 +41,7 @@ impl Lab {
             clock,
             store: Arc::new(store),
             limit: 4 * STEP_LIMIT,
+            format: SPACE_FORMAT,
         }
     }
 

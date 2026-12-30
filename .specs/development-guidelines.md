@@ -1,6 +1,6 @@
 # Development guidelines
 
-**Status:** Draft · **Date:** 2026-12-22 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-30 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 Rust contributions follow Tiger Style. These rules apply across all workspace crates.
 [Architecture](architecture-principles.md) defines ownership. [Testing](08-testing.md) records actual coverage mechanisms.
@@ -136,6 +136,7 @@ Report exact checks run, gaps and residual state. Never suppress a failing check
   Skill packaging and the Windows session bridge have workflows of their own, run when their inputs change. Floci is non-blocking.
 - Review affected terminal journeys and document any verification gaps. For documentation changes,
   resolve links and check schema references against the implementation.
+- **Data that hosts share.** A change to what one host of a Space stores for another, that is records, snapshots, names of refs, or files under `repo/.git/` that Kleya manages, answers one question in its pull request: what does a host without this change do with it? If that host could lose, hide, damage or wrongly publish something, the change raises `SPACE_FORMAT` by one and lists it in the table beside the constant. If it only sees less, the format stays. All raises between two releases can share one number. The new version still reads the data of every earlier format, or the change says how it is converted.
 
 ## Assumptions and open questions
 

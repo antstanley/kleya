@@ -10,8 +10,11 @@ use crate::{
     caller::Kleya,
 };
 use kleya_core::{util::shell_word, Error, Result};
-use kleya_ipc::{CapabilityDescriptor, CoreFrame, HostBinding};
-use space_core::model::{SpaceIpcErrorCode, SpaceIpcResponse, SpaceName};
+use kleya_ipc::{CapabilityDescriptor, CoreFrame, HostBinding, NodeKind};
+use space_core::{
+    format::Outdated,
+    model::{SpaceIpcErrorCode, SpaceIpcResponse, SpaceName},
+};
 use std::{
     fmt::{self, Display},
     time::Duration,
@@ -61,8 +64,38 @@ enum Place<'a> {
     Here,
     /// This host, which got the Space from the machine of its owner.
     Attached,
-    /// The Node of this name.
-    Node(&'a str),
+    /// A Node that this host knows.
+    Node(Program<'a>),
+}
+
+/// How the Node `node` gets a newer `kleya-spaced`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Program<'a> {
+    pub(crate) node: &'a str,
+    /// Whether it can run the programs of this machine, as far as this machine knows.
+    pub(crate) runs_ours: bool,
+}
+
+impl<'a> Program<'a> {
+    pub(crate) fn of(node: &'a str, kind: NodeKind) -> Self {
+        let runs_ours = cfg!(target_os = "macos") == (kind == NodeKind::Macos);
+        Self { node, runs_ours }
+    }
+
+    /// The command that brings it there.
+    pub(crate) fn command(self) -> String {
+        update_command(&Kleya, &shell_word(self.node), self.runs_ours)
+    }
+}
+
+/// [`Program::command`] for `node`, a word of the shell. A Mac has no program that a Node with Linux
+/// can run, so such a Node fetches the release of this `kleya` itself.
+fn update_command(kleya: &dyn Display, node: &str, runs_ours: bool) -> String {
+    if runs_ours {
+        return format!("{kleya} cap update spaces --node {node}");
+    }
+    let version = env!("CARGO_PKG_VERSION");
+    format!("{kleya} node exec {node} -- kleya update --yes --version {version}")
 }
 
 /// What the error says about two builds that do not understand each other.
@@ -78,8 +111,8 @@ impl Display for Mismatch<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (space, revision) = (self.space, self.revision);
         write!(f, "kleya-spaced of space '{space}'")?;
-        if let Place::Node(node) = self.place {
-            write!(f, " on node '{node}'")?;
+        if let Place::Node(program) = self.place {
+            write!(f, " on node '{}'", program.node)?;
         }
         write!(
             f,
@@ -92,43 +125,164 @@ impl Display for Mismatch<'_> {
                     "Only the answer could not be read, so what was asked may have been done.",
             }
         )?;
-        match self.place {
-            Place::Here => write!(
-                f,
+        f.write_str(&self.place.commands(space))
+    }
+}
+
+impl Place<'_> {
+    /// This host.
+    fn here(space: &SpaceName) -> Self {
+        if is_configured_here(space) {
+            Self::Here
+        } else {
+            Self::Attached
+        }
+    }
+
+    /// The commands that give the daemon of `space` the build of the `kleya` that is there, after
+    /// "To give it the new one".
+    fn commands(self, space: &SpaceName) -> String {
+        match self {
+            Self::Here => format!(
                 ": {Kleya} space unmount {space}, then {Kleya} space mount {space} with the \
                  options that it had"
             ),
-            Place::Attached => write!(
-                f,
+            Self::Attached => format!(
                 ", run on the machine of its owner: {}",
-                renewal(&"kleya", space, "<NODE>")
+                renewal_by_owner(space, "")
             ),
-            Place::Node(node) => write!(f, ": {}", renewal(&Kleya, space, &shell_word(node))),
+            Self::Node(program) => format!(": {}", renewal(space, program, "")),
         }
     }
+}
+
+/// How the owner of a Space gives a daemon of it a newer build.
+pub(super) struct Update<'a> {
+    space: &'a SpaceName,
+    /// Name and kind of the Node. `None` is this host.
+    node: Option<(String, NodeKind)>,
+}
+
+impl<'a> Update<'a> {
+    pub(super) fn of(space: &'a SpaceName, node: Option<&HostBinding>) -> Self {
+        let node = node.map(|node| (name_of_node(&node.host_id), node.node_kind));
+        Self { space, node }
+    }
+
+    /// Where the daemon runs, if not here, to follow the name of the Space.
+    pub(super) fn place(&self) -> String {
+        let on_node = |(node, _): &(String, _)| format!(" on node '{node}'");
+        self.node.as_ref().map_or_else(String::new, on_node)
+    }
+
+    /// The daemon, as the subject of a sentence.
+    pub(super) fn daemon(&self) -> String {
+        format!("kleya-spaced of space '{}'{}", self.space, self.place())
+    }
+
+    /// [`Place::commands`].
+    pub(super) fn commands(&self) -> String {
+        let node = self.node.as_ref();
+        let place = node.map(|(node, kind)| Place::Node(Program::of(node, *kind)));
+        place.unwrap_or(Place::Here).commands(self.space)
+    }
+}
+
+/// `text` of a daemon of `space`, with the commands for the host that it comes from. A daemon that
+/// is outdated can only say what to run where it is, and does not know who can mount the Space.
+pub(super) fn with_commands_of(
+    space: &SpaceName,
+    node: Option<&HostBinding>,
+    text: String,
+) -> String {
+    let node = node.map(|node| (name_of_node(&node.host_id), node.node_kind));
+    let place = match &node {
+        Some((name, kind)) => Place::Node(Program::of(name, *kind)),
+        None => Place::here(space),
+    };
+    with_commands_at(place, space, text)
+}
+
+fn with_commands_at(place: Place<'_>, space: &SpaceName, text: String) -> String {
+    // The longer text first: the other one is no part of it, because the options differ.
+    [true, false].into_iter().fold(text, |text, changes_wait| {
+        let offline = if changes_wait { " --offline" } else { "" };
+        let commands = match place {
+            Place::Here => return text,
+            Place::Attached => format!(
+                "on the machine of its owner: {}",
+                renewal_by_owner(space, offline)
+            ),
+            Place::Node(program) => renewal(space, program, offline),
+        };
+        let there = Outdated::advice(space, changes_wait);
+        text.replace(&there, &format!("To update it, run {commands}"))
+    })
+}
+
+/// [`with_commands_of`] for each text in `answer` that can say so.
+pub(super) fn answer_of(
+    space: &SpaceName,
+    node: Option<&HostBinding>,
+    mut answer: SpaceIpcResponse,
+) -> SpaceIpcResponse {
+    let text = match &mut answer {
+        SpaceIpcResponse::Error { reason, .. } => Some(reason),
+        SpaceIpcResponse::Status { durability, .. }
+        | SpaceIpcResponse::Unmounted { durability, .. } => durability
+            .as_mut()
+            .and_then(|all| all.shared.last_error.as_mut()),
+        _ => None,
+    };
+    if let Some(text) = text {
+        *text = with_commands_of(space, node, std::mem::take(text));
+    }
+    answer
 }
 
 /// The commands after which the next attach of a Space to `node` runs the `kleya-spaced` of this
 /// machine.
 ///
 /// `kleya node update` leaves out this program, and a daemon that runs goes on with its own.
-pub(super) fn replacement_on_node(space: &SpaceName, node: &str) -> String {
-    replacement(&Kleya, space, &shell_word(node))
+pub(super) fn replacement_on_node(space: &SpaceName, node: &HostBinding) -> String {
+    let name = name_of_node(&node.host_id);
+    let update = Program::of(&name, node.node_kind).command();
+    replacement(&Kleya, space, (&shell_word(&name), &update), "")
 }
 
-fn replacement(kleya: &dyn Display, space: &SpaceName, node: &str) -> String {
-    format!(
-        "`{kleya} cap update spaces --node {node}`, then `{kleya} node exec {node} -- kleya space \
-         unmount {space}`"
-    )
+/// `node` is a word of the shell, and `option` one of the unmount, with a space before it.
+fn replacement(
+    kleya: &dyn Display,
+    space: &SpaceName,
+    (node, update): (&str, &str),
+    option: &str,
+) -> String {
+    format!("`{update}`, then `{kleya} node exec {node} -- kleya space unmount {space}{option}`")
 }
 
 /// [`replacement`], and the attach after it.
-fn renewal(kleya: &dyn Display, space: &SpaceName, node: &str) -> String {
+fn renewal(space: &SpaceName, program: Program<'_>, option: &str) -> String {
+    let (node, update) = (shell_word(program.node), program.command());
+    renewal_with(&Kleya, space, (&node, &update), option)
+}
+
+/// [`renewal`] for the owner of the Space, who reads it on another machine.
+fn renewal_by_owner(space: &SpaceName, option: &str) -> String {
+    let (kleya, node) = ("kleya", "<NODE>");
+    let update = update_command(&kleya, node, true);
+    renewal_with(&kleya, space, (node, &update), option)
+}
+
+fn renewal_with(
+    kleya: &dyn Display,
+    space: &SpaceName,
+    (node, update): (&str, &str),
+    option: &str,
+) -> String {
     format!(
         "{}, then `{kleya} space attach {space} --node {node}` with each --ws, or the \
          --shared-write, that it had",
-        replacement(kleya, space, node)
+        replacement(kleya, space, (node, update), option)
     )
 }
 
@@ -202,10 +356,9 @@ async fn mismatch(
         return None;
     }
     let name = node.map(|node| name_of_node(&node.host_id));
-    let place = match &name {
-        Some(name) => Place::Node(name),
-        None if is_configured_here(space) => Place::Here,
-        None => Place::Attached,
+    let place = match (&name, node) {
+        (Some(name), Some(node)) => Place::Node(Program::of(name, node.node_kind)),
+        _ => Place::here(space),
     };
     let mismatch = Mismatch {
         space,
@@ -255,6 +408,11 @@ mod tests {
     use crate::bus::{invalid_reply, NODE_SPACED, SPACED, SPACE_REPLY};
     use std::io;
 
+    const LIKE_US: Program<'static> = Program {
+        node: "my box",
+        runs_ours: true,
+    };
+
     fn told(place: Place<'_>, unread: Unread) -> String {
         let space = SpaceName::new("work").unwrap();
         let mismatch = Mismatch {
@@ -282,7 +440,7 @@ mod tests {
 
     #[test]
     fn a_node_gets_its_build_from_the_machine_of_the_owner() {
-        let from_here = told(Place::Node("my box"), Unread::Request);
+        let from_here = told(Place::Node(LIKE_US), Unread::Request);
         assert!(from_here.contains("of space 'work' on node 'my box' is of build"));
         let there = told(Place::Attached, Unread::Request);
         assert!(there.contains("run on the machine of its owner: "));
@@ -292,6 +450,73 @@ mod tests {
                  space unmount work`, then `kleya space attach work --node {node}` with each --ws"
             );
             assert!(text.contains(&commands), "{text}");
+        }
+    }
+
+    /// `cap update` sends a program of this machine, which another system cannot run.
+    #[test]
+    fn a_node_of_another_system_fetches_the_release_itself() {
+        let other = Program {
+            runs_ours: false,
+            ..LIKE_US
+        };
+        let text = told(Place::Node(other), Unread::Request);
+        let commands = format!(
+            "`kleya node exec 'my box' -- kleya update --yes --version {}`, then `kleya node exec \
+             'my box' -- kleya space unmount work`, then `kleya space attach work --node 'my box'`",
+            env!("CARGO_PKG_VERSION")
+        );
+        assert!(text.contains(&commands), "{text}");
+        assert!(!text.contains("cap update"), "{text}");
+
+        let is_mac = cfg!(target_os = "macos");
+        for (kind, runs_ours) in [
+            (NodeKind::Macos, is_mac),
+            (NodeKind::AwsEc2, !is_mac),
+            (NodeKind::BareMetal, !is_mac),
+            (NodeKind::Container, !is_mac),
+        ] {
+            assert_eq!(Program::of("dev", kind).runs_ours, runs_ours, "{kind:?}");
+        }
+    }
+
+    /// The daemon says the same everywhere. Who reads it on a Node cannot mount the Space there.
+    #[test]
+    fn an_outdated_daemon_names_the_commands_that_help_where_it_runs() {
+        let space = SpaceName::new("work").unwrap();
+        for (changes_wait, option) in [(false, ""), (true, " --offline")] {
+            let outdated = Outdated {
+                space: space.clone(),
+                format: 3,
+                known: 2,
+                changes_wait,
+            };
+            let said = format!("before: {outdated}; after");
+            let at = |place| with_commands_at(place, &space, said.clone());
+            assert_eq!(at(Place::Here), said);
+            let unmount = |node: &str| {
+                format!("`kleya node exec {node} -- kleya space unmount work{option}`, then")
+            };
+            for (place, begins, node) in [
+                (
+                    Place::Node(LIKE_US),
+                    "To update it, run `kleya cap",
+                    "'my box'",
+                ),
+                (
+                    Place::Attached,
+                    "To update it, run on the machine of its owner: `kleya cap",
+                    "<NODE>",
+                ),
+            ] {
+                let text = at(place);
+                assert!(text.contains(begins), "{text}");
+                assert!(text.contains(&unmount(node)), "{text}");
+                assert!(!text.contains("Update Kleya here"), "{text}");
+                assert!(text.starts_with("before: ") && text.ends_with("; after"));
+                // What reads the state goes by this.
+                assert_eq!(Outdated::says_that_changes_wait(&text), changes_wait);
+            }
         }
     }
 

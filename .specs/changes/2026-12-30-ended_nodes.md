@@ -140,7 +140,7 @@ None. The items of `kleya status --json`, `node-provider/v1` and the exit codes 
 1. Apply each block to its page, and set the date of that page to that of the merge.
 2. Set the status here to `Merged`, add the date, move this file to `merged/`, adjust its links, and move its entry in `.specs/README.md`.
 
-- **[See the state of all Nodes at once](2026-12-26-node_health.md)** and [Notice hosts of a Space with an older Kleya](https://github.com/antstanley/kleya/pull/162) change other parts of the same section of the command tree. The order does not matter.
+- **[See the state of all Nodes at once](2026-12-26-node_health.md)** and [Notice hosts of a Space with an older Kleya](merged/2026-12-30-space_versions.md) change other parts of the same section of the command tree. The order does not matter.
 
 ---
 

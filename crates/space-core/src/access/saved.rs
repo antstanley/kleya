@@ -24,15 +24,18 @@ pub fn read_saved_access(
             path.display()
         ),
     };
-    let Some(bytes) = read_file(path).map_err(unusable)? else {
+    let Some(bytes) = read_file(path, ACCESS_RECORD_BYTES_MAX).map_err(unusable)? else {
         return Ok(None);
     };
     let record = VerifiedAccess::decode(&bytes, space_id, root_public_key);
     record.map(Some).map_err(|e| unusable(e.to_string()))
 }
 
-/// Read a regular file of at most `ACCESS_RECORD_BYTES_MAX` bytes.
-fn read_file(path: &Path) -> std::result::Result<Option<Vec<u8>>, String> {
+/// Read a regular file of at most `bytes_max` bytes.
+pub(crate) fn read_file(
+    path: &Path,
+    bytes_max: usize,
+) -> std::result::Result<Option<Vec<u8>>, String> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() => {}
         Ok(_) => return Err("it is not a regular file".into()),
@@ -40,7 +43,7 @@ fn read_file(path: &Path) -> std::result::Result<Option<Vec<u8>>, String> {
         Err(e) => return Err(e.to_string()),
     }
     let file = File::open(path).map_err(|e| e.to_string())?;
-    let limit = ACCESS_RECORD_BYTES_MAX as u64;
+    let limit = bytes_max as u64;
     let mut bytes = Vec::new();
     let read = file.take(limit + 1).read_to_end(&mut bytes);
     read.map_err(|e| e.to_string())?;

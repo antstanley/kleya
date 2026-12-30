@@ -13,6 +13,7 @@ use crate::{
         tools::{MountUse, RepoTools},
         Unrestored,
     },
+    format::FormatFollower,
     lease_marks::LeaseMarksFile,
     limits::{
         ATTACH_RESTORE_WAIT, CONTRIBUTION_PASS_GAP, CONTRIBUTION_RETRY_MAX, REPO_TOOL_TIMEOUT,
@@ -247,6 +248,7 @@ struct ApplyJob {
     store_copies: Vec<StoreCopyWindow>,
     marks: Arc<LeaseMarksFile>,
     store: Arc<dyn ObjectStore>,
+    format: Arc<FormatFollower>,
     applier: Applier,
     /// Whether contributions become those of this host.
     takes_over: bool,
@@ -264,6 +266,12 @@ impl ApplyJob {
             store_copies: &self.store_copies,
             access: &self.known,
         }
+    }
+
+    /// Fail if other hosts store newer data than this one knows.
+    async fn check_format(&self) -> Result<()> {
+        let (store, root) = (self.store.as_ref(), &self.subkeys.root_public_key);
+        self.format.check(store, root).await
     }
 
     async fn lease_at(&self, key: &str) -> Result<Option<AcceptedLease>> {
@@ -320,6 +328,7 @@ impl AttachedSpace {
             store_copies: self.store_copies.clone(),
             marks: Arc::clone(&self.marks),
             store: Arc::clone(&self.store),
+            format: Arc::clone(&self.source.format),
             applier: self.applier(shared, keys, scratch),
             takes_over: !self.writes_shared(),
             held: held.collect(),
@@ -500,6 +509,8 @@ impl SpaceDaemon {
         if !is_stored(named.digest()) {
             return Ok(None);
         }
+        // The workspace may have been stored anew, by a newer host, since the pass looked.
+        job.check_format().await?;
         let authority = job.authority();
         let trust = Trust::Named(&authority, &named);
         let source = self.snapshot_source(job).await;
@@ -525,6 +536,9 @@ impl SpaceDaemon {
             .keys()
             .map(|workspace| s3_keys::workspace_lease(&job.domain_keys, workspace))
             .collect();
+        if let Some(outdated) = job.format.outdated() {
+            return Err(outdated.into());
+        }
         let mut found = job.store.list("leases/").await?;
         found.retain(|object| !held.contains(&object.key));
         // A workspace that was held here meanwhile is applied anew when it no longer is.
@@ -548,6 +562,10 @@ impl SpaceDaemon {
             }
             let roots = self.contributions.report().roots;
             let applied = Box::pin(self.apply_lease(job, &object.key)).await;
+            if matches!(applied, Err(SpaceError::Outdated(_))) {
+                // What was shown before stays, and nothing newer is taken.
+                return applied.map(drop);
+            }
             let shown = applied.unwrap_or_else(|err| Shown {
                 problem: Some(err.to_string()),
                 ..Shown::default()
@@ -586,6 +604,8 @@ impl SpaceDaemon {
         if shown.is_some_and(|(before, _)| before == snapshot.as_bytes()) {
             return Ok(Shown::default());
         }
+        // The lease was read before this, and the store has all that it names.
+        job.check_format().await?;
         let (authority, named) = (job.authority(), lease.snapshot());
         let trust = Trust::Named(&authority, &named);
         let source = self.snapshot_source(job).await;
@@ -648,6 +668,7 @@ impl SpaceDaemon {
         if unrestored.is_empty() {
             return Ok(());
         }
+        job.check_format().await?;
         if let Err(error) = self.publish_shared().await {
             // A branch that is not here yet then counts as one of another value.
             debug!(%error, "a workspace is taken over without the newest shared data");

@@ -94,7 +94,7 @@ $ echo $?
 
 The first word of a line says what it is. All `problem` lines come first, then all `unknown` lines, then the hosts, then the Spaces. If there is nothing to report, the output begins with the hosts. Hosts are in the order of their names, with this host first. Columns are separated by single tabs, and `-` stands for something that is not known or does not apply. The disk column shows the volume with the smallest share free. The last column has the running work of a Node, and is `-` for this host.
 
-The fourth column of a `space` line is the time for which the host still has access. It is `ended` if the access has ended and a local store is kept, `stopped` if a store is kept and no daemon runs, and `-` for a daemon without a Space.
+The fourth column of a `space` line is the time for which the host still has access. It is `ended` if the access has ended and a local store is kept, `stopped` if a store is kept and no daemon runs, and `-` for a daemon without a Space. The fifth has the workspaces that the host holds, with their state and how many files are not stored, and ends with `shared data outdated` if the host is [too old for the format of the Space](../../spaces/specs/03-sparse-storage-and-s3.md#format-of-the-shared-data).
 
 **Names.** A machine that is paired under several names is asked once, under the first name that it accepts, and has one line. `other_names` in `--json` has the others. An alias is only shown if a printed command can use it. The host ID stands for one that is `this-host`, the word for this host, for one that begins with `-`, and for one that is also the host ID of another binding, because every command would take it for that one.
 
@@ -106,10 +106,10 @@ The fourth column of a `space` line is the time for which the host still has acc
 | `memory` | On Linux, less than `STATUS_MEMORY_FREE_PERCENT_MIN` (10) percent is free |
 | `access-ends` | The grant of a Space ends in less than `STATUS_END_SECONDS` (7,200), or has ended while the daemon still holds a local store |
 | `credentials-end` | The [credentials for the MCP servers of a Library](../../11-credentials-and-sso.md#credentials-for-the-servers-of-a-library) on a Node end in less than `STATUS_END_SECONDS`. Or they have ended, and nobody has sent or revoked any since, or changed the Library |
-| `bucket` | A Space with access has heard nothing complete from its bucket for `STATUS_BUCKET_SILENT_SECONDS` (300) or longer, and its daemon names an error or says that the shared data is `incomplete` |
+| `bucket` | A Space with access has heard nothing complete from its bucket for `STATUS_BUCKET_SILENT_SECONDS` (300) or longer, and its daemon names an error or says that the shared data is `incomplete`. Not if it is `outdated`, because the host reaches the bucket and applies nothing on purpose |
 | `edits` | A workspace is `failing`, `paused`, `fenced` or `suspended`; the shared data is `failing`; edits are in quarantine that are not restored; a retained store may have edits that are not stored; a [local copy](../../spaces/specs/08-local-copy.md) is `failing`, `failed`, `kept`, or `left` without access or with an error, or lacks a workspace that could not be copied in; `lost_writes` is set; or `refused_writes` is not empty |
 | `mount` | A Space with access has a mountpoint and is not mounted, or `stuck_mount` is set |
-| `revision` | `kleyad` or `kleya-noded` is of another build than this `kleya`, so that commands are refused |
+| `revision` | `kleyad` or `kleya-noded` is of another build than this `kleya`, so that commands are refused, or the shared data of a Space is `outdated` |
 | `not-ready` | The Node refuses programs. The text has its [reason](../../nodes/specs/01-protocol-and-readiness.md#why-a-node-is-not-ready) |
 | `nodes-stopped` | On a Node, `kleya-noded` is not registered |
 
