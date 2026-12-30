@@ -1199,8 +1199,9 @@ fn was_interrupted(status: std::process::ExitStatus) -> bool {
     status.signal() == Some(nix::sys::signal::Signal::SIGINT as i32)
 }
 
-/// The error for a worker at `spaced` that `signal` has ended. Macs end a program with SIGKILL
-/// whose file was overwritten, because its signature does not fit any more.
+/// The error for a worker at `spaced` that `signal` has ended. macOS ends a program with SIGKILL
+/// whose file was overwritten, because its signature does not fit any more. Other things do that
+/// too, so this only says that it can be the reason.
 fn ended_by(signal: i32, spaced: &Path, is_macos: bool) -> Error {
     let name = nix::sys::signal::Signal::try_from(signal);
     let name = name.map_or_else(|_| format!("signal {signal}"), |it| it.as_str().to_owned());
@@ -1208,8 +1209,8 @@ fn ended_by(signal: i32, spaced: &Path, is_macos: bool) -> Error {
     if is_macos && signal == nix::sys::signal::Signal::SIGKILL as i32 {
         let file = shell_word(&spaced.display().to_string());
         message = format!(
-            "{message}. macOS does this if the program was copied over an older one. To replace \
-             its file, run: cp {file} {file}.new && mv {file}.new {file}"
+            "{message}. macOS does this to a program that was copied over an older one. If that \
+             is the case, run: cp {file} {file}.new && mv {file}.new {file}"
         );
     }
     Error::Io(io::Error::other(message))

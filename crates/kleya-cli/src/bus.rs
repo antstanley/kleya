@@ -17,7 +17,7 @@ use kleya_ipc::{
     verify_trusted_bin_dir, verify_trusted_executable, write_frame, BusClientKind, BusErrorCode,
     BusHello, BusRequest, BusResponse, CapabilityDescriptor, CoreFrame, FrameReader, HostBinding,
     HostBindingState, RemoteCoreOptions, StreamClaimToken, StreamDirection, KLEYAD_SOCKET_NAME,
-    KLEYAD_STREAMS_SOCKET_NAME,
+    KLEYAD_STREAMS_SOCKET_NAME, PAIRING_NOT_PREPARED,
 };
 use rustix::process::{kill_process, Pid, Signal};
 use serde::de::DeserializeOwned;
@@ -612,7 +612,6 @@ impl KleyadBus {
             options.provider_config = self.config_to_pair(&binding);
         }
         let (node, provider) = (binding.host_id.clone(), binding.provider.clone());
-        let is_sealed = is_sealed(&binding);
         // A binary takes its time. Its Node has answered before.
         let hints = self.announces_waits && !frame.carries_binary();
         let request = BusRequest::RemoteCoreRequest {
@@ -641,7 +640,8 @@ impl KleyadBus {
                 if named && failure.code == BusErrorCode::NoAnswer {
                     failure.reason = no_answer(&name_of_node(&node), &provider, asked.elapsed());
                 }
-                if named && is_sealed && failure.code == BusErrorCode::Invalid {
+                let is_unprepared = failure.reason.starts_with(PAIRING_NOT_PREPARED);
+                if named && is_unprepared && failure.code == BusErrorCode::Invalid {
                     failure.reason = not_paired(&failure.reason, &provider);
                 }
                 Ok(Err(failure))

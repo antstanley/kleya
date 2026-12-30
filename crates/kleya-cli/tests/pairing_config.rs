@@ -110,18 +110,20 @@ async fn refused(
 #[tokio::test]
 async fn a_failed_preparation_says_the_cause_and_what_to_do() {
     let pending = binding(HostBindingState::Pending, Enrollment::Secret);
-    let by_fingerprint = binding(HostBindingState::Pending, Enrollment::Fingerprint);
-    let cause = "plugin mock failed (enrollment-seal): no credentials";
+    let cause = "this host could not prepare the pairing with Node 'box-1': plugin mock failed \
+                 (enrollment-seal): no credentials";
+    // `kleyad` refuses other things with the same code, and access to an account changes nothing.
+    let other = "cannot push /none: No such file or directory";
     let advice = "repeat the command with the --profile and --region of the launch, or set them \
                   as profile and region in [providers.mock]";
     let list: &[&str] = &["cap", "list", "--node", NODE];
-    for (binding, args, code, has_advice) in [
-        (&pending, EXEC, BusErrorCode::Invalid, true),
-        (&pending, list, BusErrorCode::Invalid, true),
-        (&pending, list, BusErrorCode::Unauthorized, false),
-        (&by_fingerprint, list, BusErrorCode::Invalid, false),
+    for (args, code, cause, has_advice) in [
+        (EXEC, BusErrorCode::Invalid, cause, true),
+        (list, BusErrorCode::Invalid, cause, true),
+        (list, BusErrorCode::Unauthorized, cause, false),
+        (list, BusErrorCode::Invalid, other, false),
     ] {
-        let (_, ended) = refused(binding, args, (code, cause)).await;
+        let (_, ended) = refused(&pending, args, (code, cause)).await;
         let said = String::from_utf8(ended.stderr).unwrap();
         assert_eq!(ended.status.code(), Some(2), "{said}");
         assert!(said.contains(cause), "{said}");

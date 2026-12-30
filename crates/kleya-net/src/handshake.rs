@@ -25,6 +25,7 @@ use kleya_core::{remote::Enrollment, Blake3Digest, Error, IrohEndpointId, Result
 use kleya_ipc::{
     read_frame, read_frame_after, write_frame, CoreErrorCode, CoreFrame, CoreProofMode,
     EnrollOpenRequest, HostBinding, HostBindingState, ENROLL_PROVIDER_PROTOCOL_V1,
+    PAIRING_NOT_PREPARED,
 };
 use std::{fmt, io, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
@@ -366,10 +367,9 @@ impl fmt::Display for HandshakeFailure {
                  run: kleya node update {host_id}"
             ),
             Self::Lost(e) | Self::Refused(e) => e.fmt(f),
-            Self::Unsealed { host_id, source } => write!(
-                f,
-                "this host could not prepare the pairing with Node '{host_id}': {source}"
-            ),
+            Self::Unsealed { host_id, source } => {
+                write!(f, "{PAIRING_NOT_PREPARED} '{host_id}': {source}")
+            }
         }
     }
 }
