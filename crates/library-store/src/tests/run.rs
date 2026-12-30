@@ -189,3 +189,13 @@ fn no_run_is_written_into_a_space() {
     let refused = Runs::open(&home, sets(&machine), &around).err().unwrap();
     assert!(matches!(refused, Error::ConfigInvalid { .. }));
 }
+
+#[test]
+fn what_is_no_directory_with_runs_is_an_error_and_stays() {
+    let machine = Machine::new();
+    let runs = sets(&machine).join("run");
+    fs::create_dir_all(sets(&machine)).unwrap();
+    fs::write(&runs, "mine").unwrap();
+    with(&machine, |runs| runs.tidy().unwrap_err());
+    assert_eq!(fs::read_to_string(runs).unwrap(), "mine");
+}

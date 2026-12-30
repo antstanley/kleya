@@ -200,3 +200,55 @@ fn read(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
         .read_to_end(&mut bytes)?;
     Ok(Some(bytes))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const USER: &str = "[mcp_servers.a]\nurl = \"x\"\n";
+
+    fn look(path: &Path) -> Result<Option<LibraryServerName>> {
+        let name = LibraryServerName::new("a").unwrap();
+        let rendered = RenderedRun {
+            merged: [(name, json!({"command": "y"}))].into(),
+            ..RenderedRun::default()
+        };
+        mixed_in(path, &merged_files(HarnessId::Codex).user[0], &rendered)
+    }
+
+    #[test]
+    fn a_file_up_to_the_limit_is_looked_at_and_a_larger_one_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("config.toml");
+        for (more, is_read) in [(-1, true), (0, true), (1, false)] {
+            let size = LIBRARY_CONFIG_BYTES_MAX.checked_add_signed(more).unwrap();
+            let comment = "#".repeat(size - USER.len());
+            std::fs::write(&path, format!("{USER}{comment}")).unwrap();
+            let found = look(&path);
+            assert_eq!(found.is_ok(), is_read, "{more}");
+            if let Ok(found) = found {
+                assert_eq!(found.unwrap().as_str(), "a");
+            }
+        }
+    }
+
+    #[test]
+    fn only_what_is_not_there_has_no_server() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        // A harness reads no directory either.
+        for path in [
+            root.path(),
+            &root.path().join("absent"),
+            &file.join("below"),
+        ] {
+            assert_eq!(look(path).unwrap(), None, "{path:?}");
+        }
+        let circle = root.path().join("circle");
+        std::os::unix::fs::symlink(&circle, &circle).unwrap();
+        let error = look(&circle).unwrap_err().to_string();
+        assert!(error.contains("cannot be read"), "{error}");
+    }
+}
