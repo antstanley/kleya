@@ -1003,9 +1003,9 @@ A Space records which **format** its shared data has: the branches, `jj` operati
 **Update in this order:**
 
 1. The machine with the root key, with [`kleya update`](getting-started.md#6-update-kleya). It gives all others their access, so they cannot be newer than it is.
-2. Every other host. Unmount the Space there before the update, and mount it again afterwards. For a Node, run these three commands, the last one with the options that it had before:
+2. Every other host. Update it, then unmount the Space there and mount it again: an open Space goes on with the old program until then. For a Node, run these three commands after [`kleya node update`](getting-started.md#6-update-kleya), the first one with the version that your machine has now, and the last one with the options that it had before:
    ```bash
-   kleya cap update spaces --node dev
+   kleya node exec dev -- kleya update --yes --version <VERSION>
    kleya node exec dev -- kleya space unmount work
    kleya space attach work --node dev --ws agent-1
    ```

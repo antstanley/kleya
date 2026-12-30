@@ -811,9 +811,10 @@ async fn a_host_stores_its_build_and_format_in_its_presence() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_host_that_has_nothing_newer_only_reads_the_record() {
     let lab = Lab::new(0xD9).await;
-    let host = newer_host(&lab).await;
+    let mut host = newer_host(&lab).await;
+    let line = Arc::clone(&host.line);
     let writes = || {
-        let requests = host.line.requests();
+        let requests = line.requests();
         let on_record = requests
             .iter()
             .filter(|it| it.key == s3_keys::format_record());
@@ -826,6 +827,16 @@ async fn a_host_that_has_nothing_newer_only_reads_the_record() {
         }
         assert_eq!(writes(), 0, "{format:?}");
     }
+    // Also when it starts with a copy that says the same.
+    let left = host.unmount_as(false).await;
+    assert!(
+        matches!(left, SpaceIpcResponse::Unmounted { .. }),
+        "{left:?}"
+    );
+    host.daemon.take().unwrap().shutdown().await.unwrap();
+    host.start_as(NEWER).await;
+    host.exchange().await;
+    assert_eq!(writes(), 0);
     lab.disk.delete(s3_keys::format_record()).await.unwrap();
     host.exchange().await;
     assert_eq!(writes(), 1);
