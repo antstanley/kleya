@@ -397,100 +397,103 @@ kleya update --check --json     # what would change on this machine; changes not
 kleya status --json             # Spaces and Nodes, unsaved edits, problems
 ```
 
-- `data.entries[].action`: `replace` and `stage-only` would change, `unchanged` is current. If all are `unchanged`, only the Nodes that `kleya status` reports with the problem `revision` are left: go to step 4.
-- If a Homebrew, Nix or other package has installed `kleya`, `kleya update` refuses. Update it with that package manager and go on with step 3.
-- Read the release notes of every version between the present and the new one, at `https://github.com/antstanley/kleya/blob/v<TARGET>/CHANGELOG.md`. Look for `Breaking changes`, and for what has to be updated, unmounted or changed together. If they ask for more than the steps below, do that too.
+- `data.entries[].action`: `replace` and `stage-only` would change, `unchanged` is current. `data.target_version` is the new version, `<TARGET>` below.
+- If all are `unchanged`, only the Nodes that `kleya status` reports with the problem `revision` are left. You cannot look at anything on them before their update. Ask the user whether all programs there may end, and go to step 4. Files in a mounted Space are safe, because `kleya node update` leaves the mount alone.
+- Read the release notes of every version between the present and the new one, at `https://github.com/antstanley/kleya/blob/v<TARGET>/CHANGELOG.md`. Look for `Before you update` and `Breaking changes`, and for what has to be updated, unmounted or changed together. If they ask for more than the steps below, do that too.
 
 Then tell the user what will change and what it interrupts, and ask:
 
-- **On this machine,** each Space has to be unmounted and mounted again, so programs in it have to end, and credentials that were synced into it have to be sent again.
-- **On a Node,** the update ends every program that `kleya` has started there, also harnesses, `tmux` and Rex.
-- **From a Mac to a Linux Node,** `kleya-spaced` and the `kleya` on the Node stay at the old version. A new Node is the clean way if the Node uses Spaces.
+- **On this machine,** each Space has to be unmounted and mounted again. Programs in it have to end, and an unmount deletes the credentials that were synced into it, and packages and build files that are outside the mount.
+- **On a Node,** the update ends every program that `kleya` has started there, also harnesses, `tmux` and Rex. Its Spaces have to be unmounted too.
 
 If you run in a mounted Space yourself (`pwd` is below its mountpoint), or on one of the Nodes, do not do the steps that end you. Give the user the commands.
 
 ### 2. Save the work, before the update
 
+Let the harnesses and jobs on the Nodes end, or ask the user before you stop them. Then, for each Node, and without `kleya node exec dev --` for this machine:
+
 ```bash
-kleya node exec dev -- kleya space status work --json   # on each Node with a Space
-kleya node exec dev -- kleya space ws flush work agent-1
-kleya space members work --json                         # `workspaces` and `shared_write` of each Node
-kleya space status work --json                          # this machine
-kleya space ws flush work main
+kleya node exec dev -- uname -sm                          # system and processor, for step 4
+kleya node exec dev -- kleya space status work --json     # each Space
+kleya node exec dev -- kleya space ws flush work agent-1  # each of its `leased_workspaces`; then look at the status again
 ```
 
-- Let the harnesses and jobs end, or ask the user before you stop them. Commit work in progress. Copy files that are not in a Space with `kleya node copy`.
-- Every workspace has to be `clean`, and `durability.shared.state` too. If one is not, or if there are quarantines, `lost_writes` or `refused_writes`, settle that first.
-- Write down for each Space, here and on each Node: `mountpoint`, `grant.site`, the workspaces, `shared_write`, and the `--lease-mode` if you have set one. You need them in steps 3 and 4.
-- **A Node that is to be replaced by a new one:** run `kleya terminate dev` now and not after the update, when `kleya` can no longer unmount its Spaces. Show the user first which commits, stashes and files would go.
+- Every state in `durability.workspaces` has to be `clean`, and `durability.shared.state` too. A flush also stores files that are not committed. If a state stays different, or if there are quarantines, `lost_writes` or `refused_writes`, settle that first.
+- The update keeps files that are not in a Space. For a new Node, copy those that the user needs with `kleya node copy`.
+- Write down for each Space, here and on each Node: `mounted`, `mountpoint`, `leased_workspaces`, and `workspaces`, `shared_write` and `site` of `grant`. The status does not show a `--lease-mode`, so ask the user whether they have set one.
+- **If the user wants a new Node in place of an old one,** run `kleya terminate dev` now and not after the update, when `kleya` can no longer unmount its Spaces. Show the user first which stashes and files would go.
 
 ### 3. This machine
 
 ```bash
-kleya space unmount work             # each mounted Space; ends with 74 if a program uses it
-kleya update --yes                   # only after the user has agreed; --version <V> or --pre for another release
-kleya daemon stop                    # ends the old kleyad
+kleya space unmount work             # each mounted Space
+kleya update --yes                   # only after the user has agreed; with the --version or --pre of step 1
+kleya daemon stop                    # ends the old kleyad if it still runs; the new one starts when it is needed
 kleya space mount work --ws main     # with the --mountpoint, --site and --lease-mode from before
-kleya cap list                       # starts the new kleyad if nothing has yet
-kleya --version && kleya daemon status   # `revision=` is the new build
+kleya space ws attach work docs      # each further workspace that this machine had
 ```
 
-- If the unmount says that the mountpoint is busy, end the programs that use it. Do not use `--force`, `--offline` or `--discard` for an update.
-- If the user wants to keep a Space mounted, `kleya update` works too: the Space goes on with the old `kleya-spaced` until it is unmounted and mounted.
-- On a Mac, the Keychain may ask once whether the new `kleya` may read a secret. Ask the user to run the command in a terminal window and to choose **Always Allow**.
+- If the unmount exits `74` because the mountpoint is busy, end the programs that use it. Do not use `--force`, `--offline` or `--discard` for an update.
+- If `kleya update` exits `74` and says that a package manager such as Homebrew has installed a program, update it with that one and go on. `--check` does not say so.
+- If the user wants to keep a Space mounted, `kleya update` works too: the Space goes on with the old `kleya-spaced` until it is unmounted and mounted. `kleya daemon stop` is needed all the same.
+- On a Mac, the Keychain may have to ask once whether the new `kleya` may read a secret, and does so only in a terminal window. Ask the user to repeat the command there and to choose **Always Allow**. For a Library in use on this Mac, that command is `kleya library status --here`. Until then, its servers with stored secrets do not start.
 - Update the skill as well, so that it fits the new version: `curl -fsSL https://dl.kleya.dev/install-skill.sh | sh -s -- --version=v<TARGET>`. It replaces the installed skill, so ask first.
 - Every other machine that uses the same Spaces needs the update too.
 
 ### 4. Each Node
 
 ```bash
-kleya node update dev                # kleyad, then kleya-noded; waits up to four minutes
+kleya node update dev                # kleyad, then kleya-noded; can take ten minutes, do not interrupt it
 ```
 
-This sends the files of this machine, so they have to be built for the Node. **From a Mac to a Linux Node**, or to another processor (`kleya node exec dev -- uname -m` tells you in step 2), take the files from the same release. `<target>` is `aarch64-unknown-linux-gnu` or `x86_64-unknown-linux-gnu`:
+This sends the files of this machine, so they have to be built for the Node. **From a Mac to a Linux Node**, or to another processor, take the files from the same release. `V` is `v<TARGET>`, and `T` is `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-gnu` or `aarch64-apple-darwin`. If you could not ask the Node, the instance type in `kleya list` tells the processor.
 
 ```bash
-V=v0.1.0; T=aarch64-unknown-linux-gnu; dir=$(mktemp -d) && cd "$dir"
-for f in blake3.sum kleya-daemon-$T.tar.xz node-daemon-$T.tar.xz; do
+V=v0.1.0; T=aarch64-unknown-linux-gnu; dir=$(mktemp -d) && cd "$dir" &&
+for f in blake3.sum "kleya-daemon-$T.tar.xz" "node-daemon-$T.tar.xz"; do
   curl -fsSLO "https://dl.kleya.dev/releases/$V/$f"
-done
-grep -F -- "-daemon-$T.tar.xz" blake3.sum | grep -v space-daemon | b3sum -c && for a in *.tar.xz; do tar -xf "$a"; done
-kleya node update dev --core-binary "$(find "$dir" -type f -name kleyad)" \
-  --binary "$(find "$dir" -type f -name kleya-noded)"
+done &&
+grep -F -e "  kleya-daemon-$T.tar.xz" -e "  node-daemon-$T.tar.xz" blake3.sum | b3sum -c &&
+for a in *.tar.xz; do tar -xf "$a"; done &&
+kleya node update dev --core-binary "$dir/kleya-daemon-$T/kleyad" --binary "$dir/node-daemon-$T/kleya-noded"
 ```
 
-Stop if `b3sum` does not print `OK` for both archives. Do not send a file that you could not check.
+`b3sum` has to print `OK` for both archives. If it is missing, ask the user to install it. Never send a file that you could not check.
 
-Then, if the Node has a Space and this machine can send its `kleya-spaced` to it (both have the same system and processor):
+`kleya node update` does not replace `kleya` and `kleya-spaced` on the Node. If the Node has a Space, let it fetch them from the release itself, which also works from a Mac, and then attach the Space again. If you could not do step 2 for this Node, do it now, before the unmount.
 
 ```bash
-kleya cap update spaces --node dev
+kleya node exec dev -- kleya update --yes --version <TARGET>
 kleya node exec dev -- kleya space unmount work
-kleya space attach work --node dev --ws agent-1   # replaces the grant: repeat every --ws or --shared-write, --site, --lease-mode
+kleya space attach work --node dev --ws agent-1               # replaces the grant, see below
+kleya node exec dev -- kleya space ws attach work agent-2     # each further workspace that it had
 ```
 
-A Node that you launch after the update has the new version of everything. That is the simplest way for a Node with nothing on it but Spaces, and the only one from a Mac if its `kleya-spaced` has to be new. `kleya node update` never replaces the `kleya` on the Node.
+- Repeat every `--ws` of `grant.workspaces`, or `--shared-write` if `grant.shared_write` was `true`, and `--site` and `--lease-mode`. Add `--no-mount` if `mounted` was `false`. The access lasts 24 hours without `--grant-ttl-hours`.
+- Do not use `kleya cap update spaces --node dev` instead. It fails from a Mac to a Linux Node, and leaves an old `kleya` there, which may not understand the new `kleya-spaced`.
+- If `kleya update` fails on the Node, the Space goes on with the old program and nothing is lost. Do not unmount it. Tell the user, and offer a new Node.
 
 Send again what was only in memory, with the user at a terminal unless they have approved it in advance: `kleya library creds sync <library> --node dev` and `kleya space creds sync work --preset <name> [--node dev]`. Then start the harnesses again.
 
 ### 5. Check, and report
 
 ```bash
-kleya update --check --json          # every action is `unchanged`
+kleya update --check --json          # every action is `unchanged`; with the --version or --pre of step 1
 kleya status --json                  # exit 0, or only problems that were there before
-kleya node exec dev -- true          # each Node takes commands
 kleya library status --json          # `outdated`: run `use` or `attach` again, after asking
 ```
+
+In `kleya status --json`, the `revision` of each Space has to be the `kleyad_revision` of its host. Otherwise the Space still runs with the old program.
 
 Report the old and the new version, each Node that is not updated, and everything that you have not started again.
 
 ### If it fails
 
 - **`kleya update` exits `74`:** report the programs that it names, and do not say that the update succeeded. Either nothing was replaced, or the message lists what was and what was not. Remove the cause and run it again, which goes on with the rest. Delete a program from `bin_dir` only if the user agrees.
-- **`kleya node update` exits `2`:** a file is missing or is not built for the Node. Nothing was sent.
-- **`kleya node update` exits `74`:** read the reason. A refused program changed nothing, and a `kleyad` that did not work has been replaced by the previous one. Running it again is safe. If it says that the local `kleyad` runs another revision, run `kleya daemon stop` first. Wait two minutes if another program is still being installed.
+- **`kleya node update` exits `2`:** a file is missing or is for another operating system, or the Node is not paired. Nothing was sent.
+- **`kleya node update` exits `74`:** read the reason, and look it up in [Troubleshooting](https://github.com/antstanley/kleya/blob/main/docs/troubleshooting.md#revision-mismatch-between-kleya-and-kleya-noded-exit-74). Running it again is safe. If the local `kleyad` runs another revision, run `kleya daemon stop` first. If another program is still being installed, wait two minutes. If the Node refused `kleyad`, nothing has changed there, and the file may be for another processor. If `kleya-noded` is not running, no program can start on the Node until a further run succeeds, so tell the user.
 - **The Node does not return, or its handshake fails:** it may be too old for a remote update. `kleyad` has to be replaced on that host, or the Node launched again. Ask the user: what is only on the Node would be lost.
-- **`is of build ...` or `is older than this kleya` from a `kleya space` command:** the Space still runs with the old program. Unmount and mount it, or attach it again on a Node. Edits are safe.
+- **`is of build ...` or `is older than this kleya` from a `kleya space` command:** the Space still runs with the old program. Unmount and mount it here, or do the last part of step 4 for a Node. Edits are safe.
 - **Do not go back to an earlier version** with `--version` on your own. Data that the new version has written may not be readable for the old one. Ask the user.
 - **Never** set `KLEYA_ALLOW_REVISION_MISMATCH=1` to get around an update. It is for development.
 
