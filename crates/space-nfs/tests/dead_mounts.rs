@@ -475,7 +475,8 @@ async fn is_killed_while_mounted() {
     };
     let served = Served::start().await;
     served.mount(served.server.address()).await;
-    let _other = Command::new("sleep").arg("100").spawn().unwrap();
+    let patience = PATIENCE.as_secs().to_string();
+    let mut other = Command::new("sleep").arg(patience).spawn().unwrap();
     fs::write(said, format!("{}\n", served.mountpoint.display())).unwrap();
-    tokio::time::sleep(PATIENCE).await;
+    blocking(move || other.wait().unwrap()).await;
 }

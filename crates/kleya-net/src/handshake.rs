@@ -545,8 +545,8 @@ async fn send_challenge_and_recv_proof<W: AsyncWrite + Unpin, R: AsyncRead + Unp
             controller: admission.binding.controller.as_str(),
             node_endpoint: peer_id.as_str(),
         };
-        let sealed = sealer.seal(&ctx, &secret).await;
-        let ciphertext = sealed.map_err(|source| HandshakeFailure::Unsealed {
+        let blob = sealer.seal(&ctx, &secret).await;
+        let ciphertext = blob.map_err(|source| HandshakeFailure::Unsealed {
             host_id: admission.binding.host_id.clone(),
             source,
         })?;
