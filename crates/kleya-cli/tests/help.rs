@@ -164,3 +164,16 @@ fn a_refused_argument_is_shown_escaped() {
     let shown = "'--שלום\\u009b2J\\u202e\\u2028\\r\\tend'";
     assert!(text.contains(shown), "{text}");
 }
+
+#[test]
+fn the_wait_of_a_launch_is_explained_by_its_enrollment() {
+    let mut root = Cli::command();
+    let launch = root.find_subcommand_mut("launch").unwrap();
+    let is_wait = |arg: &&clap::Arg| arg.get_long() == Some("wait-bootstrap");
+    let help = launch.get_arguments().find(is_wait).unwrap().get_help();
+    let help = help.unwrap().to_string();
+    assert!(
+        help.contains("--enrollment secret waits anyway"),
+        "a launch waits without this option too: {help}"
+    );
+}

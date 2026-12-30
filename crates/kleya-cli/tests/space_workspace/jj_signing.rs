@@ -81,8 +81,9 @@ async fn signs_at_the_push(path: Option<&Path>) {
         assert!(lines(&checked)[0].starts_with("verified=true "));
     }
     let refused = verify(&host, "other").await;
-    assert_eq!(refused.code, Some(2), "{refused:?}");
-    assert!(refused.stderr.contains("is not signed"), "{refused:?}");
+    assert_eq!(refused.code, Some(1), "{refused:?}");
+    let told = "verified=false reason=the commit is not signed\n";
+    assert_eq!(refused.stdout, told, "{refused:?}");
     host.end().await;
 }
 

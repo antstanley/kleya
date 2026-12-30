@@ -35,12 +35,18 @@ on:
     paths-ignore: *not-rust
   # Runs every job. On main, this also renews the caches after a change of dependencies.
   workflow_dispatch:
-# A new push to a pull request cancels the run for the push before it. Runs
-# on main each get a group of their own, so none is cancelled or left
-# pending: the jobs that run there save the caches pull requests start from.
+# A new push to a pull request cancels the run for the push before it, and a
+# merge the run of the merge before it, because main has those files too and
+# macOS runners are scarce. The group is that of the whole run: jobs with a
+# group of their own could start in another order than their runs, and an old
+# one would then cancel a newer one. A run that somebody has started by hand,
+# or has started again on main, has a group of its own, so nothing cancels it
+# and it cancels nothing: it can be that of an older merge.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: >-
+    ci-${{ github.event.pull_request.number
+    || (github.event_name == 'push' && github.run_attempt == 1 && 'main') || github.run_id }}
+  cancel-in-progress: true
 jobs:
   # Lists the jobs that need not run on main, because they passed on the pull
   # request with the same files. Commits differ after a squash merge, so this
@@ -171,11 +177,13 @@ jobs:
       # The output of the mount tests is kept if they pass, too: it tells what
       # Apple's client sends.
       # A Library in the home directory depends on the file system and its calls.
-      - name: Test mounts, their server, terminal prompts and Libraries
+      # So does the network of kleyad: these tests must not leave the loopback interface.
+      - name: Test mounts, their server, terminal prompts, Libraries and kleyad
         run: |
           cargo nextest run --locked --no-fail-fast --success-output final \
-            -p space-nfs -p space-daemon -p library-store -p kleya-cli \
+            -p space-nfs -p space-daemon -p library-store -p kleya-net -p kleya-daemon -p kleya-cli \
             -E 'package(space-nfs) | package(space-daemon) | package(library-store)
+                | package(kleya-net) | package(kleya-daemon)
                 | test(/^terminate::/) | binary(library_use)
                 | binary(space_artifact) | binary(space_workspace) | test(/^space::artifact::/)'
       # Linux does not compile the code for macOS, so only this sees its lints. The features are
@@ -186,7 +194,8 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           cargo clippy --locked --all-targets \
-            -p space-nfs -p space-daemon -p library-store -p kleya-cli -- -D warnings
+            -p space-nfs -p space-daemon -p library-store -p kleya-net -p kleya-daemon -p kleya-cli \
+            -- -D warnings
       - name: Show what the system says about its mounts
         if: failure()
         run: |

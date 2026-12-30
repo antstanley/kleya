@@ -43,7 +43,7 @@ kleya/
 │   ├── library-harness-check/      # runs the Library adapters in real coding harnesses, by hand
 │   └── windows-session/            # signed WSL PowerShell bridge for Windows Credential Manager
 ├── .github/workflows/
-│   ├── ci.yml                      # Rust: fmt, clippy, nextest with llvm-cov, deny, macOS mounts, floci
+│   ├── ci.yml                      # Rust: fmt, clippy, nextest with llvm-cov, deny, macOS tests, floci
 │   ├── downloads-ci.yml            # CDK lint/format/typecheck/test/synth, install.sh tests, actions-lock
 │   ├── skill-package.yml           # packages the agent skill, tests its installer
 │   ├── windows-session.yml         # exercises the Windows session bridge
@@ -115,6 +115,24 @@ cargo nextest run -p kleya-core --lib error::tests::cancelled_display_contains_i
 # one. The path has to be short.
 KLEYA_SHORT_TEST_DIR=/Volumes/Fast/t cargo nextest run -p space-daemon
 ```
+
+### What some tests need on a Mac
+
+Nothing is skipped on macOS, so these tests fail on a machine that lacks what they need, and say so:
+
+| Tests | Need |
+|---|---|
+| Of a full disk: `nfs_disk` in `space-nfs`, and `a_file_that_does_not_fit_on_the_disk_is_not_published` in `kleya-cli` | A temporary directory on an internal volume. macOS refuses to attach a disk image that lies on an external one (`hdiutil: attach failed - Permission denied`) |
+| `a_file_keeps_a_group_that_is_not_the_first_one_of_the_operator` in `library-store` | The same, because external volumes ignore the owner and group of a file |
+| Of other users, in `kernel_mount` of `space-nfs`: `other_users_and_root_are_refused_through_the_kernel`, `delayed_writes_carry_the_uid_of_the_owner_whoever_causes_them`, `another_user_cannot_talk_to_the_server` and `another_user_cannot_use_the_token_before_the_owner` | `sudo` without a password, as the runners of GitHub have it |
+
+If your `TMPDIR` is on an external volume, run the first two rows with that of the system. Tests that write much are also faster there:
+
+```bash
+TMPDIR=$(getconf DARWIN_USER_TEMP_DIR) cargo nextest run -p space-nfs -p library-store
+```
+
+To leave out what needs `sudo`, add `-E 'not (binary(kernel_mount) & test(/other_user|whoever/))'`. CI runs these tests.
 
 ### Floci integration tests (optional)
 
@@ -205,7 +223,7 @@ Body should explain the "why" — the "what" is in the diff.
 
 ## CI pipeline
 
-Five CI workflows run on pushes to `main` and on PRs, each only when a file it depends on has changed. A change to documentation alone runs `docs-ci.yml` and skips Rust CI. In each, a new push to a PR cancels the run for the push before it; runs on `main` are never cancelled.
+Five CI workflows run on pushes to `main` and on PRs, each only when a file it depends on has changed. A change to documentation alone runs `docs-ci.yml` and skips Rust CI. In each, a new push to a PR cancels the run for the push before it. On `main`, a merge cancels the run of `ci.yml` for the merge before it, if that has not ended, because macOS runners are scarce and the newer run has the older files too. The other workflows never cancel a run on `main`.
 
 | Workflow | Jobs | Runs when the change touches |
 |---|---|---|
@@ -219,7 +237,9 @@ Docs publishing runs via [`.github/workflows/docs-staging.yml`](.github/workflow
 
 `ci.yml` lists what it ignores, so a new kind of file runs the Rust jobs until someone says otherwise. Before adding a path to that list, check that no Rust code, test, build script or `cargo deny` reads it. `tools/windows-session/` is not on it: `kleya-cli` embeds the bridge script and its signature. On a PR the paths are those of the whole PR, not of the last push.
 
-After a merge, `ci.yml` skips each job that passed on the PR if `main` now has exactly the files of the PR's last commit. The `passed` job looks that up. Bring a PR up to date with `main` before you merge it, or everything runs again. macOS 15 and 27 always run on `main`, because a PR does not cover them. To run every job, for example to renew the caches after a change of dependencies, use `gh workflow run ci.yml --ref main`.
+After a merge, `ci.yml` skips each job that passed on the PR if `main` now has exactly the files of the PR's last commit. The `passed` job looks that up. Bring a PR up to date with `main` before you merge it, or everything runs again. macOS 15 and 27 always run on `main`, because a PR does not cover them. To run every job, for example to renew the caches after a change of dependencies, use `gh workflow run ci.yml --ref main`. No merge cancels such a run, nor one on `main` that you start again with `gh run rerun`.
+
+A commit of `main` can therefore show `ci` as cancelled. That is no failure: look at the run of the next commit that started one. A merge of files that `ci.yml` ignores starts none, and cancels none. If the newer run fails, the cause can be in any commit since the last run that passed. PRs start from the caches that runs on `main` save, and a cancelled job saves none, so start a run by hand if several merges in a row have changed dependencies.
 
 `ci.yml` runs:
 
@@ -231,7 +251,7 @@ After a merge, `ci.yml` skips each job that passed on the PR if `main` now has e
 | `dist manifest` (lists what a release would publish; fails on a broken `[workspace.metadata.dist]`) | Yes |
 | `cargo llvm-cov nextest --workspace --fail-under-lines 50` (the tests, run once, with coverage) | Yes |
 | `cargo deny check` | Yes |
-| Mount, terminal and Library tests on macOS 26 (`macos` job; a push to `main` also runs them on macOS 15 and 27) | Yes |
+| Mount, terminal, Library and `kleyad` tests on macOS 26 (`macos` job; a push to `main` also runs them on macOS 15 and 27) | Yes |
 | Floci integration test (`floci` job) | **No** (continue-on-error; see above) |
 
 Commit `Cargo.lock` with every change to a manifest. If the first step fails, run `cargo update --workspace`, review any third-party version that changed, and commit the file.

@@ -12,6 +12,7 @@ These come up most often:
 | `the AWS login has expired` for a Space | [Nothing complete from its bucket](#nothing-complete-from-its-bucket-since-) |
 | `not a git repository` in a workspace, or `The target repo already exists` | [The workspace has no checkout yet](#the-target-repo-already-exists-or-not-a-git-repository) |
 | A Space cannot be mounted | [Mounting a Space](#mounting-a-space-macos-and-linux) |
+| `space 'NAME' is not mounted on this host` | [Exit `74`](#space-name-is-not-mounted-on-this-host-exit-74) |
 | A Space is not there any more | [A Space is no longer mounted](#a-space-is-no-longer-mounted) |
 | A workspace is read-only, or exit `75` | [Another machine has your workspace](#exit-code-75-leasefenced-recovery) |
 
@@ -440,9 +441,9 @@ KLEYA_PEER_DIRECT_ADDRS=192.168.1.50:51820 kleya connect my-box
 - If `kleya-spaced` was killed, its mount stays without a server. Close shells and editors inside `~/space/<NAME>` and run `kleya space mount` again, which removes the old mount first and can take 10 seconds longer for that. If it says that an earlier mount is still there, run `umount -f ~/space/<NAME>` and mount again.
 - **Reading a file fails with an I/O error after 15 seconds:** This machine does not have the file yet, and reaches neither the bucket nor a host that has it. Restore the connection and repeat it. Right after mounting a large Space, a read can wait for longer, because `kleya-spaced` is still [finding out where the contents are](spaces.md#where-file-contents-come-from).
 
-### `No such file or directory` for a Space (exit `74`)
+### `space 'NAME' is not mounted on this host` (exit `74`)
 
-If `kleya space status <NAME>` prints only `io: No such file or directory (os error 2)`, this machine does not know a Space of that name. Look for `<NAME>.json` in `~/.config/kleya/spaces/`, and check the name.
+No `kleya-spaced` serves the Space here. The message names the command that mounts it. If it also says that this host has no settings for the Space, check the name: the settings are in `<NAME>.json` in `~/.config/kleya/spaces/` on the machine where the Space was made. A Node has no such file, and gets the Space with `kleya space attach` from that machine.
 
 ### `this machine cannot mount a Space`
 
@@ -978,6 +979,10 @@ The message names the file or entry and the rule. The [Library Guide](library.md
 - **`fetches a program without an exact version`:** Name an exact version in `args`, or set `floating = true` for this server.
 - **`omp leaves out the header …, because it is empty`:** Give the header a value, or give the server a `harnesses` list without `omp`.
 - **`antigravity reads only literal headers`:** Give the server a `harnesses` list without `antigravity`. If Antigravity CLI needs it too, add a second server with a `command` and `harnesses = ["antigravity"]`, which gets the credential in `env`.
+
+## Kiro does not start the servers of a Library
+
+If `kleya library status` warns that `mcp.json` has a comment, a trailing comma or a byte order mark, remove that from the file. The engine V2 of Kiro CLI, which it uses for `--no-interactive`, ignores all of such a file and does not say so. `--v3` reads it. See [Kiro](library.md#kiro).
 
 ## `kleya library creds sync` sends nothing
 

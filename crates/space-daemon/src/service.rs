@@ -22,7 +22,8 @@ use crate::{
     peers::PeerConnector,
     quarantine::progress::Restores,
     records::{
-        put_sealed, read_commit_object, verify_commit_object, CommitRecords, S3CommitRecords,
+        put_sealed, read_commit_object, verify_commit_object, CommitRecords, CommitVerdict,
+        S3CommitRecords,
     },
     snapshot_sync::empty_workspace_digest,
     sources::MeshHydrator,
@@ -1393,7 +1394,7 @@ impl SpaceDaemon {
                 authority: attached.authority(subkeys),
             },
         };
-        let (cert_id, author) = verify_commit_object(
+        let verdict = verify_commit_object(
             &raw,
             &attached.config.space_id,
             &subkeys.root_public_key,
@@ -1401,10 +1402,13 @@ impl SpaceDaemon {
             &records,
         )
         .await?;
-        Ok(SpaceIpcResponse::CommitVerified {
-            verified: true,
-            cert_id,
-            author,
+        Ok(match verdict {
+            CommitVerdict::Verified { cert_id, author } => SpaceIpcResponse::CommitVerified {
+                verified: true,
+                cert_id,
+                author,
+            },
+            CommitVerdict::NotVerified { reason } => SpaceIpcResponse::CommitNotVerified { reason },
         })
     }
 
