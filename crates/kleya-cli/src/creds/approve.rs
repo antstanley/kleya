@@ -7,6 +7,7 @@ use super::{
     Standing,
 };
 use crate::{
+    caller::Kleya,
     dispatch::{ask_within, can_ask, Answer},
     output, session,
 };
@@ -178,10 +179,10 @@ fn put_in_force(
         }
     }
     stored?;
-    output::hint(
-        "every program that runs as you on this machine can use that. To end it early: kleya \
-         creds approve --end",
-    );
+    output::hint(format_args!(
+        "every program that runs as you on this machine can use that. To end it early: {Kleya} \
+         creds approve --end"
+    ));
     shown.map(|()| 0)
 }
 
@@ -195,10 +196,10 @@ pub(super) fn end(names: &[String]) -> Result<i32> {
         let names: Vec<_> = names.iter().map(SecretName::as_str).collect();
         output::line(format_args!("not approved any more: {}", names.join(", ")))
     };
-    output::hint(
-        "Nodes that got a secret can still use it: kleya creds status names them, and only its \
-         issuer can end it",
-    );
+    output::hint(format_args!(
+        "Nodes that got a secret can still use it: {Kleya} creds status names them, and only its \
+         issuer can end it"
+    ));
     shown.map(|()| 0)
 }
 

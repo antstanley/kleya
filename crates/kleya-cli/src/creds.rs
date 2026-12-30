@@ -182,7 +182,7 @@ async fn run_store(
     if was_approved {
         output::hint(format_args!(
             "the approval of {name} has ended, because it was for the value before. To approve \
-             this one: kleya creds approve {name}"
+             this one: {Kleya} creds approve {name}"
         ));
     }
     output::line(format_args!(

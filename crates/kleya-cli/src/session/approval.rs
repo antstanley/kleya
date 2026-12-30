@@ -1,7 +1,10 @@
 //! Whether an approval in advance allows one delivery without a question, or why not.
 
 use super::{now_unix, plan::HOUR_SECONDS, Result};
-use crate::creds::{utc_minutes, SecretApproval, SecretInfo, SecretStore, Standing};
+use crate::{
+    caller::Kleya,
+    creds::{utc_minutes, SecretApproval, SecretInfo, SecretStore, Standing},
+};
 use kleya_core::{limits::SECRET_COPY_HOURS, remote::Enrollment, Error};
 use std::fmt;
 
@@ -96,7 +99,7 @@ impl NotCovered {
             }
         };
         format!(
-            "The operator can give {one} at a terminal: kleya creds approve {}",
+            "The operator can give {one} at a terminal: {Kleya} creds approve {}",
             info.name
         )
     }
