@@ -5,6 +5,9 @@
 //! changes nothing that is not in there, and never follows a link below the home directory. The
 //! caller holds the [`HomeLock`], and keeps everybody else out of the state directory.
 //!
+//! [`ProjectSet`] is the set of one project of the operator, whose files are kept out of the
+//! repository. This crate starts no program: a [`Repository`] says what is tracked.
+//!
 //! [`UserSet`] is the store for the machine of the operator. It also follows the links and
 //! variables that the operator allows, and brings configuration files back as they were.
 
@@ -13,6 +16,7 @@ mod change;
 mod commands;
 mod contents;
 mod home;
+mod ignore;
 mod items;
 mod lock;
 mod merge;
@@ -20,14 +24,18 @@ mod originals;
 mod places;
 mod plan;
 mod private_dir;
+mod project;
+mod projects;
 mod record;
 mod resolve;
+mod state;
 mod tree;
 mod user;
 
-use change::Disk;
+use change::{Disk, LastLook, Told};
 use contents::{Contents, Stored};
 use home::Home;
+use ignore::IgnoreRecord;
 use items::{Finding, Items};
 use kleya_core::{Blake3Digest, Error, LibraryName, Result};
 use node_core::library::{
@@ -44,6 +52,8 @@ use tree::{Found, Tree};
 
 pub use lock::{HomeLock, Locking};
 pub use private_dir::private_dir;
+pub use project::{ProjectSet, Repository};
+pub use projects::{KnownProject, Projects};
 pub use resolve::{Link, Surroundings};
 pub use user::{Moved, Request, Used, UserSet};
 
@@ -73,6 +83,8 @@ pub struct LibraryStore<'a> {
     state_path: &'a Path,
     home: Home,
     state: Tree,
+    /// A directory that neither Git nor `jj` looks at, on the way to a new ignore file.
+    nursery: Option<Tree>,
 }
 
 impl<'a> LibraryStore<'a> {
@@ -89,6 +101,7 @@ impl<'a> LibraryStore<'a> {
             state_path: state,
             home: Home::new(Tree::open(home)?, false),
             state: Tree::open(state)?,
+            nursery: None,
         })
     }
 
@@ -97,6 +110,7 @@ impl<'a> LibraryStore<'a> {
             home: &self.home,
             state: &self.state,
             contents: self.contents(),
+            nursery: self.nursery.as_ref(),
         }
     }
 
@@ -155,22 +169,23 @@ impl<'a> LibraryStore<'a> {
         let mut attached = old.clone();
         if outcome == LibraryOutcome::Changed {
             let seen = std::mem::take(&mut plan.seen);
-            attached = self.install(library, old.as_ref(), next, seen)?.0;
+            attached = self
+                .install(library, old.as_ref(), (next, seen), &|| Ok(()))?
+                .0;
         }
         let mut report = report(outcome, attached.as_ref(), &plan.items);
         self.add_needs(&mut report, library, path);
         Ok(report)
     }
 
-    /// Carry out what was planned. Returns what is attached then, and the configuration files whose
-    /// original is out of date.
+    /// Carry out what was planned. Returns what is attached then.
     fn install(
         &self,
         library: &Library,
         old: Option<&Record>,
-        mut next: Record,
-        seen: Seen,
-    ) -> Result<(Option<Record>, BTreeSet<String>)> {
+        (mut next, seen): (Record, Seen),
+        last_look: LastLook<'_>,
+    ) -> Result<(Option<Record>, Told)> {
         let disk = self.disk();
         let change = || {
             self.contents().install(library)?;
@@ -182,10 +197,10 @@ impl<'a> LibraryStore<'a> {
                 let originals = Originals(&self.state);
                 originals.store(&originals.plan(old, &mut next, read)?)?;
             }
-            disk.change(old, Some(next), seen)
+            disk.change(old, Some(next), seen, last_look)
         };
         match change() {
-            Ok(outdated) => Ok((disk.record()?, outdated)),
+            Ok(told) => Ok((disk.record()?, told)),
             Err(error) => {
                 self.clean_after_failure(old);
                 Err(error)
@@ -209,17 +224,12 @@ impl<'a> LibraryStore<'a> {
             return Ok(report(outcome, None, &Items::default()));
         };
         let plan = Plan::new(&self.home, Some(&old), None, options.force)?;
-        let outcome = if plan.items.is_refused() {
-            LibraryOutcome::Refused
-        } else if options.dry_run {
-            LibraryOutcome::Planned
-        } else {
-            LibraryOutcome::Changed
-        };
+        let outcome = outcome_of_removal(&plan, options.dry_run);
         if outcome != LibraryOutcome::Changed {
             return Ok(report(outcome, Some(&old), &plan.items));
         }
-        self.disk().change(Some(&old), None, plan.seen)?;
+        self.disk()
+            .change(Some(&old), None, plan.seen, &|| Ok(()))?;
         Ok(report(outcome, None, &plan.items))
     }
 
@@ -377,6 +387,17 @@ fn outcome_of(old: Option<&Record>, next: &Record, plan: &Plan, dry_run: bool) -
     }
 }
 
+/// What a request to remove everything does.
+fn outcome_of_removal(plan: &Plan, dry_run: bool) -> LibraryOutcome {
+    if plan.items.is_refused() {
+        LibraryOutcome::Refused
+    } else if dry_run {
+        LibraryOutcome::Planned
+    } else {
+        LibraryOutcome::Changed
+    }
+}
+
 /// A Library in a home directory, as the record of the store describes it.
 pub struct Attached<'a> {
     contents: Contents<'a>,
@@ -442,7 +463,8 @@ fn is_rendered(library: &Library, rendered: &Rendered, record: &Record) -> Resul
             .configs
             .iter()
             .all(|(path, config)| has_table(path, config));
-    Ok(has_files && has_configs)
+    let lines = record.ignores().map(|(path, record)| (path, &record.lines));
+    Ok(has_files && has_configs && lines.eq(&rendered.ignores))
 }
 
 fn report(outcome: LibraryOutcome, attached: Option<&Record>, items: &Items) -> LibraryReport {

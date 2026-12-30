@@ -71,7 +71,7 @@ Guidance for coding agents working in the `kleya` repository. Read the relevant 
 | `crates/kleya-auth-aws` | lib | Lightweight AWS SSO + STS `GetCallerIdentity` session auth for `kleya` | `.specs/11-credentials-and-sso.md` |
 | `crates/kleya-cli` | `kleya` | Thin operator/agent CLI over `kleya-ipc` and Tier 2 stdio plugins | `.specs/cli/`, `.specs/02-cli-surface.md` |
 | `crates/node-core` | lib | `kleya/node/1` frames, readiness probes, `RemoteMachine`/`RemoteJob`, `node-provider/v1` types | `.specs/nodes/` |
-| `crates/library-store` | lib | Applies a Library to a home directory, for `kleya` and `kleya-noded`: ownership record, merge, journal, home lock | `.specs/changes/2026-12-26-node_library.md`, `.specs/cli/specs/04-local-library.md`, `.specs/architecture-principles.md` |
+| `crates/library-store` | lib | Applies a Library to a home directory or a project, for `kleya` and `kleya-noded`: ownership record, merge, journal, home lock | `.specs/changes/2026-12-26-node_library.md`, `.specs/cli/specs/04-local-library.md`, `.specs/architecture-principles.md` |
 | `crates/node-daemon` | `kleya-noded` | Remote Node capability daemon: `.config/`, PTY/pipe `exec` & `harness`, resumable BLAKE3 `copy` | `.specs/nodes/specs/01..04` |
 | `crates/kleya-node-aws` | `kleya-node-aws` | Reference `node-provider/v1` plugin (EC2/SSM/IAM/KMS/STS) + Floci & `insta` tests | `.specs/nodes/specs/05-compute-provider-plugins.md` |
 | `crates/space-core` | lib | Spaces domain model, hybrid PQ crypto, FastCDC, `.spack`, leases, `jj`/`git` helpers | `.specs/spaces/specs/01..04` |
@@ -85,7 +85,7 @@ Guidance for coding agents working in the `kleya` repository. Read the relevant 
    - `kleya-core`, `node-core`, and `space-core` import **no** cloud SDKs, `iroh`, or OS mount crates.
    - `kleyad` (`kleya-daemon`) and `kleya-net` import **zero** cloud SDKs; `kleya-net` is the **only** crate that depends on `iroh`.
    - `kleya-cli` links only `kleya-auth-aws` (SSO/STS) and **zero** compute SDKs (`ec2`/`ssm`/`iam`/`kms`), **zero** `iroh`, **zero** `space-nfs`, **zero** `redb`, and **zero** `aws-sdk-s3`.
-   - `library-store` is the only crate that writes a Library into a home directory. It imports **no** network, cloud or OS mount crate, starts no program, and does not know `RemoteMachine`.
+   - `library-store` is the only crate that writes a Library into a home directory or a project. It imports **no** network, cloud or OS mount crate, starts no program, and does not know `RemoteMachine`.
    - Spaces crates never depend on `node-core` or any compute provider plugin.
    - Do not reintroduce the retired monolithic `kleya-aws` crate; keep AWS split across `kleya-auth-aws`, `kleya-node-aws`, and `kleya-enroll-aws`.
 2. **Post-quantum & BLAKE3 crypto discipline:**

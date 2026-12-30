@@ -341,12 +341,12 @@
       "description": "Data of kleya creds status --json."
     },
     "LibraryNodeStatus": {
-      "description": "items of kleya library status, use, attach and detach --json. place says what the item describes. node is the handle of a Node and otherwise null. path is the home directory of this machine, and null for a Node. report is null and reason is set if there is no report. state is null for a change that was not made.",
+      "description": "items of kleya library status, use, attach and detach --json. place says what the item describes. node is the handle of a Node and otherwise null. path is the home directory of this machine or the root of a project, and null for a Node. For a set of a project whose record cannot be read it is the directory of that set. report is null and reason is set if there is no report. state is null for a change that was not made.",
       "type": "object",
       "additionalProperties": false,
       "required": ["place", "node", "path", "state", "report", "reason"],
       "properties": {
-        "place": {"enum": ["machine", "node"]},
+        "place": {"enum": ["machine", "project", "node"]},
         "node": {"type": ["string", "null"]},
         "path": {"type": ["string", "null"]},
         "state": {"enum": ["current", "outdated", "drifted", "unknown", "none", "unreachable", null]},

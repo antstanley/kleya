@@ -338,6 +338,12 @@ async fn space_status_sign_commit_and_exit_code_75_on_fenced_lease() {
         .await
         .unwrap();
 
+        // It also asks for checkouts. Without an answer, the status is the same.
+        let mut asked = listener.accept().await;
+        let request: SpaceIpcRequest = read_frame(&mut asked).await.unwrap();
+        assert!(matches!(request, SpaceIpcRequest::Checkouts { .. }));
+        drop(asked);
+
         // Call 2: SignCommit
         let mut s2 = listener.accept().await;
         let req2: SpaceIpcRequest = read_frame(&mut s2).await.unwrap();

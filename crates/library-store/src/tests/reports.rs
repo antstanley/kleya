@@ -182,7 +182,7 @@ fn the_size_of_a_generated_file_is_bounded() {
         };
         let rendered = Rendered {
             files: BTreeMap::from([("file".to_owned(), file)]),
-            tables: Vec::new(),
+            ..Rendered::default()
         };
         assert_eq!(
             plan::files(&first(), &rendered, &Places::default()).is_ok(),

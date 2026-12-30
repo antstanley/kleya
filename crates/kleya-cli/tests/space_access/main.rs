@@ -4,6 +4,7 @@
 
 #![allow(missing_docs, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod begin;
 mod bench;
 #[cfg(target_os = "linux")]
 mod copies;

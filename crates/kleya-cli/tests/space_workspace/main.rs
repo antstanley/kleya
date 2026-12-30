@@ -6,6 +6,7 @@
 #![allow(missing_docs, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod author;
+mod begin;
 mod host;
 mod host_files;
 mod jj_signing;

@@ -236,8 +236,9 @@ A key store that waits for its user, such as 1Password, is given up when the tim
 kleya library check <LIBRARY> [--json]
 kleya library attach <LIBRARY> --node HANDLE... [--dry-run] [--force] [--json]
 kleya library detach --node HANDLE... [--dry-run] [--force] [--json]
-kleya library use <LIBRARY> [--harness NAME]... [--follow-links] [--dry-run] [--force] [--json]
-kleya library use --none [--dry-run] [--force] [--json]
+kleya library use <LIBRARY> [--project[=DIR]] [--harness NAME]... [--follow-links]
+                  [--dry-run] [--force] [--json]
+kleya library use --none [--project[=DIR]] [--dry-run] [--force] [--json]
 kleya library status [<LIBRARY>] [--here] [--node HANDLE...] [--json]
 kleya library creds sync <LIBRARY> --node HANDLE [--ttl-hours HOURS]
 kleya library creds revoke --node HANDLE
@@ -250,8 +251,8 @@ kleya library creds revoke --node HANDLE
 | `check` | Validate the Library and print its digest, its skills, every command, URL, header name and credential, where each harness gets them, and what deserves a look. Contacts no other host |
 | `attach` | Install or update the Library. Does nothing if the Node has it unchanged |
 | `detach` | Remove it |
-| `use` | Install, replace or remove a Library [on this machine](04-local-library.md) |
-| `status` | State of this machine and of every paired Node, or of each named Node only |
+| `use` | Install, replace or remove a Library [on this machine](04-local-library.md), for the user or for one project |
+| `status` | State of this machine, of the project of the current directory, and of every paired Node, or of each named Node only |
 | `creds sync` | Send the [credentials of the MCP servers](../../11-credentials-and-sso.md#credentials-for-the-servers-of-a-library) to one Node |
 | `creds revoke` | Wipe them there |
 
@@ -265,8 +266,8 @@ If credentials are still needed, stderr of `attach` names the `creds sync` comma
 |---|---|
 | Done, and nothing is left to do. Also a `--dry-run` without a conflict | `0` |
 | `attach`, `use`: the Library is in force, but a command is missing, a credential has no value, or a server was left out for lack of one | `1` |
-| `status`: a Node or this machine is neither `current` nor `unreachable`, or has a missing command or credential. `none` counts only for a Node that was named, and for this machine with `--here` | `1` |
-| Invalid Library, conflict, or changed items without `--force` | `2` |
+| `status`: a Node, this machine or a project is neither `current` nor `unreachable`, or has a missing command or credential. `none` counts only for a Node that was named, and for this machine with `--here` | `1` |
+| Invalid Library, conflict, or changed items without `--force`. With `--project`, also a directory that cannot be a project, or a history that cannot be searched | `2` |
 | `creds sync`: the Node has none or another version of the Library, a name has no source, a value cannot go where the Library puts it, or `--ttl-hours` is out of range | `2` |
 | `creds sync`: declined or interrupted at the question, or no terminal to ask at | `10` |
 | A Node did not answer, or a write failed there. `creds`: the Node did not take or wipe the credentials | `74` |

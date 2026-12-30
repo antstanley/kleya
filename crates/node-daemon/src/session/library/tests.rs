@@ -222,7 +222,7 @@ fn an_interrupted_change_waits_until_the_home_directory_is_free() {
 fn credentials_that_waited_too_long_are_refused() {
     let tick = Duration::from_nanos(1);
     for (waited, is_taken) in [
-        (CONTROL_WAIT - tick, true),
+        (CONTROL_WAIT.saturating_sub(tick), true),
         (CONTROL_WAIT, true),
         (CONTROL_WAIT + tick, false),
     ] {

@@ -49,6 +49,14 @@ pub const LIBRARY_STATUS_TIMEOUT_SECONDS: u64 = 10;
 pub const LIBRARY_LOCK_WAIT_SECONDS: u64 = 5;
 /// Time between two attempts to get the lock of a home directory, in milliseconds.
 pub const LIBRARY_LOCK_RETRY_MILLISECONDS: u64 = 20;
+/// Longest search of a repository for tracked paths, in seconds.
+pub const LIBRARY_HISTORY_SEARCH_SECONDS: u64 = 60;
+/// What Git or `jj` may answer to one question about tracked paths, in bytes (64 MiB).
+pub const LIBRARY_HISTORY_ANSWER_BYTES_MAX: usize = 67_108_864;
+/// Existing `.gitignore` in a project to which Kleya adds lines, in bytes.
+pub const LIBRARY_GITIGNORE_BYTES_MAX: usize = 65_536;
+/// Projects with a Library on one machine.
+pub const LIBRARY_PROJECTS_MAX: usize = 256;
 /// Longest wait for a Node to install or remove a Library, in seconds.
 pub const LIBRARY_CHANGE_TIMEOUT_SECONDS: u64 = 300;
 /// Items named in one report.
@@ -97,6 +105,7 @@ const _: () = assert!(LIBRARY_STATUS_TIMEOUT_SECONDS < LIBRARY_CHANGE_TIMEOUT_SE
 // So that a Node can still say in its answer to `status` that the lock was taken.
 const _: () = assert!(LIBRARY_LOCK_WAIT_SECONDS < LIBRARY_STATUS_TIMEOUT_SECONDS);
 const _: () = assert!(LIBRARY_LOCK_RETRY_MILLISECONDS < LIBRARY_LOCK_WAIT_SECONDS * 1_000);
+const _: () = assert!(LIBRARY_GITIGNORE_BYTES_MAX < LIBRARY_CONFIG_BYTES_MAX);
 const _: () = assert!(LIBRARY_SKILLS_MAX <= LIBRARY_FILES_MAX);
 // `KLEYA_MCP_<SERVER>__<NAME>` holds the longest name of a server and of a variable.
 const _: () = assert!(

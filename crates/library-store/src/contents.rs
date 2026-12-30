@@ -208,7 +208,7 @@ impl Contents<'_> {
 }
 
 /// Remove a file, a link or a directory with its contents. A link is never followed.
-fn remove_all(path: &Path) -> Result<()> {
+pub fn remove_all(path: &Path) -> Result<()> {
     let removed = match fs::symlink_metadata(path) {
         Ok(found) if found.is_dir() => fs::remove_dir_all(path),
         Ok(_) => fs::remove_file(path),

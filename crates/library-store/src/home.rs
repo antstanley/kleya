@@ -3,6 +3,7 @@
 use crate::{
     invalid,
     tree::{Found, Tree},
+    FILE_MODE,
 };
 use kleya_core::Result;
 use node_core::library::limits::LIBRARY_CONFIG_BYTES_MAX;
@@ -134,9 +135,35 @@ impl Home {
     }
 
     /// Whether the directory `path` is there and holds something that no script leaves behind.
-    pub fn is_taken(&self, path: &str) -> Result<bool> {
+    pub fn is_taken(&self, path: &str, has_ignore_file: bool) -> Result<bool> {
         let (tree, path) = self.at(path)?;
-        tree.is_taken(path)
+        tree.is_taken(path, has_ignore_file)
+    }
+
+    /// Names in the directory `path`.
+    pub fn names(&self, path: &str) -> Result<Vec<String>> {
+        let (tree, path) = self.at(path)?;
+        tree.names(path)
+    }
+
+    /// Whether there is something else than directories at or below `path`.
+    pub fn has_file(&self, path: &str) -> Result<bool> {
+        let (tree, path) = self.at(path)?;
+        tree.has_file(path)
+    }
+
+    /// Create a file that nobody sees before it is complete, in a `nursery` if there is one.
+    pub fn create(&self, path: &str, bytes: &[u8], nursery: Option<&Tree>) -> Result<bool> {
+        let (tree, path) = self.at(path)?;
+        match nursery {
+            Some(nursery) => tree.create_from(nursery, path, bytes),
+            None => tree.write(path, (bytes, FILE_MODE), (&Found::Absent, 0)),
+        }
+    }
+
+    pub fn append(&self, path: &str, bytes: &[u8], before: (&Found, usize)) -> Result<bool> {
+        let (tree, path) = self.at(path)?;
+        tree.append(path, bytes, before)
     }
 
     pub fn remove_empty_directory(&self, path: &str) -> Result<bool> {
