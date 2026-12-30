@@ -24,6 +24,7 @@
 - **`kleya space status` warns about a workspace with a repository of its own**, whose commits no other host sees. [Bring them over](docs/troubleshooting.md#a-workspace-has-a-repository-of-its-own). `--json` has the new field `checkouts`.
 - **`kleya space verify-commit` says that a commit is not signed.** Before, it said `instance not found: name=not found: 'gpgsig header'`. It now exits `2` for such a commit, and no longer `3`.
 - **A `kleya-spaced` that a signal ended is named as such.** Before, `kleya` said that the worker had sent an invalid response. On a Mac, the message also says how to replace a program that was copied over an older one.
+- **`kleya space init --help` says which key stores `init` refuses.** Before, it said that `--key-store op` needs `--key-selector`, and `init` then refused `op` all the same. It now refuses `op` at once and says what to do.
 - **Prefetch no longer asks twice for a chunk that is on its way.** Sometimes a request was made for a chunk that another request already brought. It was then dropped, and up to 64 small chunks that it was to bring as well were asked for one by one.
 
 ### Credentials

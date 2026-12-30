@@ -75,8 +75,9 @@ pub(super) async fn run_init(
     let signer = HybridSigningKeyPair::generate().map_err(map_space_err)?;
     let master_key = Zeroizing::new(random_bytes::<32>().map_err(map_space_err)?);
     let config = new_config(&args, name, &signer, cfg)?;
-    config.validate().map_err(map_space_err)?;
+    // First, because `validate` asks for the selector of a store that is refused anyway.
     check_key_store(config.key_store)?;
+    config.validate().map_err(map_space_err)?;
     let spaced = usable_spaced(cfg)?;
     let root = (&signer, &*master_key);
 

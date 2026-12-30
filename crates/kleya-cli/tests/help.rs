@@ -65,6 +65,32 @@ fn complete_tree_before_setup() {
     assert_eq!(output.status.code(), Some(2));
 }
 
+/// The help must not send anybody to a value that the command refuses.
+#[test]
+fn the_help_of_space_init_says_which_key_stores_it_refuses() {
+    let run = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_kleya"));
+        command.args(["space", "init"]).args(args);
+        let home = tempfile::tempdir().unwrap();
+        let output = command.env("HOME", home.path()).output().unwrap();
+        let text = [output.stdout, output.stderr].concat();
+        (output.status.code(), String::from_utf8(text).unwrap())
+    };
+    let (_, help) = run(&["--help"]);
+    let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(!words.contains("required when --key-store op"), "{help}");
+    assert!(
+        words.contains("`init` refuses `op`, so set `key_selector` in"),
+        "{help}"
+    );
+    for store in ["op", "windows-credential-manager"] {
+        let bucket = ["alpha", "--bucket", "no-such-bucket"];
+        let (code, said) = run(&[&bucket[..], &["--key-store", store]].concat());
+        assert_eq!(code, Some(2), "{said}");
+        assert!(said.contains("--key-store file"), "{said}");
+    }
+}
+
 fn check_width(cmd: &mut clap::Command, width: usize) {
     let page = cmd.render_long_help().to_string();
     assert!(

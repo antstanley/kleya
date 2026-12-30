@@ -814,10 +814,12 @@ pub struct SpaceInitArgs {
     /// Optional S3 region name
     #[arg(long)]
     pub region: Option<String>,
-    /// Keyring backend storing the root KeyEnvelope [default: file]
+    /// Where the root key goes: `file`, or `macos-keychain` on a Mac. `init` refuses `op` and
+    /// `windows-credential-manager`, which need the key to be imported by hand [default: file]
     #[arg(long, value_enum)]
     pub key_store: Option<KeyStoreArg>,
-    /// Selector required when --key-store op is used
+    /// Selector of the key in 1Password. `init` refuses `op`, so set `key_selector` in
+    /// `<NAME>.json` instead, once the key is imported
     #[arg(long)]
     pub key_selector: Option<String>,
     /// Enabled VCS mode for this Space [default: both]
