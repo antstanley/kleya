@@ -34,6 +34,8 @@ sso_account_id = 111122223333
 sso_role_name = Dev
 aws_access_key_id = example-id
 aws_secret_access_key = example-key
+[profile program]
+credential_process = sh -c 'echo no variable VAULT_ADDR >&2; exit 3'
 [profile legacy]
 sso_region = eu-west-1
 sso_start_url = https://login.example/start
@@ -204,6 +206,20 @@ async fn keys_and_buckets_are_no_login(aws: &Aws, url: &str) {
     std::env::remove_var("AWS_ACCESS_KEY_ID");
 }
 
+/// A program that gives the credentials gets few variables from a daemon, and says what it misses.
+async fn a_program_that_gives_no_credentials_is_named(url: &str) {
+    std::env::set_var("AWS_PROFILE", "program");
+    let text = said(&store(url, false).await).await;
+    let missing = Some(StoreBarrier::NoCredentials);
+    assert_eq!(StoreBarrier::named_in(&text), missing, "{text}");
+    for part in ["credential_process of the AWS profile program", "variables"] {
+        assert!(text.contains(part), "{text}");
+    }
+    // The SDK runs it only with a feature, which `kleya-node-aws` turns on for the workspace.
+    let is_run = text.contains("no variable VAULT_ADDR");
+    assert!(is_run || text.contains("feature"), "{text}");
+}
+
 /// The end of one text behind another is taken away. Anything else is named, with the file.
 async fn a_damaged_file_is_repaired_or_named(aws: &Aws, home: &Path, url: &str) {
     let path = home.join(format!(".aws/sso/cache/{CORP}.json"));
@@ -343,6 +359,7 @@ async fn a_store_without_good_credentials_says_what_is_wrong_and_what_helps() {
     a_damaged_file_is_repaired_or_named(&aws, home, &url).await;
     a_console_login_is_repaired_or_named(home, &url).await;
     keys_and_buckets_are_no_login(&aws, &url).await;
+    a_program_that_gives_no_credentials_is_named(&url).await;
 
     // The store itself answers to credentials that came with a grant.
     let given = store(&url, true).await;

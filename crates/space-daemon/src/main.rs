@@ -6,7 +6,10 @@
 
 use clap::{Parser, Subcommand};
 use kleya_core::display_text::{escape_panics, EscapedWriter};
-use kleya_ipc::{close_inherited_fds, forbid_core_dumps, resolve_runtime_dir, spaces_state_dir};
+use kleya_ipc::{
+    close_inherited_fds, forbid_core_dumps, keep_own_search_path, resolve_runtime_dir,
+    spaces_state_dir,
+};
 use space_core::{model::SpaceName, ports::SystemClock, SpaceError};
 use space_daemon::{
     bus::KleyadSockets,
@@ -130,6 +133,11 @@ fn main() -> ExitCode {
     if let Err(e) = forbid_core_dumps() {
         show_error(format_args!("kleya-spaced: cannot forbid core dumps: {e}"));
         return ExitCode::FAILURE;
+    }
+
+    if matches!(cli.command, Command::Serve { .. }) {
+        // It starts programs by name for as long as it runs.
+        keep_own_search_path(directory_in("HOME"));
     }
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()

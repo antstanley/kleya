@@ -19,23 +19,9 @@ use node_core::{
     },
     NodeControlReply, NodeControlRequest,
 };
-use std::{collections::BTreeMap, ffi::OsString, io::Write};
-use tokio::process::Command;
+use std::{collections::BTreeMap, io::Write};
 
-/// Keep the credentials for MCP servers, which a harness or shell on a Node has in its
-/// environment, from `daemon`. It outlives both, and also the end of the credentials.
-pub(crate) fn withhold_from(daemon: &mut Command) {
-    withhold(daemon, std::env::vars_os().map(|(name, _)| name));
-}
-
-fn withhold(daemon: &mut Command, inherited: impl Iterator<Item = OsString>) {
-    for name in inherited {
-        if name.to_str().is_some_and(is_for_a_server) {
-            daemon.env_remove(name);
-        }
-    }
-}
-
+/// Whether the variable `name` has a credential for an MCP server.
 pub(crate) fn is_for_a_server(name: &str) -> bool {
     LibraryVariable::new(name).is_ok()
 }
@@ -454,15 +440,6 @@ pub(super) mod tests {
             "command": "sh", "args": [argument],
             "env": {"ISSUES_TOKEN": {"credential": "github"}},
         }}))
-    }
-
-    #[test]
-    fn a_daemon_gets_every_variable_but_those_of_servers() {
-        let mut daemon = Command::new("kleyad");
-        let names = ["PATH", "KLEYA_MCP_DOCS__TOKEN", "KLEYA_RUNTIME_DIR"];
-        withhold(&mut daemon, names.into_iter().map(OsString::from));
-        let removed: Vec<_> = daemon.as_std().get_envs().collect();
-        assert_eq!(removed, [("KLEYA_MCP_DOCS__TOKEN".as_ref(), None)]);
     }
 
     #[test]

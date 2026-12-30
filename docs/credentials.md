@@ -69,6 +69,8 @@ The program inherits the variable, with everything that it starts, and every oth
 
 Kleya puts a value into no command line, log, error message or file on a Node. `kleya-noded` holds it in memory until the program starts, or the last step of a job, and wipes it after a minute if no program asks for it. On Linux no program of the same user can read the memory of `kleyad` and `kleya-noded`, and they write no core dump. macOS has no such protection.
 
+If the program itself runs `kleya`, for example `kleya space mount`, the daemon that this starts does not get your secrets, because it would keep them after their end. The login of `--preset aws` is the exception: the daemon needs it to reach the bucket of the Space, and it ends by itself. See [What the daemons get](configuration.md#what-the-daemons-get).
+
 ### Which Nodes got a secret
 
 `kleya creds status` prints each stored secret, and then each Node that got one, the newest delivery first:

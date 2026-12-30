@@ -255,3 +255,74 @@ async fn a_program_cannot_read_the_memory_of_the_daemon() {
     let own = noded.host.sh(": </proc/$$/mem").await;
     assert_eq!(own.frame, NodeFrame::finished(0));
 }
+
+/// Prints how often the bytes in `$2` are in the memory of the process `$1` that it can write to.
+#[cfg(target_os = "linux")]
+const COUNT: &str = "
+import sys
+pid, marker = sys.argv[1], bytes.fromhex(sys.argv[2])
+found = 0
+with open(f'/proc/{pid}/maps') as maps, open(f'/proc/{pid}/mem', 'rb', 0) as mem:
+    for line in maps:
+        place, access = line.split()[:2]
+        if not access.startswith('rw'):
+            continue
+        begin, end = (int(at, 16) for at in place.split('-'))
+        try:
+            mem.seek(begin)
+            left, content = end - begin, b''
+            while left > 0 and (part := mem.read(min(left, 1 << 20))):
+                left, content = left - len(part), content + part
+            found += content.count(marker)
+        except (OSError, ValueError, OverflowError):
+            pass
+print(found)
+";
+
+/// How often the marker is in the memory of `daemon`, which only root may read.
+#[cfg(target_os = "linux")]
+fn copies_in(daemon: u32) -> usize {
+    use std::fmt::Write as _;
+    let mut marker = String::new();
+    MARKER
+        .bytes()
+        .for_each(|byte| write!(marker, "{byte:02x}").unwrap());
+    let counted = std::process::Command::new("sudo")
+        .args(["-n", "python3", "-c", COUNT, &daemon.to_string(), &marker])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&counted.stderr);
+    assert!(counted.status.success(), "{said}");
+    let found = String::from_utf8(counted.stdout).unwrap();
+    found.trim().parse().unwrap()
+}
+
+/// The value has characters that the parser of JSON unescapes in a buffer of its own, and the
+/// standard library copies it for the program.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn no_copy_of_a_secret_stays_in_the_memory_of_the_daemon() {
+    let sudo = std::process::Command::new("sudo")
+        .args(["-n", "true"])
+        .status();
+    if !sudo.is_ok_and(|status| status.success()) {
+        let on_ci = std::env::var_os("CI").is_some();
+        assert!(!on_ci, "CI lacks passwordless sudo");
+        return;
+    }
+    let noded = Noded::start().await;
+    let daemon = noded.daemon.id().unwrap();
+    assert_eq!(copies_in(daemon), 0);
+    let value = format!("a \"quoted\" \\ {MARKER}");
+    let show = ["/bin/sh", "-c", "printf %s \"$NPM_TOKEN\""];
+    let requests = [run_request(&show), terminal_request(&show, SIZE)];
+    for (number, mut request) in requests.into_iter().enumerate() {
+        let sent = noded.deliver(number, &[("NPM_TOKEN", &value)]).await;
+        // It waits for its program, so the look at the memory finds what is there.
+        assert_ne!(copies_in(daemon), 0);
+        name_credentials(&mut request, sent);
+        let ended = noded.host.begin(request).await.ended().await;
+        assert_eq!(ended.stdout, value);
+        support::wait_for("the end of all copies", || copies_in(daemon) == 0).await;
+    }
+}

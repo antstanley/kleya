@@ -197,6 +197,13 @@ pub const SESSION_MEMORY_BYTES_MAX: u64 = 16 << 40;
 pub const SESSION_OOM_SCORE_ADJ: i32 = 500;
 /// Linux: variable that tells glibc how many arenas a process may have.
 pub const MALLOC_ARENAS_VARIABLE: &str = "MALLOC_ARENA_MAX";
+/// Links from one to the next up to a program that a daemon starts by name. Version managers have
+/// three.
+pub const PROGRAM_LINKS_MAX: usize = 8;
+/// Directories in a `PATH` that a daemon looks at when it starts. Later ones are left out.
+pub const SEARCH_PATH_DIRS_MAX: usize = 256;
+/// Limit on that look. A directory on a mount whose server is gone never answers.
+pub const SEARCH_PATH_LOOK_MILLIS: u64 = 1_000;
 /// Linux: arenas of a Space's daemon. By default it may have 8 for each processor, and glibc keeps
 /// freed memory in every one.
 pub const SPACE_MALLOC_ARENAS_MAX: u32 = 4;
