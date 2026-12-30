@@ -18,7 +18,7 @@ pub enum RefusedWriteReason {
     NoSpace,
     /// The file would be larger than a file of a Space can be.
     TooLarge,
-    /// The store or the content of the file could not be read or written.
+    /// The local store has failed, or the content of the file could not be fetched.
     Failed,
 }
 
@@ -28,7 +28,7 @@ impl fmt::Display for RefusedWriteReason {
             Self::ReadOnly => "read-only here",
             Self::NoSpace => "no room on the disk",
             Self::TooLarge => "larger than a file can be",
-            Self::Failed => "the local store has failed",
+            Self::Failed => "its content could not be read or stored",
         })
     }
 }
@@ -147,6 +147,7 @@ pub fn count_files(count: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::limits::{CONTROL_FRAME_BYTES_MAX, WORKSPACE_NAME_BYTES_MAX};
 
     fn write(path: &str) -> RefusedWrite {
         RefusedWrite {
@@ -177,6 +178,34 @@ mod tests {
         }
         assert!(RefusedWrites::validate(&numbered(REFUSED_WRITES_MAX + 1)).is_err());
         assert_eq!(RefusedWrites::fitting(numbered(1), 5).count(), 6);
+    }
+
+    /// A `Status` through a Node becomes Base64 in a frame, and says much more than this.
+    #[test]
+    fn the_longest_list_takes_less_than_half_of_a_frame() {
+        let longest = |number: usize| {
+            let mut path = format!("ws/{number:02}/");
+            path.push_str(&"k".repeat(REFUSED_WRITES_BYTES_MAX / REFUSED_WRITES_MAX - 2 - 6));
+            RefusedWrite {
+                path,
+                workspace: Some(WorkspaceName::new("w".repeat(WORKSPACE_NAME_BYTES_MAX)).unwrap()),
+                reason: RefusedWriteReason::ReadOnly,
+                count: u64::MAX,
+                first_at: u64::MAX,
+                last_at: u64::MAX,
+            }
+        };
+        let list = RefusedWrites::fitting((0..REFUSED_WRITES_MAX).map(longest).collect(), 0);
+        assert_eq!(
+            list.writes.len(),
+            REFUSED_WRITES_MAX,
+            "each path has its share"
+        );
+        let bytes = serde_json::to_vec(&list.writes).unwrap().len();
+        assert!(
+            bytes.div_ceil(3) * 4 < CONTROL_FRAME_BYTES_MAX / 2,
+            "{bytes}"
+        );
     }
 
     #[test]

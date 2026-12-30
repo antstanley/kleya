@@ -110,7 +110,7 @@ async fn an_entry_says_which_file_and_why() {
     let file = bench.create("ws/dev/a.txt").await;
     bench.write(file, 0, b"fine").await.unwrap();
     assert!(bench.vfs.refused_writes().is_empty());
-    assert!(!bench.vfs.refused_files().take_refused());
+    assert!(!bench.vfs.refused_files().explains(0));
 
     assert_eq!(
         bench.write(file, FILE_BYTES_MAX, b"1").await,
@@ -131,7 +131,6 @@ async fn an_entry_says_which_file_and_why() {
     assert!(write.first_at + 60 > now, "Unix seconds");
 }
 
-/// The largest file and the first byte beyond it.
 /// After a failed sync the store takes nothing, whichever file it is.
 #[tokio::test]
 async fn a_failed_write_is_about_its_file_only_while_the_store_works() {
@@ -155,6 +154,7 @@ async fn a_failed_write_is_about_its_file_only_while_the_store_works() {
     assert_eq!(bench.paths().len(), 2);
 }
 
+/// The largest file and the first byte beyond it.
 #[tokio::test]
 async fn a_file_may_be_as_large_as_the_limit() {
     let bench = Bench::new();
@@ -264,7 +264,7 @@ async fn nobody_misses_what_a_deleted_file_lacks() {
         .unwrap();
     bench.write(open, FILE_BYTES_MAX, b"1").await.unwrap_err();
     assert!(bench.vfs.refused_writes().is_empty());
-    assert!(bench.vfs.refused_files().take_refused());
+    assert!(bench.vfs.refused_files().explains(0));
 
     // The same after the refusal.
     let late = bench.refused("ws/dev/late").await;

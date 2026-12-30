@@ -19,7 +19,7 @@ const NANOS_PER_SECOND: u64 = 1_000_000_000;
 pub struct Unreported {
     /// The files, as many of them as an answer has room for.
     pub files: RefusedWrites,
-    /// How many writes to each file are reported with this.
+    /// Number of the last refusal of each file that is reported with this.
     seen: Vec<(u64, u64)>,
 }
 
@@ -70,6 +70,13 @@ impl SpaceVfs {
         self.names_of(ino).into_iter().find(is_readable)
     }
 
+    /// The path that stands for a file that a restore has replaced. It gets a name again if a
+    /// program has written to it since.
+    fn replaced_path(&self, ino: u64) -> Option<String> {
+        let is_replaced = |path: &String| path.ends_with(NO_NAME);
+        self.names_of(ino).into_iter().find(is_replaced)
+    }
+
     /// Note how a write has ended, if its data was refused.
     pub(super) fn note_write(
         &self,
@@ -86,9 +93,8 @@ impl SpaceVfs {
             // It is not about this file: the store takes no change of any until it is opened again.
             return;
         }
-        let Some((reason, path)) =
-            reason.and_then(|reason| Some((reason, self.readable_path(ino)?)))
-        else {
+        let path = || self.readable_path(ino).or_else(|| self.replaced_path(ino));
+        let Some((reason, path)) = reason.and_then(|reason| Some((reason, path()?))) else {
             self.refused.note_harmless();
             return;
         };
@@ -151,14 +157,14 @@ impl SpaceVfs {
         let (mut writes, mut seen) = (Vec::new(), Vec::new());
         for (ino, entry, path) in entries {
             if entry.refusals.is_unreported() && concerns(&path, workspace) {
-                seen.push((ino, entry.refusals.count));
+                seen.push((ino, entry.refusals.last));
                 writes.push(shown(&entry, path));
             }
         }
         let mut uncounted = 0;
         for (ino, refusals, path) in counted {
             if refusals.is_unreported() && concerns(&path, workspace) {
-                seen.push((ino, refusals.count));
+                seen.push((ino, refusals.last));
                 uncounted += 1;
             }
         }

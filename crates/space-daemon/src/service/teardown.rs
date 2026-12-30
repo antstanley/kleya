@@ -197,8 +197,7 @@ impl SpaceDaemon {
         let has_unseen_refusal = Arc::clone(&self.has_unseen_refusal);
         let mount = mount.clone();
         let writing_back = tokio::spawn(async move {
-            let written = os_mounts.write_back(&mount.at).await?;
-            if Sent::of(written, &mount.vfs) == Sent::Unseen {
+            if mount.write_back(&*os_mounts).await? == Sent::Unseen {
                 has_unseen_refusal.store(true, Ordering::SeqCst);
             }
             Ok(())
@@ -373,7 +372,11 @@ impl SpaceDaemon {
              check the files that were written last",
             mountpoint.display()
         );
-        warn!("{lost}");
+        // As a string literal, so that the name of a file cannot make up a line of the log.
+        warn!(
+            ?lost,
+            "some of what programs had written before the end of the grant is lost"
+        );
         *self.noted_lost_writes() = Some(lost);
     }
 

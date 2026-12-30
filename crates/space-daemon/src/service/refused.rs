@@ -5,7 +5,7 @@
 
 use super::teardown::UNMOUNT_LIMIT;
 use super::SpaceDaemon;
-use crate::os_mount::WrittenBack;
+use crate::os_mount::{OsMounts, WrittenBack};
 use space_core::{
     model::{count_files, RefusedWrites, SpaceName, WorkspaceName},
     Result, SpaceError,
@@ -31,15 +31,19 @@ pub(super) enum Sent {
     Unseen,
 }
 
-impl Sent {
-    /// What `written` means for a Space that `vfs` serves.
-    pub(super) fn of(written: WrittenBack, vfs: &SpaceVfs) -> Self {
-        // The question is asked each time that the system says so, because that begins a new round.
-        if written == WrittenBack::PartlyRefused && !vfs.refused_files().take_refused() {
+impl Mount {
+    /// Have the system send what programs have written, and find out whether the server knows of
+    /// everything that was refused.
+    pub(super) async fn write_back(&self, os_mounts: &dyn OsMounts) -> Result<Sent> {
+        let refused = self.vfs.refused_files();
+        // Another one can ask at the same time, and Linux tells both.
+        let explained = refused.explained();
+        let written = os_mounts.write_back(&self.at).await?;
+        if written == WrittenBack::PartlyRefused && !refused.explains(explained) {
             warn!("the system reports a refused write that kleya-spaced has not seen");
-            return Self::Unseen;
+            return Ok(Sent::Unseen);
         }
-        Self::Known
+        Ok(Sent::Known)
     }
 }
 
@@ -110,14 +114,14 @@ impl SpaceDaemon {
     /// Only what may not have been sent yet is a failure: the system does not send again what was
     /// refused.
     pub(super) async fn try_write_back(&self, mount: &Mount) -> Result<Sent> {
-        let written = timeout(UNMOUNT_LIMIT, self.options.os_mounts.write_back(&mount.at)).await;
-        let written = written.map_err(|_| {
+        let sent = mount.write_back(&*self.options.os_mounts);
+        let sent = timeout(UNMOUNT_LIMIT, sent).await;
+        sent.map_err(|_| {
             SpaceError::Io(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!("the mount was not written back within {OS_UNMOUNT_TIMEOUT_SECONDS} s"),
             ))
-        })??;
-        Ok(Sent::of(written, &mount.vfs))
+        })?
     }
 
     /// The same for a command, if there is a mount. Fails if something is missing of which no file

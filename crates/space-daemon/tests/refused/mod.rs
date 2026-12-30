@@ -486,3 +486,52 @@ async fn the_log_names_the_file_in_one_line() {
         assert!(log.contains(part), "no {part}: {log}");
     }
 }
+
+/// Linux tells of a refusal everybody who has begun to ask before the first one was told.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_commands_at_once_both_know_what_was_refused() {
+    let node = Node::new().await;
+    let (t, daemon) = mounted(0xA7, &node).await;
+    attach(&daemon, "agent-2", false).await;
+    write_too_much(&t, &node, &daemon, "a.log").await;
+    node.mounts.tell_the_next(2);
+    let (first, second) = tokio::join!(flush(&daemon, "agent-2"), flush(&daemon, "agent-2"));
+    assert_eq!(
+        (first, second),
+        (SpaceIpcResponse::Ok, SpaceIpcResponse::Ok)
+    );
+    complaint(flush(&daemon, "agent-1").await);
+    // Without another refusal, the server cannot explain a third one.
+    node.mounts.tell_the_next(1);
+    let reason = complaint(flush(&daemon, "agent-2").await);
+    assert!(reason.contains("has not seen"), "{reason}");
+    daemon.shutdown().await.unwrap();
+    node.kleyad.stop().await;
+}
+
+/// The end of a grant has a line of its own, which names the files too.
+#[tokio::test]
+async fn the_log_at_the_end_of_a_grant_names_the_file_in_one_line() {
+    let journal = Journal::default();
+    let writer = journal.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _logged = tracing::subscriber::set_default(subscriber);
+    let node = Node::new().await;
+    let (t, daemon) = mounted(0xA8, &node).await;
+    write_too_much(&t, &node, &daemon, "a\nWARN made up").await;
+    t.host.set(t.grant.1);
+    t.server.set(t.grant.1);
+    daemon.daemon().evict_ended_grant_if_needed().await;
+    let log = String::from_utf8(journal.0.lock().unwrap().clone()).unwrap();
+    assert!(log.contains("a\\nWARN made up' (larger"), "{log}");
+    assert!(
+        !log.lines().any(|line| line.starts_with("WARN made up")),
+        "{log}"
+    );
+    daemon.shutdown().await.unwrap();
+    node.kleyad.stop().await;
+}

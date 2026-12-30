@@ -16,7 +16,7 @@ use std::{
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard,
     },
     time::Duration,
 };
@@ -80,6 +80,8 @@ pub struct FakeMounts {
     /// Whether a daemon that ended without unmounting has left its mount.
     left: AtomicBool,
     refuse_pages: AtomicBool,
+    /// Write-backs that wait for each other and then all hear of a refusal.
+    told: Mutex<Option<Arc<tokio::sync::Barrier>>>,
     /// Held by a test to keep a trial whether the host can mount from ending.
     pub trying: tokio::sync::Mutex<()>,
     /// Held by a test to keep a write-back from beginning.
@@ -208,6 +210,12 @@ impl FakeMounts {
         self.refuse_pages.store(refuse, Ordering::SeqCst);
     }
 
+    /// Let the next `count` write-backs run at once, so that Linux tells each of them that something
+    /// was refused.
+    pub fn tell_the_next(&self, count: usize) {
+        *self.told.lock().unwrap() = Some(Arc::new(tokio::sync::Barrier::new(count)));
+    }
+
     pub fn leave_mount(&self) {
         self.left.store(true, Ordering::SeqCst);
     }
@@ -283,6 +291,14 @@ impl OsMounts for FakeMounts {
 
     async fn write_back(&self, _mountpoint: &Path) -> Result<WrittenBack> {
         self.host().log.push("write back");
+        let told = self.told.lock().unwrap().clone();
+        if let Some(all) = told {
+            all.wait().await;
+            self.send_pages().await;
+            all.wait().await;
+            *self.told.lock().unwrap() = None;
+            return Ok(WrittenBack::PartlyRefused);
+        }
         let _begun = self.writing_back.lock().await;
         let sent = self.send_pages().await;
         self.write_to_open_files().await;

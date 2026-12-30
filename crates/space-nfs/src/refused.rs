@@ -28,16 +28,26 @@ pub(crate) const fn reason_of(stat: NfsStat3) -> Option<RefusedWriteReason> {
     }
 }
 
-/// How many writes to a file were refused, and how many of them a command has reported.
+/// How many writes to a file were refused, and which of them a command has reported.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Refusals {
     pub(crate) count: u64,
+    /// Number of the last one among all refusals of the Space, which begin at 1. A file that is
+    /// forgotten and refused anew has a higher one, so an earlier report is not about it.
+    pub(crate) last: u64,
+    /// The highest such number that a command has reported.
     pub(crate) reported: u64,
 }
 
 impl Refusals {
     pub(crate) const fn is_unreported(self) -> bool {
-        self.reported < self.count
+        self.reported < self.last
+    }
+
+    const fn add(&mut self, number: u64) {
+        assert!(self.last < number);
+        self.count = self.count.saturating_add(1);
+        self.last = number;
     }
 }
 
@@ -56,8 +66,18 @@ struct Files {
     entries: BTreeMap<u64, Entry>,
     /// Files for which there was no place. Only their number is said.
     counted: BTreeMap<u64, Refusals>,
-    /// Whether a write was refused since the system last said that one was.
-    has_refused: bool,
+    /// How many writes were refused, also those that leave nothing out.
+    refused: u64,
+    /// How many of them there were when the system last said that one was refused.
+    explained: u64,
+}
+
+impl Files {
+    /// Count a refusal. Returns its number.
+    const fn count(&mut self) -> u64 {
+        self.refused += 1;
+        self.refused
+    }
 }
 
 /// The files with an entry, and those that are only counted.
@@ -78,14 +98,11 @@ impl RefusedFiles {
     /// logged.
     pub(crate) fn note(&self, ino: u64, reason: RefusedWriteReason, now_ns: u64) -> Option<u64> {
         let mut files = self.lock();
-        files.has_refused = true;
-        let earlier = files.counted.remove(&ino).unwrap_or_default();
+        let number = files.count();
+        let mut refusals = files.counted.remove(&ino).unwrap_or_default();
         let has_place = files.entries.len() < REFUSED_WRITES_MAX;
         if !has_place && !files.entries.contains_key(&ino) {
-            let refusals = Refusals {
-                count: earlier.count.saturating_add(1),
-                ..earlier
-            };
+            refusals.add(number);
             files.counted.insert(ino, refusals);
             // Without an entry nothing says when it was logged last.
             return (refusals.count == 1).then_some(1);
@@ -93,13 +110,13 @@ impl RefusedFiles {
         let is_new = !files.entries.contains_key(&ino);
         let entry = files.entries.entry(ino).or_insert(Entry {
             reason,
-            refusals: earlier,
+            refusals,
             first_ns: now_ns,
             last_ns: now_ns,
             logged_ns: now_ns,
         });
         entry.reason = reason;
-        entry.refusals.count = entry.refusals.count.saturating_add(1);
+        entry.refusals.add(number);
         entry.last_ns = entry.last_ns.max(now_ns);
         let is_due = is_new || now_ns.saturating_sub(entry.logged_ns) >= LOG_PAUSE_NS;
         if is_due {
@@ -112,7 +129,7 @@ impl RefusedFiles {
 
     /// Note a write that failed although nothing is missing in a file that anybody can read.
     pub(crate) fn note_harmless(&self) {
-        self.lock().has_refused = true;
+        self.lock().count();
     }
 
     /// Forget these files: they are gone, or were emptied, so nothing is missing in them any more.
@@ -124,25 +141,36 @@ impl RefusedFiles {
         }
     }
 
-    /// The system has said that something was refused. Returns whether the server has refused a
-    /// write since it last said so.
+    /// How many refusals the system has spoken of. Whoever has it write back asks for this first,
+    /// and passes it to [`Self::explains`].
     #[must_use]
-    pub fn take_refused(&self) -> bool {
-        std::mem::take(&mut self.lock().has_refused)
+    pub fn explained(&self) -> u64 {
+        self.lock().explained
     }
 
-    /// Note that a command has reported so many refused writes of each of these files.
+    /// The system has said that something was refused. Returns whether the server has refused a
+    /// write of which the system had not spoken `before` that question. Linux tells everybody who
+    /// had begun to ask by then, so one refusal can explain several answers.
+    #[must_use]
+    pub fn explains(&self, before: u64) -> bool {
+        let mut files = self.lock();
+        assert!(before <= files.explained && files.explained <= files.refused);
+        files.explained = files.refused;
+        files.refused > before
+    }
+
+    /// Note that a command has reported the refused writes of each of these files up to the one
+    /// with that number.
     pub(crate) fn mark_reported(&self, reported: &[(u64, u64)]) {
         let mut files = self.lock();
-        for (ino, count) in reported {
+        for (ino, last) in reported {
             let entry = files.entries.get_mut(ino).map(|entry| &mut entry.refusals);
             let refusals = match entry {
                 Some(refusals) => Some(refusals),
                 None => files.counted.get_mut(ino),
             };
             if let Some(refusals) = refusals {
-                refusals.reported = refusals.reported.max(*count);
-                assert!(refusals.reported <= refusals.count);
+                refusals.reported = refusals.reported.max(*last);
             }
         }
     }
@@ -214,17 +242,13 @@ mod tests {
         assert_eq!(files.note(max, REASON, max + 2), None, "counted once");
         let (entries, counted) = files.all();
         assert_eq!(entries.len() as u64, max);
-        assert_eq!(
-            counted,
-            [(
-                max,
-                Refusals {
-                    count: 2,
-                    reported: 0
-                }
-            )]
-        );
-        files.mark_reported(&[(max, 2)]);
+        let expected = Refusals {
+            count: 2,
+            last: max + 2,
+            reported: 0,
+        };
+        assert_eq!(counted, [(max, expected)]);
+        files.mark_reported(&[(max, max + 2)]);
 
         // One that has an entry already keeps it.
         files.note(0, REASON, max + 3);
@@ -239,7 +263,8 @@ mod tests {
             .unwrap()
             .1
             .refusals;
-        assert_eq!((refusals.count, refusals.reported), (3, 2));
+        assert_eq!((refusals.count, refusals.reported), (3, max + 2));
+        assert!(refusals.is_unreported());
         files.forget(0..=max);
         assert_eq!(files.all().0.len(), 0);
     }
@@ -248,7 +273,7 @@ mod tests {
     fn a_report_does_not_cover_what_is_refused_later() {
         let files = RefusedFiles::default();
         files.note(7, REASON, 1);
-        let seen = files.all().0[0].1.refusals.count;
+        let seen = files.all().0[0].1.refusals.last;
         files.note(7, RefusedWriteReason::ReadOnly, 2);
         files.mark_reported(&[(7, seen), (9, 1)]);
         let entry = files.all().0[0].1;
@@ -267,12 +292,38 @@ mod tests {
     #[test]
     fn what_was_refused_explains_one_answer_of_the_system() {
         let files = RefusedFiles::default();
-        assert!(!files.take_refused());
+        let asked = || files.explains(files.explained());
+        assert!(!asked());
         files.note_harmless();
-        assert!(files.take_refused());
+        assert!(asked());
         files.note(7, REASON, 1);
         files.forget([7]);
-        assert!(files.take_refused());
-        assert!(!files.take_refused());
+        assert!(asked());
+        assert!(!asked());
+    }
+
+    #[test]
+    fn everybody_who_asked_before_the_first_answer_has_it_explained() {
+        let files = RefusedFiles::default();
+        let (first, second) = (files.explained(), files.explained());
+        files.note(7, REASON, 1);
+        assert!(files.explains(first));
+        let third = files.explained();
+        assert!(files.explains(second));
+        assert!(!files.explains(third));
+    }
+
+    /// A file is forgotten and refused anew while a command writes its message.
+    #[test]
+    fn a_late_report_is_not_about_a_file_that_was_repaired_and_refused_again() {
+        let files = RefusedFiles::default();
+        for now in 1..=5 {
+            files.note(7, REASON, now);
+        }
+        let seen = files.all().0[0].1.refusals.last;
+        files.forget([7]);
+        files.note(7, REASON, 6);
+        files.mark_reported(&[(7, seen)]);
+        assert!(files.all().0[0].1.refusals.is_unreported());
     }
 }
