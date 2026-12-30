@@ -450,10 +450,13 @@ async fn operations_go_through_a_host_without_jj() {
         b.sh("echo two > ws/agent-1/two.txt").await;
         b.publish("agent-1").await;
         let left = b.shared().await.unpublished;
-        assert_eq!(left, ["jj: jj is not installed"]);
-
-        // A service manager starts the daemon without the `PATH` of its user.
-        if !Path::new("/opt/homebrew/bin/jj").exists() && !Path::new("/usr/local/bin/jj").exists() {
+        // A service manager starts the daemon without the `PATH` of its user. The one of Homebrew is
+        // found then, whose directories the group `admin` can write to.
+        let elsewhere = ["/opt/homebrew/bin/jj", "/usr/local/bin/jj"];
+        if elsewhere.iter().any(|jj| Path::new(jj).is_file()) {
+            assert_eq!(left, [""; 0]);
+        } else {
+            assert_eq!(left, ["jj: jj is not installed"]);
             let bin = b.home().join(".cargo/bin");
             std::fs::create_dir_all(&bin).unwrap();
             let shared = std::fs::Permissions::from_mode(0o777);
