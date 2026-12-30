@@ -26,6 +26,8 @@ pub(super) const COPIES_OF_BRANCHES: &str = "refs/heads/space-diverged";
 /// Where local values of other diverged refs are kept.
 pub(super) const COPIES_OF_OTHERS: &str = "refs/space-diverged";
 pub(super) const BRANCHES: &str = "refs/heads/";
+/// Where `jj` names each of its commits, so that Git does not delete it: `refs/jj/keep/<commit>`.
+pub(super) const JJ_KEPT: &str = "refs/jj/keep/";
 
 /// Length of a Git object name.
 pub(super) const OID_BYTES: usize = GIT_OID_HEX_LEN / 2;
@@ -149,6 +151,12 @@ impl RefName {
     #[must_use]
     pub fn branch(&self) -> Option<&str> {
         self.0.strip_prefix(BRANCHES)
+    }
+
+    /// Whether this is a mark with which `jj` protects a commit from `git gc`.
+    #[must_use]
+    pub fn is_mark_of_jj(&self) -> bool {
+        self.0.starts_with(JJ_KEPT)
     }
 
     /// Who the ref belongs to.
