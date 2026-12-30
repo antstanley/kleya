@@ -841,10 +841,13 @@ fn a_file_keeps_a_group_that_is_not_the_first_one_of_the_operator() {
         return;
     };
     rustix::fs::chown(&config, None, Some(*other)).unwrap();
-    if fs::metadata(&config).unwrap().gid() != other.as_raw() {
-        eprintln!("skipped: the volume ignores owners, as external ones do on macOS");
-        return;
-    }
+    assert_eq!(
+        fs::metadata(&config).unwrap().gid(),
+        other.as_raw(),
+        "the volume of the temporary directory ignores owners, as external ones do on macOS: {}. \
+         Set TMPDIR to a directory on another one, see CONTRIBUTING.md",
+        std::env::temp_dir().display()
+    );
     machine.install(&one());
     assert_eq!(fs::metadata(&config).unwrap().gid(), other.as_raw());
     machine.remove();

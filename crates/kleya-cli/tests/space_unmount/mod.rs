@@ -18,6 +18,7 @@ use space_core::model::{
 };
 use std::{
     fs,
+    os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::{Arc, Mutex},
@@ -206,6 +207,49 @@ impl Host {
 
     fn asked(&self) -> Asked {
         self.asked.lock().unwrap().clone()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_space_that_nothing_serves_is_named_with_the_command_that_mounts_it() {
+    let host = Host::new();
+    let mount = "space mount demo";
+    for args in [
+        &["status", "demo"][..],
+        &["status", "demo", "--json"],
+        &["ws", "list", "demo"],
+        &["ws", "flush", "demo", "main"],
+        &["unmount", "demo"],
+    ] {
+        let (code, stdout, stderr) = host.run(args).await;
+        assert_eq!((code, stdout.as_str()), (74, ""), "{args:?}: {stderr}");
+        // This host does not know the name, and could be a Node.
+        for part in [
+            "space 'demo'",
+            "Check the name",
+            mount,
+            "attach demo --node",
+            "repeat every other option",
+        ] {
+            assert!(stderr.contains(part), "no {part}: {stderr}");
+        }
+        assert!(!stderr.contains("os error"), "{stderr}");
+    }
+
+    let spaces = host.state();
+    fs::create_dir_all(&spaces).unwrap();
+    fs::set_permissions(&spaces, fs::Permissions::from_mode(0o700)).unwrap();
+    let config = serde_json::json!({
+        "space_name": "demo", "space_id": "1".repeat(64), "bucket": "test-bucket",
+        "prefix": "", "key_store": "file",
+    });
+    // The mount says what is wrong with settings that are not valid.
+    for settings in [config.to_string(), "{".to_owned()] {
+        fs::write(spaces.join("demo.json"), settings).unwrap();
+        let (code, _, stderr) = host.run(&["status", "demo"]).await;
+        assert_eq!(code, 74, "{stderr}");
+        let ends = stderr.trim_end().ends_with(mount);
+        assert!(ends && !stderr.contains("Check the name"), "{stderr}");
     }
 }
 

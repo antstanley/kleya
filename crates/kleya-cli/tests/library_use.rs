@@ -237,6 +237,49 @@ fn json_describes_this_machine() {
 }
 
 #[test]
+fn a_file_that_kiro_can_ignore_is_named_with_what_to_do() {
+    let machine = Machine::new("[mcp.docs]\nurl = \"https://example.com\"\n");
+    let moved = machine.home().join("moved");
+    fs::create_dir_all(moved.join("settings")).unwrap();
+    let file = moved.join("settings/mcp.json");
+    fs::write(&file, "// mine\n{}\n").unwrap();
+    let run = |args: &[&str]| {
+        let output = machine.command(args).env("KIRO_HOME", &moved).output();
+        answer(output.unwrap())
+    };
+    let is_named = |err: &str| {
+        let words = ["warning: ~/moved/settings/mcp.json has a comment", "--v3"];
+        words.iter().all(|word| err.contains(word))
+    };
+    let used = ["use", "./team", "--harness", "kiro"];
+    for args in [&[&used[..], &["--dry-run"]].concat()[..], &used] {
+        let (code, _, err) = run(args);
+        assert!(code == 0 && is_named(&err), "{args:?} {code}: {err}");
+    }
+    let (code, out, err) = run(&["status", "--here", "--json"]);
+    assert!(code == 0 && is_named(&err), "{code}: {err}");
+    let files = &first(&out)["report"]["loose_files"];
+    assert_eq!(*files, serde_json::json!(["moved/settings/mcp.json"]));
+
+    let text = fs::read_to_string(&file).unwrap();
+    fs::write(&file, text.replace("// mine\n", "")).unwrap();
+    let (code, _, err) = run(&["status", "--here"]);
+    assert_eq!((code, err.as_str()), (0, ""));
+
+    // Outside of the home directory it has its whole path.
+    let machine = Machine::new("[mcp.docs]\nurl = \"https://example.com\"\n");
+    let outside = tempfile::tempdir().unwrap();
+    let outside = outside.path().canonicalize().unwrap();
+    let file = outside.join("settings/mcp.json");
+    fs::create_dir(outside.join("settings")).unwrap();
+    fs::write(&file, "{ \"mcpServers\": {}, }\n").unwrap();
+    let mut command = machine.command(&used);
+    let (code, _, err) = answer(command.env("KIRO_HOME", &outside).output().unwrap());
+    let named = format!("warning: {} has a comment", file.display());
+    assert!(code == 0 && err.contains(&named), "{code}: {err}");
+}
+
+#[test]
 fn arguments_that_do_not_fit_are_refused() {
     let machine = Machine::new(&format!("{LOCAL}harnesses = [\"codex\"]\n"));
     for args in [

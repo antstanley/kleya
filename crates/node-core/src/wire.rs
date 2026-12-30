@@ -1044,6 +1044,10 @@ mod tests {
                 limits::LIBRARY_CREDENTIAL_VALUES_MAX
             ],
             credentials_expire: Some(u64::MAX),
+            loose_files: vec![
+                "\"".repeat(limits::LIBRARY_REPORT_ITEM_BYTES_MAX);
+                limits::LIBRARY_LOOSE_FILES_MAX
+            ],
         };
         let frame = NodeFrame::Library {
             report: report.clone(),

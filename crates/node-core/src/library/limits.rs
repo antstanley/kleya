@@ -65,6 +65,8 @@ pub const LIBRARY_HARNESS_VERSION_BYTES_MAX: usize = 4_096;
 pub const LIBRARY_CHANGE_TIMEOUT_SECONDS: u64 = 300;
 /// Items named in one report.
 pub const LIBRARY_REPORT_ITEMS_MAX: usize = 64;
+/// Configuration files named in one report because they are not strict JSON: one for each harness.
+pub const LIBRARY_LOOSE_FILES_MAX: usize = 7;
 /// Name of an item in a report, in bytes.
 pub const LIBRARY_REPORT_ITEM_BYTES_MAX: usize = 160;
 /// Name of a skill, in bytes.
@@ -111,6 +113,7 @@ const _: () = assert!(LIBRARY_LOCK_WAIT_SECONDS < LIBRARY_STATUS_TIMEOUT_SECONDS
 const _: () = assert!(LIBRARY_LOCK_RETRY_MILLISECONDS < LIBRARY_LOCK_WAIT_SECONDS * 1_000);
 const _: () = assert!(LIBRARY_GITIGNORE_BYTES_MAX < LIBRARY_CONFIG_BYTES_MAX);
 const _: () = assert!(LIBRARY_SKILLS_MAX <= LIBRARY_FILES_MAX);
+const _: () = assert!(LIBRARY_LOOSE_FILES_MAX == super::HarnessId::ALL.len());
 // `KLEYA_MCP_<SERVER>__<NAME>` holds the longest name of a server and of a variable.
 const _: () = assert!(
     "KLEYA_MCP_".len()

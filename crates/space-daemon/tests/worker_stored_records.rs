@@ -666,7 +666,8 @@ async fn a_copied_bucket_is_accepted_by_a_window_in_the_manifest() {
     assert_eq!((clean.checked, clean.failures.len()), (8, 0));
     assert_eq!(clean.window, None);
     f.gc(true).await.unwrap();
-    verify().await.unwrap();
+    let verified = verify().await.unwrap();
+    assert!(matches!(verified, WorkerResponse::CommitVerified { .. }));
 
     // Ten days later everything is copied. The grants have expired since.
     let copied_at = T0 + 10 * DAY;
@@ -678,7 +679,12 @@ async fn a_copied_bucket_is_accepted_by_a_window_in_the_manifest() {
     f.clock.set(copied_at + 100);
     f.bucket.take_changes();
     assert!(f.gc(true).await.is_err());
-    assert!(verify().await.is_err());
+    let refused = verify().await.unwrap();
+    assert!(
+        matches!(&refused, WorkerResponse::CommitNotVerified { reason }
+            if reason.contains("kleya space recover")),
+        "{refused:?}"
+    );
     let report = f.check().await.unwrap();
     assert_eq!((report.checked, report.failures.len()), (8, 8));
     let time = RecordFailureReason::Time;
@@ -696,7 +702,8 @@ async fn a_copied_bucket_is_accepted_by_a_window_in_the_manifest() {
     assert_eq!(f.bucket.take_changes(), [s3_keys::manifest()]);
     assert_eq!(f.check().await.unwrap().failures, []);
     f.gc(true).await.unwrap();
-    verify().await.unwrap();
+    let verified = verify().await.unwrap();
+    assert!(matches!(verified, WorkerResponse::CommitVerified { .. }));
 
     // The window is limited to the copies: an old record stored later is still refused.
     let op_head = f.bucket.list("refs/op_heads/").await.unwrap()[0]

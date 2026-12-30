@@ -704,10 +704,10 @@
       "else": {"not": {"required": ["cause"]}}
     },
     "LibraryReport": {
-      "description": "name and digest are those of the Library that is attached when the request ends, and both are null if there is none. planned answers a dry run. stale: this kleya-noded would render the attached Library differently. missing_commands names servers. credentials_needed lists the variables that have no value now.",
+      "description": "name and digest are those of the Library that is attached when the request ends, and both are null if there is none. planned answers a dry run. stale: this kleya-noded would render the attached Library differently. missing_commands names servers. credentials_needed lists the variables that have no value now. loose_files names configuration files that are not strict JSON and that an engine of their harness therefore ignores as a whole.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["name", "digest", "outcome", "stale", "items", "items_total", "missing_commands", "credentials_needed", "credentials_expire"],
+      "required": ["name", "digest", "outcome", "stale", "items", "items_total", "missing_commands", "credentials_needed", "credentials_expire", "loose_files"],
       "properties": {
         "name": {"anyOf": [{"type": "null"}, {"$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/LibraryName"}]},
         "digest": {"anyOf": [{"type": "null"}, {"$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"}]},
@@ -717,7 +717,8 @@
         "items_total": {"type": "integer", "minimum": 0},
         "missing_commands": {"type": "array", "maxItems": 32, "items": {"$ref": "#/$defs/LibraryServerName"}},
         "credentials_needed": {"type": "array", "maxItems": 32, "items": {"$ref": "#/$defs/LibraryVariable"}},
-        "credentials_expire": {"anyOf": [{"type": "null"}, {"type": "integer", "minimum": 0}]}
+        "credentials_expire": {"anyOf": [{"type": "null"}, {"type": "integer", "minimum": 0}]},
+        "loose_files": {"type": "array", "maxItems": 7, "items": {"type": "string", "pattern": "^[ -~]{1,160}$"}}
       }
     },
     "MemoryShortage": {

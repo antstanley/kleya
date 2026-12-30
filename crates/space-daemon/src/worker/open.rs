@@ -191,7 +191,8 @@ impl<'a> OpenedSpace<'a> {
     /// must not keep it from the operator.
     pub(super) async fn explain(&self, outcome: Result<WorkerResponse>) -> Result<WorkerResponse> {
         let refused = match &outcome {
-            Err(_) | Ok(WorkerResponse::RecoverPlan(_)) => true,
+            Err(_)
+            | Ok(WorkerResponse::RecoverPlan(_) | WorkerResponse::CommitNotVerified { .. }) => true,
             Ok(WorkerResponse::RecoverReport { failures_total, .. }) => *failures_total > 0,
             Ok(_) => false,
         };
