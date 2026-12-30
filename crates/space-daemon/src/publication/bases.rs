@@ -181,6 +181,12 @@ impl SharedNames {
         own
     }
 
+    /// Whether `oid` is the value of the ref `name` for all hosts.
+    #[must_use]
+    pub fn has_ref(&self, name: &RefName, oid: Oid) -> bool {
+        self.coord.refs.holds(name, &RefValue::Oid(oid))
+    }
+
     /// Whether the key of the Git config has these values for all hosts.
     #[must_use]
     pub fn has_config(&self, key: &ConfigKey, values: &Vec<String>) -> bool {

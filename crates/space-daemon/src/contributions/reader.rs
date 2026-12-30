@@ -37,6 +37,8 @@ impl Tips {
 struct Answers {
     /// Every object that these lead to is known to be this host's own, or is marked as needed.
     tips: Tips,
+    /// Objects of tags and remote-tracking refs that were there. Git keeps them while the refs are.
+    named: BTreeSet<Oid>,
     /// What each workspace was at an operation. Operations never change.
     states: BTreeMap<WorkspaceName, BTreeMap<String, JjState>>,
     /// What each workspace repeats of its last holder, by the epoch in which this host holds it.
@@ -108,6 +110,28 @@ impl RepoReader {
     pub fn note_carried(&self, workspace: &WorkspaceName, epoch: u64, carried: Arc<Carried>) {
         let mut answers = self.answers();
         answers.carried.insert(workspace.clone(), (epoch, carried));
+    }
+
+    /// Which of `named`, the objects of tags and remote-tracking refs, are not here. One that
+    /// nobody can tell of counts as one that is.
+    pub async fn missing(&self, tools: Option<&RepoTools>, named: BTreeSet<Oid>) -> BTreeSet<Oid> {
+        let known = self.answers().named.clone();
+        let new: BTreeSet<Oid> = named.difference(&known).copied().collect();
+        let Some(tools) = tools.filter(|_| !new.is_empty()) else {
+            return BTreeSet::new();
+        };
+        let there = match tools.peeled(&new).await {
+            Ok(there) => there,
+            Err(error) => {
+                tracing::warn!(%error, "whether the objects of tags are here is not known");
+                return BTreeSet::new();
+            }
+        };
+        let (there, missing): (BTreeSet<Oid>, BTreeSet<Oid>) = named
+            .into_iter()
+            .partition(|oid| known.contains(oid) || there.contains_key(oid));
+        self.answers().named = there;
+        missing
     }
 
     /// Objects that `tips` lead to and the refs among earlier ones did not, or `None` if that is

@@ -8,8 +8,8 @@ use space_core::{
     merkle::SnapshotBundle,
     model::{Blake3Digest, ChunkRef, InodeEntry, InodePayload, WorkspaceName},
     shared::{
-        classify_repo_path, contributed_branches, read_refs, Branches, Oid, RepoPath,
-        LINKED_ARTIFACTS, LINKED_REPO,
+        classify_repo_path, contributed_branches, read_refs, Branches, ContributedBranches, Oid,
+        RepoPath, LINKED_ARTIFACTS, LINKED_REPO,
     },
     Result,
 };
@@ -28,15 +28,14 @@ pub fn is_carried(store: &EncryptedLocalStore, workspace: &WorkspaceName) -> Res
     Ok(mark.is_some_and(|mark| !mark.is_empty()))
 }
 
-/// The branches that the last confirmed snapshot of `workspace` contributes, and the marks with
-/// which `jj` keeps commits that it repeats.
+/// The branches that the last confirmed snapshot of `workspace` contributes, and what it repeats
+/// for the next holder: marks with which `jj` keeps commits, tags and remote-tracking refs.
 pub fn last_refs(
     store: &EncryptedLocalStore,
     workspace: &WorkspaceName,
-) -> Result<(Branches, Branches)> {
+) -> Result<ContributedBranches> {
     let stored = store.get_meta(&bases_name(workspace))?;
-    let found = contributed_branches(&read_refs(stored.as_deref(), [])?);
-    Ok((found.branches, found.kept))
+    Ok(contributed_branches(&read_refs(stored.as_deref(), [])?))
 }
 
 /// The files of a contribution.
@@ -88,14 +87,13 @@ impl Carried {
         })
     }
 
-    /// Whether the next holder of the workspace needs any of it, if it has these branches.
+    /// Whether the next holder of the workspace needs any of it, if it has these `refs`:
+    /// branches, tags and remote-tracking refs.
     #[must_use]
-    pub fn is_needed(&self, branches: &Branches) -> bool {
+    pub fn is_needed(&self, refs: &Branches) -> bool {
         let artifacts = format!("{LINKED_ARTIFACTS}/");
         let mut files = self.files.keys();
-        !branches.is_empty()
-            || files.any(|path| path.starts_with(&artifacts))
-            || self.has_operations()
+        !refs.is_empty() || files.any(|path| path.starts_with(&artifacts)) || self.has_operations()
     }
 }
 

@@ -100,8 +100,8 @@ pub enum LinkedSource {
 /// What a snapshot contributes.
 #[derive(Debug, Clone, Default)]
 pub struct Contribution {
-    /// The branches that it has, and the marks of `jj` that it repeats. The former are only those
-    /// of the last holder unless it is `with_areas`.
+    /// The branches, tags and remote-tracking refs that it has, and the marks of `jj` that it
+    /// repeats. The former are only those of the last holder unless it is `with_areas`.
     pub branches: Branches,
     /// Names of what stays on this host.
     pub left_out: BTreeSet<String>,

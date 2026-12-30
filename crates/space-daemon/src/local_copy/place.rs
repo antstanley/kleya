@@ -10,12 +10,14 @@ use super::{
     listing::other_worktree,
     pass::Stop,
     reading::Clock,
+    refs::{is_own_ref, RoomForRefs},
     settle::write_back,
 };
 use space_core::{
     limits::{COPY_ERROR_CHARS_MAX, COPY_FETCHES_MAX, COPY_FETCH_RETRY_MS, COPY_FILES_MAX},
     local_copy::{DiskKind, Noted, TreeState},
     model::{Blake3Digest, WorkspaceName},
+    shared::Folding,
     Result, SpaceError,
 };
 use space_nfs::{
@@ -104,6 +106,23 @@ impl TreePlan {
             files.retain(|file| other_worktree(&BTreeSet::new(), &file.path).is_none());
         }
         Ok(Self::of_files(tree, files))
+    }
+
+    /// Leave out refs of the daemon that the disk takes for others of them. They stay in the
+    /// store, and are shown once there is room.
+    pub fn leave_out_refs(&mut self, folding: Folding) {
+        if folding.is_exact() {
+            return;
+        }
+        let own_ref = |file: &StoredFile| {
+            let name = file.path.strip_prefix(".git/")?;
+            is_own_ref(name).then(|| name.to_owned())
+        };
+        let mut files = std::mem::take(&mut self.files);
+        let names: Vec<String> = files.iter().filter_map(own_ref).collect();
+        let mut room = RoomForRefs::new(folding, names.iter().map(String::as_str));
+        files.retain(|file| own_ref(file).is_none_or(|name| room.take(&name)));
+        *self = Self::of_files(self.tree.clone(), files);
     }
 
     /// The plan to write `files` of `tree`.
@@ -669,6 +688,48 @@ mod tests {
             ColdReadPolicy::default(),
         )
         .unwrap()
+    }
+
+    /// The store has them all, for example since the Space was mounted.
+    #[test]
+    fn refs_of_the_daemon_for_which_the_disk_has_no_room_are_not_copied_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let vfs = open_store(dir.path());
+        let refs = [
+            "heads/Foo",
+            "heads/foo",
+            "remotes/space/agent-1/Foo",
+            "remotes/space/agent-1/foo/x",
+            "remotes/space/agent-1/head",
+        ];
+        for name in refs {
+            let entry = space_core::merkle::build_file_entry("x", 0o644, 5, b"x").unwrap();
+            let path = format!("repo/.git/refs/{name}");
+            vfs.seed_remote_file(&path, 0o644, 1, entry.entry.payload, None, false)
+                .unwrap();
+        }
+        let planned = |folding| {
+            let mut plan = TreePlan::new(&vfs, DiskTree::Repository).unwrap();
+            plan.leave_out_refs(folding);
+            let files = plan.files.iter();
+            let refs = files.filter_map(|file| file.path.strip_prefix(".git/refs/remotes/space/"));
+            let refs: BTreeSet<_> = refs.map(str::to_owned).collect();
+            (
+                refs,
+                plan.has(".git/refs/heads/Foo") && plan.has(".git/refs/heads/foo"),
+            )
+        };
+        let expected = |names: &[&str]| names.iter().map(ToString::to_string).collect();
+        let foo = ["agent-1/foo", "agent-1/foo/x"];
+        let always = ["agent-1", "agent-1/Foo", "agent-1/head"];
+        let all = [&always[..], &foo].concat();
+        assert_eq!(planned(Folding::default()), (expected(&all), true));
+        let ignores_case = Folding {
+            ignores_case: true,
+            ignores_form: false,
+        };
+        // Those of this host stay in the plan. Without one, a pass would take it for deleted.
+        assert_eq!(planned(ignores_case), (expected(&always), true));
     }
 
     /// The last steps of copying in can fail when the tree is at its path already.
