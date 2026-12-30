@@ -135,7 +135,7 @@ kleya-spaced = { url = "https://<your-host>/kleya-spaced", sha256 = "<64-hex>" }
 
 4. For an `x86_64` Node, write `x86_64` for `arm64`. Put the six lines that this prints into `~/.config/kleya/config.toml` in place of an earlier table, and run `kleya launch --name dev`.
 
-Repeat all steps but the second for another commit. A running Node gets a new `kleyad` and `kleya-noded` with [`kleya node update`](cli-reference.md#kleya-node-update), without a bucket. That does not replace `kleya` and `kleya-spaced` on the Node, so changes to these need a new one. Remove the table when you go back to a release.
+Repeat all steps but the second for another commit. A running Node gets a new `kleyad` and `kleya-noded` with [`kleya node update`](cli-reference.md#kleya-node-update), without a bucket. That does not replace `kleya` on the Node, so a change to it needs a new one. `kleya cap update spaces --node HANDLE` replaces `kleya-spaced`. Remove the table when you go back to a release.
 
 ### Enrollment modes: `secret` vs. `fingerprint`
 

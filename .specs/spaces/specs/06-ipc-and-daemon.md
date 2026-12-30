@@ -1,6 +1,6 @@
 # 06 — Local Spaces IPC, Daemon Lifecycle and CLI Dispatch
 
-**Status:** Draft · **Date:** 2026-12-29 · **Owner:** Ant Stanley · **Scope:** spaces
+**Status:** Draft · **Date:** 2026-12-30 · **Owner:** Ant Stanley · **Scope:** spaces
 
 **Read first:** [`../../cli/specs/01-command-tree.md`](../../cli/specs/01-command-tree.md), [`../../core/specs/03-capability-bus-ipc.md`](../../core/specs/03-capability-bus-ipc.md), and [`../../07-error-model.md`](../../07-error-model.md).
 
@@ -195,6 +195,19 @@ Repeating the command after any of these is safe. After an interruption the copy
 **`ws release`** stores the workspace with its [contribution](02-namespace-and-vcs.md#contributions) first, and fails if it cannot. It then warns if `repo/` is still unpublished, and names what the next host will not have, such as a stash.
 
 **No daemon serves the Space.** A command that only a running daemon can answer exits `74`, and so does `status` if nothing of the Space is kept on this host. The message names the Space and `kleya space mount <name>`. On a host that has no settings for the Space, it also says to check the name, and how a Node gets the Space. `exec` exits `2` with a message of its own.
+
+**A `kleya-spaced` of another build.** Updating `kleya` does not end a mounted Space, so a daemon may be older than the `kleya` that asks it. Most requests work all the same, and nothing is compared before them. Two failures can come from the difference: the daemon could not decode the request and answers `invalid` with a reason that begins with `invalid SpaceIpcRequest JSON:`, or `kleya` cannot decode the answer. Only then does `kleya` look up the revision of the daemon with `ListCapabilities`, for at most `REVISION_ASKED_SECONDS`. If it is another one than its own, the command fails with `RevisionMismatch` (74):
+
+```text
+kleya-spaced of space 'work' is of build 33804d0e7f58 and this kleya is 1191c52c2da1, and they do not understand each other in this. The Space stays mounted. To give it the new one: kleya space unmount work, then kleya space mount work
+```
+
+- For a Node it names the three commands that a Space there needs, `kleya cap update spaces --node <node>`, `kleya node exec <node> -- kleya space unmount work` and `kleya space attach work --node <node>`, and says to repeat `--ws` or `--shared-write`. A `kleya` on a host that got the Space from its owner, such as a Node, cannot mount it. It gives the same commands for the machine of the owner.
+- If only the answer could not be decoded, the daemon may have done what was asked, such as an unmount. The message says so, in place of `The Space stays mounted.`
+- A command that goes on without the answer names both builds where it says why. That is `attach` for a Node that does not tell what it has, and the notice of `revoke`, `rotate-keys` and `recover --lost-record` to each host. `kleya status` and `kleya terminate` do not look the revision up: the first has it in `--json`, and the second has room for a short reason only.
+- Every other `invalid` answer keeps its text and its exit code, whatever the builds are. So does a command that already knows what to do with an earlier daemon, such as `exec`, `store move` and `mount`: these look at the same reason first. The daemon therefore goes on to send the reason as it is.
+- If both are of the same build, or the revision cannot be found out, the message and the exit code are those of the failure.
+- A build is a commit, so `kleya` cannot see which of the two is older. The user documentation says to update `kleya` if a new mount does not help.
 
 **`status`** shows each workspace that the host holds, or held until it was fenced, with its state, its unflushed counts, its last flush by this host and the error of a failed one:
 
@@ -645,6 +658,7 @@ released workspace 'agent-1'
 - *The same command finishes an `init`.* **There is no `--resume`.** The files on the host and the prefix say what is missing, and the user who sees a failure repeats the command anyway.
 - *Any part of a Space blocks `init`.* **Not only `manifest.sealed`.** A Space whose manifest was never stored or was lost can still hold work.
 - *Default by command, not by detection.* **`mount` is `optimistic`; Nodes are `strict`.** Who runs the command says whether a machine may be offline more reliably than a guess from its hardware or network. The cost is that a laptop which works offline while another host takes over its workspace diverges for longer. Its edits then go to quarantine and are not lost.
+- *No comparison before each request.* **Only after a failure.** Most requests work between neighbouring builds, and a mounted Space must stay usable after `kleya update`.
 - *A request of its own for `exec`.* **`ws-lease` answers from what the heartbeats know.** `status` counts unflushed files, and waits while the state of the daemon is locked, for example for a request to a slow bucket.
 - *No guess of a branch.* **`--from` is needed.** An attach without it stays as fast as it is, and some workspaces are only for files.
 - *A repository of its own is a warning.* **It is not refused.** It can be intended, for example for a second project.

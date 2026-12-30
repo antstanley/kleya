@@ -1,6 +1,6 @@
 # 07 — Error Model
 
-**Status:** Draft · **Date:** 2026-12-27 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-30 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 The [core error enum](../crates/kleya-core/src/error.rs) carries typed causes through workspace services. [Main](../crates/kleya-cli/src/main.rs) records the display string on stderr and converts the error into a stable process exit code via [`exit_code::code_for`](../crates/kleya-cli/src/exit_code.rs).
 
@@ -28,7 +28,7 @@ The [core error enum](../crates/kleya-core/src/error.rs) carries typed causes th
 | 70 | `Adapter`, `PluginFailed` | Compute or auth provider plugin returned a provider error |
 | 71 | `CapacityUnavailable` | The provider has no capacity for this size, market and place now. Nothing was started |
 | 72 | `QuotaExceeded` | A quota of the account is reached. Nothing was started, and repeating does not help |
-| 74 | `Io`, `RevisionMismatch` | Local I/O, a Node that does not answer, a session with a Node that [ends without a result](nodes/specs/03-process-io-and-terminals.md#pipe-and-pty-rules), IPC version mismatch, unreachable `kleyad.sock`, plugin spawn/protocol failure, a `kleyad` or `kleya-noded` revision mismatch, or a pushed binary that the Node refused, rolled back or never confirmed. Also a Node that does not take the secrets of a program, or no longer has them |
+| 74 | `Io`, `RevisionMismatch` | Local I/O, a Node that does not answer, a session with a Node that [ends without a result](nodes/specs/03-process-io-and-terminals.md#pipe-and-pty-rules), IPC version mismatch, unreachable `kleyad.sock`, plugin spawn/protocol failure, a `kleyad`, `kleya-noded` or `kleya-spaced` revision mismatch, or a pushed binary that the Node refused, rolled back or never confirmed. Also a Node that does not take the secrets of a program, or no longer has them |
 | 75 | `LeaseFenced` | Active Space workspace lease was superseded by a higher `epoch` (`412 Precondition Failed`) or exceeded `LEASE_STRICT_GRACE_SECONDS`; the supervised child was stopped. After a takeover, unflushed edits are quarantined; at the `strict` limit they stay in the local store |
 | 76 | `RevokeNotAcknowledged` | The Node is revoked on this host and its sessions are closed, but it did not acknowledge the notice. What became of its access to Spaces does not change this code |
 | 77 | `MemoryExhausted` | The kernel ended a process of the session on a Node for lack of memory, and the program did not end with `0`. The text has the limit that was reached and the status of the program |
@@ -37,6 +37,8 @@ The [core error enum](../crates/kleya-core/src/error.rs) carries typed causes th
 Missing or disabled capability or provider binaries (`kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-<provider>`) return `ConfigInvalid` (2) with the exact `kleya cap enable <cap>` or `kleya node provider enable <provider>` remediation command, or for `kleyad`, which no command installs, the release archive to take it from.
 
 A Space flush that cannot commit a complete snapshot (`FlushIncomplete`) and a garbage collection, or its dry run, that stops because it cannot tell what is referenced (`GcStopped`) return `Io` (74). During garbage collection this includes a record that fails its time or grant check. `space-core` maps both to `SpaceExitCode::Io`, and `kleya-spaced` reports them with the IPC and worker error code `io`. Neither discards local data. Diagnostics name the workspace path or the object key and never include record contents.
+
+`RevisionMismatch` (74) also stands for a [`kleya-spaced` of another build](spaces/specs/06-ipc-and-daemon.md#kleya-space-command-mapping) that could not decode a request, or whose answer `kleya` could not decode.
 
 Updating binaries uses the existing categories. An installed binary that the target release does not contain or that is not trusted, a download that fails verification, a new binary that does not report the target version, and a replacement that stopped part way return `Io` (74). Asking Kleya to install or update a binary it does not publish, and `kleya cap update --node` or `kleya node update` without a suitable local binary, return `ConfigInvalid` (2). An interrupt of `kleya update` before the first replacement, or of `kleya node update` while it waits for the Node, returns `UserAborted` (10). No failure is reported with status 0.
 
