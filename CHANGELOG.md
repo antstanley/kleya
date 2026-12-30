@@ -25,6 +25,7 @@
 - **`kleya space verify-commit` exits `1` if a commit is not verified,** as the docs always said, and prints `verified=false` with the reason. This covers a commit that is not signed, was not signed in this Space, or whose signature does not count, for example after a revocation. Before, it ended with `2`, `3`, `74` or another code and an error such as `instance not found: name=not found: 'gpgsig header'`. `--json` has `reason` too. If the commit does not exist, it still exits `3`, and if the bucket does not answer, `74`. Update `kleya` and `kleya-spaced` together.
 - **`kleya space exec` no longer calls an author invented that you gave to one program**, for example with `kleya node harness --space work --preset git`. The note comes only if the program gets an invented name or email, for the author or the committer.
 - **A command about a Space that is not mounted here says so,** with the name of the Space and `kleya space mount`. Before, `kleya space status` of an unknown Space printed only `No such file or directory (os error 2)`. The exit code is still `74`.
+- **A bucket that does not exist is an error for every command.** Reading one record of a Space from such a bucket looked as if only that record were missing, so a check could call a good commit not verified.
 
 ### Credentials
 
