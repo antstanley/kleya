@@ -19,7 +19,7 @@ use kleya_core::{
     },
     limits::{
         MALLOC_ARENAS_VARIABLE, NODE_PROGRAMS_MEMORY_PERCENT, SPACE_MALLOC_ARENAS_MAX,
-        SPACE_STOP_TIMEOUT_SECONDS,
+        SPACE_STOP_TIMEOUT_SECONDS, TASK_UNIT_STOP_SECONDS,
     },
     remote::Enrollment,
 };
@@ -210,6 +210,10 @@ chmod 0755 /usr/local/libexec/kleyad-unconfirmed
 ///
 /// With `Delegate=memory`, `kleya-noded` gives each session a control group of its own. A process
 /// that the kernel ends there does not stop the service (`OOMPolicy=continue`).
+///
+/// `kleya-taskd@.service` is the supervisor of a program that goes on without the caller. Its unit
+/// is separate, because all programs in the group of `kleya-noded` end when that restarts. Nothing
+/// starts it again, and `kleya-noded` starts it when somebody asks for a task.
 fn append_noded_units(out: &mut String) {
     let _ = write!(
         out,
@@ -242,6 +246,22 @@ OOMPolicy=continue
 [Install]
 WantedBy=multi-user.target
 NODED_UNIT
+
+cat >/etc/systemd/system/kleya-taskd@.service <<'TASKD_UNIT'
+[Unit]
+Description=Program on the Kleya Node that goes on without the caller (%i)
+CollectMode=inactive-or-failed
+
+[Service]
+User=ec2-user
+WorkingDirectory=/home/ec2-user
+ExecStart=/opt/kleya/bin/kleya-noded task --system-node %i
+KillMode=mixed
+TimeoutStopSec={TASK_UNIT_STOP_SECONDS}s
+Slice=kleya.slice
+Delegate=memory
+OOMPolicy=continue
+TASKD_UNIT
 ",
     );
 }
@@ -545,10 +565,17 @@ mod tests {
         assert_eq!(script.matches("\nMemoryMax=50%\n").count(), 1);
         let noded = script.split("NODED_UNIT").nth(1).unwrap();
         assert!(noded.contains("\nSlice=kleya.slice\nDelegate=memory\nOOMPolicy=continue\n"));
+        let task = script.split("TASKD_UNIT").nth(1).unwrap();
+        assert!(task.contains("\nExecStart=/opt/kleya/bin/kleya-noded task --system-node %i\n"));
+        assert!(task.contains("\nSlice=kleya.slice\nDelegate=memory\nOOMPolicy=continue\n"));
+        // systemd leaves the supervisor the time to end its program, and never starts it again.
+        let stop = format!("\nKillMode=mixed\nTimeoutStopSec={TASK_UNIT_STOP_SECONDS}s\n");
+        assert!(task.contains(&stop), "{task}");
+        assert!(!task.contains("Restart=") && !task.contains("[Install]"));
         let slice = script.split("SLICE_UNIT").nth(1).unwrap();
         assert!(slice.ends_with("\n[Slice]\nMemoryMax=85%\n"), "{slice}");
         // `kleyad` and the daemons of Spaces stay outside.
-        assert_eq!(script.matches("\nSlice=").count(), 1);
+        assert_eq!(script.matches("\nSlice=").count(), 2);
         assert!(script.contains("\nRuntimeDirectoryPreserve=restart\n"));
         assert!(script.contains("systemctl start --no-block kleyad.service kleya-noded.service"));
 

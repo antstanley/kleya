@@ -153,6 +153,22 @@ OOMPolicy=continue
 [Install]
 WantedBy=multi-user.target
 NODED_UNIT
+
+cat >/etc/systemd/system/kleya-taskd@.service <<'TASKD_UNIT'
+[Unit]
+Description=Program on the Kleya Node that goes on without the caller (%i)
+CollectMode=inactive-or-failed
+
+[Service]
+User=ec2-user
+WorkingDirectory=/home/ec2-user
+ExecStart=/opt/kleya/bin/kleya-noded task --system-node %i
+KillMode=mixed
+TimeoutStopSec=15s
+Slice=kleya.slice
+Delegate=memory
+OOMPolicy=continue
+TASKD_UNIT
 systemctl daemon-reload
 systemctl enable kleyad.service kleya-noded.service
 systemctl start --no-block kleyad.service kleya-noded.service

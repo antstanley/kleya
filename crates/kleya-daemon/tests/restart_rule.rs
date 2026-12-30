@@ -97,6 +97,8 @@ fn rule_allows_the_restart_of_every_capability_unit_and_nothing_else() {
             assert!(allowed.is_match(&restart(&unit)), "{unit}");
         }
     }
+    // `kleya-noded` starts a task with the same rule.
+    assert!(allowed.is_match(&restart("kleya-taskd@3fa91c02.service")));
     for unit in [
         format!("kleya-{long}ad.service"),
         format!("kleya-spaced@{instance}s.service"),
