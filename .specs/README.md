@@ -49,6 +49,7 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 - [Keep macOS attribute files local and make checkouts on a mount faster](changes/2026-12-26-macos_mount_files.md)
 - [Bring a repository into a Space and check out workspaces](changes/2026-12-26-space_repository.md)
 - [Give Space commands a profile, a quiet log and complete answers](changes/2026-12-26-space_command_output.md)
+- [Name the writes that a Space has refused](changes/2026-12-30-refused_writes.md)
 - [Start an agent on a Node in one step](changes/2026-12-26-node_agents.md)
 - [Keep a lack of memory inside one session](changes/2026-12-26-node_session_limits.md)
 - [Let agents on a Node go on without the caller](changes/2026-12-26-node_agent_jobs.md)
