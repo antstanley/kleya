@@ -470,6 +470,25 @@ async fn a_key_reaches_the_harness_once_and_stops_or_interrupts_it() {
     assert_eq!(out, "stopped 148\nended 4\n");
 }
 
+/// The shell has its terminal back when the harness ends in the background.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_harness_that_is_killed_in_the_background_leaves_the_terminal_alone() {
+    let machine = Machine::new(&format!("echo $$ > \"$HOME/pid\"; kill -STOP $$\n{WAIT}"));
+    // Only builtins, because the shell takes the terminal back itself after another program.
+    let script = "set -m; \"$0\" \"$@\"; bg > /dev/null 2>&1; read -r pid < \"$HOME/pid\"; \
+                  kill -KILL $pid; read -t 1 line; read -r -a stat < /proc/$$/stat; \
+                  echo ${stat[4]} ${stat[7]}; wait %1; echo ended $?";
+    let out = in_shell(&machine, script, "").await;
+    let (groups, ended) = out.trim().split_once('\n').unwrap();
+    assert_eq!(ended, "ended 137");
+    let groups: Vec<&str> = groups.split_whitespace().collect();
+    assert!(
+        matches!(groups[..], [own, front] if own == front),
+        "{groups:?}"
+    );
+}
+
 #[test]
 fn a_local_copy_of_a_space_gets_no_file() {
     let machine = Machine::new("echo started");

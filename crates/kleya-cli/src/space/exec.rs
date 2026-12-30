@@ -4,7 +4,7 @@ use super::{
     author, enter, host_env, jj_config, map_space_ipc_error, parse_space_name, parse_ws_name,
     send_local_space_ipc, sign_commit, start::is_absent,
 };
-use crate::{caller::Kleya, exit_code, output};
+use crate::{caller::Kleya, exit_code, interrupt, output};
 use kleya_core::{secrets::other_logins, Error, Result};
 use kleya_ipc::hide_memory;
 use nix::{
@@ -12,7 +12,7 @@ use nix::{
         signal::{kill, SigSet, SigmaskHow, Signal},
         termios::{tcgetattr, tcsetattr, SetArg, Termios},
     },
-    unistd::{getpgrp, tcgetpgrp, tcsetpgrp, Pid},
+    unistd::{getpgrp, getsid, tcgetpgrp, tcsetpgrp, Pid},
 };
 use space_core::{
     limits::{
@@ -93,8 +93,15 @@ impl Terminal {
         (!others).then_some(Self(modes))
     }
 
+    /// Does nothing if the shell has the terminal again, because the command went on in the
+    /// background. It would take the terminal away from the shell, which would then be stopped.
     pub(crate) fn restore(&self) {
         let stdin = io::stdin();
+        let front = tcgetpgrp(&stdin).ok();
+        let is_shell = front.is_some() && front == getsid(None).ok();
+        if is_shell && front != Some(getpgrp()) {
+            return;
+        }
         // The command may have made another group the foreground, and changing a terminal from the
         // background stops the program that does it.
         let mut stops = SigSet::empty();
@@ -142,6 +149,7 @@ pub(super) async fn run_space_exec(
         ready = ready => ready?,
     };
     if is_watched {
+        interrupt::leave_to_program();
         return target.watch(command, builds).await;
     }
     // Whoever started this process so signals the program itself, and sees how it ended.
