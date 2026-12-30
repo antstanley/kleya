@@ -54,6 +54,8 @@ const POLL: Duration = Duration::from_secs(SHARED_POLL_SECONDS);
 pub(super) struct Contributions {
     /// Notified when there may be something new.
     pub(super) wanted: Arc<Notify>,
+    /// Home directory of the user, below which `jj` may be.
+    pub(super) home: Option<PathBuf>,
     /// Commands that run in the mount.
     pub(super) in_use: Arc<MountUse>,
     /// Held for a whole pass.
@@ -149,6 +151,14 @@ impl ApplyReport {
 }
 
 impl Contributions {
+    /// Without any contribution yet. The user has the home directory `home`.
+    pub(super) fn new(home: Option<PathBuf>) -> Self {
+        Self {
+            home,
+            ..Self::default()
+        }
+    }
+
     /// What changes the shared areas. Its commands work on `mountpoint`.
     pub(super) fn applier(
         &self,
@@ -158,7 +168,8 @@ impl Contributions {
         scratch: PathBuf,
     ) -> Applier {
         let tools = RepoTools::new(mountpoint, REPO_TOOL_TIMEOUT, Arc::clone(&self.in_use))
-            .with_jj_config(scratch.with_file_name(JJ_CONFIG));
+            .with_jj_config(scratch.with_file_name(JJ_CONFIG))
+            .with_home(self.home.clone());
         Applier::new(tools, Arc::clone(&self.held_packs), vfs, guard, scratch)
     }
 
@@ -762,22 +773,23 @@ impl SpaceDaemon {
     /// for without the mount. If there is no repository, everything is left to the flush that
     /// follows the unmount.
     pub(super) async fn publish_before_unmount(&self) -> Result<()> {
-        let (mounted_at, vfs, waiting) = {
+        let (mount, waiting) = {
             let Ok(attached) = self.lock_attached().await else {
                 return Ok(());
             };
-            let Some(mounted_at) = attached.mounted_at() else {
+            let Some(mount) = attached.mount() else {
                 return Ok(());
             };
             let held: Vec<_> = attached.leases.keys().cloned().collect();
-            (mounted_at, Arc::clone(&attached.vfs), held)
+            (mount, held)
         };
         let published = async {
+            let vfs = Arc::clone(&mount.vfs);
             let asked = tokio::task::spawn_blocking(move || needs_tools(&vfs)).await;
             if !asked.map_err(std::io::Error::other)?? && !self.wants_to_publish().await? {
                 return Ok(());
             }
-            self.try_write_back(&mounted_at).await?;
+            self.try_write_back(&mount).await?;
             self.publish_all_shared().await?;
             for workspace in waiting {
                 let is_wanted = {

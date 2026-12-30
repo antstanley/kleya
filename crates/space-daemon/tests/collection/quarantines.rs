@@ -229,6 +229,27 @@ async fn a_write_that_the_kernel_sends_after_the_restore_is_not_lost() {
     b.stop().await;
 }
 
+/// A restore replaces files, so it does not begin while one of the workspace lacks something.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_fails_once_for_a_file_that_lacks_a_refused_write() {
+    let (_lab, a, b) = fenced_beside_a_mount(0xE4).await;
+    let listed = b.listed().await;
+    let before = b.files().await;
+    let path = "ws/agent-1/ours";
+    let too_far = space_core::limits::FILE_BYTES_MAX;
+    b.mounts.write_open(path, too_far, b"1").await;
+    match b.ask_restore(&listed, "agent-1", false).await {
+        SpaceIpcResponse::Error { reason, .. } => {
+            assert!(reason.contains("'ours'") && reason.contains("Nothing was restored"));
+        }
+        other => panic!("expected an error, got {other:?}"),
+    }
+    assert_eq!(b.files().await, before);
+    assert!(b.restore(&listed, false).await.is_complete());
+    a.stop().await;
+    b.stop().await;
+}
+
 /// Names in a quarantine can be those that a restore would make up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn files_that_have_the_names_of_conflict_copies_come_back_too() {

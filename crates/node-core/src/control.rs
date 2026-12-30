@@ -1,7 +1,7 @@
 //! What `kleya-noded` answers on its control socket: its health, the secrets of one run, and those
 //! of the servers of its Library.
 
-use crate::{config_invalid, is_lower_hex_64, library::LibraryPacket};
+use crate::{config_invalid, health::NodeHealth, is_lower_hex_64, library::LibraryPacket};
 use kleya_core::{secrets::SessionPacket, Blake3Digest, Error, Result};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -63,7 +63,7 @@ impl fmt::Debug for RunCredentialsId {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum NodeControlRequest {
-    /// Ask whether `kleya-noded` serves.
+    /// Ask how the Node is.
     Health {},
     /// Keep secrets in memory for the one request that names `id`.
     RunCredentials {
@@ -84,10 +84,10 @@ pub enum NodeControlRequest {
 }
 
 /// Answer to a [`NodeControlRequest`]. None has a value of a secret.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum NodeControlReply {
-    /// Who answers.
+    /// Who answers, and how the Node is.
     Health {
         /// Always `nodes`.
         capability: String,
@@ -97,6 +97,8 @@ pub enum NodeControlReply {
         revision: String,
         /// [`HEALTH_OK`].
         status: String,
+        /// What was measured for this answer.
+        health: Box<NodeHealth>,
     },
     /// The request was carried out.
     Ok,
@@ -142,6 +144,9 @@ mod tests {
     fn the_wire_form_is_fixed() {
         let health = serde_json::to_string(&NodeControlRequest::Health {}).unwrap();
         assert_eq!(health, r#"{"kind":"health"}"#);
+        let reply = r#"{"kind":"health","capability":"nodes","instance":"default","revision":"r","status":"ok","health":{"volumes":[],"load":0.5,"readiness":{"ready":false,"reason":"why"},"sessions":2,"library_credentials_expire_at":7,"measured_at":8}}"#;
+        let read: NodeControlReply = serde_json::from_str(reply).unwrap();
+        assert_eq!(serde_json::to_string(&read).unwrap(), reply);
         let ok = serde_json::to_string(&NodeControlReply::Ok).unwrap();
         assert_eq!(ok, r#"{"kind":"ok"}"#);
         let revoke = NodeControlRequest::LibraryCredentialsRevoke {};

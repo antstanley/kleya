@@ -1,8 +1,13 @@
 //! `aws-sdk-s3` implementation of [`space_core::ports::ObjectStore`].
 
-use crate::{config::S3StoreConfig, login::Login, server_time::DateCapture};
+use crate::{
+    config::S3StoreConfig,
+    login::{Guarded, Login},
+    server_time::DateCapture,
+};
 use async_trait::async_trait;
-use aws_credential_types::Credentials;
+use aws_config::{identity::IdentityCache, SdkConfig};
+use aws_credential_types::{provider::SharedCredentialsProvider, Credentials};
 use aws_sdk_s3::{
     config::{BehaviorVersion, Region},
     error::SdkError,
@@ -14,6 +19,7 @@ use aws_sdk_s3::{
     types::Object,
     Client,
 };
+use kleya_core::limits::AWS_CREDENTIALS_SECONDS;
 use space_core::{
     limits::ACCESS_RECORD_BYTES_MAX,
     ports::{
@@ -23,9 +29,12 @@ use space_core::{
     store_access::StoreBarrier,
     RecordTimeReason, Result, SpaceError,
 };
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, PoisonError, RwLock,
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, PoisonError, RwLock,
+    },
+    time::Duration,
 };
 
 const S3_PROVIDER: &str = "s3";
@@ -43,6 +52,7 @@ struct Session {
 
 impl Session {
     async fn open(cfg: &S3StoreConfig) -> Self {
+        let login = Login::find(cfg).await;
         let region = Region::new(cfg.region.clone().unwrap_or_else(|| "us-east-1".to_owned()));
         let force_path_style = cfg.force_path_style.unwrap_or(cfg.endpoint_url.is_some());
         let mut builder = if let Some(creds) = &cfg.static_credentials {
@@ -62,7 +72,7 @@ impl Session {
                 .region(region)
                 .load()
                 .await;
-            aws_sdk_s3::config::Builder::from(&sdk_cfg)
+            aws_sdk_s3::config::Builder::from(&guarded(sdk_cfg, &login))
         };
         builder = builder.force_path_style(force_path_style);
         if let Some(url) = &cfg.endpoint_url {
@@ -70,9 +80,22 @@ impl Session {
         }
         Self {
             client: Client::from_conf(builder.build()),
-            login: Login::find(cfg).await,
+            login,
         }
     }
+}
+
+/// `sdk` with care for the file of a `login` that the SDK renews.
+fn guarded(sdk: SdkConfig, login: &Login) -> SdkConfig {
+    let (Some(file), Some(inner)) = (login.file(), sdk.credentials_provider()) else {
+        return sdk;
+    };
+    let provider = SharedCredentialsProvider::new(Guarded { file, inner });
+    // The SDK would not count the wait for other programs.
+    let limit = Duration::from_secs(AWS_CREDENTIALS_SECONDS);
+    let cache = IdentityCache::lazy().load_timeout(limit).build();
+    let builder = sdk.into_builder().credentials_provider(provider);
+    builder.identity_cache(cache).build()
 }
 
 /// The session of a store, which all copies of the store share.
@@ -97,7 +120,8 @@ impl S3ObjectStore {
     /// Construct an [`S3ObjectStore`] from [`S3StoreConfig`].
     pub async fn from_config(cfg: &S3StoreConfig) -> Result<Self> {
         cfg.validate()?;
-        let session = Session::open(cfg).await;
+        // The SDK reads its configuration in one large future.
+        let session = Box::pin(Session::open(cfg)).await;
         let config = cfg.static_credentials.is_none().then(|| cfg.clone());
         let prefix = cfg.normalized_prefix();
         Ok(Self::new(session, config, cfg.bucket.clone(), &prefix))
@@ -131,7 +155,7 @@ impl S3ObjectStore {
         let shared = &self.session;
         if let Some(config) = &shared.config {
             if shared.needs_login.swap(false, Ordering::Relaxed) {
-                let session = Session::open(config).await;
+                let session = Box::pin(Session::open(config)).await;
                 *shared.now.write().unwrap_or_else(PoisonError::into_inner) = session;
             }
         }

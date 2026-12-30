@@ -8,9 +8,13 @@ use super::{
 use crate::node::random_digest;
 use kleya_core::{Error, Result};
 use library_store::{
-    HomeLock, KnownProject, Options, ProjectSet, Projects, Repository, Request, Used,
+    permissions_in, Grants, HomeLock, KnownProject, Options, Permissions, ProjectSet, Projects,
+    Repository, Request, Used, SET_ID_DIGITS,
 };
-use node_core::library::{harness::servers_that_omp_finds, HarnessId, Library, LibraryServerName};
+use node_core::library::{
+    harness::{servers_that_omp_finds, Receivers},
+    HarnessId, Library, LibraryServerName,
+};
 use std::{
     collections::BTreeSet,
     io,
@@ -25,8 +29,6 @@ const COPY_ID: &str = ".kleya/copy-id";
 /// What to do where a project cannot have files.
 const WITHOUT_FILES: &str = "To start a harness with a Library and without a file in the project, \
                              run kleya library run";
-/// Hex digits of the 16 random bytes that name a set.
-const ID_DIGITS: usize = 32;
 
 /// The root of a project, whose path has no links.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,6 +190,8 @@ pub(super) struct Wanted<'a> {
     pub source: &'a Path,
     /// The harnesses that get it, or none for all of the Library.
     pub harnesses: Option<&'a [HarnessId]>,
+    /// The servers that may get secrets.
+    pub grants: Option<&'a Grants>,
 }
 
 fn projects(machine: &Machine) -> Result<Projects<'_>> {
@@ -199,6 +203,13 @@ fn lock(root: &Path, cancel: &CancellationToken) -> Result<HomeLock> {
     lock_directory(root, "this project", cancel)
 }
 
+/// What the set of the project that `directory` is in allows now. Needs no lock.
+pub(super) fn permissions(machine: &Machine, directory: &Path) -> Result<Permissions> {
+    let root = Root::of(directory, machine)?;
+    let state = projects(machine)?.find(root.path())?;
+    state.map_or_else(|| Ok(Permissions::new()), |state| permissions_in(&state))
+}
+
 /// Install a Library in the project that `directory` is in.
 pub(super) fn install(
     machine: &Machine,
@@ -208,7 +219,7 @@ pub(super) fn install(
     cancel: &CancellationToken,
 ) -> Result<Done> {
     let root = Root::of(directory, machine)?;
-    let paths = ProjectSet::paths_of(wanted.library, wanted.harnesses)?;
+    let paths = ProjectSet::paths_of(wanted.library, wanted.harnesses, wanted.grants)?;
     refuse_foreign(root.path(), &paths, &machine.spaces)?;
     let repository = WorkingCopy::around(root.path(), machine.search_path.as_ref())?;
     // It can take long, so nobody has to wait for a lock meanwhile.
@@ -235,12 +246,17 @@ pub(super) fn install(
         source: wanted.source,
         harnesses: wanted.harnesses,
         follow_links: false,
+        grants: wanted.grants,
         options,
     };
     let used = machine.with_surroundings(|around| {
         set.install(request, &ever_tracked, around, &|| refuse_cancelled(cancel))
     })?;
-    let found_by_omp = servers_that_omp_finds(wanted.library, &used.harnesses);
+    let receivers = Receivers {
+        started: used.allowed.iter().map(|one| one.server.clone()).collect(),
+        ..Receivers::default()
+    };
+    let found_by_omp = servers_that_omp_finds(wanted.library, &used.harnesses, &receivers);
     Ok(Done {
         is_worktree,
         found_by_omp,
@@ -249,7 +265,11 @@ pub(super) fn install(
 }
 
 pub(super) fn new_id() -> Result<String> {
-    let digits = random_digest()?.as_str().chars().take(ID_DIGITS).collect();
+    let digits = random_digest()?
+        .as_str()
+        .chars()
+        .take(SET_ID_DIGITS)
+        .collect();
     Ok(digits)
 }
 
@@ -517,7 +537,7 @@ mod tests {
     #[test]
     fn the_name_of_a_set_is_random() {
         let (one, two) = (new_id().unwrap(), new_id().unwrap());
-        assert_eq!((one.len(), two.len()), (ID_DIGITS, ID_DIGITS));
+        assert_eq!((one.len(), two.len()), (SET_ID_DIGITS, SET_ID_DIGITS));
         assert_ne!(one, two);
     }
 }

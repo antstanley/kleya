@@ -625,7 +625,7 @@ Pull requests 1 to 4 belong in the same release. An agent in a Space with a stor
 - **Memory.** The slice, the helper and `MemoryShortage` come from [Keep a lack of memory inside one session](2026-12-26-node_session_limits.md) and are on `main`.
 - **Secrets.** `--preset` for one program comes from [Start an agent on a Node in one step](2026-12-26-node_agents.md) and is on `main`. That spec owns the presets, approvals and the author. This one adds only a request that uses them. `required_presets` of that spec is not built yet. If this change is merged first, the sentences on it in `07-tasks.md` and in the row of "Secrets for programs" are left out, and that change adds them with the refusal in `resume`.
 - **Many Nodes at once.** The lock for each Node in `kleyad`, `NODES_ASKED_AT_ONCE` and `NODES_ASKED_SECONDS` come from [See the state of all Nodes at once](2026-12-26-node_health.md) and are on `main`.
-- [Library](2026-12-26-node_library.md) adds `06-library.md` when it is merged. Stream role 9 and the variables for programs are on `main`. Tasks add no role, and get those variables like `run`.
+- [Library](merged/2026-12-26-node_library.md) has its page `06-library.md`. Stream role 9 and the variables for programs are on `main`. Tasks add no role, and get those variables like `run`.
 - [More AWS compute backends](2026-12-26-aws_compute_backends.md): Nodes without systemd start the supervisor themselves. The end of a container ends its tasks, like a terminated Node.
 
 ---

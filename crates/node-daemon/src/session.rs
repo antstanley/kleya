@@ -3,7 +3,9 @@
 use crate::{
     channel_error, copy,
     credentials::{RunCredentials, Secrets},
-    failure, invalid,
+    failure,
+    health::Health,
+    invalid,
     library_credentials::LibraryCredentials,
     process::{self, Settings},
     programs::{Programs, Session},
@@ -190,6 +192,8 @@ pub struct SessionContext {
     pub credentials: RunCredentials,
     /// Credentials for the servers of the attached Library.
     pub library_credentials: LibraryCredentials,
+    /// Measures this Node and counts its sessions.
+    pub health: Health,
     /// Why this Node was not ready at the last `Check`, or `None` if it was.
     pub last_refusal: Mutex<Option<String>>,
 }
@@ -546,7 +550,7 @@ pub(crate) fn sanitize_reason(error: &Error) -> String {
 
 /// Make `text` fit for a frame: no control characters, not too long and not empty. A cut one ends
 /// in `…`.
-fn clean_reason(text: &str) -> String {
+pub(crate) fn clean_reason(text: &str) -> String {
     let mut visible = text.chars().filter(|c| !c.is_control());
     let mut cleaned: String = visible.by_ref().take(REMOTE_REASON_CHARS_MAX).collect();
     if visible.next().is_some() {
@@ -824,7 +828,13 @@ async fn execute_program(
     if start.library_env {
         program = program.with_library(library::secrets(ctx).await);
     }
-    let begin = || ctx.mark_begun(op_id);
+    // Counted until this function ends, which is before the controller hears of the end.
+    let mut counted = None;
+    let begin = || {
+        ctx.mark_begun(op_id)?;
+        counted = Some(ctx.health.begin_session());
+        Ok(())
+    };
     let ended = if let Some(size) = start.pty {
         if let Some(term) = start.term {
             settings.env.insert("TERM".into(), term);

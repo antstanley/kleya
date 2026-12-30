@@ -27,7 +27,7 @@ impl ChunkHydrator for Carrier {
                 changes.next().await;
             }
         }
-        intent.note_asked();
+        assert!(intent.note_asked().is_none());
         let is_first = {
             let mut asked = lock(&self.asked);
             asked.push(*digest);
@@ -237,13 +237,15 @@ async fn a_chunk_comes_along_only_once_and_never_after_it_was_asked_for() {
     assert_eq!(intent.waiting(), []);
     let flight = bench.flights.shared.intent(&other).unwrap();
     assert_eq!(flight.ride().unwrap().0, SOURCE);
+    // Whoever is about to ask for it learns that it is on its way.
+    assert_eq!(flight.note_asked(), flight.ride());
     drop(bench.rider());
     assert!(flight.ride().is_none() && !flight.is_waiting());
     assert!(intent.take(&other, SOURCE).is_none());
 
     let asked = FetchIntent::prefetch();
     assert!(asked.is_waiting());
-    asked.note_asked();
+    assert!(asked.note_asked().is_none());
     assert!(!asked.is_waiting());
     // Without the flights nobody else is known.
     assert!(asked.waiting().is_empty() && asked.take(&other, SOURCE).is_none());

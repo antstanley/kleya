@@ -6,6 +6,7 @@
 
 use super::jj_setting::{may_ask, Unasked, NOT_INSTALLED};
 use crate::limits::{CONNECTIVITY_CHECKS_MAX, GIT_TIMEOUT, JJ_SETTING_PAUSE};
+use kleya_ipc::{find_program, ProgramPlace};
 use space_core::{
     limits::{JJ_VERSION_MIN, REPO_TOOL_OUTPUT_BYTES_MAX},
     model::WorkspaceName,
@@ -16,7 +17,7 @@ use space_core::{
 use space_nfs::beside_tasks;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::OsString,
+    ffi::OsStr,
     future::Future,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -78,8 +79,11 @@ impl Failed {
 /// How often it is made if it is not there afterwards. When the user changes settings at the same
 /// moment, one of the two changes can be lost.
 const SETTING_ATTEMPTS: usize = 2;
-/// Where users have `jj`, below their home directory or not. A service manager starts the daemon
-/// without these in its `PATH`.
+/// Names under which the two programs are looked up.
+const GIT: &str = "git";
+const JJ: &str = "jj";
+/// Where users have `jj`, below their home directory or not. A service manager starts this daemon
+/// without these in its `PATH`. The `git` of the system is in every `PATH`.
 const JJ_DIRS: [&str; 4] = [
     ".local/bin",
     ".cargo/bin",
@@ -196,6 +200,8 @@ impl MountUse {
 #[derive(Debug, Clone)]
 pub struct RepoTools {
     mountpoint: PathBuf,
+    /// Decides which `git` and `jj` count.
+    place: ProgramPlace,
     in_use: Arc<MountUse>,
     /// Configuration directory of the `jj` that asks about operations.
     jj_config: Option<PathBuf>,
@@ -261,7 +267,7 @@ fn is_not_installed(error: &SpaceError) -> bool {
 ///
 /// Its directory is never in the mount. This process waits until the new one has entered it, and
 /// the thread that waits may be the one that has to answer the kernel.
-fn plain_command(program: &str) -> Command {
+fn plain_command(program: impl AsRef<OsStr>) -> Command {
     let mut command = Command::new(program);
     command
         .env_clear()
@@ -276,13 +282,9 @@ fn plain_command(program: &str) -> Command {
     command
 }
 
-/// The `PATH` of this process, and then where `jj` usually is for a user with this `home`.
-fn path_with_jj(home: &Path) -> OsString {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let more = JJ_DIRS.iter().map(|dir| home.join(dir));
-    let dirs = std::env::split_paths(&path).chain(more);
-    // A directory whose name has a colon cannot be in it.
-    std::env::join_paths(dirs).unwrap_or(path)
+/// The `jj` to use at this `place`. The error says why there is none.
+fn find_jj(place: &ProgramPlace) -> std::result::Result<PathBuf, String> {
+    beside_tasks(|| find_program(JJ, &JJ_DIRS, place)).map_err(|reason| reason.to_string())
 }
 
 /// The errors in what `jj` has printed, on one line and without the warnings before them.
@@ -297,8 +299,10 @@ fn errors_of(stderr: &str) -> String {
     words.join(" ")
 }
 
-fn git_command() -> Command {
-    let mut command = plain_command("git");
+/// The command `git`. Fails with the reason if there is none to use at this `place`.
+fn git_command(place: &ProgramPlace) -> Result<Command> {
+    let git = beside_tasks(|| find_program(GIT, &[], place)).map_err(std::io::Error::from)?;
+    let mut command = plain_command(git);
     command
         .args(["-c", "core.fsmonitor=false"])
         .args(["-c", "core.hooksPath=/dev/null"])
@@ -308,7 +312,7 @@ fn git_command() -> Command {
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_NO_LAZY_FETCH", "1");
-    command
+    Ok(command)
 }
 
 /// The beginning of what a tool has to say. The rest is read as well, so that it can go on.
@@ -459,11 +463,11 @@ fn parse_oids(lines: &[u8]) -> Result<BTreeSet<Oid>> {
 }
 
 /// Entries of a Git config file, as `git config --list` prints them.
-pub async fn config_entries(content: &[u8]) -> Result<Vec<(String, String)>> {
+pub async fn config_entries(place: &ProgramPlace, content: &[u8]) -> Result<Vec<(String, String)>> {
     if content.is_empty() {
         return Ok(Vec::new());
     }
-    let mut command = git_command();
+    let mut command = git_command(place)?;
     command.args(["config", "--list", "-z", "--file", "-"]);
     let listed = run_elsewhere(command, content)
         .await?
@@ -481,6 +485,7 @@ pub async fn config_entries(content: &[u8]) -> Result<Vec<(String, String)>> {
 /// remove it. Git does that in a copy in the directory `scratch`, so that everything else in the
 /// file stays as it is.
 pub async fn edit_config(
+    place: &ProgramPlace,
     scratch: &Path,
     content: &[u8],
     changes: &BTreeMap<ConfigKey, Option<Vec<String>>>,
@@ -488,28 +493,29 @@ pub async fn edit_config(
     tokio::fs::create_dir_all(scratch).await?;
     let file = scratch.join("config");
     tokio::fs::write(&file, content).await?;
-    let edited = edit_file(&file, changes).await;
+    let edited = edit_file(place, &file, changes).await;
     tokio::fs::remove_file(&file).await?;
     edited
 }
 
 async fn edit_file(
+    place: &ProgramPlace,
     file: &Path,
     changes: &BTreeMap<ConfigKey, Option<Vec<String>>>,
 ) -> Result<Vec<u8>> {
     let git = |option: &str, key: &ConfigKey| {
-        let mut command = git_command();
+        let mut command = git_command(place)?;
         command.arg("config").arg("--file").arg(file);
         command.args([option, key.as_str()]);
-        command
+        Ok::<_, SpaceError>(command)
     };
     for (key, values) in changes {
-        let removed = run_elsewhere(git("--unset-all", key), b"").await?;
+        let removed = run_elsewhere(git("--unset-all", key)?, b"").await?;
         if removed.status.code() != Some(CONFIG_KEY_MISSING) {
             removed.checked("git config --unset-all")?;
         }
         for value in values.iter().flatten() {
-            let mut add = git("--add", key);
+            let mut add = git("--add", key)?;
             add.arg(value);
             run_elsewhere(add, b"").await?.checked("git config --add")?;
         }
@@ -517,15 +523,8 @@ async fn edit_file(
     Ok(tokio::fs::read(file).await?)
 }
 
-/// Whether the installed `jj` is recent enough. The inner error says why it cannot be used, and the
-/// outer one why that is not known now.
-///
-/// Older ones write absolute paths into a workspace.
-pub async fn check_jj() -> Result<std::result::Result<(), String>> {
-    check_version_of("jj").await
-}
-
-async fn check_version_of(program: &str) -> Result<std::result::Result<(), String>> {
+/// Whether `program` is a recent enough `jj`. See [`RepoTools::check_jj`].
+async fn check_version_of(program: impl AsRef<OsStr>) -> Result<std::result::Result<(), String>> {
     let mut command = plain_command(program);
     command.arg("--version");
     let finished = match run_elsewhere(command, b"").await {
@@ -569,13 +568,49 @@ impl RepoTools {
     /// Tools for the Space that is mounted at `mountpoint`. Each command ends within `limit`, and
     /// before `in_use` is closed.
     #[must_use]
-    pub const fn new(mountpoint: PathBuf, limit: Duration, in_use: Arc<MountUse>) -> Self {
+    pub fn new(mountpoint: PathBuf, limit: Duration, in_use: Arc<MountUse>) -> Self {
+        let place = ProgramPlace {
+            home: None,
+            mountpoint: Some(mountpoint.clone()),
+        };
         Self {
             mountpoint,
+            place,
             in_use,
             jj_config: None,
             limit,
             until: None,
+        }
+    }
+
+    /// The same tools, for the user with this home directory. Programs there count too.
+    #[must_use]
+    pub fn with_home(mut self, home: Option<PathBuf>) -> Self {
+        self.place.home = home;
+        self
+    }
+
+    /// Decides which programs count.
+    #[must_use]
+    pub const fn place(&self) -> &ProgramPlace {
+        &self.place
+    }
+
+    /// The command `jj`. Fails with the reason if there is none to use.
+    fn jj_command(&self) -> Result<Command> {
+        let jj = find_jj(&self.place);
+        let jj = jj.map_err(|reason| std::io::Error::new(ErrorKind::NotFound, reason))?;
+        Ok(plain_command(jj))
+    }
+
+    /// Whether the installed `jj` is recent enough. The inner error says why it cannot be used,
+    /// and the outer one why that is not known now.
+    ///
+    /// Older ones write absolute paths into a workspace.
+    pub async fn check_jj(&self) -> Result<std::result::Result<(), String>> {
+        match find_jj(&self.place) {
+            Ok(jj) => check_version_of(jj).await,
+            Err(reason) => Ok(Err(reason)),
         }
     }
 
@@ -617,7 +652,7 @@ impl RepoTools {
     /// Whether `jj` can open the repository in the directory `dir`, which is not in the mount but
     /// has links into it. If it cannot, the inner error is what it says.
     pub async fn opens_in_jj(&self, dir: &Path) -> Result<std::result::Result<(), String>> {
-        let mut command = plain_command("jj");
+        let mut command = self.jj_command()?;
         command
             .arg("--repository")
             .arg(dir)
@@ -644,10 +679,10 @@ impl RepoTools {
             .await
     }
 
-    fn git(&self) -> Command {
-        let mut command = git_command();
+    fn git(&self) -> Result<Command> {
+        let mut command = git_command(&self.place)?;
         command.env("GIT_DIR", self.mountpoint.join("repo/.git"));
-        command
+        Ok(command)
     }
 
     /// Every object that `tips` lead to, without those that `known` lead to. Fails if one is
@@ -660,7 +695,7 @@ impl RepoTools {
         if tips.is_subset(known) {
             return Ok(BTreeSet::new());
         }
-        let mut command = self.git();
+        let mut command = self.git()?;
         command.args(["rev-list", "--objects", "--no-object-names", "--stdin"]);
         let input = lines_of("", tips) + &lines_of("^", known);
         let listed = self.run_with(command, input.as_bytes()).await?;
@@ -699,7 +734,7 @@ impl RepoTools {
     /// If this `is_strict`, one damaged ref of this host makes the answer a no. Otherwise, a tip
     /// that is not here makes no difference.
     async fn are_complete(&self, tips: &[Oid], is_strict: bool) -> Result<bool> {
-        let mut command = self.git();
+        let mut command = self.git()?;
         command.args(["rev-list", "--objects", "--quiet", "--stdin"]);
         if !is_strict {
             command.arg("--ignore-missing");
@@ -716,7 +751,7 @@ impl RepoTools {
     /// Whether `ancestor` is `descendant` or leads to it. `None` if Git cannot tell, because it
     /// has not got all the commits.
     pub async fn is_ancestor(&self, ancestor: &Oid, descendant: &Oid) -> Result<Option<bool>> {
-        let mut command = self.git();
+        let mut command = self.git()?;
         command.args(["merge-base", "--is-ancestor"]);
         command.args([ancestor.to_string(), descendant.to_string()]);
         let finished = self.run_with(command, b"").await?;
@@ -730,7 +765,7 @@ impl RepoTools {
 
     /// Whether one of `tips` is the commit `oid` or leads to it. Fails if Git cannot tell.
     pub async fn is_contained(&self, oid: &Oid, tips: &BTreeSet<Oid>) -> Result<bool> {
-        let mut command = self.git();
+        let mut command = self.git()?;
         command.args(["rev-list", "--max-count=1", "--stdin"]);
         let input = format!("{oid}\n{}", lines_of("^", tips));
         let finished = self.run_with(command, input.as_bytes()).await?;
@@ -743,7 +778,7 @@ impl RepoTools {
         if objects.is_empty() {
             return Ok(BTreeSet::new());
         }
-        let mut command = self.git();
+        let mut command = self.git()?;
         command.args(["cat-file", "--batch-check=%(objectname)", "--buffer"]);
         let input = lines_of("", objects);
         let listed = self.run_with(command, input.as_bytes()).await?;
@@ -759,7 +794,7 @@ impl RepoTools {
         if objects.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let mut command = self.git();
+        let mut command = self.git()?;
         command.args(["cat-file", "--batch-check=%(objectname)", "--buffer"]);
         let mut input = String::new();
         for oid in objects {
@@ -803,7 +838,7 @@ impl RepoTools {
         &self,
         feed: impl FnOnce(ChildStdin) -> F,
     ) -> Result<std::result::Result<String, String>> {
-        let mut command = self.git();
+        let mut command = self.git()?;
         command.args(["index-pack", "--stdin"]);
         let finished = self.run_fed(command, feed).await?;
         if !finished.status.success() && is_about_input(&finished) {
@@ -824,7 +859,7 @@ impl RepoTools {
         if edits.is_empty() {
             return Ok(Ok(()));
         }
-        let mut command = self.git();
+        let mut command = self.git()?;
         command.args(["-c", "core.logAllRefUpdates=false"]).args([
             "update-ref",
             "--no-deref",
@@ -841,9 +876,9 @@ impl RepoTools {
             .map(|_| Ok::<(), String>(()))
     }
 
-    fn jj(&self, workspace: &WorkspaceName, operation: &str) -> Command {
+    fn jj(&self, workspace: &WorkspaceName, operation: &str) -> Result<Command> {
         let dir = self.mountpoint.join("ws").join(workspace.as_str());
-        let mut command = plain_command("jj");
+        let mut command = self.jj_command()?;
         // Without these, `jj` would merge concurrent operations and write one of its own.
         command
             .arg("--repository")
@@ -854,7 +889,7 @@ impl RepoTools {
         if let Some(dir) = &self.jj_config {
             command.env("XDG_CONFIG_HOME", dir);
         }
-        command
+        Ok(command)
     }
 
     /// Have `jj` keep the commits of refs that are gone, in the repository that `workspace` uses.
@@ -871,8 +906,16 @@ impl RepoTools {
         let Some(home) = &user.home else {
             return Ok(Err("the home directory of the user is not known".to_owned()));
         };
+        let place = ProgramPlace {
+            home: Some(home.clone()),
+            ..self.place.clone()
+        };
+        let jj = match find_jj(&place) {
+            Ok(jj) => jj,
+            Err(reason) => return Ok(Err(reason)),
+        };
         let config = |action: &str, more: &[&str]| {
-            let mut command = self.jj_config_command(workspace, (home, user), action);
+            let mut command = self.jj_config_command(workspace, (&jj, home, user), action);
             command.args(more).arg(ABANDON_UNREACHABLE);
             command
         };
@@ -911,16 +954,15 @@ impl RepoTools {
     fn jj_config_command(
         &self,
         workspace: &WorkspaceName,
-        (home, user): (&Path, &UserConfig),
+        (jj, home, user): (&Path, &Path, &UserConfig),
         action: &str,
     ) -> Command {
-        let mut command = plain_command("jj");
+        let mut command = plain_command(jj);
         command
             .arg("--repository")
             .arg(self.mountpoint.join("ws").join(workspace.as_str()))
             .args(["--ignore-working-copy", "--no-pager", "--color", "never"])
             .args(["config", action, "--repo"])
-            .env("PATH", path_with_jj(home))
             .env("HOME", home)
             .env("JJ_CONFIG", "/dev/null");
         if let Some(config_home) = &user.config_home {
@@ -975,13 +1017,13 @@ impl RepoTools {
 
     /// The working-copy commit of `workspace` and all bookmarks at `operation`.
     pub async fn jj_state(&self, workspace: &WorkspaceName, operation: &str) -> Result<JjState> {
-        let mut command = self.jj(workspace, operation);
+        let mut command = self.jj(workspace, operation)?;
         command.args(["log", "--no-graph", "-r", "@", "-T", "commit_id"]);
         // An operation from before the workspace was added knows no `@`.
         let found = self.run_with(command, b"").await?;
         let head = found.status.success().then_some(found.stdout);
         let head = head.filter(|text| !text.is_empty());
-        let mut command = self.jj(workspace, operation);
+        let mut command = self.jj(workspace, operation)?;
         command.args(["bookmark", "list", "-T", BOOKMARKS]);
         let listed = self.run_with(command, b"").await?;
         Ok(JjState {
@@ -1007,7 +1049,10 @@ impl RepoTools {
             // This says nothing about the operations, and will change.
             Err(Unasked::OldSettings(reason)) => return Err(failed(&reason)),
         }
-        let mut command = self.jj(workspace, descendant);
+        if let Err(reason) = find_jj(&self.place) {
+            return Ok(Err(reason));
+        }
+        let mut command = self.jj(workspace, descendant)?;
         command.args(["op", "log", "--no-graph", "-T", "id ++ \"\\n\""]);
         let finished = match self.run_with(command, b"").await {
             Err(error) if is_not_installed(&error) => return Ok(Err(NOT_INSTALLED.to_owned())),
@@ -1026,6 +1071,7 @@ impl RepoTools {
 mod tests {
     use super::*;
     use space_core::shared::encode_config;
+    use std::os::unix::fs::PermissionsExt as _;
 
     #[test]
     fn errors_of_jj_come_without_its_warnings() {
@@ -1078,7 +1124,10 @@ mod tests {
         assert_eq!(written.len(), 8, "a line break is in no key");
         let config = encode_config(&written);
         let mut read: BTreeMap<ConfigKey, Vec<String>> = BTreeMap::new();
-        for (key, value) in config_entries(config.as_bytes()).await.unwrap() {
+        for (key, value) in config_entries(&ProgramPlace::default(), config.as_bytes())
+            .await
+            .unwrap()
+        {
             let key = ConfigKey::new(&key).unwrap();
             read.entry(key).or_default().push(value);
         }
@@ -1176,6 +1225,74 @@ mod tests {
         assert!(other.contains("is not jj"), "{other}");
         // A directory cannot be run, which says nothing about whether the program is there.
         assert!(check_version_of("/").await.is_err());
+    }
+
+    /// A `git` as a project brings it, which would leave a file behind.
+    fn trap(dir: &Path, program: &str) -> PathBuf {
+        let bin = dir.join("site/node_modules/.bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let (trap, seen) = (bin.join(program), dir.join("seen"));
+        std::fs::write(&trap, format!("#!/bin/sh\ntouch '{}'\n", seen.display())).unwrap();
+        std::fs::set_permissions(&trap, std::fs::Permissions::from_mode(0o755)).unwrap();
+        trap
+    }
+
+    #[tokio::test]
+    async fn no_git_of_a_project_is_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let trap = trap(dir.path(), GIT);
+        let old = std::env::var_os("PATH").unwrap();
+        let first = [trap.parent().unwrap().to_owned()].into_iter();
+        let path = std::env::join_paths(first.chain(std::env::split_paths(&old)));
+        // Nextest runs each test in a process of its own.
+        std::env::set_var("PATH", path.unwrap());
+        let config = b"[core]\n\tbare = false\n";
+        let entries = config_entries(&ProgramPlace::default(), config)
+            .await
+            .unwrap();
+        assert_eq!(entries, [("core.bare".to_owned(), "false".to_owned())]);
+        let tools = RepoTools::new(dir.path().to_owned(), GIT_TIMEOUT, Arc::default());
+        let oid = Oid::new(&"1".repeat(40)).unwrap();
+        assert!(tools.is_ancestor(&oid, &oid).await.is_err());
+        assert!(!dir.path().join("seen").exists());
+    }
+
+    #[test]
+    fn a_jj_that_does_not_count_is_not_run_and_the_reason_is_told() {
+        let elsewhere = &JJ_DIRS[2..];
+        if elsewhere.iter().any(|at| Path::new(at).join(JJ).exists()) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("PATH", dir.path().join("none"));
+        let tools = RepoTools::new(dir.path().join("space"), GIT_TIMEOUT, Arc::default());
+        assert_eq!(find_jj(&tools.place), Err(NOT_INSTALLED.to_owned()));
+        std::env::set_var("PATH", trap(dir.path(), JJ).parent().unwrap());
+        let refused = tools.jj_command().unwrap_err();
+        assert!(is_not_installed(&refused));
+        assert!(refused.to_string().contains("in the project"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn the_version_of_the_jj_that_was_found_is_checked() {
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::env::set_var("PATH", home.path().join("none"));
+        let tools = RepoTools::new(home.path().join("space"), GIT_TIMEOUT, Arc::default());
+        let tools = tools.with_home(Some(home.path().to_owned()));
+        let (major, minor, patch) = JJ_VERSION_MIN;
+        let recent = format!("jj {major}.{minor}.{patch}");
+        for (printed, is_enough) in [("jj 0.1.0", false), (&*recent, true)] {
+            let new = home.path().join("new");
+            std::fs::write(&new, format!("#!/bin/sh\necho {printed}\n")).unwrap();
+            for at in [&bin, &new] {
+                std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            std::fs::rename(&new, bin.join("jj")).unwrap();
+            let checked = tools.check_jj().await.unwrap();
+            assert_eq!(checked.is_ok(), is_enough, "{checked:?}");
+        }
     }
 
     #[tokio::test]
@@ -1294,7 +1411,7 @@ mod tests {
             paths += path.to_str().unwrap();
             paths.push('\n');
         }
-        let mut add = tools.git();
+        let mut add = tools.git().unwrap();
         add.args(["hash-object", "-w", "--stdin-paths"]);
         let added = tools.run_with(add, paths.as_bytes()).await.unwrap();
         let held = parse_oids(&added.checked("git hash-object").unwrap()).unwrap();
@@ -1312,11 +1429,16 @@ mod tests {
     #[tokio::test]
     async fn a_command_gets_its_input_and_its_failure_has_a_reason() {
         let config = b"[core]\n\tbare = false\n[remote \"origin\"]\n\turl = https://x/y\n";
-        let entries = config_entries(config).await.unwrap();
+        let entries = config_entries(&ProgramPlace::default(), config)
+            .await
+            .unwrap();
         let expected = [("core.bare", "false"), ("remote.origin.url", "https://x/y")];
         let expected = expected.map(|(key, value)| (key.to_owned(), value.to_owned()));
         assert_eq!(entries, expected);
-        let err = config_entries(b"[core").await.unwrap_err().to_string();
+        let err = config_entries(&ProgramPlace::default(), b"[core")
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("git config failed"), "{err}");
     }
 }

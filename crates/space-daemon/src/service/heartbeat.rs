@@ -187,8 +187,8 @@ impl SpaceDaemon {
     /// Make a workspace read-only until a check succeeds, once the kernel has sent what programs
     /// have written. Its edits stay.
     async fn pause(&self, workspace: &WorkspaceName) {
-        if let Some(mountpoint) = self.leases.begin_write_back(workspace) {
-            if let Err(err) = self.try_write_back(&mountpoint).await {
+        if let Some(mount) = self.leases.begin_write_back(workspace) {
+            if let Err(err) = self.try_write_back(&mount).await {
                 warn!(%workspace, error = %err, "pausing before everything was written back");
             }
         }

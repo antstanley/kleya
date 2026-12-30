@@ -1,6 +1,8 @@
 //! Releasing a workspace, so that any host can attach it.
 
-use super::{access::AccessAttempts, state::AttachedSpace, turns::FlushTurn, SpaceDaemon};
+use super::{
+    access::AccessAttempts, refused::Asked, state::AttachedSpace, turns::FlushTurn, SpaceDaemon,
+};
 use space_core::{
     model::{Blake3Digest, SpaceIpcResponse, WorkspaceName},
     Result,
@@ -30,15 +32,16 @@ impl SpaceDaemon {
     }
 
     async fn release_by_turn(&self, turn: &mut FlushTurn, workspace: &WorkspaceName) -> Result<()> {
-        let (mounted_at, copy) = {
+        let (mount, copy) = {
             let attached = self.lock_attached().await?;
             attached.active_lease(workspace)?;
-            (attached.mounted_at(), attached.live_copy().cloned())
+            (attached.mount(), attached.live_copy().cloned())
         };
         if let Some(copy) = copy {
             return Box::pin(self.release_copied(&copy, workspace, &mut turn.progress)).await;
         }
-        self.write_back_mounted(mounted_at.as_deref()).await?;
+        let asked = Asked::Release(workspace);
+        self.write_back_for(mount.as_ref(), asked).await?;
         // The next attach replaces the tree, so no edit may be made that the flush has missed.
         self.lock_attached()
             .await?

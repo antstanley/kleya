@@ -1,6 +1,7 @@
 //! `kleya creds status`: what is stored, and which Nodes got it.
 
 use super::{
+    approvals::shown,
     deliveries::{self, SecretDelivery},
     hint_at_other_sources, utc_minutes, SecretApproval, SecretFingerprint, SecretInfo, SecretStore,
     Standing,
@@ -9,6 +10,7 @@ use crate::{envelope::print_json_data, output, session};
 use kleya_core::{
     model::primitives::SecretName, secrets::SecretVariable, Error, ParsedConfig, Result,
 };
+use node_core::library::LibraryServerName;
 use serde::Serialize;
 
 /// Exit code if a file or a line could not be used.
@@ -23,10 +25,13 @@ struct SecretStatus {
     approval: Option<ApprovalStatus>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct ApprovalStatus {
     /// Unix time.
     expires: u64,
+    /// The only receivers, which are servers of a Library. Absent if it is for programs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    servers: Option<Vec<LibraryServerName>>,
 }
 
 /// Data of `kleya creds status --json`.
@@ -49,6 +54,9 @@ impl SecretStatus {
             fingerprint: info.fingerprint,
             approval: approval.map(|approval| ApprovalStatus {
                 expires: approval.expires,
+                servers: approval
+                    .servers()
+                    .map(|servers| servers.keys().cloned().collect()),
             }),
         }
     }
@@ -119,9 +127,12 @@ fn usable<T>(read: Result<T>, problems: &mut Vec<String>) -> Result<Option<T>> {
 fn print(status: &CredsStatus) -> Result<()> {
     for secret in &status.secrets {
         let (name, variable) = (&secret.name, &secret.variable);
-        let approval = secret.approval.map_or_else(
+        let approval = secret.approval.as_ref().map_or_else(
             || "not approved".to_owned(),
-            |approval| format!("approved until {}", utc_minutes(approval.expires)),
+            |it| {
+                let servers = it.servers.iter().flatten();
+                format!("approved {}", shown(it.expires, servers))
+            },
         );
         output::row(&[&"secret", name, variable, &secret.fingerprint, &approval])?;
     }

@@ -1,7 +1,7 @@
 //! What `kleya status` says of one host, also as an item of its JSON document.
 
 use super::hosts::{Machine, THIS_HOST};
-use kleya_core::limits::REMOTE_REASON_CHARS_MAX;
+use kleya_core::{limits::REMOTE_REASON_CHARS_MAX, util::abridged};
 use node_core::health::NodeHealth;
 use serde::Serialize;
 use space_core::model::{DurabilityStatus, SpaceName};
@@ -16,6 +16,8 @@ pub(super) enum ProblemKind {
     Memory,
     /// Access to a Space ends soon, or has ended.
     AccessEnds,
+    /// The credentials for the MCP servers of a Library end soon, or have ended.
+    CredentialsEnd,
     /// A Space has taken in nothing complete from its bucket for a while, or the bucket lacks
     /// commits.
     Bucket,
@@ -25,6 +27,8 @@ pub(super) enum ProblemKind {
     Mount,
     /// A daemon is of another build, and refuses commands.
     Revision,
+    /// A Node refuses programs, for example because its first boot has failed.
+    NotReady,
     /// A Node cannot run programs, because `kleya-noded` is not there.
     NodesStopped,
 }
@@ -192,14 +196,14 @@ impl HostStatus {
     }
 }
 
-/// The first [`REMOTE_REASON_CHARS_MAX`] characters of a text that a daemon has written. One that
-/// says nothing is called that, so that a line never ends in the middle.
+/// At most [`REMOTE_REASON_CHARS_MAX`] characters of a text that a daemon has written. One that says
+/// nothing is called that, so that a line never ends in the middle.
 pub(super) fn cut(text: &str) -> String {
     let text = text.trim();
     if text.is_empty() {
         return "no reason given".to_owned();
     }
-    text.chars().take(REMOTE_REASON_CHARS_MAX).collect()
+    abridged(text, REMOTE_REASON_CHARS_MAX)
 }
 
 #[cfg(test)]

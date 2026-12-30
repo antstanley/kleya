@@ -210,9 +210,18 @@
         "version": { "const": "1" },
         "fingerprint": { "$ref": "#/$defs/SecretFingerprint" },
         "given": { "type": "integer", "minimum": 0 },
-        "expires": { "type": "integer", "minimum": 0 }
+        "expires": { "type": "integer", "minimum": 0 },
+        "servers": { "$ref": "#/$defs/ServerApprovals" }
       },
-      "description": "File below creds/approvals/, Unix seconds. Not valid unless expires is 1 to 168 hours after given."
+      "description": "File below creds/approvals/, Unix seconds. Not valid unless expires is 1 to 168 hours after given. With servers, the approval is for these MCP servers only, and without it for programs only."
+    },
+    "ServerApprovals": {
+      "description": "BLAKE3 digest of the definition of each MCP server: of the length of {entry, files} as canonical JSON as four bytes, big-endian, of that JSON, and of the bytes of each file. entry is that of the server in LibraryIndex. files has the entries in LibraryIndex of all files of its plugin, in the order of the index, and is empty for a server of no plugin.",
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 32,
+      "propertyNames": { "$ref": "https://kleya.dev/schemas/nodes-canonical-types.schema.json#/$defs/LibraryServerName" },
+      "additionalProperties": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
     },
     "SecretDelivery": {
       "type": "object",
@@ -318,6 +327,15 @@
                       "expires": {
                         "type": "integer",
                         "minimum": 0
+                      },
+                      "servers": {
+                        "description": "The MCP servers that the approval is for. Absent if it is for programs.",
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 32,
+                        "items": {
+                          "$ref": "https://kleya.dev/schemas/nodes-canonical-types.schema.json#/$defs/LibraryServerName"
+                        }
                       }
                     }
                   }
@@ -375,7 +393,7 @@
             "additionalProperties": false,
             "required": ["kind", "text"],
             "properties": {
-              "kind": { "enum": ["disk", "memory", "access-ends", "bucket", "edits", "mount", "revision", "nodes-stopped"] },
+              "kind": { "enum": ["disk", "memory", "access-ends", "credentials-end", "bucket", "edits", "mount", "revision", "not-ready", "nodes-stopped"] },
               "space": { "$ref": "https://kleya.dev/schemas/spaces-canonical-types.schema.json#/$defs/SpaceName" },
               "text": { "type": "string", "minLength": 1 }
             }
@@ -383,7 +401,7 @@
         },
         "unknown": { "type": "array", "items": { "type": "string", "minLength": 1 }, "description": "What could not be asked, and why." },
         "kleyad_revision": { "type": "string" },
-        "health": { "$ref": "https://kleya.dev/schemas/nodes-canonical-types.schema.json#/$defs/NodeHealth", "description": "Only of this host." },
+        "health": { "$ref": "https://kleya.dev/schemas/nodes-canonical-types.schema.json#/$defs/NodeHealth" },
         "noded_revision": { "type": "string" },
         "spaces": {
           "type": "array",

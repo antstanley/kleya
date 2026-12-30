@@ -276,7 +276,7 @@ pub(super) async fn find_linked<G: Clone + Send + 'static>(
 ) -> Result<Found> {
     let workspace = job.held.workspace.clone();
     let mut repository = read_repository(job, capture).await?;
-    let config = config_entries(&repository.config).await?;
+    let config = config_entries(&linked.place, &repository.config).await?;
     let config = config
         .iter()
         .map(|(key, value)| (key.as_str(), value.as_str()));

@@ -380,3 +380,22 @@ async fn once_a_sync_fails_nothing_is_called_stable_and_what_is_there_stays_read
     assert_eq!(at.client.getattr(&file).await.size, 10);
     at.server.shutdown().await;
 }
+
+/// The system reports that as a refusal, and nobody misses anything in such a file.
+#[tokio::test]
+async fn a_commit_for_a_file_that_is_gone_explains_what_the_system_reports() {
+    let mut at = Mounted::new().await;
+    let file = at.new_file("file").await;
+    write(&mut at.client, &write_args(&file, 0, b"1", UNSTABLE)).await;
+    commit(&mut at.client, &file).await;
+    assert!(!at.vfs.refused_files().explains(0));
+    assert_eq!(at.client.remove(&at.dir, "file").await, 0);
+    let answer = at
+        .client
+        .status(nfs_proc::COMMIT, &commit_args(&file))
+        .await;
+    assert_eq!(answer, NfsStat3::Stale as u32);
+    assert!(at.vfs.refused_files().explains(0));
+    assert!(at.vfs.refused_writes().is_empty());
+    at.server.shutdown().await;
+}

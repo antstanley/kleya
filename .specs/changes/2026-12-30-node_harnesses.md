@@ -516,7 +516,7 @@ What this means for other proposed changes:
 - **[Shared cache of compiled results](2026-12-26-spaces_cache.md)** adds `sccache` to the template. It becomes a block, which `rust` brings.
 - **[More AWS compute backends](2026-12-26-aws_compute_backends.md)** installs the "development environment" in a container. It installs only the base. A MicroVM image can run the same rendered script while it is built, so that its Nodes find the harnesses `there already`.
 - **[Prepare an AWS account](2026-12-26-aws_resource_setup.md)** and **[More AWS compute backends](2026-12-26-aws_compute_backends.md)** quote `install_ghostty_terminfo` in their blocks. The setting is left out there.
-- **[Attach a Library](2026-12-26-node_library.md)** says that Kleya installs no harness and no runtime. The Library still does not. Its non-goal gets "as part of a Library".
+- **[Attach a Library](merged/2026-12-26-node_library.md)** says that Kleya installs no harness and no runtime. The Library still does not. Its non-goal gets "as part of a Library".
 - **[Let agents go on without the caller](2026-12-26-node_agent_jobs.md)** adds the unit `kleya-taskd@.service` to the first boot. It belongs to the base, and nothing changes for it. The Library has page `06`, that change `07`, and this one `08`.
 - **[Say what a launch waits for](2026-12-26-launch_progress.md)** and [Recognise the end of the first boot](2026-12-26-first_boot_readiness.md) stay as they are: the first boot only gets shorter.
 

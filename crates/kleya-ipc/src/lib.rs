@@ -14,6 +14,7 @@
 
 pub mod frame;
 pub mod paths;
+pub mod programs;
 pub mod protocol;
 pub mod socket;
 pub mod store_place;
@@ -26,12 +27,13 @@ pub use paths::{
     spaces_state_dir_beside, spaces_with_state, CAP_SOCKETS_SUBDIR, KLEYAD_SOCKET_NAME,
     KLEYAD_STREAMS_SOCKET_NAME, SUN_PATH_MAX, SYSTEM_RUNTIME_DIR,
 };
+pub use programs::{find_program, keep_own_search_path, NotUsed, ProgramPlace};
 pub use protocol::{
     validate_host_id, validate_instance_id, validate_revision, validate_scope, BusClientKind,
     BusErrorCode, BusHello, BusRequest, BusResponse, CapabilityAuthPolicy, CapabilityDescriptor,
     CoreErrorCode, CoreFrame, CoreProofMode, EnrollOpenRequest, EnrollOpenResponse, HostBinding,
     HostBindingState, NodeKind, RemoteCoreOptions, RestartMode, StreamClaimToken, StreamDirection,
-    ENROLL_PROVIDER_PROTOCOL_V1,
+    ENROLL_PROVIDER_PROTOCOL_V1, PAIRING_NOT_PREPARED,
 };
 pub use socket::{
     claim_stream, close_inherited_fds, connect_verified, forbid_core_dumps, hide_memory,

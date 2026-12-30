@@ -8,8 +8,8 @@ use crate::interrupt::in_thread;
 use crate::{
     bindings::{read_bounded_file, read_private_secret_file},
     bus::{
-        ask_space, invalid_reply, is_invalid_reply, resolve_bin_dir, resolve_runtime_paths,
-        KleyadBus,
+        ask_space, invalid_reply, is_invalid_reply, name_of_node, resolve_bin_dir,
+        resolve_runtime_paths, KleyadBus, NODE_SPACED, SPACE_REPLY,
     },
     caller::Kleya,
     cap::{map_core_error, REMOTE_FAILURE, REMOTE_KLEYAD},
@@ -39,7 +39,7 @@ use space_core::{
     model::{
         worker::{WorkerLockAuthority, WorkerRequest, WorkerResponse},
         AuthorIdentity, Blake3Digest, GrantRole, IrohEndpointId as SpaceEndpointId, KeyEnvelope,
-        KeyStoreKind, LeaseMode, MountSupport, SiteLabel, SpaceConfig, SpaceGrant,
+        KeyStoreKind, LeaseMode, MountSupport, RefusedWrites, SiteLabel, SpaceConfig, SpaceGrant,
         SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, SpaceName, WorkspaceName,
     },
 };
@@ -62,6 +62,7 @@ use zeroize::Zeroizing;
 mod access;
 mod artifact;
 mod author;
+mod builds;
 mod checkout;
 mod creds;
 pub(crate) mod enter;
@@ -79,6 +80,7 @@ mod owner;
 mod place;
 mod quarantine;
 mod recover;
+mod refused;
 mod sign_commit;
 mod silence;
 mod start;
@@ -126,6 +128,8 @@ pub async fn run_space(
         action,
         SpaceCommand::Creds { .. } | SpaceCommand::Attach { .. }
     );
+    // What a Node has not understood is explained where the Node is asked.
+    let asks_here = !action.is_for_node();
     let mut ran = Box::pin(run_command(action, cfg, cancel)).await;
     if !is_declined {
         let what = space.as_ref().map_or_else(
@@ -134,10 +138,17 @@ pub async fn run_space(
         );
         ran = ran.map_err(|err| told_apart(err, &what, cancel));
     }
-    if let (Err(err), Some(space)) = (&ran, space) {
-        silence::hint_after(&space, err, cancel).await;
+    match (ran, space) {
+        (Err(err), Some(space)) => {
+            silence::hint_after(&space, &err, cancel).await;
+            Err(if asks_here {
+                builds::explained(&space, err, cancel).await
+            } else {
+                err
+            })
+        }
+        (ran, _) => ran,
     }
-    ran
 }
 
 #[allow(clippy::too_many_lines)]
@@ -569,27 +580,35 @@ async fn run_space_ws(
             flush_workspace(&parse_space_name(&name)?, &parse_ws_name(&ws)?, cancel).await
         }
         SpaceWsCommand::Release { name, ws } => {
-            let space_name = parse_space_name(&name)?;
-            let ws_name = parse_ws_name(&ws)?;
-            let request = SpaceIpcRequest::WsRelease {
-                ipc_version: IPC_VERSION_V1,
-                workspace: ws_name.clone(),
-            };
-            let answer = send_local_space_ipc(space_name.as_str(), &request);
-            let goes_on =
-                format!("workspace '{ws_name}' of space '{space_name}' is still being released");
-            let resp = unless_interrupted(answer, goes_on, cancel).await?;
-            expect_space_ok(space_name.as_str(), Some(ws_name.as_str()), resp)?;
-            output::line(format_args!(
-                "released workspace '{ws_name}' in space '{space_name}'"
-            ))?;
-            status::warn_of_local_commits(&space_name, &ws_name, cancel).await;
-            Ok(0)
+            release_workspace(&parse_space_name(&name)?, &parse_ws_name(&ws)?, cancel).await
         }
         SpaceWsCommand::List { name, json } => {
             list_workspaces(&parse_space_name(&name)?, json, cancel).await
         }
     }
+}
+
+async fn release_workspace(
+    space_name: &SpaceName,
+    ws_name: &WorkspaceName,
+    cancel: &CancellationToken,
+) -> Result<i32> {
+    let request = SpaceIpcRequest::WsRelease {
+        ipc_version: IPC_VERSION_V1,
+        workspace: ws_name.clone(),
+    };
+    let answer = send_local_space_ipc(space_name.as_str(), &request);
+    let goes_on = format!("workspace '{ws_name}' of space '{space_name}' is still being released");
+    let resp = unless_interrupted(answer, goes_on, cancel).await?;
+    expect_space_ok(space_name.as_str(), Some(ws_name.as_str()), resp)?;
+    output::line(format_args!(
+        "released workspace '{ws_name}' in space '{space_name}'"
+    ))?;
+    if let Some(status) = status::after_command(space_name, cancel).await {
+        status::warn_of_local_commits(space_name, ws_name, &status);
+        refused::hint_others(space_name, ws_name, &status);
+    }
+    Ok(0)
 }
 
 async fn list_workspaces(
@@ -975,7 +994,7 @@ fn check_can_copy(
             format!("`{Kleya} update` and `{Kleya} space unmount {space}`")
         }
         AttachHost::Node(binding) => {
-            format!("`{Kleya} node update {}`", shell_word(&binding.host_id))
+            builds::replacement_on_node(space, &name_of_node(&binding.host_id))
         }
     };
     Err(Error::ConfigInvalid {
@@ -1006,16 +1025,22 @@ fn build_attach_grant_request(
     enrolled: SpaceIpcResponse,
     options: &AttachOptions,
 ) -> Result<(SpaceGrant, SpaceIpcRequest)> {
-    let SpaceIpcResponse::EnrollInfo {
-        endpoint_id,
-        member_public_key,
-        mlkem768_encaps_key_b64,
-        ..
-    } = enrolled
-    else {
-        return Err(Error::Io(io::Error::other(
-            "expected EnrollInfo response from kleya-spaced",
-        )));
+    let (endpoint_id, member_public_key, mlkem768_encaps_key_b64) = match enrolled {
+        SpaceIpcResponse::EnrollInfo {
+            endpoint_id,
+            member_public_key,
+            mlkem768_encaps_key_b64,
+            ..
+        } => (endpoint_id, member_public_key, mlkem768_encaps_key_b64),
+        SpaceIpcResponse::Error { code, reason } => {
+            let space = owner.config.space_name.as_str();
+            return Err(map_space_ipc_error(code, space, None, reason));
+        }
+        _ => {
+            return Err(Error::Io(io::Error::other(
+                "expected EnrollInfo response from kleya-spaced",
+            )))
+        }
     };
     let now = now_unix()?;
     let ttl_secs = options
@@ -1122,18 +1147,23 @@ pub(crate) async fn unmount_remote_space(
     };
     let unconfirmed = |reason: String, reachable| RemoteUnmount::Unconfirmed { reason, reachable };
     Some(match answer {
-        Ok(Ok(answer)) => read_unmount_answer(answer),
+        Ok(Ok(answer)) => read_unmount_answer(space, answer),
         // An answer that breaks the protocol is one. The next request may be understood.
         Ok(Err(err)) => unconfirmed(err.to_string(), is_invalid_reply(&err)),
         Err(_) => unconfirmed(format!("no answer within {} s", limit.as_secs()), true),
     })
 }
 
+/// What is said of an answer that breaks the protocol.
+const UNREADABLE: &str = "the answer cannot be read";
+
 /// What a Node said to a request for one of its Spaces.
 #[derive(Debug, Clone, PartialEq)]
 enum NodeAnswer {
     /// The Space itself answered.
     Space(Box<SpaceIpcResponse>),
+    /// The Space has answered with something that this `kleya` does not know.
+    Unreadable,
     /// The Node does not run this Space.
     NotAttached,
     Failed {
@@ -1175,14 +1205,14 @@ fn read_node_answer(frame: CoreFrame) -> NodeAnswer {
     let reason = match frame {
         CoreFrame::CapabilityControlReply { payload_b64 } => match read_space_reply(&payload_b64) {
             Ok(answer) => return NodeAnswer::Space(Box::new(answer)),
-            Err(_) => "the answer cannot be read".to_owned(),
+            Err(_) => return NodeAnswer::Unreadable,
         },
         CoreFrame::Error {
             code: CoreErrorCode::NotFound,
             ..
         } => return NodeAnswer::NotAttached,
         CoreFrame::Error { reason, .. } => reason,
-        _ => "the answer cannot be read".to_owned(),
+        _ => UNREADABLE.to_owned(),
     };
     NodeAnswer::Failed {
         reason,
@@ -1191,7 +1221,7 @@ fn read_node_answer(frame: CoreFrame) -> NodeAnswer {
 }
 
 /// Only `unmounted` from the Space, without unflushed edits, confirms anything.
-fn read_unmount_answer(answer: NodeAnswer) -> RemoteUnmount {
+fn read_unmount_answer(space: &SpaceName, answer: NodeAnswer) -> RemoteUnmount {
     let reason = match answer {
         NodeAnswer::Space(answer) => match *answer {
             SpaceIpcResponse::Unmounted {
@@ -1199,9 +1229,19 @@ fn read_unmount_answer(answer: NodeAnswer) -> RemoteUnmount {
                 durability,
                 stuck_mount: _,
                 lost_writes,
+                refused_writes,
+                refused_writes_left_out,
                 host_files_left,
             } => {
-                unmount::hint_each([lost_writes, host_files::left_note(host_files_left)]);
+                let refused = RefusedWrites {
+                    writes: refused_writes,
+                    left_out: refused_writes_left_out,
+                };
+                unmount::hint_each([
+                    lost_writes,
+                    refused::note(space.as_str(), &refused),
+                    host_files::left_note(host_files_left),
+                ]);
                 match unmount::Kept::new(store_retained, durability) {
                     None => return RemoteUnmount::Confirmed { left: None },
                     Some(kept) if kept.has_every_edit_stored() => {
@@ -1212,8 +1252,9 @@ fn read_unmount_answer(answer: NodeAnswer) -> RemoteUnmount {
                 }
             }
             SpaceIpcResponse::Error { reason, .. } => reason,
-            _ => "the answer cannot be read".to_owned(),
+            _ => UNREADABLE.to_owned(),
         },
+        NodeAnswer::Unreadable => UNREADABLE.to_owned(),
         NodeAnswer::NotAttached => return RemoteUnmount::NotAttached,
         NodeAnswer::Failed { reason, reachable } => {
             return RemoteUnmount::Unconfirmed { reason, reachable };
@@ -1227,7 +1268,7 @@ fn read_unmount_answer(answer: NodeAnswer) -> RemoteUnmount {
 
 /// Decode and validate the reply of a Space on a Node.
 pub(crate) fn read_space_reply(payload_b64: &str) -> Result<SpaceIpcResponse> {
-    let invalid = || invalid_reply("the Node's kleya-spaced", "SpaceIpcResponse");
+    let invalid = || invalid_reply(NODE_SPACED, SPACE_REPLY);
     let raw = B64.decode(payload_b64).map_err(|_| invalid())?;
     let reply: SpaceIpcResponse = serde_json::from_slice(&raw).map_err(|_| invalid())?;
     reply.validate().map_err(|_| invalid())?;
@@ -1238,6 +1279,23 @@ pub(crate) fn read_space_reply(payload_b64: &str) -> Result<SpaceIpcResponse> {
 fn was_interrupted(status: std::process::ExitStatus) -> bool {
     use std::os::unix::process::ExitStatusExt as _;
     status.signal() == Some(nix::sys::signal::Signal::SIGINT as i32)
+}
+
+/// The error for a worker at `spaced` that `signal` has ended. macOS ends a program with SIGKILL
+/// whose file was overwritten, because its signature does not fit any more. Other things do that
+/// too, so this only says that it can be the reason.
+fn ended_by(signal: i32, spaced: &Path, is_macos: bool) -> Error {
+    let name = nix::sys::signal::Signal::try_from(signal);
+    let name = name.map_or_else(|_| format!("signal {signal}"), |it| it.as_str().to_owned());
+    let mut message = format!("the kleya-spaced worker was ended by {name} before it answered");
+    if is_macos && signal == nix::sys::signal::Signal::SIGKILL as i32 {
+        let file = shell_word(&spaced.display().to_string());
+        message = format!(
+            "{message}. macOS does this to a program that was copied over an older one. If that \
+             is the case, run: cp {file} {file}.new && mv {file}.new {file}"
+        );
+    }
+    Error::Io(io::Error::other(message))
 }
 
 /// Run the worker for one request.
@@ -1306,6 +1364,10 @@ async fn invoke_spaced_worker(
             return Err(Error::UserAborted);
         }
     }
+    let ended_by_signal = std::os::unix::process::ExitStatusExt::signal(&status);
+    if let Some(signal) = ended_by_signal {
+        return Err(ended_by(signal, spaced, cfg!(target_os = "macos")));
+    }
     sent?;
     if out_bytes.len() as u64 > WORKER_STDOUT_MAX {
         return Err(Error::Io(io::Error::other(
@@ -1349,7 +1411,10 @@ async fn flush_workspace(
         }
     };
     expect_space_ok(space.as_str(), Some(workspace.as_str()), answer)?;
-    local_copy::warn_of_left_out(space, workspace).await;
+    if let Some(status) = status::after_command(space, cancel).await {
+        local_copy::warn_of_left_out(workspace, &status);
+        refused::hint_others(space, workspace, &status);
+    }
     output::line(format_args!(
         "flushed workspace '{workspace}' in space '{space}'"
     ))?;
@@ -1403,7 +1468,13 @@ async fn send_remote_space_ipc(
         payload_b64: B64.encode(payload),
     };
     match ask_node(cfg, binding, frame, cancel).await? {
-        CoreFrame::CapabilityControlReply { payload_b64 } => read_space_reply(&payload_b64),
+        CoreFrame::CapabilityControlReply { payload_b64 } => {
+            let (space, answer) = (
+                parse_space_name(space_name)?,
+                read_space_reply(&payload_b64),
+            );
+            builds::explained_answer(&space, Some(binding), answer, cancel).await
+        }
         CoreFrame::Error { code, reason } => Err(map_core_error(code, &reason)),
         _ => Err(Error::Io(io::Error::other(
             "unexpected CoreFrame reply to CapabilityControl",
@@ -1781,12 +1852,79 @@ mod tests {
         DurabilityStatus, UnpublishedArea, WorkspaceDurability, WorkspaceFlushState,
     };
 
+    fn demo() -> SpaceName {
+        SpaceName::new("demo").unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_worker_that_a_signal_ends_is_reported_with_the_signal() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = HybridSigningKeyPair::generate().unwrap();
+        let config = serde_json::json!({
+            "space_name": "work",
+            "space_id": root.space_id(),
+            "bucket": "b",
+            "prefix": "",
+            "key_store": "file",
+        });
+        let request = WorkerRequest::InitCheck {
+            config: serde_json::from_value(config).unwrap(),
+            subkeys: Box::new(AttachSubkeys {
+                domain_keys: SpaceDomainKeys::derive_from_master(&[7; 32], KeyId::FIRST),
+                root_public_key: root.public_key().clone(),
+                s3_credentials: None,
+            }),
+            is_repeat: false,
+        };
+        for (script, expected) in [
+            ("cat >/dev/null; kill -KILL $$", "ended by SIGKILL"),
+            // Before it has read the request.
+            ("kill -SEGV $$", "ended by SIGSEGV"),
+            (
+                "cat >/dev/null; printf '{'; kill -TERM $$",
+                "ended by SIGTERM",
+            ),
+            ("cat >/dev/null; exit 1", "sent an invalid WorkerResponse"),
+        ] {
+            let spaced = dir.path().join("kleya-spaced");
+            let new = dir.path().join("new");
+            fs::write(&new, format!("#!/bin/sh\n{script}\n")).unwrap();
+            fs::set_permissions(&new, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+            fs::rename(&new, &spaced).unwrap();
+            let failed = invoke_spaced_worker(&spaced, &request, None).await;
+            let failed = failed.unwrap_err();
+            assert!(failed.to_string().contains(expected), "{failed}");
+            assert_eq!(crate::exit_code::code_for(&failed), 74);
+        }
+    }
+
+    #[test]
+    fn only_a_mac_that_kills_a_worker_gets_the_advice_on_its_file() {
+        let (killed, crashed) = (9, 11);
+        let said = |signal, is_macos| {
+            ended_by(signal, Path::new("/a b/kleya-spaced"), is_macos).to_string()
+        };
+        let advice = "cp '/a b/kleya-spaced' '/a b/kleya-spaced'.new && \
+                      mv '/a b/kleya-spaced'.new '/a b/kleya-spaced'";
+        assert!(
+            said(killed, true).ends_with(advice),
+            "{}",
+            said(killed, true)
+        );
+        for text in [said(killed, false), said(crashed, true)] {
+            assert!(text.ends_with("before it answered"), "{text}");
+        }
+        assert!(said(200, true).contains("ended by signal 200"));
+    }
+
     fn unmounted(store_retained: bool, status: Option<DurabilityStatus>) -> SpaceIpcResponse {
         SpaceIpcResponse::Unmounted {
             store_retained,
             durability: status,
             stuck_mount: None,
             lost_writes: None,
+            refused_writes: Vec::new(),
+            refused_writes_left_out: 0,
             host_files_left: None,
         }
     }
@@ -1809,7 +1947,7 @@ mod tests {
 
     #[test]
     fn an_unmount_is_confirmed_only_if_every_edit_is_stored() {
-        let read = |answer| read_unmount_answer(NodeAnswer::Space(Box::new(answer)));
+        let read = |answer| read_unmount_answer(&demo(), NodeAnswer::Space(Box::new(answer)));
         let all = read(unmounted(false, Some(DurabilityStatus::default())));
         assert_eq!(all, RemoteUnmount::Confirmed { left: None });
 
@@ -1870,7 +2008,7 @@ mod tests {
             reason: reason.into(),
             reachable: true,
         };
-        let read_unmount_reply = |frame| read_unmount_answer(read_node_answer(frame));
+        let read_unmount_reply = |frame| read_unmount_answer(&demo(), read_node_answer(frame));
         let missing = read_unmount_reply(refused(CoreErrorCode::NotFound));
         assert_eq!(missing, RemoteUnmount::NotAttached);
         // An object that the flush did not find is no sign that the Space is not attached.
@@ -1903,7 +2041,9 @@ mod tests {
     }
     use kleya_core::sources::SessionSources;
     use space_core::access::AccessHeads;
-    use space_core::crypto::{open_attach_subkeys, MlKem768KeyPair, SpaceDomainKeys};
+    use space_core::crypto::{
+        open_attach_subkeys, AttachSubkeys, MlKem768KeyPair, SpaceDomainKeys,
+    };
     use space_core::model::KeyId;
 
     #[test]

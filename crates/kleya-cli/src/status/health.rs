@@ -1,10 +1,19 @@
-//! How this host is: measured by `kleya` itself, with the code that a Node will use.
+//! How a host is. This one is measured by `kleya` itself, and a Node by its `kleya-noded` with the
+//! same code. What a Node says is a claim, so it is checked for values that no host can have.
 
-use super::report::{HostStatus, ProblemKind};
-use crate::space::size;
-use kleya_core::{limits::HEALTH_MEASURE_SECONDS, volume::VolumeSpace};
+use super::{
+    report::{cut, HostStatus, ProblemKind},
+    show::duration,
+};
+use crate::{caller::Kleya, space::size};
+use kleya_core::{
+    limits::{HEALTH_MEASURE_SECONDS, STATUS_END_SECONDS},
+    remote::NodeKind,
+    util::shell_word,
+    volume::VolumeSpace,
+};
 use kleya_ipc::store_place::answer_within;
-use node_core::health::{measure_system, measure_volumes, NodeHealth};
+use node_core::health::{measure_system, measure_volumes, NodeHealth, Readiness};
 use std::{io, path::PathBuf, time::Duration};
 
 const MEASURE: Duration = Duration::from_secs(HEALTH_MEASURE_SECONDS);
@@ -78,6 +87,87 @@ pub(super) fn judge(host: &mut HostStatus, (mut health, volumes): Measured, memo
     host.health = Some(health);
 }
 
+/// The Node that has measured itself.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Measurer<'a> {
+    /// The name that a command takes for it.
+    pub(super) name: &'a str,
+    pub(super) kind: NodeKind,
+    /// Clock of this host, which counts if the Node does not tell its own.
+    pub(super) now: u64,
+}
+
+/// Add what a Node says about itself, and what of it needs attention.
+pub(super) fn judge_node(host: &mut HostStatus, node: Measurer<'_>, claimed: NodeHealth) {
+    let mut health = claimed.without_impossible();
+    for volume in &mut health.volumes {
+        volume.path = claim(&volume.path);
+    }
+    let reason = health.readiness.as_mut().and_then(|it| it.reason.as_mut());
+    if let Some(reason) = reason {
+        *reason = claim(reason);
+    }
+    let volumes = Some(std::mem::take(&mut health.volumes)).filter(|found| !found.is_empty());
+    let volumes = volumes.ok_or_else(|| io::Error::other("it gave no usable answer"));
+    match &health.readiness {
+        Some(readiness) if readiness.ready => {}
+        Some(readiness) => host.problem(ProblemKind::NotReady, not_ready(node, readiness)),
+        None => host.unknown(format!(
+            "whether it is ready, because its check took longer than {HEALTH_MEASURE_SECONDS} s"
+        )),
+    }
+    if health.sessions.is_none() {
+        host.unknown("how many programs run there".to_owned());
+    }
+    if let Some(end) = health.library_credentials_expire_at {
+        // The Node wipes them by its own clock, which can differ from that of this host.
+        let now = health.measured_at.unwrap_or(node.now);
+        judge_library_credentials(host, node.name, end.saturating_sub(now));
+    }
+    judge(host, (health, volumes), node.kind != NodeKind::Macos);
+}
+
+/// Judge credentials that end in `left` seconds, or have ended if that is 0.
+fn judge_library_credentials(host: &mut HostStatus, node: &str, left: u64) {
+    if left >= STATUS_END_SECONDS {
+        return;
+    }
+    let state = if left == 0 {
+        "have ended, and programs start without them".to_owned()
+    } else {
+        format!("end in {}", duration(left))
+    };
+    let name = shell_word(node);
+    let text = format!(
+        "the credentials for the MCP servers of its Library {state}. To send new ones, run \
+         {Kleya} library creds sync with that Library and --node {name}. If nobody needs them, \
+         run {Kleya} library creds revoke --node {name}"
+    );
+    host.problem(ProblemKind::CredentialsEnd, text);
+}
+
+/// A text of a Node on one line, and cut.
+fn claim(text: &str) -> String {
+    cut(&text.replace(char::is_control, " "))
+}
+
+fn not_ready(node: Measurer<'_>, readiness: &Readiness) -> String {
+    let reason = readiness.reason.as_deref().unwrap_or("no reason given");
+    let look = format!(
+        "{Kleya} node exec {} --ignore-readiness --",
+        shell_word(node.name)
+    );
+    let look = if node.kind == NodeKind::AwsEc2 {
+        format!(
+            "To see the log of its first boot, run {look} sudo tail -n 50 \
+             /var/log/cloud-init-output.log"
+        )
+    } else {
+        format!("To look at it all the same, put a program behind {look}")
+    };
+    format!("the Node is not ready and refuses programs. Its reason: {reason}. {look}")
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -97,6 +187,7 @@ mod tests {
             }),
             processors: Some(4),
             load: Some(900.0),
+            ..NodeHealth::default()
         }
     }
 
@@ -130,6 +221,63 @@ mod tests {
             text.starts_with("disk of /home/me: 3.9 GiB of 100 GiB free. "),
             "{text}"
         );
+    }
+
+    #[test]
+    fn library_credentials_that_end_within_two_hours_are_a_problem() {
+        assert_eq!(STATUS_END_SECONDS, 7_200);
+        // The clocks of this host and of the Node, which can be hours apart.
+        let (here, there) = (1_000_000, 1_020_000);
+        let node = Measurer {
+            name: "my dev",
+            kind: NodeKind::BareMetal,
+            now: here,
+        };
+        for (clock, end, state) in [
+            (
+                Some(there),
+                0,
+                Some("have ended, and programs start without them. "),
+            ),
+            (
+                Some(there),
+                there,
+                Some("have ended, and programs start without them. "),
+            ),
+            (Some(there), there + 1, Some("end in 1s. ")),
+            (Some(there), there + 7_199, Some("end in 1h 59m. ")),
+            (Some(there), there + 7_200, None),
+            (Some(there), there + 7_201, None),
+            (Some(there), u64::MAX, None),
+            (Some(0), here, None),
+            (
+                None,
+                here,
+                Some("have ended, and programs start without them. "),
+            ),
+            (None, here + 7_199, Some("end in 1h 59m. ")),
+            (None, here + 7_200, None),
+        ] {
+            let mut host = HostStatus::of_this_host();
+            let claimed = NodeHealth {
+                library_credentials_expire_at: Some(end),
+                measured_at: clock,
+                readiness: Some(Readiness {
+                    ready: true,
+                    reason: None,
+                }),
+                ..health(50)
+            };
+            judge_node(&mut host, node, claimed);
+            assert_eq!(host.problems.len(), usize::from(state.is_some()), "{end}");
+            if let Some(state) = state {
+                let problem = &host.problems[0];
+                assert_eq!(problem.kind, ProblemKind::CredentialsEnd);
+                assert!(problem.text.contains(state), "{}", problem.text);
+                let command = "kleya library creds revoke --node 'my dev'";
+                assert!(problem.text.ends_with(command), "{}", problem.text);
+            }
+        }
     }
 
     #[test]

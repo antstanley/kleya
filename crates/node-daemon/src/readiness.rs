@@ -4,6 +4,7 @@ mod cloud_init;
 mod ssh;
 
 use node_core::NodeReadinessProbe;
+use rustix::process::{kill_process_group, Pid, Signal};
 use std::{io, os::unix::process::ExitStatusExt as _, path::Path, process::Stdio, time::Duration};
 use tokio::process::Command;
 
@@ -63,16 +64,38 @@ enum Ended {
     NotStarted(io::Error),
 }
 
-/// Run a program without input or output, and kill it at the limit.
+/// Kills a program and all that it has started, unless it ended by itself. Without this, each
+/// question to a Node whose readiness command hangs in a shell would leave a process there.
+struct ProbeGroup(Option<Pid>);
+
+impl Drop for ProbeGroup {
+    fn drop(&mut self) {
+        if let Some(group) = self.0.take() {
+            // It fails if they have just ended.
+            let _ = kill_process_group(group, Signal::KILL);
+        }
+    }
+}
+
+/// Run a program without input or output, and kill it at the limit or if nobody waits any more.
 async fn ended_in_time(command: &mut Command) -> Ended {
-    let run = command
+    let started = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .process_group(0)
         .kill_on_drop(true)
-        .status();
-    match tokio::time::timeout(COMMAND_PROBE_TIMEOUT, run).await {
+        .spawn();
+    let mut child = match started {
+        Ok(child) => child,
+        Err(error) => return Ended::NotStarted(error),
+    };
+    let id = child.id().and_then(|id| i32::try_from(id).ok());
+    // Dropped before `child`, so that the number still belongs to it.
+    let mut group = ProbeGroup(id.and_then(Pid::from_raw));
+    match tokio::time::timeout(COMMAND_PROBE_TIMEOUT, child.wait()).await {
         Ok(Ok(status)) => {
+            group.0 = None;
             let signal = || SIGNAL_STATUS_BASE + status.signal().unwrap_or_default();
             Ended::With(status.code().unwrap_or_else(signal))
         }
@@ -126,6 +149,43 @@ mod tests {
         let expected = "the readiness command cannot be started: No such file or directory";
         assert!(missing.reason.starts_with(expected), "{}", missing.reason);
         assert!(!missing.is_final);
+    }
+
+    #[tokio::test]
+    async fn a_command_that_is_given_up_leaves_no_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pid");
+        let script = format!(
+            "sleep 600 & echo $! > '{0}.new'; mv '{0}.new' '{0}'; wait",
+            file.display()
+        );
+        let argv = ["/bin/sh", "-c", script.as_str()];
+        let started = async {
+            while !file.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            _ = command(&argv) => panic!("it ended"),
+            () = started => {}
+        }
+        let id: i32 = std::fs::read_to_string(&file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let id = Pid::from_raw(id).unwrap();
+        // One that has ended and that nobody has reaped yet still has its number.
+        let runs = || {
+            let stat = std::fs::read_to_string(format!("/proc/{}/stat", id.as_raw_nonzero()));
+            let is_zombie = stat.is_ok_and(|stat| stat.contains(") Z "));
+            !is_zombie && rustix::process::test_kill_process(id).is_ok()
+        };
+        let begun = std::time::Instant::now();
+        while runs() {
+            assert!(begun.elapsed() < Duration::from_secs(10), "it still runs");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     #[tokio::test]

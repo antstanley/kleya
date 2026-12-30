@@ -624,7 +624,7 @@ jobs:
 
           curl -fsSLO "\$BASE/kleya-cli-aarch64-apple-darwin.tar.xz"
           curl -fsSLO "\$BASE/kleya-cli-aarch64-apple-darwin.tar.xz.sigstore.bundle"
-          b3sum -c --ignore-missing blake3.sum
+          grep -F "  kleya-cli-aarch64-apple-darwin.tar.xz" blake3.sum | b3sum -c
           cosign verify-blob \\
             --bundle kleya-cli-aarch64-apple-darwin.tar.xz.sigstore.bundle \\
             --certificate-identity "https://github.com/antstanley/kleya/.github/workflows/release.yml@refs/tags/v${VERSION}" \\

@@ -15,9 +15,11 @@ mod marks;
 mod meta_lock;
 mod names;
 mod reclaim;
+mod refused;
 mod rename;
 mod replaced;
 mod taken_over;
+mod worktrees;
 
 pub use {
     capture::{Capture, HeldFile},
@@ -27,11 +29,13 @@ pub use {
     keep::{Kept, RemoteFile},
     marks::UnflushedContent,
     reclaim::{Carrier, FlushedFile, Reclaimed},
+    refused::Unreported,
     replaced::Returned,
     taken_over::{DiskContent, DiskFile, OnDiskAs, TakeOver, TakenOver, WrittenFile},
 };
 
 use containers::is_beside_containers;
+use worktrees::is_worktree;
 
 use crate::{
     claims::SharedClaims,
@@ -42,6 +46,7 @@ use crate::{
     names::{dir_mode, link_mode, NameStore},
     proto::{access3, CreateHow3, FAttr3, FType3, NfsStat3, SAttr3, WccData},
     readahead::ReadAhead,
+    refused::RefusedFiles,
     siblings::Siblings,
     stability::{note_touched, Touched},
     storage::{
@@ -292,6 +297,7 @@ pub struct SpaceVfs {
     reclaim: reclaim::Reclaim,
     /// Git packs that come from other hosts, so that writing them is no edit.
     foreign_packs: Mutex<BTreeSet<String>>,
+    refused: RefusedFiles,
 }
 
 impl SpaceVfs {
@@ -330,6 +336,7 @@ impl SpaceVfs {
             repository_changes: AtomicU64::new(0),
             reclaim: reclaim::Reclaim::default(),
             foreign_packs: Mutex::default(),
+            refused: RefusedFiles::default(),
         };
         vfs.ensure_skeleton()?;
         vfs.uncover_local_claims()?;
@@ -675,6 +682,7 @@ impl SpaceVfs {
 
     fn unlink_parent_ref(&self, ino: u64, dir_ino: u64, name: &str, final_unlink: bool) {
         if final_unlink {
+            self.refused.forget([ino]);
             if let Ok(mut pm) = self.parent_map.write() {
                 pm.remove(&ino);
             }
@@ -1273,26 +1281,29 @@ impl SpaceVfs {
         }
         let replaced = entries.insert(name.to_owned(), new.ino);
         assert_eq!(replaced, None);
-        // A program can ask for the new object as soon as it is stored.
-        if let Ok(mut parents) = self.parent_map.write() {
-            parents.insert(new.ino, (dir.ino, name.to_owned()));
-        }
+        let rel = self.rel_path_for(dir.ino, Some(name));
+        let mut places = BTreeMap::from([(new.ino, (dir.ino, name.to_owned()))]);
         let mut store = || {
             tx.put_inode(new)?;
             if new.ftype == FType3::Dir {
-                tx.put_dirents(new.ino, &BTreeMap::new())?;
+                let first = if is_worktree(&rel) {
+                    self.add_exclude(&mut tx, new, &mut places)?
+                } else {
+                    BTreeMap::new()
+                };
+                tx.put_dirents(new.ino, &first)?;
             }
             tx.put_dirents(dir.ino, &entries)?;
             tx.put_inode(dir)?;
             step.note(&mut tx)?;
             Self::touched_as(&tx, name, new)
         };
-        let rel = self.rel_path_for(dir.ino, Some(name));
-        let stored = store().and_then(|touched| self.commit_edit(tx, &[&rel], touched));
-        stored.map_err(|err| {
-            if let Ok(mut parents) = self.parent_map.write() {
-                parents.remove(&new.ino);
-            }
+        let touched = store().map_err(|err| change_failed(&err))?;
+        let added: Vec<u64> = places.keys().copied().collect();
+        // A program can ask for the new object as soon as it is stored.
+        self.note_places(places);
+        self.commit_edit(tx, &[&rel], touched).map_err(|err| {
+            self.forget_places(added);
             change_failed(&err)
         })
     }
@@ -1329,12 +1340,14 @@ impl SpaceVfs {
         offset: u64,
         data: &[u8],
     ) -> std::result::Result<WriteResult, (NfsStat3, WccData)> {
-        match self.write_once(ino, offset, data).await {
+        let written = match self.write_once(ino, offset, data).await {
             Err((NfsStat3::NoSpc, _)) if self.reclaim_at_once(data.len() as u64, Some(ino)) => {
                 self.write_once(ino, offset, data).await
             }
             done => done,
-        }
+        };
+        self.note_write(ino, &written);
+        written
     }
 
     async fn write_once(
@@ -1526,6 +1539,7 @@ impl SpaceVfs {
                 }
             })
             .map_err(|err| (change_failed(&err), err_wcc))?;
+        self.note_emptied(ino, pre_wcc.size, &sattr);
         Ok(WccData {
             before: Some(pre_wcc),
             after: Some(current.to_fattr3()),
@@ -1748,6 +1762,7 @@ impl SpaceVfs {
         content: Option<&[u8]>,
     ) -> std::result::Result<StoredInode, NfsStat3> {
         assert_eq!(existing.ftype, FType3::Reg);
+        let size = existing.size;
         let now = self.store.next_monotonic_ns();
         let mut tx = self
             .store
@@ -1772,6 +1787,7 @@ impl SpaceVfs {
             .and_then(|()| Self::touches(&tx, &names, &existing))
             .and_then(|after| self.commit_edit(tx, &names, before.max(after)))
             .map_err(|err| change_failed(&err))?;
+        self.note_emptied(existing.ino, size, sattr);
         Ok(existing)
     }
 
@@ -1889,7 +1905,9 @@ impl SpaceVfs {
             .alloc_ino()
             .map_err(|err| (change_failed(&err), err_wcc))?;
         let mode = dir_mode(&sattr);
-        let new_dir = self.new_inode(new_ino, FType3::Dir, mode, now);
+        let mut new_dir = self.new_inode(new_ino, FType3::Dir, mode, now);
+        // The one that `add_exclude` makes.
+        new_dir.nlink += u32::from(is_worktree(&target_rel));
         dir.nlink = dir.nlink.saturating_add(1);
         dir.mtime_ns = now;
         dir.ctime_ns = now;

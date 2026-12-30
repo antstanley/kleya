@@ -297,7 +297,7 @@ On 2026-12-26 on Amazon Linux 2023 (systemd 252, kernel 6.18), with transient un
 3. Set the status here to `Merged`, move this file to `merged/`, adjust its links, and update `.specs/README.md`.
 
 - **Order.** The pull requests are independent of each other and of the other change specs. `Finished`, `RemoteMachine` and the helper are the base of [agents that go on without the caller](2026-12-26-node_agent_jobs.md).
-- **Other change specs.** [Start an agent on a Node in one step](2026-12-26-node_agents.md) adds `credentials` to the same requests and the section "Environment of programs" after the same heading. [Library](2026-12-26-node_library.md) adds `library_env` to `run`. [Say what a launch waits for](2026-12-26-launch_progress.md) has changed other bullets of the same pages and added `ignore_readiness` to `Start`, beside `memory` in its request. Whichever is merged second keeps both.
+- **Other change specs.** [Start an agent on a Node in one step](2026-12-26-node_agents.md) adds `credentials` to the same requests and the section "Environment of programs" after the same heading. [Library](merged/2026-12-26-node_library.md) adds `library_env` to `run`. [Say what a launch waits for](2026-12-26-launch_progress.md) has changed other bullets of the same pages and added `ignore_readiness` to `Start`, beside `memory` in its request. Whichever is merged second keeps both.
 - **Containers of AWS.** The Nodes on Fargate and MicroVMs of [More AWS compute backends](2026-12-26-aws_compute_backends.md) have no systemd, so they behave as described under "Without control groups". The supervisor in `kleyad` restarts `kleya-noded` if it ends and does not stop the others, so it needs no counterpart to `OOMPolicy`.
 
 ---

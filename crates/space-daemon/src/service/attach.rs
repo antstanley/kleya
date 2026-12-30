@@ -12,6 +12,7 @@ use crate::{
     contributions::{
         apply::{correct_config, create_repository, renew_exclude},
         earlier::copy_earlier_refs,
+        excludes::link_excludes,
         Unrestored,
     },
     lease_marks::LeaseMarksFile,
@@ -31,8 +32,9 @@ use space_core::{
     leases::{CurrentLease, HeldLease},
     limits::CLAIM_TIMEOUT_SECONDS,
     model::{
-        IrohEndpointId, LeaseMode, ReaderIdentity, SpaceConfig, SpaceGrant, SpaceIpcResponse,
-        SpaceName, StoreCopyWindow, VcsMode, WorkspaceName, DAEMON_STOPPING_REASON,
+        IrohEndpointId, LeaseMode, ReaderIdentity, RefusedWrites, SpaceConfig, SpaceGrant,
+        SpaceIpcResponse, SpaceName, StoreCopyWindow, VcsMode, WorkspaceName,
+        DAEMON_STOPPING_REASON,
     },
     ports::{Moment, ObjectStore},
     record_time::StoreTime,
@@ -666,6 +668,7 @@ impl SpaceDaemon {
             settled: BTreeSet::new(),
             copy: None,
             writes_until: Instant::now(),
+            refused: RefusedWrites::default(),
         })
     }
 
@@ -769,6 +772,9 @@ impl SpaceDaemon {
         }
         if let Err(error) = renew_exclude(&attached.vfs) {
             warn!(%error, "repo/.git/info/exclude was not brought up to date");
+        }
+        if let Err(error) = link_excludes(&attached.vfs) {
+            warn!(%error, "jj may add files that Git ignores in some workspaces");
         }
         let request = MountRequest {
             space: &attached.config.space_name,

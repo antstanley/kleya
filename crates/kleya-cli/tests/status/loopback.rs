@@ -10,6 +10,7 @@ use kleya_net::{
     transport::{bind_endpoint, close_endpoint},
     Endpoint,
 };
+use node_core::NodeControlRequest;
 use space_core::model::SpaceIpcRequest;
 use std::{net::SocketAddr, path::Path};
 use tokio_util::sync::CancellationToken;
@@ -110,8 +111,13 @@ impl Lab {
         save_host_binding(&binding, &dir.join("binding.json")).unwrap();
         let socket = dir.join("work.sock");
         let space = serve_space(&socket, left);
+        let noded_socket = dir.join("noded.sock");
+        let noded = serve_noded(&noded_socket);
         let mut clients = Vec::new();
-        for mut descriptor in [capability("nodes", "default"), capability("spaces", "work")] {
+        for (mut descriptor, socket) in [
+            (capability("nodes", "default"), &noded_socket),
+            (capability("spaces", "work"), &socket),
+        ] {
             descriptor.control_socket = socket.display().to_string();
             let hello = BusHello {
                 ipc_version: IpcVersion::V1,
@@ -126,7 +132,7 @@ impl Lab {
         Node {
             daemon,
             _clients: clients,
-            _space: space,
+            _daemons: [noded, space],
         }
     }
 }
@@ -135,7 +141,23 @@ impl Lab {
 struct Node {
     daemon: Daemon,
     _clients: Vec<BusClient>,
-    _space: Kleyad,
+    _daemons: [Kleyad; 2],
+}
+
+/// A `kleya-noded` that answers once and then never again.
+fn serve_noded(socket: &Path) -> Kleyad {
+    let listener = PrivateUnixListener::bind(socket.to_path_buf()).unwrap();
+    Kleyad(tokio::spawn(async move {
+        let mut stream = listener.accept().await;
+        let request: NodeControlRequest = read_frame(&mut stream).await.unwrap();
+        assert_eq!(request, NodeControlRequest::Health {});
+        let answer = health_reply(&healthy());
+        write_frame(&mut stream, &answer).await.unwrap();
+        let mut silent = Vec::new();
+        loop {
+            silent.push(listener.accept().await);
+        }
+    }))
 }
 
 fn serve_space(socket: &Path, left: u64) -> Kleyad {
@@ -212,6 +234,33 @@ async fn nodes_that_are_gone_or_silent_do_not_hide_one_that_is_well() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nodes_that_are_gone_or_silent_do_not_hide_a_problem() {
     beside_a_gone_and_a_silent_node(HOUR, 1, "problem").await;
+}
+
+/// `kleyad` goes on with a request to a `kleya-noded` that hangs, and asks the Node nothing else
+/// meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_noded_that_does_not_answer_hides_no_space() {
+    let lab = Lab::new().await;
+    let node = lab.node("dev", LOCAL_REVISION, 9 * HOUR).await;
+    let out = lab.user.status(&["dev", "--json"]).await;
+    assert_eq!(out.code, 0, "{out:?}");
+    assert_eq!(out.items()[0]["health"]["sessions"], 0);
+
+    let out = lab.user.status(&["dev", "--json"]).await;
+    assert_eq!(out.code, 74, "{out:?}");
+    let dev = &out.items()[0];
+    let unknown = dev["unknown"].as_array().unwrap();
+    assert_eq!(unknown.len(), 1, "{unknown:?}");
+    let why = unknown[0].as_str().unwrap();
+    assert!(
+        why.ends_with("the Node did not answer within 15 s"),
+        "{why}"
+    );
+    assert!(dev.get("health").is_none());
+    assert_eq!(dev["spaces"][0]["space"], "work");
+    assert_eq!(dev["spaces"][0]["running"], true);
+    node.daemon.stop().await;
+    lab.host.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

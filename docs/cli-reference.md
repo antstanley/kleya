@@ -185,7 +185,7 @@ Shows how this host and all paired Nodes are now, or only the Nodes named. It ne
 |---|---|
 | `problem` | Host, and what needs attention with the command that helps |
 | `unknown` | Host, and what could not be asked and why |
-| `host` | Host, `ok`, `problem` or `unknown`, disk used, memory used, load and processors, and `-`. Disk, memory and load are those of this host only |
+| `host` | Host, `ok`, `problem` or `unknown`, disk used, memory used, load and processors, and for a Node the number of programs that `kleya node exec`, `kleya node harness` and `kleya connect` have started and that still run, or `idle`. This host has `-` there |
 | `space` | Host, Space, how long the access lasts, and the workspaces with their state. `ended` means that the access has ended and edits may still be on the host, `stopped` that only a local store is there and no daemon |
 
 `-` is a value that is not known or does not apply. The lines come in this order, with this host first.
@@ -195,12 +195,14 @@ These are problems:
 | `kind` in `--json` | When |
 |---|---|
 | `disk` | Less than 10 % and less than 20 GiB of the volume of the home directory or of `/tmp` is free |
-| `memory` | On Linux, less than 10 % is free. A lower limit of a container or service counts |
+| `memory` | On Linux, less than 10 % is free. A lower limit of a container or service counts, such as that for the programs of a Node |
 | `access-ends` | Access to a Space ends within two hours, or has ended |
+| `credentials-end` | The credentials for the MCP servers of a [Library](library.md#send-credentials-to-a-node) on a Node end within two hours, or have ended and nobody has sent new ones or revoked them |
 | `bucket` | A Space has heard nothing complete from its bucket for five minutes, and reports an error or misses commits |
 | `edits` | Edits are not stored: a workspace is `failing`, `paused`, `fenced` or `suspended`, shared data is `failing`, edits are in quarantine and not restored, or a Space without access may have some |
 | `mount` | A Space is not mounted where it was, or a mount hangs |
 | `revision` | `kleyad` or `kleya-noded` is of another build than this `kleya` and refuses commands |
+| `not-ready` | The Node refuses programs, for example because its first boot runs or has failed. The text has the reason |
 | `nodes-stopped` | `kleya-noded` does not run on the Node |
 
 | Exit code | Meaning |
@@ -214,7 +216,7 @@ These are problems:
 
 Each Node has 15 seconds, and 16 are asked at the same time. After three seconds, stderr names those that have not answered.
 
-With `--json`, emits `JsonList<HostStatus>`, also with `1` and `74`. Each item has `host`, `is_this_host`, `state`, `problems` (`kind`, `text` and, for a Space, `space`), `unknown` and `spaces`, and if known `host_id`, `kleyad_revision`, `noded_revision` and `health`. A machine that you have paired under several names has one item, with the others in `other_names`. Decide by `state` and `kind`; the texts can change.
+With `--json`, emits `JsonList<HostStatus>`, also with `1` and `74`. Each item has `host`, `is_this_host`, `state`, `problems` (`kind`, `text` and, for a Space, `space`), `unknown` and `spaces`, and if known `host_id`, `kleyad_revision`, `noded_revision` and `health`. `health` has `volumes`, `memory`, `processors` and `load` in bytes and numbers, and for a Node also `readiness`, `sessions` and, if it has got credentials for its Library, `library_credentials_expire_at` in Unix seconds. `measured_at` is the clock of the Node, by which it ends these credentials. A machine that you have paired under several names has one item, with the others in `other_names`. Decide by `state` and `kind`; the texts can change.
 
 ### `kleya connect`
 
@@ -576,7 +578,7 @@ kleya space unmount <NAME> [--force] [--offline] [--discard [--yes]]
 | `--discard` | Off | Delete the local store too, with edits that are stored nowhere else. Says what would be lost and asks; `10` if you decline or there is no terminal. Works without a running daemon; `3` if there is nothing to delete. If the disk with the store is not there, gives the store up instead |
 | `--yes` | Off | Do not ask. Only with `--discard` |
 
-Edits that are not stored in the bucket are [kept on the host](spaces.md#what-stays-on-a-host) unless you give `--discard`. The command then says on stderr what is kept, and exits `0`. Without `--force` or `--offline` it refuses with `2` if the grant has expired and there may be such edits. A busy mountpoint exits `74` and changes nothing. Ctrl-C ends only the wait, with `130`: `kleya-spaced` goes on to unmount the Space. See [Unmounting](spaces.md#garbage-collection-unmounting-and-daemon-lifecycle).
+Edits that are not stored in the bucket are [kept on the host](spaces.md#what-stays-on-a-host) unless you give `--discard`. The command then says on stderr what is kept, and exits `0`. Without `--force` or `--offline` it refuses with `2` if the grant has expired and there may be such edits. A busy mountpoint exits `74` and changes nothing. So do, once, files that [lack something that programs have written](troubleshooting.md#lack-something-that-programs-have-written-exit-74). With `--force`, `--offline` or `--discard` the command goes on and names them on stderr. Ctrl-C ends only the wait, with `130`: `kleya-spaced` goes on to unmount the Space. See [Unmounting](spaces.md#garbage-collection-unmounting-and-daemon-lifecycle).
 
 ### `kleya space status`
 
@@ -587,6 +589,8 @@ kleya space status <NAME> [--json]
 Shows Space name, `space_id`, mount state, mountpoint, online peer count, leased workspaces, what the grant of this host allows (`grant=shared-write` or the names of workspaces) and when it ends, and [what is stored on this host only](spaces.md#what-stays-on-a-host). It needs no running daemon if a local store is kept. In `--json`, `copy` is `null` on a host that mounts the Space. A line of its own says if the Space [has no manifest](troubleshooting.md#there-is-nothing-of-the-space-or-the-space-has-no-manifest).
 
 `store_dir=` is the directory that has the local store. If the [configuration](spaces.md#put-the-local-store-on-another-disk) names another one, `configured_store_dir=` shows it. `--json` always has both as `store_dir` and `configured_store_dir`. If the directory is not there, the command exits `2`. If the Space is not mounted and nothing of it is kept on this host, it exits `74` and [names the command that mounts it](troubleshooting.md#space-name-is-not-mounted-on-this-host-exit-74).
+
+A line on stderr names files that [may lack something that programs have written](troubleshooting.md#lack-something-that-programs-have-written-exit-74). `--json` always has them in `refused_writes`, each with `path`, `workspace`, `reason` (`read-only`, `no-space`, `too-large` or `failed`), `count`, `first_at` and `last_at`. There are at most 64, and `refused_writes_left_out` is the number of the others.
 
 A line on stderr names each workspace that [has a repository of its own](troubleshooting.md#a-workspace-has-a-repository-of-its-own), whose commits no other host sees. `--json` has `checkouts` in place of that: the branch to begin at (`branch`) and the `workspaces` that are `empty` or have an `own-repository`. It is `null` if the Space is not mounted or `kleya-spaced` is older.
 
@@ -649,9 +653,9 @@ kleya space ws list <NAME> [--json]
 - `attach`: creates or leases `<WS>` (`--lease-mode` defaults to the mode with which the Space was last mounted or attached on this host, or else `strict`). `--takeover` takes the workspace from another host, for example one that is gone.
 - `attach --from <REVISION>`: also checks out a branch, tag or commit in the workspace, which must be empty. In a Space made for `jj`, as by default, the workspace is then [ready for `jj`](spaces.md#begin-with-jj), and needs `jj` 0.48.0 or newer. With `--vcs git`, it is on a new branch with the name of the workspace. Exits `2` if there is no such revision, the workspace has files, or the Space is not mounted here, and `74` if `git` or `jj` fails. If it fails or you interrupt it (`130`), what it has made is removed and the workspace stays attached. It never removes or replaces a file of yours.
 - `attach` without `--from` says on stderr if the workspace is empty, with the command that fills it. So do `kleya space mount --ws`, `kleya space attach`, `kleya launch --space` and `kleya node harness --space`.
-- `flush`: waits until every edit made so far is in the bucket. Edits are also [stored in the background](spaces.md#when-edits-are-stored), so this is only needed to be certain. If you interrupt it, it exits `130` and the flush goes on. Exits `74` if the edits cannot be stored, and `75` if another host has taken the workspace.
+- `flush`: waits until every edit made so far is in the bucket. Edits are also [stored in the background](spaces.md#when-edits-are-stored), so this is only needed to be certain. If you interrupt it, it exits `130` and the flush goes on. Exits `74` if the edits cannot be stored, and `75` if another host has taken the workspace. Also exits `74`, once, if files of the workspace [lack something that programs have written](troubleshooting.md#lack-something-that-programs-have-written-exit-74). Everything else is stored then.
 - Ctrl-C while `attach` or `release` waits for `kleya-spaced` exits `130`. The daemon goes on, and `kleya space status` shows the result.
-- `release`: makes the workspace read-only, flushes its edits and releases the S3 lease. If it fails, the workspace is writable again and still held. Commits made here go with it, and the release fails if they cannot be stored. Names what a host that attaches the workspace does not get, such as a stash.
+- `release`: makes the workspace read-only, flushes its edits and releases the S3 lease. If it fails, the workspace is writable again and still held. Commits made here go with it, and the release fails if they cannot be stored. Like `flush`, it fails once for files that lack something, and then releases nothing. Names what a host that attaches the workspace does not get, such as a stash.
 - `list --json`: emits `JsonList` of `{"workspace": "<ws>"}`.
 
 ### `kleya space attach`
@@ -725,6 +729,7 @@ Works on edits that a host made to a workspace which another one had taken over.
 - `--dry-run` prints the same and changes no file.
 - The host that made the edits reads them from its disk, another one from the bucket. If that takes longer than a second, progress is on stderr: how much is to be copied, `copied 100 of 300 MiB` every five seconds, and when the workspace is being stored.
 - Exits `74`, after printing the result, if a file is `missing`, if the restored files are not stored in the bucket yet, or if not all commits and artifacts are shown. Keep the quarantine until `kleya space ws flush` succeeds, or until another `restore` shows the commits.
+- Exits `74` once, and restores nothing, if files of the workspace [lack something that programs have written](troubleshooting.md#lack-something-that-programs-have-written-exit-74).
 - Exits `3` if this host does not hold the workspace. Attach it first with `kleya space ws attach`.
 
 `delete` deletes one quarantine on this host and in the bucket, and asks first. Without `--yes` and a terminal it exits `10`. With `--yes`, it exits `2` and deletes nothing if the quarantine has commits, branches, tags or artifacts that this host has nowhere else, or if that cannot be told. Merge the branches and copy the artifacts that `restore` shows, make the tags that the message names, or add `--discard-commits`. That of another host needs `--host` and a grant for the whole Space.
@@ -943,19 +948,19 @@ Keeps [secrets](credentials.md#stored-secrets) on this machine for programs on N
 ```text
 kleya creds store <NAME> [--variable <VARIABLE>]
 kleya creds remove <NAME>
-kleya creds approve <NAME>... [--hours <HOURS>]
+kleya creds approve <NAME>... [--library <LIBRARY>] [--hours <HOURS>]
 kleya creds approve --end [<NAME>...]
 kleya creds status [<NAME>] [--json]
 ```
 
 - `store`: asks for the value on the terminal without showing it, or reads one line from stdin if that is not a terminal. Replaces a secret of the same name. `--variable` is the environment variable that programs get. Only `agent` has a default, `CLAUDE_CODE_OAUTH_TOKEN`. Prints the name, the variable and the fingerprint. Refused on a Node.
 - `remove`: deletes the secret from this machine, and succeeds if there is none. Nodes that got it keep it.
-- `approve`: asks once, and then lets Kleya send these stored secrets without a question to the Nodes that this machine has launched or launches, for `--hours` (1 to 168, 12 without it). See [Approving secrets in advance](credentials.md#approving-secrets-in-advance). Needs a terminal, and no option answers the question. Prints one line for each secret with the end. `--end` ends the approvals of these names, or all of them, and needs no terminal.
-- `status`: one line for each stored secret (`secret`, name, variable, fingerprint, `approved until ...` or `not approved`), then one for each delivery to a Node, the newest first (`sent`, time, Node, host ID, name, variable, fingerprint, `asked` or `approved`, and `copy until ...` or `one program`). `--json` emits `JsonData` with `secrets`, `deliveries` and `complete`, which is `false` if a part of the list of deliveries cannot be read.
+- `approve`: asks once, and then lets Kleya send these stored secrets without a question to the Nodes that this machine has launched or launches, for `--hours` (1 to 168, 12 without it). See [Approving secrets in advance](credentials.md#approving-secrets-in-advance). Needs a terminal, and no option answers the question. Prints one line for each secret with the end. With `--library`, the approval is for the MCP servers that this [Library](library.md#approve-servers-in-advance) has now for each secret, and for no program. `--end` ends the approvals of these names, or all of them, and needs no terminal.
+- `status`: one line for each stored secret (`secret`, name, variable, fingerprint, `approved until ...` or `not approved`, with the MCP servers if the approval is for some), then one for each delivery to a Node, the newest first (`sent`, time, Node, host ID, name, variable, fingerprint, `asked` or `approved`, and `copy until ...` or `one program`). `--json` emits `JsonData` with `secrets`, `deliveries` and `complete`. `approval` of a secret is `null` or has `expires`, and `servers` if it is for these servers and not for programs. `complete` is `false` if a part of the list of deliveries cannot be read.
 
 | Exit | Meaning |
 |---|---|
-| `2` | A name, variable or value that is not allowed, more than 64 secrets, `store` or `approve` on a Node, `approve` for a secret that is not stored here or that a plugin or binding supplies, `--hours` outside 1 to 168, or a file below `~/.config/kleya/creds/` that is not used. `status` prints the rest first |
+| `2` | A name, variable or value that is not allowed, more than 64 secrets, `store` or `approve` on a Node, `approve` for a secret that is not stored here or that a plugin or binding supplies, a Library that is not valid or does not use the secret, `--hours` outside 1 to 168, or a file below `~/.config/kleya/creds/` that is not used. `status` prints the rest first |
 | `10` | You interrupted the question for the value or the wait for another `kleya creds` command, or the Keychain did not give access. For `approve`: you declined, did not answer within 60 seconds, or there is no terminal |
 | `74` | A file or the Keychain cannot be read or written |
 
@@ -1001,8 +1006,9 @@ The rows are those of `attach`, with `this machine` or the root of the project i
 | Exit | Meaning |
 |---|---|
 | `0` | Done, or a `--dry-run` without a conflict |
-| `1` | The Library is in use, but a program is missing, or a server that needs a credential was left out |
+| `1` | The Library is in use, but a program is missing, or a server was left out because it cannot get its [credential](library.md#credentials-on-this-machine) |
 | `2` | The Library is not valid, or something is [in the way](troubleshooting.md#kleya-library-use-is-refused-exit-2). With `--project`, also if the directory cannot be a project or its history cannot be searched. Nothing was changed |
+| `10` | A server would get a stored secret, and you did not allow it or there is no terminal to ask at. Nothing was changed |
 | `74` | Another command is changing the Library, or a write failed and the earlier state is back |
 | `130` | Interrupted. Before the first write nothing was changed, and after it the change was completed |
 
@@ -1023,6 +1029,7 @@ Returns the exit code of the harness, or 128 and the number of the signal that e
 | Exit | Meaning |
 |---|---|
 | `2` | The Library or the harness [is refused](troubleshooting.md#kleya-library-run-is-refused-exit-2). Nothing was started |
+| `10` | A server would get a [credential](library.md#credentials-on-this-machine), and you did not allow it or there is no terminal to ask at. Nothing was started |
 | `74` | Another command is changing a Library, or a file cannot be written |
 | `130` | Interrupted |
 
@@ -1061,7 +1068,7 @@ kleya library creds sync <LIBRARY> --node HANDLE [--ttl-hours HOURS]
 kleya library creds revoke --node HANDLE
 ```
 
-- `sync`: sends the credentials that the MCP servers of an attached Library name to one Node. It lists the servers, asks first and always needs a terminal: an approval in advance does not cover servers. All are sent or none. The Node must have the Library as it is on your machine. See [Send credentials to a Node](library.md#send-credentials-to-a-node).
+- `sync`: sends the credentials that the MCP servers of an attached Library name to one Node. It lists the servers and asks first. That needs a terminal, unless every credential is a stored secret that is [approved for these servers](library.md#approve-servers-in-advance). All are sent or none. The Node must have the Library as it is on your machine. See [Send credentials to a Node](library.md#send-credentials-to-a-node).
   - `--ttl-hours` (1 to 168): when the Node wipes them. Without it, that is after 24 hours if a stored secret is among them, and otherwise when the first of them ends. A credential that ends earlier ends all of them.
 - `revoke`: wipes them on the Node. Programs that run there keep what they got.
 
@@ -1069,7 +1076,7 @@ kleya library creds revoke --node HANDLE
 |---|---|
 | `0` | Sent or wiped. Also if the Library needs no credentials, or the Node had none |
 | `2` | The Library is not valid, the Node has another one or none, a credential has no source or a value that its place does not allow, or `--ttl-hours` is out of range. Nothing was sent |
-| `10` | You declined or interrupted a question, or there is no terminal. Nothing was sent |
+| `10` | You declined or interrupted a question, or there is no terminal and no approval for all of it. Nothing was sent |
 | `74` | The Node did not answer, or did not take or wipe the credentials |
 | `130` | Interrupted while it waited for the Node. If `sync` was already sending, stderr says how to wipe the credentials there |
 
@@ -1144,7 +1151,7 @@ A command that runs a program, such as `kleya node exec`, returns the exit code 
 | `70` | Compute provider plugin or auth adapter error |
 | `71` | The provider has no capacity for this size, market and place now. Nothing was started; try later, or another size, market or zone |
 | `72` | A quota of the provider account is reached. Nothing was started, and repeating does not help |
-| `74` | Local I/O, a Node that does not answer, a connection to a Node that [ended before the program did](troubleshooting.md#the-connection-to-node--ended-before-the-program-did-exit-74), output that cannot be written, IPC failure, an invalid reply of a plugin, daemon or Node, unreachable `kleyad.sock`, revision mismatch, copy/update verification failure, a release that lacks an installed binary, an update that stopped part way, a pushed binary that the Node refused, rolled back or never confirmed, a `space gc` or workspace flush that cannot confirm that data is safe, or a `status` that found no problem but could not ask everything |
+| `74` | Local I/O, a Node that does not answer, a connection to a Node that [ended before the program did](troubleshooting.md#the-connection-to-node--ended-before-the-program-did-exit-74), output that cannot be written, IPC failure, an invalid reply of a plugin, daemon or Node, unreachable `kleyad.sock`, revision mismatch, also with the [`kleya-spaced` of a Space](troubleshooting.md#kleya-spaced-of-space--is-of-build--exit-74), copy/update verification failure, a release that lacks an installed binary, an update that stopped part way, a pushed binary that the Node refused, rolled back or never confirmed, a `space gc` or workspace flush that cannot confirm that data is safe, or a `status` that found no problem but could not ask everything |
 | `75` | Another host has taken the Space workspace, or it is `strict` and paused after 120 seconds without S3. `kleya space exec` has stopped its program |
 | `76` | The Node is revoked on this host and its sessions are closed, but it did not acknowledge. Repeat `kleya node revoke` to tell it again |
 | `77` | A program on a Node failed after its session [ran out of memory](nodes.md#memory). stderr has the limit that was reached and the status of the program. Repeat it with fewer parallel jobs or on a larger Node |

@@ -96,6 +96,7 @@ mod mounts;
 #[path = "../../space-nfs/tests/support/mod.rs"]
 mod nfs_client;
 mod places;
+mod refused;
 mod retained;
 mod shared_work;
 mod system_mount;
@@ -2290,6 +2291,8 @@ fn unmounted_clean() -> SpaceIpcResponse {
         durability: Some(published_clean()),
         stuck_mount: None,
         lost_writes: None,
+        refused_writes: Vec::new(),
+        refused_writes_left_out: 0,
         host_files_left: None,
     }
 }

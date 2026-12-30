@@ -9,8 +9,9 @@ use kleya_core::{
 };
 use kleya_ipc::{
     capability_socket_path, read_frame, write_frame, BusErrorCode, BusHello, BusRequest,
-    BusResponse, CoreErrorCode, CoreFrame, HostBindingState, PrivateUnixListener, StreamClaimToken,
-    StreamDirection, KLEYAD_SOCKET_NAME, KLEYAD_STREAMS_SOCKET_NAME,
+    BusResponse, CapabilityDescriptor, CoreErrorCode, CoreFrame, HostBindingState,
+    PrivateUnixListener, StreamClaimToken, StreamDirection, KLEYAD_SOCKET_NAME,
+    KLEYAD_STREAMS_SOCKET_NAME,
 };
 use node_core::NodeFrame;
 use serde_json::json;
@@ -470,6 +471,8 @@ async fn a_mount_without_a_manifest_says_so() {
                 grant: Some(Box::new(grant.clone())),
                 stuck_mount: None,
                 lost_writes: None,
+                refused_writes: Vec::new(),
+                refused_writes_left_out: 0,
                 copy: None,
                 store_dir: None,
                 quarantines: None,
@@ -506,6 +509,8 @@ async fn a_status_without_a_manifest_does_not_propose_an_init_that_is_refused() 
         grant: Some(Box::new(grant)),
         stuck_mount: None,
         lost_writes: None,
+        refused_writes: Vec::new(),
+        refused_writes_left_out: 0,
         copy: None,
         store_dir: None,
         quarantines: None,
@@ -537,6 +542,8 @@ pub struct FakeNode {
     pub ending: Vec<BusResponse>,
     /// Its answer about checkouts. An earlier daemon does not know the question.
     pub checkouts: SpaceIpcResponse,
+    /// What its `kleyad` lists. `kleya` asks for that only if it has not understood the daemon.
+    pub listed: Vec<CapabilityDescriptor>,
 }
 
 /// What a [`FakeNode`] was asked, in order, and what it was given.
@@ -558,6 +565,7 @@ impl FakeNode {
             gets_busy: false,
             ending: Vec::new(),
             checkouts: before_checkouts(),
+            listed: Vec::new(),
         }
     }
 
@@ -708,6 +716,10 @@ impl FakeNode {
                             let payload = B64.decode(payload_b64).unwrap();
                             let request = serde_json::from_slice(&payload).unwrap();
                             self.answer_space(member, request, &mut asked)
+                        }
+                        CoreFrame::ListCapabilities if !self.listed.is_empty() => {
+                            let capabilities = self.listed.clone();
+                            reply(CoreFrame::Capabilities { capabilities })
                         }
                         // The program that a harness runs is not started here.
                         CoreFrame::Park => {

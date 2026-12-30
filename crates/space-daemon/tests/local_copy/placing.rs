@@ -19,6 +19,8 @@ use space_nfs::{
 use std::{
     fs,
     os::unix::fs::{symlink, MetadataExt, PermissionsExt},
+    path::Path,
+    process::Command,
     sync::atomic::Ordering,
 };
 
@@ -106,8 +108,31 @@ fn what_was_copied_in_is_no_edit_and_is_not_read_again() {
     assert_eq!(copy.git("ws/dev", &["branch", "--show-current"]), "dev");
 }
 
+/// The mount makes such a link for `jj` in every worktree.
+#[test]
+fn a_link_in_a_worktree_comes_back_and_is_no_edit() {
+    let dir = disk_dir();
+    let mut copy = filled(dir.path());
+    let link = copy.at("repo/.git/worktrees/dev/info/exclude");
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    symlink("../../../info/exclude", &link).unwrap();
+    copy.settled_pass();
+    copy.assert_same();
+    let trees = [dev(), DiskTree::Repository];
+    for tree in &trees {
+        assert_eq!(copy.end(tree), [""; 0]);
+    }
+    copy.place(&DiskTree::Repository).unwrap();
+    copy.place(&dev()).unwrap();
+    let target = fs::read_link(&link).unwrap();
+    assert_eq!(target.to_str(), Some("../../../info/exclude"));
+    let report = copy.settled_pass();
+    assert_eq!((report.edits, report.edited.len()), (0, 0));
+    copy.git("ws/dev", &["fsck", "--strict"]);
+}
+
 /// A copy with nothing on the disk, whose store has two workspaces with a worktree each.
-fn two_worktrees(dir: &std::path::Path) -> Copy {
+fn two_worktrees(dir: &Path) -> Copy {
     let mut copy = Copy::with_repository(dir);
     copy.place(&other()).unwrap();
     copy.git(
@@ -182,6 +207,49 @@ fn a_worktree_that_is_there_already_is_used_unless_it_would_lose_something() {
     assert!(refused.to_string().contains("worktrees/other/index"));
     assert_eq!(fs::read(&index).unwrap(), b"newer");
     assert!(!copy.at("ws/other").exists());
+}
+
+/// The daemon has ended when the worktree was at its path, and before it was noted. Its links say
+/// whether it is that of the store, like its other files.
+#[test]
+fn a_worktree_with_links_that_was_not_noted_is_used_if_it_is_the_same() {
+    let dir = disk_dir();
+    let mut copy = two_worktrees(dir.path());
+    copy.place(&DiskTree::Repository).unwrap();
+    copy.place(&dev()).unwrap();
+    copy.place(&other()).unwrap();
+    let link = copy.at("repo/.git/worktrees/other/info/exclude");
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    symlink("../../../info/exclude", &link).unwrap();
+    copy.settled_pass();
+    // The same files, of which nothing is noted.
+    let there = copy.at("repo/.git/worktrees/other");
+    let aside = dir.path().join("aside");
+    let copied = |from: &Path, to: &Path| {
+        let done = Command::new("cp").arg("-a").args([from, to]).status();
+        assert!(done.unwrap().success());
+    };
+    copied(&there, &aside);
+    assert_eq!(copy.end(&other()), [""; 0]);
+    copied(&aside, &there);
+
+    let index = there.join("index");
+    let before = fs::metadata(&index).unwrap().ino();
+    copy.place(&other()).unwrap();
+    assert_eq!(fs::metadata(&index).unwrap().ino(), before);
+    // This writes to the index.
+    assert_eq!(copy.git("ws/other", &["status", "--short"]), "A  a");
+    copy.settled_pass();
+    copy.assert_same();
+
+    // One of a program is not taken for it.
+    assert_eq!(copy.end(&other()), [""; 0]);
+    copied(&aside, &there);
+    fs::remove_file(&link).unwrap();
+    symlink("elsewhere", &link).unwrap();
+    let refused = copy.place(&other()).unwrap_err();
+    assert!(matches!(refused, SpaceError::Validation { .. }));
+    assert_eq!(fs::read_link(&link).unwrap(), Path::new("elsewhere"));
 }
 
 #[test]

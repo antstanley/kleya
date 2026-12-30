@@ -29,6 +29,7 @@ use crate::{
     },
     snapshot_sync::empty_workspace_digest,
 };
+use kleya_ipc::ProgramPlace;
 use space_core::{
     access::KnownAccess,
     authority::{AcceptedLease, RecordAuthority},
@@ -512,9 +513,15 @@ impl SpaceDaemon {
         let tools = |at| {
             RepoTools::new(at, CONTRIBUTION_TOOL_TIMEOUT, in_use)
                 .with_jj_config(self.scratch_dir(JJ_CONFIG))
+                .with_home(self.options.home_dir.clone())
                 .until(until)
         };
+        let place = ProgramPlace {
+            home: self.options.home_dir.clone(),
+            mountpoint: job.files_at.clone(),
+        };
         LinkedJob {
+            place,
             tools: job.files_at.clone().map(tools),
             reader: Arc::clone(&self.repo_reader),
             with_areas: job.carries_areas,

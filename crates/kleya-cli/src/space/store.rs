@@ -203,7 +203,7 @@ async fn follow(
     tokio::select! {
         biased;
         answer = send_local_space_ipc(space.as_str(), &request) => {
-            answer.map(Some).map_err(|err| lost(space, &err))
+            answer.map(Some).map_err(|err| lost(space, err))
         }
         () = is_late => Ok(hint_no_answer(space)),
     }
@@ -217,7 +217,7 @@ async fn give_up(space: &SpaceName, setting: &Setting) -> Result<Option<SpaceIpc
     let asked = send_local_space_ipc(space.as_str(), &request);
     match tokio::time::timeout(INTERRUPT_ANSWER_TIMEOUT, asked).await {
         Ok(Err(Error::Io(err))) if is_absent(&err) => Ok(None),
-        Ok(answer) => answer.map(Some).map_err(|err| lost(space, &err)),
+        Ok(answer) => answer.map(Some).map_err(|err| lost(space, err)),
         Err(_) => Ok(hint_no_answer(space)),
     }
 }
@@ -230,7 +230,15 @@ fn hint_no_answer(space: &SpaceName) -> Option<SpaceIpcResponse> {
     None
 }
 
-fn lost(space: &SpaceName, err: &Error) -> Error {
+fn lost(space: &SpaceName, err: Error) -> Error {
+    if is_invalid_reply(&err) {
+        // It does answer. The error stays what it is, so that the cause can be looked up.
+        output::hint(
+            "one whole local store counts, wherever the move has ended. Repeat the command, which \
+             completes it",
+        );
+        return err;
+    }
     Error::Io(io::Error::other(format!(
         "kleya-spaced of space '{space}' does not answer any more: {err}. One whole local store \
          counts, wherever the move has ended. Repeat the command, which completes it"

@@ -3,8 +3,8 @@
 use super::{find_trusted_spaced, map_space_err, send_local_space_ipc};
 use crate::{
     bus::{is_invalid_reply, resolve_runtime_paths, KleyadBus},
+    daemon_env::pass_on,
     output,
-    session::withhold_from,
 };
 use kleya_core::{
     limits::{MALLOC_ARENAS_VARIABLE, SPACE_MALLOC_ARENAS_MAX},
@@ -16,6 +16,7 @@ use space_core::{
     SpaceExitCode,
 };
 use std::{
+    ffi::OsString,
     future::Future,
     io,
     path::Path,
@@ -61,8 +62,13 @@ const LOCKED_REASON: &str = "conflict: kleya-spaced is already running for space
 /// The daemon gets the runtime directory of this process, where its answer is awaited. On a Node
 /// it also has its state where systemd starts it, so that `kleyad` finds a local store there.
 ///
-/// `has_arenas` says that the user has set [`MALLOC_ARENAS_VARIABLE`], which then stays.
-fn serve_command(spaced: &Path, name: &str, run_dir: &Path, has_arenas: bool) -> Command {
+/// A [`MALLOC_ARENAS_VARIABLE`] in the `environment` of the user stays.
+fn serve_command(
+    spaced: &Path,
+    name: &str,
+    run_dir: &Path,
+    environment: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Command {
     let mut command = Command::new(spaced);
     command
         .args(["serve", "--space", name, "--run-dir"])
@@ -73,7 +79,9 @@ fn serve_command(spaced: &Path, name: &str, run_dir: &Path, has_arenas: bool) ->
         // Read until the daemon has answered. It drops what it cannot write after that.
         .stderr(Stdio::piped())
         .process_group(0);
-    withhold_from(&mut command);
+    pass_on(&mut command, environment);
+    let mut given = command.as_std().get_envs();
+    let has_arenas = given.any(|(variable, _)| variable == MALLOC_ARENAS_VARIABLE);
     if cfg!(target_os = "linux") && !has_arenas {
         command.env(MALLOC_ARENAS_VARIABLE, SPACE_MALLOC_ARENAS_MAX.to_string());
     }
@@ -179,8 +187,7 @@ pub(super) async fn start_local_space(
     let starting = async {
         let paths = resolve_runtime_paths()?;
         let _ = KleyadBus::connect_or_start(cfg, &paths).await?;
-        let has_arenas = std::env::var_os(MALLOC_ARENAS_VARIABLE).is_some();
-        let command = || serve_command(&spaced, name, &paths.runtime_dir, has_arenas);
+        let command = || serve_command(&spaced, name, &paths.runtime_dir, std::env::vars_os());
         first_answer(name, command, || send_local_space_ipc(name, request)).await
     };
     tokio::select! {
@@ -340,9 +347,12 @@ mod tests {
 
     #[test]
     fn the_daemon_gets_few_arenas_unless_the_user_has_chosen() {
-        let set = |has_arenas| {
+        let set = |environment: &[(&str, &str)]| {
             let (spaced, run_dir) = (Path::new("/bin/kleya-spaced"), Path::new("/tmp/run"));
-            let command = serve_command(spaced, "work", run_dir, has_arenas);
+            let environment = environment
+                .iter()
+                .map(|(name, value)| (name.into(), value.into()));
+            let command = serve_command(spaced, "work", run_dir, environment);
             let command = command.as_std();
             let args: Vec<_> = command.get_args().collect();
             assert_eq!(args, ["serve", "--space", "work", "--run-dir", "/tmp/run"]);
@@ -356,14 +366,15 @@ mod tests {
         } else {
             vec![]
         };
-        assert_eq!(set(false), expected);
-        assert_eq!(set(true), vec![]);
+        assert_eq!(set(&[("NPM_TOKEN", "marker")]), expected);
+        let chosen = ("MALLOC_ARENA_MAX", "2");
+        assert_eq!(set(&[chosen]), [("MALLOC_ARENA_MAX".into(), "2".into())]);
     }
 
     #[test]
     fn a_daemon_on_a_node_keeps_its_state_where_its_service_does() {
         let run_dir = Path::new("/run/kleya");
-        let command = serve_command(Path::new("/bin/kleya-spaced"), "work", run_dir, true);
+        let command = serve_command(Path::new("/bin/kleya-spaced"), "work", run_dir, []);
         let args: Vec<_> = command.as_std().get_args().collect();
         let expected = [
             "serve",

@@ -12,13 +12,17 @@ mod this_host;
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use kleya_cli::{bindings::BindingStore, bus::LOCAL_REVISION};
 use kleya_core::{
-    remote::Enrollment, AlpnName, Blake3Digest, CapabilityName, IpcVersion, IrohEndpointId,
-    PluginName,
+    remote::Enrollment, volume::VolumeSpace, AlpnName, Blake3Digest, CapabilityName, IpcVersion,
+    IrohEndpointId, PluginName,
 };
 use kleya_ipc::{
     read_frame, write_frame, BusErrorCode, BusHello, BusRequest, BusResponse, CapabilityAuthPolicy,
     CapabilityDescriptor, CoreErrorCode, CoreFrame, HostBinding, HostBindingState, NodeKind,
     PrivateUnixListener, KLEYAD_SOCKET_NAME,
+};
+use node_core::{
+    health::{MemoryScope, MemoryUse, NodeHealth, Readiness},
+    NodeControlReply, HEALTH_OK,
 };
 use serde_json::Value;
 use space_core::{
@@ -161,7 +165,36 @@ impl User {
         self.kleyad_with(LOCAL_REVISION, Vec::new(), script)
     }
 
+    /// The same for Nodes that say `measured` about themselves.
+    fn kleyad_of(
+        &self,
+        measured: impl Fn(&str) -> Answer + Send + Sync + 'static,
+        script: impl Fn(&str, &CoreFrame) -> Answer + Send + Sync + 'static,
+    ) -> Kleyad {
+        self.serve(LOCAL_REVISION, Vec::new(), move |host, frame| {
+            if asks_health(frame) {
+                return measured(host);
+            }
+            script(host, frame)
+        })
+    }
+
+    /// A `kleyad` of `revision` with `capabilities` of its own. Its Nodes are healthy.
     fn kleyad_with(
+        &self,
+        revision: &'static str,
+        capabilities: Vec<CapabilityDescriptor>,
+        script: impl Fn(&str, &CoreFrame) -> Answer + Send + Sync + 'static,
+    ) -> Kleyad {
+        self.serve(revision, capabilities, move |host, frame| {
+            if asks_health(frame) {
+                return well(frame);
+            }
+            script(host, frame)
+        })
+    }
+
+    fn serve(
         &self,
         revision: &'static str,
         capabilities: Vec<CapabilityDescriptor>,
@@ -188,6 +221,11 @@ async fn finish(child: tokio::process::Child) -> Out {
         stdout: own_config::without_config(&String::from_utf8(out.stdout).unwrap()),
         stderr: own_config::without_config(&String::from_utf8(out.stderr).unwrap()),
     }
+}
+
+/// Whether `frame` asks a `kleya-noded` how its Node is.
+fn asks_health(frame: &CoreFrame) -> bool {
+    matches!(frame, CoreFrame::CapabilityControl { capability, .. } if capability.as_str() == "nodes")
 }
 
 type Script = dyn Fn(&str, &CoreFrame) -> Answer + Send + Sync;
@@ -339,6 +377,7 @@ fn well(frame: &CoreFrame) -> Answer {
     match frame {
         CoreFrame::Park => says(CoreFrame::Parked),
         CoreFrame::ListCapabilities => has_spaces(&[]),
+        frame if asks_health(frame) => measured(&healthy()),
         // Asked for each Space that this host could have given it.
         CoreFrame::CapabilityControl { .. } => says(CoreFrame::Error {
             code: CoreErrorCode::NotFound,
@@ -346,6 +385,53 @@ fn well(frame: &CoreFrame) -> Answer {
         }),
         other => unreachable!("unexpected request {other:?}"),
     }
+}
+
+const GIB: u64 = 1024 * 1024 * 1024;
+
+/// A Node on which nothing runs and nothing is full.
+fn healthy() -> NodeHealth {
+    NodeHealth {
+        volumes: vec![VolumeSpace {
+            path: "/home/kleya".into(),
+            device: 1,
+            total_bytes: 100 * GIB,
+            free_bytes: 78 * GIB,
+        }],
+        memory: Some(MemoryUse {
+            scope: MemoryScope::Machine,
+            limit_bytes: 32 * GIB,
+            used_bytes: 4 * GIB,
+        }),
+        processors: Some(8),
+        load: Some(0.1),
+        readiness: Some(Readiness {
+            ready: true,
+            reason: None,
+        }),
+        sessions: Some(0),
+        library_credentials_expire_at: None,
+        measured_at: Some(now()),
+    }
+}
+
+fn measured(health: &NodeHealth) -> Answer {
+    noded_says(&serde_json::to_vec(&health_reply(health)).unwrap())
+}
+
+fn health_reply(health: &NodeHealth) -> NodeControlReply {
+    NodeControlReply::Health {
+        capability: "nodes".into(),
+        instance: "default".into(),
+        revision: LOCAL_REVISION.into(),
+        status: HEALTH_OK.into(),
+        health: Box::new(health.clone()),
+    }
+}
+
+fn noded_says(answer: &[u8]) -> Answer {
+    let payload_b64 = B64.encode(answer);
+    says(CoreFrame::CapabilityControlReply { payload_b64 })
 }
 
 /// The status of a mounted Space whose access ends in `left` seconds.
@@ -383,6 +469,8 @@ fn space_status(name: &str, left: u64) -> SpaceIpcResponse {
         grant: Some(Box::new(grant.unwrap())),
         stuck_mount: None,
         lost_writes: None,
+        refused_writes: Vec::new(),
+        refused_writes_left_out: 0,
         copy: None,
         store_dir: None,
         quarantines: None,

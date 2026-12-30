@@ -340,7 +340,7 @@ What this means for other proposed changes:
 
 - **[Start an agent on a Node in one step](2026-12-26-node_agents.md)** brought `agent`. Its decision "Two logins: two names, and one for each program" is replaced. An entry of its `required_presets`, which is not built yet, takes the place of a harness's own login if it is in the same group.
 - **[Let agents go on without the caller](2026-12-26-node_agent_jobs.md)**: `kleya node harness --detach` gets the login by itself too, and needs an approval as described there. `kleya task resume` does not know the harness, so its login is named with `--preset`. Its examples with `agent` become `claude-code`.
-- **[Attach a Library](2026-12-26-node_library.md)** refuses `agent` and `git` as credentials of a server. The names of harnesses take the place of `agent`.
+- **[Attach a Library](merged/2026-12-26-node_library.md)** refuses `agent` and `git` as credentials of a server. The names of harnesses take the place of `agent`.
 - **[Serve OMP and Kiro from a Library](2026-12-27-library_harnesses.md)** has `kleya creds store kiro --variable KIRO_API_KEY` as an example. It goes on working.
 
 ---

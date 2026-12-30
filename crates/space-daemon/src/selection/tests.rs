@@ -8,6 +8,7 @@ use space_core::{
     },
     model::{HydrationRule, HydrationStrategy, IrohEndpointId, KeyId},
 };
+use space_nfs::{ChunkFlights, ChunkHydrator, ColdReadPolicy, EncryptedLocalStore};
 use std::{
     collections::VecDeque,
     sync::atomic::{AtomicUsize, Ordering},
@@ -579,4 +580,98 @@ async fn the_status_shows_no_latency_that_is_too_old_to_count() {
     let seen = bench.status(peer(1));
     assert_eq!((seen.latency_p50_ms, seen.latency_p95_ms), (None, None));
     assert_eq!(seen.hits, HYDRATION_SAMPLES_MIN as u64);
+}
+
+/// Content of the chunk whose request takes `CHUNK` along.
+const FIRST: &[u8] = b"the chunk that is asked for first";
+
+/// S3 as the only source. A request for `FIRST` takes `CHUNK` along at the last moment: when the
+/// flight of that one has seen that nobody brings it, and is about to ask.
+#[derive(Default)]
+struct LastMoment {
+    first: Mutex<Option<FetchIntent>>,
+    looks: AtomicUsize,
+    rider: Mutex<Option<Rider>>,
+    asked: AtomicUsize,
+}
+
+#[async_trait]
+impl ChunkSource for LastMoment {
+    async fn ask(&self, _: &Blake3Digest, _: &Request) -> Result<Reply> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        Ok(chunk())
+    }
+
+    fn knows(&self, digest: &Blake3Digest) -> bool {
+        // The first look is made for the plan of the flight, before it asks whether the chunk
+        // comes along.
+        if self.looks.fetch_add(1, Ordering::SeqCst) == 1 {
+            let first = lock(&self.first).clone().unwrap();
+            *lock(&self.rider) = first.take(digest, S3);
+        }
+        true
+    }
+}
+
+struct AtLastMoment {
+    source: Arc<LastMoment>,
+    bench: Bench,
+}
+
+#[async_trait]
+impl ChunkHydrator for AtLastMoment {
+    async fn fetch_chunk(
+        &self,
+        digest: &Blake3Digest,
+        intent: &FetchIntent,
+    ) -> Result<Option<Vec<u8>>> {
+        if *digest == Blake3Digest::hash(FIRST) {
+            assert!(intent.note_asked().is_none());
+            *lock(&self.source.first) = Some(intent.clone());
+            return std::future::pending().await;
+        }
+        while lock(&self.source.first).is_none() {
+            tokio::task::yield_now().await;
+        }
+        self.bench.fetch(intent).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_flight_does_not_ask_for_a_chunk_that_was_taken_along_at_the_last_moment() {
+    for is_brought in [true, false] {
+        let source = Arc::new(LastMoment::default());
+        let mut bench = Bench::new(&[]);
+        let s3 = Arc::clone(&source) as Arc<dyn ChunkSource>;
+        bench.sources = Arc::new([(S3, s3)].into());
+        let (selection, sources) = (Arc::clone(&bench.selection), Arc::clone(&bench.sources));
+        let hydrator = Arc::new(AtLastMoment {
+            source: Arc::clone(&source),
+            bench,
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(EncryptedLocalStore::open(dir.path(), [3; 32], 1 << 30).unwrap());
+        let flights = ChunkFlights::new(Arc::clone(&cache), hydrator, ColdReadPolicy::default());
+        let digest = Blake3Digest::hash(CHUNK);
+        flights.prefetch(&[Blake3Digest::hash(FIRST), digest]);
+        sleep(ms(1)).await;
+        let rider = lock(&source.rider)
+            .take()
+            .expect("the chunk was taken along");
+        assert_eq!(source.asked.load(Ordering::SeqCst), 0);
+        // It holds no place either.
+        assert_eq!(selection.status(&sources).1[0].inflight, 0);
+
+        if is_brought {
+            rider.arrived(CHUNK.to_vec());
+        } else {
+            drop(rider);
+        }
+        sleep(ms(1)).await;
+        assert_eq!(cache.get_cached_chunk(&digest).unwrap().unwrap(), CHUNK);
+        assert_eq!(
+            source.asked.load(Ordering::SeqCst),
+            usize::from(!is_brought)
+        );
+    }
 }

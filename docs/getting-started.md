@@ -110,7 +110,7 @@ for archive in "kleya-cli-${TARGET}.tar.xz" "kleya-daemon-${TARGET}.tar.xz"; do
     --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
     "${archive}"
 done
-b3sum -c --ignore-missing blake3.sum
+grep -F -e "  kleya-cli-${TARGET}.tar.xz" -e "  kleya-daemon-${TARGET}.tar.xz" blake3.sum | b3sum -c
 ```
 
 ### Build from source
@@ -356,7 +356,9 @@ The Node can read the whole Space, but change only the workspaces that you name 
 
 ## 6. Update Kleya
 
-Update `kleya` and all the other programs of Kleya that are installed on this machine:
+**First save your work on the Nodes.** After the update of your machine, a Node takes no command but `kleya node update` until it has the same version, and that ends every program that `kleya` has started there. End your agents and jobs, and run `kleya space ws flush` for each workspace. If you want to replace a Node by a new one, run `kleya terminate` before the update.
+
+Then update `kleya` and all the other programs of Kleya that are installed on this machine:
 
 ```bash
 kleya update --check   # shows what would change
@@ -366,7 +368,7 @@ kleya update --yes     # does not ask, for scripts
 
 - **All or nothing.** Every new program is downloaded, checked and tried before the first one is replaced. If the release lacks a program that you have installed, nothing is replaced and the command fails. Delete the program if you no longer need it, and run the command again.
 - **If it was interrupted,** run `kleya update` again. It updates what is left.
-- **Open Spaces stay open.** They go on with the old `kleya-spaced`, and use the new one after you unmount and mount them again.
+- **Open Spaces stay open.** They go on with the old `kleya-spaced`, and use the new one after you unmount and mount them again. The old `kleyad` then runs on too, so run `kleya daemon stop` before you update a Node. If a command needs the new one before that, [the error says so](troubleshooting.md#kleya-spaced-of-space--is-of-build--exit-74).
 - **Plugins from others** are not updated, and neither is any `kleya-auth-*`. The command names those that it found.
 
 **Then update each Node**, before you run any other command on it. A Node and your machine need the same version:
@@ -383,13 +385,15 @@ kleya node update dev --core-binary ./kleyad --binary ./kleya-noded
 
 The command waits up to four minutes for the Node to come back. If the new `kleyad` does not work, the Node [goes back to the previous one](nodes.md#updating-revoking-and-terminating-nodes).
 
-If the Node has Spaces, update `kleya-spaced` there too. This again sends the program from your machine, so it fails from a Mac to a Node with Linux. Launch such a Node again instead. An open Space goes on with the old program until you close it on the Node and attach it again, with the same options as before:
+If the Node has Spaces, it also needs the new `kleya` and `kleya-spaced`. The first command makes the Node download them, with the version that your machine has now. This works from every machine, also from a Mac. An open Space goes on with the old program until you close it on the Node and attach it again, with the same options as before:
 
 ```bash
-kleya cap update spaces --node dev
+kleya node exec dev -- kleya update --yes --version v0.1.0-rc.9
 kleya node exec dev -- kleya space unmount work
 kleya space attach work --node dev --ws agent-1
 ```
+
+If the Node cannot download the files, launch it again instead.
 
 ## Next steps
 
