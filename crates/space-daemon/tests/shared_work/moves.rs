@@ -2,7 +2,7 @@
 
 use super::*;
 use space_core::limits::FILE_NAME_BYTES_MAX;
-use std::{ffi::OsString, path::Path};
+use std::{ffi::OsString, os::unix::fs::PermissionsExt as _, path::Path};
 
 /// The repository of [`GIT_REPOSITORY`] in another workspace, with other commits and branches.
 fn repository_in(workspace: &str, branch: &str) -> String {
@@ -272,10 +272,37 @@ async fn a_link_in_the_state_of_a_worktree_does_not_move() {
         .await;
     b.sh("cd ws/agent-1; echo two > two.txt; git add .; git commit -qm two")
         .await;
-    b.prints("find repo/.git -type l | wc -l | tr -d ' '", "0")
-        .await;
+    // The only one is what the host has made itself.
+    b.prints(
+        "find repo/.git -type l",
+        "repo/.git/worktrees/agent-1/info/exclude",
+    )
+    .await;
     b.stop().await;
     a.stop().await;
+}
+
+/// Git says of the tree without entries that it is there, whether it is or not. `jj` makes a commit
+/// with it in each new repository.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_empty_tree_reaches_the_next_host() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0x9D);
+    let (a, b) = (lab.host().await, lab.host().await);
+    a.attach("agent-1", false).await;
+    a.sh("git -C repo worktree add -q --orphan -b main ../ws/agent-1
+          cd ws/agent-1; jj git init --quiet --colocate
+          echo one > one.txt; jj commit --quiet -m one; jj bookmark create --quiet main -r @-")
+        .await;
+    let check = "git -C repo fsck --strict --no-dangling";
+    a.sh(check).await;
+    a.release("agent-1").await;
+    b.attach("agent-1", false).await;
+    b.sh(check).await;
+    a.stop().await;
+    b.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -450,7 +477,31 @@ async fn operations_go_through_a_host_without_jj() {
         b.sh("echo two > ws/agent-1/two.txt").await;
         b.publish("agent-1").await;
         let left = b.shared().await.unpublished;
-        assert_eq!(left, ["jj: jj is not installed"]);
+        // A service manager starts the daemon without the `PATH` of its user. The one of Homebrew is
+        // found then, whose directories the group `admin` can write to.
+        let elsewhere = ["/opt/homebrew/bin/jj", "/usr/local/bin/jj"];
+        if elsewhere.iter().any(|jj| Path::new(jj).is_file()) {
+            assert_eq!(left, [""; 0]);
+        } else {
+            assert_eq!(left, ["jj: jj is not installed"]);
+            let bin = b.home().join(".cargo/bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let shared = std::fs::Permissions::from_mode(0o777);
+            std::fs::set_permissions(&bin, shared).unwrap();
+            let jj = std::env::split_paths(&path).map(|dir| dir.join("jj"));
+            let jj = jj.into_iter().find(|jj| jj.is_file()).unwrap();
+            std::os::unix::fs::symlink(jj, bin.join("jj")).unwrap();
+            b.sh("echo three > ws/agent-1/three.txt").await;
+            b.publish("agent-1").await;
+            let left = b.shared().await.unpublished;
+            assert!(left[0].contains(".cargo/bin/jj is not used"), "{left:?}");
+
+            let own = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(&bin, own).unwrap();
+            b.sh("echo four > ws/agent-1/four.txt").await;
+            b.publish("agent-1").await;
+            assert_eq!(b.shared().await.unpublished, [""; 0]);
+        }
         b.release("agent-1").await;
         std::env::set_var("PATH", path);
     }

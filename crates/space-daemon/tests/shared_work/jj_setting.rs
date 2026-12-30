@@ -13,7 +13,7 @@ const SETTINGS: &str =
 const OWN_REPOSITORY: &str = "cd ws/agent-1; jj git init --quiet --colocate 2> /dev/null";
 
 impl Host {
-    fn home(&self) -> PathBuf {
+    pub(super) fn home(&self) -> PathBuf {
         self.node.tmp.path().join("home")
     }
 

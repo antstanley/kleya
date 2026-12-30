@@ -6,6 +6,7 @@
 use space_core::model::{Blake3Digest, ChunkSourceId};
 use std::sync::{Arc, Weak};
 use tokio::{sync::watch, time::Instant};
+use tracing::debug;
 
 /// How a chunk comes that its own flight has not asked for.
 #[derive(Default)]
@@ -17,6 +18,15 @@ enum Ride {
     Arrived(Arc<Vec<u8>>),
     /// The request has ended without it. No other one takes it along.
     Over,
+}
+
+impl Ride {
+    const fn underway(&self) -> Option<(ChunkSourceId, Instant)> {
+        match self {
+            Self::Underway(source, began) => Some((*source, *began)),
+            Self::Never | Self::Arrived(_) | Self::Over => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -118,21 +128,26 @@ impl FetchIntent {
 
     /// Note that a source is about to be asked for the chunk itself. No request for another one
     /// takes it along from now on.
-    pub fn note_asked(&self) {
+    ///
+    /// Returns the [`FetchIntent::ride`] that the chunk has already. The caller may have looked
+    /// before a request took the chunk along, and had better wait for that one then: what it asks
+    /// for itself is dropped as soon as the ride brings the chunk.
+    #[must_use]
+    pub fn note_asked(&self) -> Option<(ChunkSourceId, Instant)> {
+        let mut ride = None;
         self.wish.send_if_modified(|wish| {
             wish.is_asked = true;
+            ride = wish.ride.underway();
             false
         });
+        ride
     }
 
     /// The source whose answer to another request will bring the chunk as well, and when it was
     /// asked.
     #[must_use]
     pub fn ride(&self) -> Option<(ChunkSourceId, Instant)> {
-        match self.wish.borrow().ride {
-            Ride::Underway(source, began) => Some((source, began)),
-            Ride::Never | Ride::Arrived(_) | Ride::Over => None,
-        }
+        self.wish.borrow().ride.underway()
     }
 
     /// Whether another request may take the chunk along: nobody waits for it, no source was asked
@@ -237,6 +252,7 @@ impl Drop for Rider {
         self.wish.send_if_modified(|wish| {
             let is_underway = matches!(wish.ride, Ride::Underway(..));
             if is_underway {
+                debug!(chunk = %self.digest.to_hex(), "a request has ended without a chunk it took along");
                 wish.ride = Ride::Over;
             }
             is_underway

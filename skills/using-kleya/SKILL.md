@@ -419,6 +419,8 @@ If `kleya space status <space> --json` or the output of `kleya space unmount` ha
 
 On macOS, `cp -R` into a Space that an older version has mounted can copy everything and still exit with status 1 and `unable to copy extended attributes`. Repeat it with `cp -X`. `rm -r` and `cargo clean` there can fail with `No such file or directory` for a file `._<name>` that macOS has just removed itself. Use `rm -rf`, or repeat `cargo clean`. Extended attributes, which macOS keeps in these files, do not reach other hosts.
 
+If a commit in a Space has files such as `._README.md`, `jj` has added them under an earlier version of Kleya. Mount the Space with the present version, and in the workspace run `jj file untrack 'glob:**/._*'` and then `jj split -m "<message>" 'glob:**/._*'`, which leaves other changes in the working copy alone. Do not rewrite earlier commits for that unless the user asks. To have Git and `jj` ignore more files in all workspaces of this host, add patterns to `repo/.git/info/exclude`.
+
 ## Exit codes & reactions
 
 | Code | Meaning | Action |

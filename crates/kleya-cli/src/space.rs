@@ -1259,6 +1259,23 @@ fn was_interrupted(status: std::process::ExitStatus) -> bool {
     status.signal() == Some(nix::sys::signal::Signal::SIGINT as i32)
 }
 
+/// The error for a worker at `spaced` that `signal` has ended. macOS ends a program with SIGKILL
+/// whose file was overwritten, because its signature does not fit any more. Other things do that
+/// too, so this only says that it can be the reason.
+fn ended_by(signal: i32, spaced: &Path, is_macos: bool) -> Error {
+    let name = nix::sys::signal::Signal::try_from(signal);
+    let name = name.map_or_else(|_| format!("signal {signal}"), |it| it.as_str().to_owned());
+    let mut message = format!("the kleya-spaced worker was ended by {name} before it answered");
+    if is_macos && signal == nix::sys::signal::Signal::SIGKILL as i32 {
+        let file = shell_word(&spaced.display().to_string());
+        message = format!(
+            "{message}. macOS does this to a program that was copied over an older one. If that \
+             is the case, run: cp {file} {file}.new && mv {file}.new {file}"
+        );
+    }
+    Error::Io(io::Error::other(message))
+}
+
 /// Run the worker for one request.
 ///
 /// Without `cancel` nothing interrupts it: it gets its own process group, so that SIGINT from the
@@ -1324,6 +1341,10 @@ async fn invoke_spaced_worker(
         {
             return Err(Error::UserAborted);
         }
+    }
+    let ended_by_signal = std::os::unix::process::ExitStatusExt::signal(&status);
+    if let Some(signal) = ended_by_signal {
+        return Err(ended_by(signal, spaced, cfg!(target_os = "macos")));
     }
     sent?;
     if out_bytes.len() as u64 > WORKER_STDOUT_MAX {
@@ -1807,6 +1828,67 @@ mod tests {
         SpaceName::new("demo").unwrap()
     }
 
+    #[tokio::test]
+    async fn a_worker_that_a_signal_ends_is_reported_with_the_signal() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = HybridSigningKeyPair::generate().unwrap();
+        let config = serde_json::json!({
+            "space_name": "work",
+            "space_id": root.space_id(),
+            "bucket": "b",
+            "prefix": "",
+            "key_store": "file",
+        });
+        let request = WorkerRequest::InitCheck {
+            config: serde_json::from_value(config).unwrap(),
+            subkeys: Box::new(AttachSubkeys {
+                domain_keys: SpaceDomainKeys::derive_from_master(&[7; 32], KeyId::FIRST),
+                root_public_key: root.public_key().clone(),
+                s3_credentials: None,
+            }),
+            is_repeat: false,
+        };
+        for (script, expected) in [
+            ("cat >/dev/null; kill -KILL $$", "ended by SIGKILL"),
+            // Before it has read the request.
+            ("kill -SEGV $$", "ended by SIGSEGV"),
+            (
+                "cat >/dev/null; printf '{'; kill -TERM $$",
+                "ended by SIGTERM",
+            ),
+            ("cat >/dev/null; exit 1", "sent an invalid WorkerResponse"),
+        ] {
+            let spaced = dir.path().join("kleya-spaced");
+            let new = dir.path().join("new");
+            fs::write(&new, format!("#!/bin/sh\n{script}\n")).unwrap();
+            fs::set_permissions(&new, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+            fs::rename(&new, &spaced).unwrap();
+            let failed = invoke_spaced_worker(&spaced, &request, None).await;
+            let failed = failed.unwrap_err();
+            assert!(failed.to_string().contains(expected), "{failed}");
+            assert_eq!(crate::exit_code::code_for(&failed), 74);
+        }
+    }
+
+    #[test]
+    fn only_a_mac_that_kills_a_worker_gets_the_advice_on_its_file() {
+        let (killed, crashed) = (9, 11);
+        let said = |signal, is_macos| {
+            ended_by(signal, Path::new("/a b/kleya-spaced"), is_macos).to_string()
+        };
+        let advice = "cp '/a b/kleya-spaced' '/a b/kleya-spaced'.new && \
+                      mv '/a b/kleya-spaced'.new '/a b/kleya-spaced'";
+        assert!(
+            said(killed, true).ends_with(advice),
+            "{}",
+            said(killed, true)
+        );
+        for text in [said(killed, false), said(crashed, true)] {
+            assert!(text.ends_with("before it answered"), "{text}");
+        }
+        assert!(said(200, true).contains("ended by signal 200"));
+    }
+
     fn unmounted(store_retained: bool, status: Option<DurabilityStatus>) -> SpaceIpcResponse {
         SpaceIpcResponse::Unmounted {
             store_retained,
@@ -1931,7 +2013,9 @@ mod tests {
     }
     use kleya_core::sources::SessionSources;
     use space_core::access::AccessHeads;
-    use space_core::crypto::{open_attach_subkeys, MlKem768KeyPair, SpaceDomainKeys};
+    use space_core::crypto::{
+        open_attach_subkeys, AttachSubkeys, MlKem768KeyPair, SpaceDomainKeys,
+    };
     use space_core::model::KeyId;
 
     #[test]

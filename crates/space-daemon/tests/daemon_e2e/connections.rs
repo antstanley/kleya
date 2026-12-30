@@ -240,6 +240,11 @@ impl ChunkHydrator for Counted {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_peer_sends_many_small_chunks_for_one_request() {
     const CHUNKS: usize = 4 * HYDRATION_PREFETCH_INFLIGHT_MAX;
+    // Shown if the test fails. It says why a request has not brought what it took along.
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("space_daemon=debug,space_nfs=debug")
+        .with_test_writer()
+        .try_init();
     let auth = SpaceAuthority::new("alpha", 0x37);
     let store = Arc::new(InMemoryObjectStore::new(Arc::new(SystemClock)));
     auth.init(store.as_ref());
@@ -285,14 +290,19 @@ async fn a_peer_sends_many_small_chunks_for_one_request() {
         assert!(cache.get_cached_chunk(digest).unwrap().is_some());
     }
     assert!(cache.get_cached_chunk(last).unwrap().is_none());
-    // Those that came along have never asked for themselves.
-    let asked = hydrator.asked.load(Ordering::SeqCst);
-    assert!(asked < CHUNKS / 2, "{asked}");
     let (_, sources, _) = hydrator.inner.status().await;
     let at_peer = sources.iter().find(|at| at.source != ChunkSourceId::S3);
-    // A flight can ask for its chunk just as the request of another one takes it along.
-    let twice = at_peer.unwrap().hits - CHUNKS as u64;
-    assert!(twice <= asked as u64, "{twice}");
+    let at_peer = at_peer.unwrap();
+    // Those that came along have never asked for themselves. The others are as many as can begin
+    // before the first request takes chunks along, and the one that the peer does not have.
+    let asked = hydrator.asked.load(Ordering::SeqCst);
+    assert!(
+        asked <= HYDRATION_PREFETCH_INFLIGHT_MAX + 1,
+        "{asked} flights asked, so some chunks were left behind by the request that took them \
+         along; the log above says why: {at_peer:?}"
+    );
+    // The peer has sent no chunk twice.
+    assert_eq!(at_peer.hits, CHUNKS as u64, "{at_peer:?}");
     b.stop().await;
     a.stop().await;
 }

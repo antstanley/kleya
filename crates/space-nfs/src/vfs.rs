@@ -19,6 +19,7 @@ mod refused;
 mod rename;
 mod replaced;
 mod taken_over;
+mod worktrees;
 
 pub use {
     capture::{Capture, HeldFile},
@@ -34,6 +35,7 @@ pub use {
 };
 
 use containers::is_beside_containers;
+use worktrees::is_worktree;
 
 use crate::{
     claims::SharedClaims,
@@ -1279,26 +1281,29 @@ impl SpaceVfs {
         }
         let replaced = entries.insert(name.to_owned(), new.ino);
         assert_eq!(replaced, None);
-        // A program can ask for the new object as soon as it is stored.
-        if let Ok(mut parents) = self.parent_map.write() {
-            parents.insert(new.ino, (dir.ino, name.to_owned()));
-        }
+        let rel = self.rel_path_for(dir.ino, Some(name));
+        let mut places = BTreeMap::from([(new.ino, (dir.ino, name.to_owned()))]);
         let mut store = || {
             tx.put_inode(new)?;
             if new.ftype == FType3::Dir {
-                tx.put_dirents(new.ino, &BTreeMap::new())?;
+                let first = if is_worktree(&rel) {
+                    self.add_exclude(&mut tx, new, &mut places)?
+                } else {
+                    BTreeMap::new()
+                };
+                tx.put_dirents(new.ino, &first)?;
             }
             tx.put_dirents(dir.ino, &entries)?;
             tx.put_inode(dir)?;
             step.note(&mut tx)?;
             Self::touched_as(&tx, name, new)
         };
-        let rel = self.rel_path_for(dir.ino, Some(name));
-        let stored = store().and_then(|touched| self.commit_edit(tx, &[&rel], touched));
-        stored.map_err(|err| {
-            if let Ok(mut parents) = self.parent_map.write() {
-                parents.remove(&new.ino);
-            }
+        let touched = store().map_err(|err| change_failed(&err))?;
+        let added: Vec<u64> = places.keys().copied().collect();
+        // A program can ask for the new object as soon as it is stored.
+        self.note_places(places);
+        self.commit_edit(tx, &[&rel], touched).map_err(|err| {
+            self.forget_places(added);
             change_failed(&err)
         })
     }
@@ -1900,7 +1905,9 @@ impl SpaceVfs {
             .alloc_ino()
             .map_err(|err| (change_failed(&err), err_wcc))?;
         let mode = dir_mode(&sattr);
-        let new_dir = self.new_inode(new_ino, FType3::Dir, mode, now);
+        let mut new_dir = self.new_inode(new_ino, FType3::Dir, mode, now);
+        // The one that `add_exclude` makes.
+        new_dir.nlink += u32::from(is_worktree(&target_rel));
         dir.nlink = dir.nlink.saturating_add(1);
         dir.mtime_ns = now;
         dir.ctime_ns = now;
