@@ -556,7 +556,7 @@ impl SliceJob {
             *repository = Repository::default();
             return Ok(None);
         }
-        let config = match config_entries(&repository.config).await {
+        let config = match config_entries(self.applier.tools.place(), &repository.config).await {
             Ok(config) => config,
             // A host that has no commits may have no Git either, and shares files all the same.
             Err(error) if repository.is_unused() => {

@@ -216,6 +216,8 @@ fn main() -> std::process::ExitCode {
         }
     };
 
+    // Before other threads run. The programs of a session get a `PATH` of their own.
+    kleya_ipc::keep_own_search_path(Some(opts.home_dir.clone()));
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

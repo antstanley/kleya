@@ -13,7 +13,7 @@ workspace = true
 [dependencies]
 base64 = { workspace = true }
 kleya-core = { path = "../kleya-core" }
-nix = { version = "0.31", features = ["fs"] }
+nix = { version = "0.31", features = ["fs", "user"] }
 once_cell = { workspace = true }
 regex = { workspace = true }
 rustix = { version = "1", features = ["process"] }

@@ -32,6 +32,7 @@ use crate::{
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use kleya_core::secrets::is_credential_variable;
+use kleya_ipc::ProgramPlace;
 use serde::Deserialize;
 use space_core::{
     access::Revocations,
@@ -1381,7 +1382,11 @@ impl SpaceDaemon {
         let mountpoint = attached.files_at().ok_or_else(|| SpaceError::Validation {
             reason: "VerifyCommit over IPC requires a mounted Space".into(),
         })?;
-        let raw = read_commit_object(&mountpoint.join("repo"), rev).await?;
+        let place = ProgramPlace {
+            home: self.options.home_dir.clone(),
+            mountpoint: Some(mountpoint.clone()),
+        };
+        let raw = read_commit_object(&place, &mountpoint.join("repo"), rev).await?;
         let attestations = attached.attestations_by_payload.lock();
         let attestations = attestations.unwrap_or_else(PoisonError::into_inner).clone();
         let records = CombinedCommitRecords {

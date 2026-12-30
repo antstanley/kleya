@@ -235,7 +235,7 @@ impl SliceJob {
             match path.as_str() {
                 PACKED_REFS => packed = Some(content),
                 CONFIG => {
-                    let entries = config_entries(&content).await?;
+                    let entries = config_entries(self.applier.tools.place(), &content).await?;
                     state.config = shareable_config(as_pairs(&entries));
                 }
                 _ => {
@@ -534,7 +534,8 @@ impl SliceJob {
         let config = match &local.repo {
             Some(repo) if !merge.config.changes.is_empty() => {
                 let (file, changes) = (&repo.config_file, &merge.config.changes);
-                Some(edit_config(&self.applier.scratch, file, changes).await?)
+                let place = self.applier.tools.place();
+                Some(edit_config(place, &self.applier.scratch, file, changes).await?)
             }
             _ => None,
         };

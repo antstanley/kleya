@@ -2,6 +2,7 @@
 //! commit verification chain shared by the daemon and the one-shot worker.
 
 use crate::limits::{COMMIT_OBJECT_BYTES_MAX, GIT_TIMEOUT};
+use kleya_ipc::{find_program, ProgramPlace};
 use serde::Serialize;
 use space_core::{
     access::Revocations,
@@ -126,9 +127,11 @@ pub fn split_signed_commit(raw: &[u8]) -> Result<(Vec<u8>, String)> {
 }
 
 /// Read a raw commit object via `git -C <repo> cat-file commit <rev>` with a bounded stream cap.
-pub async fn read_commit_object(repo: &Path, rev: &str) -> Result<Vec<u8>> {
+/// The `git` is one that counts at this `place`.
+pub async fn read_commit_object(place: &ProgramPlace, repo: &Path, rev: &str) -> Result<Vec<u8>> {
     validate_rev(rev)?;
-    let mut cmd = Command::new("git");
+    let git = space_nfs::beside_tasks(|| find_program("git", place));
+    let mut cmd = Command::new(git.map_err(std::io::Error::from)?);
     cmd.arg("-C")
         .arg(repo)
         .args([
