@@ -586,6 +586,8 @@ async fn numbers_that_cannot_be_are_unknown_and_never_shown() {
         (change("load", "null"), "how busy it is", 5),
         (change("readiness", "null"), "whether it is ready", 0),
         (change("sessions", "null"), "how many programs run", 6),
+        (change("sessions", "4194305"), "how many programs run", 6),
+        (change("load", "1e308"), "how busy it is", 5),
         (change("sessions", "-1"), all, 6),
         (change("load", "1.0").replace(":1.0", ":NaN"), all, 5),
         (r#"{"kind":"ok"}"#.to_owned(), all, 6),

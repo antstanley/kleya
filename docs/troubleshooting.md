@@ -425,7 +425,7 @@ The Node may be starting, stopped or gone. The other lines are complete all the 
 
 ### `kleya status` says `how full its disk and memory are`
 
-The Node answered and its `kleya-noded` did not, or not in time. Everything else in the output counts. Run `kleya status dev` again. If it stays so, look at the log of the daemon with `kleya node exec dev -- journalctl -u kleya-noded -n 50`. If that does not answer either, the Node may hang.
+The Node answered and its `kleya-noded` did not, or not in time. Everything else in the output counts. Run `kleya status dev` again. If it stays so, look at the log of the daemon with `kleya node exec dev -- journalctl -u kleya-noded -n 50`. That command needs the same daemon. If it does not answer either, the daemon or the whole Node hangs: use the console of your provider, or another login that you have there, and run `sudo systemctl restart kleya-noded`. This ends the programs that `kleya` has started on the Node.
 
 If only `how full its volumes are` is unknown, a disk of the Node does not answer, for example a network disk whose server is gone. `kleya node exec dev -- df` shows which one, or waits for it too.
 

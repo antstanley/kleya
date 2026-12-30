@@ -216,7 +216,7 @@ These are problems:
 
 Each Node has 15 seconds, and 16 are asked at the same time. After three seconds, stderr names those that have not answered.
 
-With `--json`, emits `JsonList<HostStatus>`, also with `1` and `74`. Each item has `host`, `is_this_host`, `state`, `problems` (`kind`, `text` and, for a Space, `space`), `unknown` and `spaces`, and if known `host_id`, `kleyad_revision`, `noded_revision` and `health`. `health` has `volumes`, `memory`, `processors` and `load` in bytes and numbers, and for a Node also `readiness`, `sessions` and, if it has got credentials for its Library, `library_credentials_expire_at` in Unix seconds. A machine that you have paired under several names has one item, with the others in `other_names`. Decide by `state` and `kind`; the texts can change.
+With `--json`, emits `JsonList<HostStatus>`, also with `1` and `74`. Each item has `host`, `is_this_host`, `state`, `problems` (`kind`, `text` and, for a Space, `space`), `unknown` and `spaces`, and if known `host_id`, `kleyad_revision`, `noded_revision` and `health`. `health` has `volumes`, `memory`, `processors` and `load` in bytes and numbers, and for a Node also `readiness`, `sessions` and, if it has got credentials for its Library, `library_credentials_expire_at` in Unix seconds. `measured_at` is the clock of the Node, by which it ends these credentials. A machine that you have paired under several names has one item, with the others in `other_names`. Decide by `state` and `kind`; the texts can change.
 
 ### `kleya connect`
 

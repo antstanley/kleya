@@ -113,13 +113,19 @@ impl LibraryCredentials {
     }
 
     /// When the credentials end or have ended, in Unix seconds. `None` if there were none, or if
-    /// nobody needs them any more.
+    /// nobody needs them any more. An end that has been is never after `now`, also if somebody has
+    /// set the clock back since.
     #[must_use]
-    pub fn expire_at(&self) -> Option<u64> {
+    pub fn expire_at(&self, now: Option<u64>) -> Option<u64> {
         let state = lock(&self.0);
         debug_assert!(state.kept.is_none() || state.ended.is_none());
         let kept = state.kept.as_ref().map(|it| it.packet.expires);
-        kept.or_else(|| state.ended.as_ref().map(|(_, at)| *at))
+        kept.or_else(|| {
+            state
+                .ended
+                .as_ref()
+                .map(|(_, at)| now.map_or(*at, |now| now.min(*at)))
+        })
     }
 
     /// Whether there is nothing to give to a program.
@@ -295,7 +301,7 @@ mod tests {
             let begun = now_unix().unwrap();
             tokio::time::sleep(waited).await;
             assert_eq!(!kept.is_empty(), is_kept);
-            let end = kept.expire_at().unwrap();
+            let end = kept.expire_at(None).unwrap();
             if is_kept {
                 assert!(end >= begun + 24 * 3600);
             } else {
@@ -316,15 +322,16 @@ mod tests {
             (LibraryCredentials::wipe, None),
             (|kept| keep(kept, "1", packet(u64::MAX)), Some(u64::MAX)),
         ];
-        assert_eq!(LibraryCredentials::default().expire_at(), None);
+        assert_eq!(LibraryCredentials::default().expire_at(None), None);
         for (index, (act, expected)) in acts.into_iter().enumerate() {
             let kept = LibraryCredentials::default();
             keep(&kept, "1", packet(1));
-            assert_eq!(kept.expire_at(), Some(1));
+            assert_eq!(kept.expire_at(Some(0)), Some(1), "it has not ended");
             assert!(kept.current(Some(&digest("1"))).is_none());
             assert!(kept.is_empty(), "the values are gone");
+            assert_eq!(kept.expire_at(Some(0)), Some(0), "the clock was set back");
             act(&kept);
-            assert_eq!(kept.expire_at(), expected, "{index}");
+            assert_eq!(kept.expire_at(Some(5)), expected, "{index}");
         }
     }
 

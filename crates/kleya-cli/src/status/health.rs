@@ -93,7 +93,7 @@ pub(super) struct Measurer<'a> {
     /// The name that a command takes for it.
     pub(super) name: &'a str,
     pub(super) kind: NodeKind,
-    /// Clock of this host, which has set the end of the credentials that it sent.
+    /// Clock of this host, which counts if the Node does not tell its own.
     pub(super) now: u64,
 }
 
@@ -120,13 +120,15 @@ pub(super) fn judge_node(host: &mut HostStatus, node: Measurer<'_>, claimed: Nod
         host.unknown("how many programs run there".to_owned());
     }
     if let Some(end) = health.library_credentials_expire_at {
-        judge_library_credentials(host, node, end);
+        // The Node wipes them by its own clock, which can differ from that of this host.
+        let now = health.measured_at.unwrap_or(node.now);
+        judge_library_credentials(host, node.name, end.saturating_sub(now));
     }
     judge(host, (health, volumes), node.kind != NodeKind::Macos);
 }
 
-fn judge_library_credentials(host: &mut HostStatus, node: Measurer<'_>, end: u64) {
-    let left = end.saturating_sub(node.now);
+/// Judge credentials that end in `left` seconds, or have ended if that is 0.
+fn judge_library_credentials(host: &mut HostStatus, node: &str, left: u64) {
     if left >= STATUS_END_SECONDS {
         return;
     }
@@ -135,7 +137,7 @@ fn judge_library_credentials(host: &mut HostStatus, node: Measurer<'_>, end: u64
     } else {
         format!("end in {}", duration(left))
     };
-    let name = shell_word(node.name);
+    let name = shell_word(node);
     let text = format!(
         "the credentials for the MCP servers of its Library {state}. To send new ones, run \
          {Kleya} library creds sync with that Library and --node {name}. If nobody needs them, \
@@ -224,23 +226,49 @@ mod tests {
     #[test]
     fn library_credentials_that_end_within_two_hours_are_a_problem() {
         assert_eq!(STATUS_END_SECONDS, 7_200);
-        let now = 1_000_000;
+        // The clocks of this host and of the Node, which can be hours apart.
+        let (here, there) = (1_000_000, 1_020_000);
         let node = Measurer {
             name: "my dev",
             kind: NodeKind::BareMetal,
-            now,
+            now: here,
         };
-        for (end, state) in [
-            (0, Some("have ended, and programs start without them. ")),
-            (now, Some("have ended, and programs start without them. ")),
-            (now + 1, Some("end in 1s. ")),
-            (now + 7_199, Some("end in 1h 59m. ")),
-            (now + 7_200, None),
-            (now + 7_201, None),
-            (u64::MAX, None),
+        for (clock, end, state) in [
+            (
+                Some(there),
+                0,
+                Some("have ended, and programs start without them. "),
+            ),
+            (
+                Some(there),
+                there,
+                Some("have ended, and programs start without them. "),
+            ),
+            (Some(there), there + 1, Some("end in 1s. ")),
+            (Some(there), there + 7_199, Some("end in 1h 59m. ")),
+            (Some(there), there + 7_200, None),
+            (Some(there), there + 7_201, None),
+            (Some(there), u64::MAX, None),
+            (Some(0), here, None),
+            (
+                None,
+                here,
+                Some("have ended, and programs start without them. "),
+            ),
+            (None, here + 7_199, Some("end in 1h 59m. ")),
+            (None, here + 7_200, None),
         ] {
             let mut host = HostStatus::of_this_host();
-            judge_library_credentials(&mut host, node, end);
+            let claimed = NodeHealth {
+                library_credentials_expire_at: Some(end),
+                measured_at: clock,
+                readiness: Some(Readiness {
+                    ready: true,
+                    reason: None,
+                }),
+                ..health(50)
+            };
+            judge_node(&mut host, node, claimed);
             assert_eq!(host.problems.len(), usize::from(state.is_some()), "{end}");
             if let Some(state) = state {
                 let problem = &host.problems[0];

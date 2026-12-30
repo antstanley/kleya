@@ -14,6 +14,9 @@ use std::{
 
 /// Volumes that are measured: those of the home directory and `/tmp`.
 pub const HEALTH_VOLUMES_MAX: usize = 2;
+/// Most threads that Linux can have (`PID_MAX_LIMIT`), and more than macOS allows. So no load and
+/// no number of programs is larger.
+pub const HEALTH_THREADS_MAX: u32 = 4_194_304;
 /// Most that is read of one file of the kernel (64 KiB).
 const KERNEL_FILE_BYTES_MAX: u64 = 64 * 1024;
 /// Control groups between that of this process and the root that are looked at.
@@ -109,6 +112,10 @@ pub struct NodeHealth {
     /// have ended. Absent if the Node has got none, or if they were taken back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub library_credentials_expire_at: Option<u64>,
+    /// Clock of the Node at the time of this answer, in Unix seconds. That of the host that asks
+    /// can differ, and the Node ends its credentials by its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_at: Option<u64>,
 }
 
 impl NodeHealth {
@@ -123,6 +130,8 @@ impl NodeHealth {
         self.memory = self.memory.filter(MemoryUse::is_valid);
         self.processors = self.processors.filter(|count| *count > 0);
         self.load = self.load.filter(|load| is_load(*load));
+        let sessions_max = u64::from(HEALTH_THREADS_MAX);
+        self.sessions = self.sessions.filter(|count| *count <= sessions_max);
         debug_assert!(self.volumes.len() <= HEALTH_VOLUMES_MAX);
         self
     }
@@ -142,7 +151,7 @@ pub fn measure_system() -> NodeHealth {
 }
 
 fn is_load(load: f64) -> bool {
-    load.is_finite() && load >= 0.0
+    (0.0..=f64::from(HEALTH_THREADS_MAX)).contains(&load)
 }
 
 /// Measure the volumes with `paths`, one after another. This waits for as long as a volume does
@@ -594,7 +603,21 @@ mod tests {
             let left = health.without_impossible().memory;
             assert_eq!(left.is_some(), is_kept, "{memory:?}");
         }
-        for load in [-0.1, f64::NAN, f64::INFINITY] {
+        for (sessions, is_kept) in [
+            (0, true),
+            (4_194_303, true),
+            (4_194_304, true),
+            (4_194_305, false),
+            (u64::MAX, false),
+        ] {
+            let health = NodeHealth {
+                sessions: Some(sessions),
+                ..well.clone()
+            };
+            let left = health.without_impossible().sessions;
+            assert_eq!(left, is_kept.then_some(sessions));
+        }
+        for load in [-0.1, 4_194_304.5, f64::MAX, f64::NAN, f64::INFINITY] {
             let health = NodeHealth {
                 processors: Some(0),
                 load: Some(load),

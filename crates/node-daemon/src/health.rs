@@ -1,6 +1,7 @@
 //! How this Node is, for `kleya status`. It is measured when somebody asks, and nothing is kept.
 
 use crate::{
+    now_unix,
     readiness::{self, NotReady},
     session::{clean_reason, SessionContext},
 };
@@ -72,9 +73,12 @@ impl Health {
         let paths = [ctx.home_dir.clone(), PathBuf::from("/tmp")];
         let volumes = move || measure_volumes(&paths);
         let measured = self.measure_with(volumes, readiness::evaluate(&ctx.readiness));
+        let measured = measured.await;
+        let now = now_unix().ok();
         NodeHealth {
-            library_credentials_expire_at: ctx.library_credentials.expire_at(),
-            ..measured.await
+            library_credentials_expire_at: ctx.library_credentials.expire_at(now),
+            measured_at: now,
+            ..measured
         }
     }
 

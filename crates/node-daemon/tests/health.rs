@@ -57,6 +57,9 @@ async fn a_node_measures_itself_and_counts_its_programs() {
     assert!(idle.processors.is_some() && idle.load.is_some());
     assert!(idle.readiness.clone().is_some_and(|it| it.ready));
     assert_eq!(idle.sessions, Some(0));
+    let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let measured_at = idle.measured_at.unwrap();
+    assert!(measured_at.abs_diff(clock.unwrap().as_secs()) < 60);
     assert_eq!(idle.clone().without_impossible(), idle);
 
     let size = TerminalSize { rows: 24, cols: 80 };
