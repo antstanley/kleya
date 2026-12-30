@@ -124,6 +124,28 @@ mod tests {
         }
     }
 
+    /// Whether a directory may be there at all is known only when its transaction is to be stored.
+    #[test]
+    fn a_directory_that_is_refused_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let vfs = open(dir.path());
+        let dev = WorkspaceName::new("dev").unwrap();
+        vfs.activate_workspace_lease(&dev).unwrap();
+        let worktrees = ino(&vfs, "repo/.git/worktrees");
+        let places = || vfs.parent_map.read().unwrap().clone();
+        let before = (places(), vfs.getattr(worktrees).unwrap());
+        for name in ["._dev", "other"] {
+            let refused = vfs.mkdir(worktrees, name, SAttr3::default());
+            assert_eq!(refused.unwrap_err().0, NfsStat3::RoFs, "{name}");
+            assert_eq!((places(), vfs.getattr(worktrees).unwrap()), before);
+            assert_eq!(vfs.lookup(worktrees, name).unwrap_err().0, NfsStat3::NoEnt);
+        }
+        vfs.mkdir(worktrees, "dev", SAttr3::default()).unwrap();
+        let link = ino(&vfs, "repo/.git/worktrees/dev/info/exclude");
+        assert_eq!(vfs.readlink(link).unwrap().0, WORKTREE_EXCLUDE_TARGET);
+        assert_eq!(places().len(), before.0.len() + 3);
+    }
+
     #[test]
     fn other_new_directories_are_empty() {
         let dir = tempfile::tempdir().unwrap();
