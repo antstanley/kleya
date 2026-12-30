@@ -38,6 +38,7 @@
 ### Fixed: Spaces
 
 - **Tags and remote-tracking refs such as `origin/main` follow a workspace to its next host.** Before, a bookmark that you had pushed with `jj`, or a tag, was deleted in `jj` after the move. No other host sees them. If the next host has another tag of the same name, both are kept. **Update all hosts of a Space:** one with an earlier version still leaves them behind. See [Commits of other hosts](docs/spaces.md#commits-of-other-hosts).
+- `git fsck` no longer says `missing tree 4b825dc6…` on a host that has taken over a workspace with a `jj` repository. No file of yours was missing.
 - The operations of `jj` arrive together with the branches and tags that they name, also if `kleya-spaced` is killed meanwhile.
 - Commits are stored after `jj bookmark delete` of a bookmark that was pushed. Before, a host that is limited to workspaces stored none until the bookmark was deleted on the remote too, and `ws release` failed with `jj printed no bookmark`.
 - A host that loses its access to the whole Space keeps the branches of a workspace that it had from a limited host. Before, it dropped them, and the next host took them for deleted.
