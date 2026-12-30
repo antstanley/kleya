@@ -120,7 +120,8 @@ impl S3ObjectStore {
     /// Construct an [`S3ObjectStore`] from [`S3StoreConfig`].
     pub async fn from_config(cfg: &S3StoreConfig) -> Result<Self> {
         cfg.validate()?;
-        let session = Session::open(cfg).await;
+        // The SDK reads its configuration in one large future.
+        let session = Box::pin(Session::open(cfg)).await;
         let config = cfg.static_credentials.is_none().then(|| cfg.clone());
         let prefix = cfg.normalized_prefix();
         Ok(Self::new(session, config, cfg.bucket.clone(), &prefix))
@@ -154,7 +155,7 @@ impl S3ObjectStore {
         let shared = &self.session;
         if let Some(config) = &shared.config {
             if shared.needs_login.swap(false, Ordering::Relaxed) {
-                let session = Session::open(config).await;
+                let session = Box::pin(Session::open(config)).await;
                 *shared.now.write().unwrap_or_else(PoisonError::into_inner) = session;
             }
         }
