@@ -1,11 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 use super::*;
-use std::{
-    cell::Cell,
-    fs,
-    os::unix::fs::{symlink, PermissionsExt as _},
-};
+use std::{cell::Cell, fs, os::unix::fs::symlink};
 
 const WHOLE: &str = r#"{"accessToken":"example-token","expiresAt":"2099-01-01T00:00:00Z"}"#;
 const OTHER: &str = r#"{"accessToken":"other-token","expiresAt":"2098-01-01T00:00:00Z"}"#;
@@ -32,6 +28,13 @@ impl Home {
 
     fn write(&self, text: impl AsRef<[u8]>) {
         fs::write(self.file.path(), text).unwrap();
+    }
+
+    /// The same in one step, for a test that reads meanwhile.
+    fn write_anew(&self, text: impl AsRef<[u8]>) {
+        let other = self.file.path().with_file_name("other");
+        fs::write(&other, text).unwrap();
+        fs::rename(other, self.file.path()).unwrap();
     }
 
     fn text(&self) -> String {
@@ -298,15 +301,33 @@ fn what_another_program_writes_during_the_repair_stays() {
 fn what_a_killed_program_has_left_is_removed_only_under_the_lock() {
     let damaged = format!("{WHOLE}}}");
     let home = Home::with(&damaged);
-    let spare = home.file.path().with_extension("kleya");
-    fs::write(&spare, "left").unwrap();
-    let text = Zeroizing::new(damaged.into_bytes());
-    assert!(replace(home.file.path(), &text, None).is_err());
-    assert_eq!(fs::read_to_string(&spare).unwrap(), "left");
+    let left = home.file.path().with_extension("a1b2c3.kleya");
+    // The login of another session, and files of other programs.
+    let others = ["other.a1b2c3.kleya", "other.json", "kleya.lock"];
+    for name in others {
+        fs::write(home.file.path().with_file_name(name), "").unwrap();
+    }
+    fs::write(&left, "left").unwrap();
+    let text = Zeroizing::new(damaged.clone().into_bytes());
+    // It does not stand in the way either.
+    assert!(replace(home.file.path(), &text, None).unwrap());
+    assert_eq!(fs::read_to_string(&left).unwrap(), "left");
+    home.write(&damaged);
     let lock = Arc::new(open_lock(&home.lock()).unwrap());
     assert!(replace(home.file.path(), &text, Some(&lock)).unwrap());
     assert_eq!(home.text(), WHOLE);
-    assert!(!spare.exists());
+    assert!(!left.exists());
+    assert_eq!(home.names().len(), others.len() + 1);
+}
+
+#[tokio::test]
+async fn a_lock_that_is_a_link_is_not_followed_and_stops_nobody() {
+    let home = Home::with(format!("{WHOLE}}}"));
+    let target = home.lock().with_file_name("target");
+    symlink(&target, home.lock()).unwrap();
+    assert!(home.ask().await.0.is_ok());
+    assert_eq!(home.text(), WHOLE);
+    assert!(!target.exists() && home.lock().is_symlink());
 }
 
 #[tokio::test]
@@ -439,4 +460,35 @@ fn only_a_file_of_the_same_user_is_for_kleya() {
     assert!(!is_for_kleya(&found, user + 1));
     let dir = fs::metadata(home.file.path().parent().unwrap()).unwrap();
     assert!(!is_for_kleya(&dir, user));
+}
+
+/// One of them has waited for the lock in vain, and then the other one got it.
+#[test]
+fn two_repairs_at_once_never_show_a_part_of_a_login() {
+    const ROUNDS: usize = 200;
+    let damaged = format!("{WHOLE}}}");
+    let home = Home::with(&damaged);
+    let text = Zeroizing::new(damaged.clone().into_bytes());
+    let lock = Arc::new(open_lock(&home.lock()).unwrap());
+    for round in 0..ROUNDS {
+        home.write_anew(&damaged);
+        let start = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            let repairs = [Some(&lock), None].map(|lock| {
+                let (start, home, text) = (&start, &home, &text);
+                scope.spawn(move || {
+                    start.wait();
+                    // One of the two can fail, and nothing is lost by that.
+                    let _ = replace(home.file.path(), text, lock);
+                })
+            });
+            start.wait();
+            while !repairs.iter().all(|repair| repair.is_finished()) {
+                let seen = home.text();
+                assert!(seen == damaged || seen == WHOLE, "round {round}: {seen:?}");
+            }
+        });
+        assert_eq!(home.text(), WHOLE, "round {round}");
+        assert_eq!(home.names().len(), 2, "round {round}");
+    }
 }

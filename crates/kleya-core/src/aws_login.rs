@@ -20,11 +20,12 @@ use rustix::{fs::OFlags, process::geteuid};
 use serde::{de::IgnoredAny, Deserialize};
 use sha1::{Digest as _, Sha1};
 use std::{
+    ffi::OsStr,
     fmt::{self, Write as _},
-    fs::{File, Metadata, OpenOptions},
+    fs::{File, Metadata, OpenOptions, Permissions},
     future::Future,
     io::{self, Read as _, Write as _},
-    os::unix::fs::{MetadataExt as _, OpenOptionsExt as _},
+    os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime},
@@ -38,6 +39,9 @@ use zeroize::Zeroizing;
 
 /// The words with which an error says that the file cannot be used and was not repaired.
 pub const DAMAGED: &str = "the file with the AWS login is damaged";
+
+/// How the name of a file ends that is to replace a damaged one.
+const SPARE_SUFFIX: &str = ".kleya";
 
 /// What the file holds. It has secrets, so it is wiped and never shown.
 type Text = Zeroizing<Vec<u8>>;
@@ -223,9 +227,9 @@ impl LoginFile {
         on_repair: impl Fn(&Repaired),
     ) -> Result<T, LoginError<E>> {
         let mut turn = Turn::default();
-        match self.look().await {
-            Look::Nothing => {}
-            found if found.lasts(SystemTime::now()) => {}
+        let before = match self.look().await {
+            Look::Nothing => Look::Nothing,
+            found if found.lasts(SystemTime::now()) => found,
             _ => {
                 self.take(&mut turn).await;
                 match self.look().await {
@@ -234,9 +238,9 @@ impl LoginFile {
                     found if found.lasts(SystemTime::now()) => turn.lock = None,
                     _ => {}
                 }
+                self.look().await
             }
-        }
-        let before = self.look().await;
+        };
         let answer = ask().await;
         // Programs that do not know the lock can have written at the same time.
         let mut after = self.look().await;
@@ -360,27 +364,39 @@ fn replace(path: &Path, text: &Text, lock: Option<&Lock>) -> io::Result<bool> {
         return Ok(false);
     };
     assert!(login.len() < text.len(), "a whole file needs no repair");
-    let spare = path.with_extension("kleya");
+    let (Some(dir), Some(name)) = (path.parent(), path.file_stem().and_then(OsStr::to_str)) else {
+        return Ok(false);
+    };
+    let prefix = format!("{name}.");
     if lock.is_some() {
-        // Nobody else is here, so it is left from a program that was killed.
-        let _ = std::fs::remove_file(&spare);
+        remove_spares(dir, &prefix);
     }
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true).mode(0o600);
-    let mut file = options.custom_flags(careful()).open(&spare)?;
-    let done = (|| {
-        file.write_all(login)?;
-        file.sync_all()?;
-        if read(path).as_ref() != Some(text) {
-            return Ok(false);
+    // The name is a new one each time. A program that waited for the lock in vain can be here too,
+    // and must not put a file in place that another one is still writing.
+    let mut spare = tempfile::Builder::new()
+        .prefix(&prefix)
+        .suffix(SPARE_SUFFIX)
+        .permissions(Permissions::from_mode(0o600))
+        .tempfile_in(dir)?;
+    spare.write_all(login)?;
+    spare.as_file().sync_all()?;
+    if read(path).as_ref() != Some(text) {
+        return Ok(false);
+    }
+    spare.persist(path).map_err(|failed| failed.error)?;
+    Ok(true)
+}
+
+/// Remove what programs have left that were killed during a repair. If one without the lock still
+/// needs its file, its repair fails, and the one of the caller takes its place.
+fn remove_spares(dir: &Path, prefix: &str) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.starts_with(prefix) && name.ends_with(SPARE_SUFFIX) {
+            let _ = std::fs::remove_file(entry.path());
         }
-        std::fs::rename(&spare, path)?;
-        Ok(true)
-    })();
-    if !matches!(done, Ok(true)) {
-        let _ = std::fs::remove_file(&spare);
     }
-    done
 }
 
 #[cfg(test)]
