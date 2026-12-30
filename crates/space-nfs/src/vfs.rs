@@ -15,6 +15,7 @@ mod marks;
 mod meta_lock;
 mod names;
 mod reclaim;
+mod refused;
 mod rename;
 mod replaced;
 mod taken_over;
@@ -28,6 +29,7 @@ pub use {
     keep::{Kept, RemoteFile},
     marks::UnflushedContent,
     reclaim::{Carrier, FlushedFile, Reclaimed},
+    refused::Unreported,
     replaced::Returned,
     taken_over::{DiskContent, DiskFile, OnDiskAs, TakeOver, TakenOver, WrittenFile},
 };
@@ -44,6 +46,7 @@ use crate::{
     names::{dir_mode, link_mode, NameStore},
     proto::{access3, CreateHow3, FAttr3, FType3, NfsStat3, SAttr3, WccData},
     readahead::ReadAhead,
+    refused::RefusedFiles,
     siblings::Siblings,
     stability::{note_touched, Touched},
     storage::{
@@ -294,6 +297,7 @@ pub struct SpaceVfs {
     reclaim: reclaim::Reclaim,
     /// Git packs that come from other hosts, so that writing them is no edit.
     foreign_packs: Mutex<BTreeSet<String>>,
+    refused: RefusedFiles,
 }
 
 impl SpaceVfs {
@@ -332,6 +336,7 @@ impl SpaceVfs {
             repository_changes: AtomicU64::new(0),
             reclaim: reclaim::Reclaim::default(),
             foreign_packs: Mutex::default(),
+            refused: RefusedFiles::default(),
         };
         vfs.ensure_skeleton()?;
         vfs.uncover_local_claims()?;
@@ -677,6 +682,7 @@ impl SpaceVfs {
 
     fn unlink_parent_ref(&self, ino: u64, dir_ino: u64, name: &str, final_unlink: bool) {
         if final_unlink {
+            self.refused.forget([ino]);
             if let Ok(mut pm) = self.parent_map.write() {
                 pm.remove(&ino);
             }
@@ -1334,12 +1340,14 @@ impl SpaceVfs {
         offset: u64,
         data: &[u8],
     ) -> std::result::Result<WriteResult, (NfsStat3, WccData)> {
-        match self.write_once(ino, offset, data).await {
+        let written = match self.write_once(ino, offset, data).await {
             Err((NfsStat3::NoSpc, _)) if self.reclaim_at_once(data.len() as u64, Some(ino)) => {
                 self.write_once(ino, offset, data).await
             }
             done => done,
-        }
+        };
+        self.note_write(ino, &written);
+        written
     }
 
     async fn write_once(
@@ -1531,6 +1539,7 @@ impl SpaceVfs {
                 }
             })
             .map_err(|err| (change_failed(&err), err_wcc))?;
+        self.note_emptied(ino, pre_wcc.size, &sattr);
         Ok(WccData {
             before: Some(pre_wcc),
             after: Some(current.to_fattr3()),
@@ -1753,6 +1762,7 @@ impl SpaceVfs {
         content: Option<&[u8]>,
     ) -> std::result::Result<StoredInode, NfsStat3> {
         assert_eq!(existing.ftype, FType3::Reg);
+        let size = existing.size;
         let now = self.store.next_monotonic_ns();
         let mut tx = self
             .store
@@ -1777,6 +1787,7 @@ impl SpaceVfs {
             .and_then(|()| Self::touches(&tx, &names, &existing))
             .and_then(|after| self.commit_edit(tx, &names, before.max(after)))
             .map_err(|err| change_failed(&err))?;
+        self.note_emptied(existing.ino, size, sattr);
         Ok(existing)
     }
 

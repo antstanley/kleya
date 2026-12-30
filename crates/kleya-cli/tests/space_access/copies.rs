@@ -339,14 +339,17 @@ async fn an_interrupt_ends_only_the_wait_for_the_files() {
         assert!(is_told, "{out:?}");
         assert_eq!(out.stdout, "");
     }
-    let is_there = async {
-        while owner.status().await["copy"]["state"] != "ready" {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+    let until = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let status = owner.status().await;
+        if status["copy"]["state"] == "ready" {
+            break;
         }
-    };
-    tokio::time::timeout(Duration::from_secs(30), is_there)
-        .await
-        .unwrap();
+        // The state says why the files are not there.
+        let is_late = tokio::time::Instant::now() >= until;
+        assert!(!is_late, "{status:#}\nafter the interrupt: {out:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     owner.end().await;
 }
 

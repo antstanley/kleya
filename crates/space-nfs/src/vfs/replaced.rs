@@ -27,7 +27,7 @@ use tracing::warn;
 const META_REPLACED: &str = "replaced-files";
 /// Name in the workspace by which the server knows such a file, but which no directory has. It
 /// says that programs may write to the file, whatever happens to the directory that it was in.
-const NO_NAME: &str = ".kleya-replaced";
+pub(super) const NO_NAME: &str = ".kleya-replaced";
 
 /// What a program can change in a file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
