@@ -89,6 +89,21 @@ fn a_program_in_a_project_does_not_count() {
         let refused = home.judge(&git).unwrap_err();
         assert_eq!(refused, Refusal::InProject(root), "{marked}");
     }
+    // A Space of another daemon, also if it is mounted at a hidden directory.
+    for dir in ["space/other", ".other"] {
+        let root = home.at.join(dir);
+        let git = put(&root.join("shared/bin"));
+        mark(&root, "repo/.git");
+        assert_eq!(home.judge(&git), Ok(()), "a clone with the name `repo`");
+        fs::create_dir(root.join("ws")).unwrap();
+        assert_eq!(home.judge(&git), Err(Refusal::InProject(root)));
+    }
+    // What a project in a Space has installed on this host.
+    let workspaces = home.at.join(".cache/kleya/workspaces");
+    for (id, is_space) in [("a".repeat(64), true), ("a".repeat(63), false)] {
+        let git = put(&workspaces.join(&id).join("agent-1/venv/bin"));
+        assert_eq!(home.judge(&git).is_err(), is_space, "{id}");
+    }
     // What npm puts on the `PATH`, also for a project above it.
     let git = put(&home.at.join("site/node_modules/a/node_modules/.bin"));
     let refused = home.judge(&git).unwrap_err();
@@ -122,6 +137,18 @@ fn what_a_user_has_installed_is_in_no_project() {
     }
     for git in &programs {
         assert_eq!(home.judge(git), Ok(()), "{}", git.display());
+    }
+    // The `PATH` names the home directory by another path than `HOME`.
+    let link = home.at.with_file_name("link");
+    symlink(&home.at, &link).unwrap();
+    let linked = ProgramPlace {
+        home: Some(link.clone()),
+        mountpoint: None,
+    };
+    for git in &programs {
+        assert_eq!(judge(git, &linked), Ok(()), "{}", git.display());
+        let git = link.join(git.strip_prefix(&home.at).unwrap());
+        assert_eq!(home.judge(&git), Ok(()), "{}", git.display());
     }
     // `~/.local/bin` that is a link into a repository of dotfiles.
     let dotfiles = home.at.join("dotfiles");
@@ -179,7 +206,10 @@ fn the_path_comes_before_the_usual_places_and_a_refusal_is_told() {
     assert_eq!(refused, NotUsed::Refused(bad.clone(), expected));
     let told = refused.to_string();
     let (bad_name, root) = (bad.display(), project.display());
-    let expected = format!("{bad_name} is not used, because it is in the project {root}");
+    let expected = format!(
+        "{bad_name} is not used, because it is in the project {root}. Install git-of-test outside \
+         of projects, where only you can change it"
+    );
     assert_eq!(told, expected);
     set(&[space_dir]);
     assert_eq!(find().unwrap_err(), missing, "nothing is read in the Space");
@@ -248,7 +278,8 @@ fn only_so_many_directories_are_looked_at() {
         let path = std::env::join_paths(&dirs[..count]).unwrap();
         let limit = Duration::from_secs(60);
         let (found, left_out) = judge_all(&path, &home.place, limit);
-        assert_eq!((found.len(), left_out.len()), (kept, 0));
+        assert_eq!((found.len(), left_out.refused.len()), (kept, 0));
+        assert_eq!(left_out.silent.len(), 0);
         assert_eq!(found, dirs[..kept]);
     }
 }
@@ -274,32 +305,49 @@ fn a_chain_of_links_is_followed_up_to_the_limit() {
     assert!(home.judge(&home.at).is_err() && home.judge(&home.at.join("none")).is_err());
 }
 
+/// It may have the program that is missing, but looking into it could take forever.
+#[test]
+fn a_directory_that_has_not_answered_is_told_if_nothing_else_is_found() {
+    let home = Home::new();
+    let own = put(&home.at.join("own"));
+    let dir = own.parent().unwrap().to_owned();
+    let (kept, left_out) = judge_all(dir.as_os_str(), &home.place, Duration::ZERO);
+    // The answer can be there already.
+    assert_eq!(kept.len() + left_out.silent.len(), 1);
+    let silent = vec![dir.clone()];
+    let refused = Vec::new();
+    LEFT_OUT.set(LeftOut { refused, silent }).unwrap();
+    // Nextest runs each test in a process of its own.
+    std::env::set_var("PATH", home.at.join("none"));
+    let missing = find_program("git", &[], &home.place).unwrap_err();
+    assert_eq!(missing, NotUsed::NoAnswer("git".to_owned(), dir.clone()));
+    let told = missing.to_string();
+    assert!(told.contains(dir.to_str().unwrap()) && told.contains("did not answer"));
+    std::env::set_var("PATH", &dir);
+    assert_eq!(find_program("git", &[], &home.place), Ok(own));
+}
+
 #[test]
 fn only_the_user_root_and_on_a_mac_the_administrators_may_write() {
-    let (own, other, admin, staff) = (501, 502, 80, 20);
-    for (owner, group, mode, is_macos, expected) in [
-        (own, staff, 0o755, false, true),
-        (0, staff, 0o755, false, true),
-        (other, staff, 0o755, false, false),
-        (own, staff, 0o775, false, false),
-        (own, staff, 0o775, true, false),
+    let (admin, staff) = (80, 20);
+    for (group, mode, is_macos, is_own, expected) in [
+        (staff, 0o755, false, false, true),
+        (staff, 0o775, false, false, false),
+        (staff, 0o775, true, false, false),
         // `/opt/homebrew/bin` as Homebrew makes it.
-        (own, admin, 0o775, true, true),
-        (own, admin, 0o775, false, false),
-        (own, admin, 0o777, true, false),
-        (other, admin, 0o775, true, false),
+        (admin, 0o775, true, false, true),
+        (admin, 0o775, false, false, false),
+        (admin, 0o777, true, false, false),
+        // `~/.local/bin` where each user has a group of their own.
+        (staff, 0o775, false, true, true),
+        (staff, 0o777, false, true, false),
     ] {
-        let trusted = may_be_trusted((owner, own), (group, false), mode, is_macos);
-        assert_eq!(trusted, expected, "{owner} {group} {mode:o} {is_macos}");
-    }
-    // `~/.local/bin` where each user has a group of their own.
-    for (owner, mode, expected) in [
-        (own, 0o775, true),
-        (own, 0o777, false),
-        (other, 0o775, false),
-    ] {
-        let trusted = may_be_trusted((owner, own), (staff, true), mode, false);
-        assert_eq!(trusted, expected, "{owner} {mode:o}");
+        let trusted = may_be_trusted(group, mode, is_macos, |_| is_own);
+        assert_eq!(trusted, expected, "{group} {mode:o} {is_macos} {is_own}");
     }
     assert!(!is_own_group(u32::MAX - 1));
+    // Not the user `nobody`, nor one that there is not.
+    assert!(!is_administrator(u32::MAX - 1) && !is_administrator(4_000_000_000));
+    // `root` is a member on every Mac.
+    assert!(!cfg!(target_os = "macos") || is_administrator(0));
 }
