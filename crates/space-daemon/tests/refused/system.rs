@@ -242,3 +242,30 @@ async fn a_flush_after_a_program_has_ended_names_its_file_once() {
     fs::remove_file(volume.path().join("other")).unwrap();
     host.end(End::Offline).await;
 }
+
+/// This is why one refusal can explain the answers to several commands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn linux_tells_everybody_who_asked_before_the_first_answer() {
+    if !can_mount() {
+        return;
+    }
+    let volume = Volume::mounted().await;
+    let host = Host::start(Timed::plain(0x9F), Some(&volume.path())).await;
+    host.write("target.log", 0, Vec::new()).await;
+    fill(&volume.path().join("other"));
+    host.write("target.log", 0, vec![7; 4 << 20]).await;
+    let mountpoint = host.t.mountpoint.clone().unwrap();
+    let answers = blocking(move || {
+        let ask = |root: &File| nix::unistd::syncfs(root).is_err();
+        let (first, second) = (
+            File::open(&mountpoint).unwrap(),
+            File::open(&mountpoint).unwrap(),
+        );
+        let told = [ask(&first), ask(&second)];
+        (told, ask(&File::open(&mountpoint).unwrap()))
+    })
+    .await;
+    assert_eq!(answers, ([true, true], false));
+    fs::remove_file(volume.path().join("other")).unwrap();
+    host.end(End::Offline).await;
+}

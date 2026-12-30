@@ -96,28 +96,28 @@ A program gets the answer to a write from the memory of the system. If the serve
 | `read-only` | `NFS3ERR_ROFS`, `NFS3ERR_ACCES` | The workspace is not held, is paused or was taken by another host, the grant does not permit the place, or the file is a published artifact |
 | `no-space` | `NFS3ERR_NOSPC` | The disk of the local store has no room |
 | `too-large` | `NFS3ERR_FBIG` | The file would be larger than `FILE_BYTES_MAX` |
-| `failed` | `NFS3ERR_IO` | The store or the content of the file could not be read or written |
+| `failed` | `NFS3ERR_IO` | The local store has failed, or the content of the file that the write changes could not be fetched |
 
 These do not count:
 
 - `NFS3ERR_JUKEBOX`, because the system sends the data again.
-- A write to a file that is deleted, or that has only a name beginning with `.nfs`, which a client gives a file that a program still has open. Nobody can read it any more.
+- A write or a `COMMIT3` to a file that is deleted, or that has only a name beginning with `.nfs`, which a client gives a file that a program still has open. Nobody can read it any more. A file that a [restore](#restoring-and-deleting-a-quarantine) has replaced can get its name back, and then it is listed.
 - A write to `shared/claims/`. The program that makes a claim [waits for the answer](02-namespace-and-vcs.md#coordination-in-shared).
 - Any write after the server is `Revoked`. `lost_writes` speaks of those.
 - A sync of the local store that fails, also for a `COMMIT3`. It is not about one file, nothing can be changed after it until the Space is mounted again, so the writes that fail then do not count either. The workspaces are [`failing`](#syncing-the-local-store). The commands below then name that reason.
 
-**What is kept.** One entry for each file, in the memory of the daemon: the path (the first one, if the file has several names), the workspace if it is below `ws/`, the reason of the last refusal, how many writes were refused, and the times of the first and the last. There are at most `REFUSED_WRITES_MAX` entries. Beyond that only their number is known, and these make a command fail like the others. An entry goes when the file is deleted or emptied, because the refused content is then no longer missing in it. Replacing a file, as most editors do, deletes the old one, and `cp` empties it first. If the server has a file as empty already, because all of its content was refused, Linux empties it with a change of only the modification time, and that counts too. A renamed file keeps its entry under the new name. The others stay until the daemon ends or the Space is unmounted. If the grant ends, `status` shows them as they were then, until the Space is attached again. A [local copy](08-local-copy.md) has no server in between and no entries.
+**What is kept.** One entry for each file, in the memory of the daemon: the path (the first one, if the file has several names), the workspace if it is below `ws/`, the reason of the last refusal, how many writes were refused, and the times of the first and the last. There are at most `REFUSED_WRITES_MAX` entries. Beyond that only their number is said, and these make a command fail like the others. The daemon keeps three numbers for each of them. An entry goes when the file is deleted or emptied, because the refused content is then no longer missing in it. Replacing a file, as most editors do, deletes the old one, and `cp` empties it first. If the server has a file as empty already, because all of its content was refused, Linux empties it with a change of only the modification time, and that counts too. A renamed file keeps its entry under the new name. The others stay until the daemon ends or the Space is unmounted. If the grant ends, `status` shows them as they were then, until the Space is attached again. A [local copy](08-local-copy.md) has no server in between and no entries.
 
-**The log** gets a warning with the path, the workspace, the reason and the number at the first refusal, and then at most one in `REFUSED_WRITE_LOG_SECONDS` for each file.
+**The log** gets a warning with the path, the workspace, the reason and the number at the first refusal, and then at most one in `REFUSED_WRITE_LOG_SECONDS` for each file. The path is there although the local store is encrypted. Its control characters are escaped, also in the line about `lost_writes`.
 
 **Who is told.** A command that has the system write back first asks the server afterwards what it has refused. By then every write of that round is answered. Each entry with a refusal that no command has reported yet makes the command fail once with `Io` (74):
 
-- `ws flush`, `ws release` and `quarantine restore` fail for files of their workspace and for files outside `ws/`, which can be part of its repository. For a file of another workspace they go on and name it on stderr. It stays unreported for a command about that workspace. `ws flush` stores everything else first. The other two fail before they release or restore anything.
+- `ws flush`, `ws release` and `quarantine restore` fail for files of their workspace and for files outside `ws/`, which can be part of its repository. For a file of another workspace they go on and name it on stderr, if `status` lists it. It stays unreported for a command about that workspace. `ws flush` stores everything else first. The other two fail before they release or restore anything.
 - `unmount` and `daemon stop` fail for every file, in step 1 of the [teardown](#teardown-and-grant-expiry), so nothing has changed. With `--force`, `--offline` or `--discard` they go on and name the files.
 
 What the daemon writes back by itself, for example before a takeover, reports nothing and leaves the entries as they are.
 
-The answer of the system is asked for too. If it says that something was refused and the server has only refused writes that do not count since the last such answer, nothing is missing and the command goes on. If the server has refused nothing at all, the command fails, and the message says that the system reports a write that `kleya-spaced` has not seen. macOS never says that a write was refused. There the entries of the server are the only source.
+The answer of the system is asked for too. If it says that something was refused and the server has only refused writes that do not count since the last such answer, nothing is missing and the command goes on. Linux tells everybody who had begun to ask before the first answer, so one refusal also explains the answers to commands that run at the same time. If the server has refused nothing at all, the command fails, and the message says that the system reports a write that `kleya-spaced` has not seen. macOS never says that a write was refused. There the entries of the server are the only source.
 
 ## Teardown and grant expiry
 
@@ -558,6 +558,7 @@ A host may delete its own quarantines under any grant that may write the workspa
 - *Silent mode masking.* **Clear setuid and setgid bits without an error.** Archive and copy tools request them routinely and continue to work.
 - *Writes until the unmount ends.* **Keep accepting the owner's writes for the length of step 1 after a grant expires, for up to `LAST_WRITE_BACK_TIMEOUT`.** They reach only the local encrypted store, and refusing them would lose data already written by the user's programs. `k_local` stays in memory for as long. In return, the server shows no content in that time, which it did before. By then no key is left that opens stored records, and the signing key has no live grant.
 - *Hold replies on macOS.* **Make a cold read wait in the server instead of returning `NFS3ERR_JUKEBOX`.** Because Apple's client doubles its interval, a read put off for 15 s ended up to 16 s after its chunk was there. Held replies are answered at once, and its few outstanding requests stay within `NFS_COLD_RPCS_MAX`.
+- *The path in the log.* **The log names the file.** The local store is encrypted, names included, and the log of the system is not. Without the path, the log could not say which file it was once the daemon has ended. It is written only when something was refused, and builds and agents write the same names into logs anyway.
 - *No error codes of their own.* **Use `Io` and `GrantExpired`.** Both already carry the right exit codes and remediation.
 
 **Open questions**

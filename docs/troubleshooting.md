@@ -486,7 +486,7 @@ A program wrote to a file in a Space, and Kleya could not take the data. The sys
 | `no room on the disk` | [Free some space](#no-space-left-on-device-inside-a-space) |
 | `read-only here` | This host may not change the file. See the state of its workspace in `kleya space status` |
 | `larger than a file can be` | A file in a Space can have at most 16 GiB |
-| `the local store has failed` | The file or its content could not be read. Look into the log of `kleya-spaced` |
+| `its content could not be read or stored` | The bucket did not answer in time, or the local store has failed. Look at `kleya space status` and into the log of `kleya-spaced` |
 
 Look at each file, and write it again: save it once more, or repeat the build or download. Then repeat the command. If you do not need the file, delete it. `kleya space status` lists it as one that `may lack` something until it is deleted, replaced or emptied, or the Space is unmounted. The log of `kleya-spaced` has a line for each file.
 
