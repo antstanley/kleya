@@ -232,7 +232,9 @@ pub fn find_program(name: &str, usual: &[&str], place: &ProgramPlace) -> Result<
 
 impl ProgramPlace {
     fn is_in_space(&self, path: &Path) -> bool {
+        // Every path starts with an empty one, which stands for files that are nowhere yet.
         let mountpoint = self.mountpoint.as_ref();
+        let mountpoint = mountpoint.filter(|at| !at.as_os_str().is_empty());
         mountpoint.is_some_and(|mountpoint| path.starts_with(mountpoint))
     }
 }

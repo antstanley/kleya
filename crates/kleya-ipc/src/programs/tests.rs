@@ -182,6 +182,21 @@ fn a_link_into_the_space_does_not_count() {
 }
 
 #[test]
+fn files_that_are_nowhere_yet_hide_no_program() {
+    let home = Home::new();
+    let git = put(&home.at.join(".local/bin"));
+    let find = |mountpoint: Option<PathBuf>| {
+        let home = Some(home.at.clone());
+        std::env::set_var("PATH", git.parent().unwrap());
+        find_program("git", &[], &ProgramPlace { home, mountpoint })
+    };
+    assert_eq!(find(None), Ok(git.clone()));
+    assert_eq!(find(Some(PathBuf::new())), Ok(git.clone()));
+    let around = home.at.clone();
+    assert_eq!(find(Some(around)), Err(NotUsed::NotInstalled("git".into())));
+}
+
+#[test]
 fn the_path_comes_before_the_usual_places_and_a_refusal_is_told() {
     let home = Home::new();
     let rename = |git: PathBuf| {
