@@ -10,6 +10,7 @@ These come up most often:
 | A launch fails, or the Node is not ready | [Exit `8` and `6`](#bootstrap-readiness-timeout-exit-8-or-launch-wait-timeout-exit-6), [`secret enrollment needs`](#secret-enrollment-needs--exit-2), [no capacity or quota](#no-capacity-exit-71-or-quota-reached-exit-72) |
 | After an update, a Node has another version | [Revision mismatch](#revision-mismatch-between-kleya-and-kleya-noded-exit-74) |
 | `the AWS login has expired` for a Space | [Nothing complete from its bucket](#nothing-complete-from-its-bucket-since-) |
+| `the file with the AWS login is damaged` | [What damages it, and what helps](#the-file-with-the-aws-login-is-damaged) |
 | `not a git repository` in a workspace, or `The target repo already exists` | [The workspace has no checkout yet](#the-target-repo-already-exists-or-not-a-git-repository) |
 | A Space cannot be mounted | [Mounting a Space](#mounting-a-space-macos-and-linux) |
 | `space 'NAME' is not mounted on this host` | [Exit `74`](#space-name-is-not-mounted-on-this-host-exit-74) |
@@ -528,12 +529,22 @@ A program that had a file of the Space open may get `Stale file handle`, or hang
 
 `kleya status` says this about a Space that has not heard from its bucket for five minutes or longer. Until that is over, edits stay on this host, and nothing arrives from other hosts. `kleya space status` can show `state=clean` meanwhile, because there is nothing to store.
 
-- **On your own machine**, the usual cause is a login that has expired. The line then says `the AWS login has expired` and names the command that renews it, for example `aws sso login --sso-session corp`. `kleya-spaced` tries again by itself within a minute. `there are no AWS credentials` means that nobody has logged in, or that `kleya-spaced` was started without the `AWS_PROFILE` that you use. `the clock of this host is wrong` means that its time is too far from that of the bucket. Set the clock; no login helps.
+- **On your own machine**, the usual cause is a login that has expired. The line then says `the AWS login has expired` and names the command that renews it, for example `aws sso login --sso-session corp`. `kleya-spaced` tries again by itself within a minute. `the file with the AWS login is damaged` has a [section of its own](#the-file-with-the-aws-login-is-damaged). `there are no AWS credentials` means that nobody has logged in, or that `kleya-spaced` was started without the `AWS_PROFILE` that you use. `the clock of this host is wrong` means that its time is too far from that of the bucket. Set the clock; no login helps.
 - **Otherwise** check the network, and whether the bucket and its access keys still exist.
 - **On a Node**, its network may be gone, or its credentials have expired. Run `kleya space attach <NAME> --node <HANDLE>` again, with the `--ws` or `--shared-write` that it had.
 - **If the error is not about the network or the login**, the bucket may be reached all the same. A host whose access is limited to workspaces is also named here if it cannot apply what another host has contributed. The error says why, for example a lock file that Git has left, or `large objects are still being fetched`, which ends by itself.
 
 If the line begins with `unknown` and says that no reason is known, the machine has probably just woken up. Run `kleya status` again after a minute.
+
+### `the file with the AWS login is damaged`
+
+After `aws sso login`, the AWS CLI keeps your login in a file in `~/.aws/sso/cache`. All programs that use AWS share it and write it anew about once an hour. If two of them do that at the same moment, the file can end up damaged, and then none of them can read it.
+
+Kleya's own programs take turns. If another program has damaged the file and your login is still in it, they repair the file, and say so in one line: `repaired the file with the AWS login, which other programs had damaged`. You need to do nothing.
+
+You see the error if too little is left in the file. Run the command that it names, for example `aws sso login --sso-session corp`, which writes a new file. `kleya-spaced` then goes on by itself within a minute. Repeat any other command.
+
+The empty file `kleya.lock` in the same directory is how Kleya's programs take turns. Leave it there.
 
 ### `commits of '...' are missing here and in the shared data`
 

@@ -40,7 +40,6 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 
 - [Recognise the end of the first boot](changes/2026-12-26-first_boot_readiness.md)
 - [AWS resource setup and teardown](changes/2026-12-26-aws_resource_setup.md)
-- [Keep the file with the AWS login whole](changes/2026-12-30-aws_login_file.md)
 - [More AWS compute backends for Nodes](changes/2026-12-26-aws_compute_backends.md)
 - [Keep installed packages and build files outside the mount](changes/2026-12-26-packages_outside_the_mount.md)
 - [Shared cache of compiled results for Spaces](changes/2026-12-26-spaces_cache.md)
@@ -60,6 +59,7 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 
 ### Merged
 
+- [Keep the file with the AWS login whole](changes/merged/2026-12-30-aws_login_file.md)
 - [Use a Library on the operator's own machine and in one project](changes/merged/2026-12-27-library_use.md)
 - [Attach a Library of skills, MCP servers and plugins to Nodes](changes/merged/2026-12-26-node_library.md)
 - [Say how to begin in an empty workspace, and make its worktree](changes/merged/2026-12-29-space_begin.md)

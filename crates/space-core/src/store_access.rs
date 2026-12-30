@@ -10,6 +10,8 @@ use std::fmt;
 pub enum StoreBarrier {
     /// The login or the credentials were good and have ended.
     LoginExpired,
+    /// Programs that wrote it at the same time have damaged the file with the login.
+    LoginDamaged,
     /// There is nothing to log in with.
     NoCredentials,
     /// The time of this host and that of the store are too far apart for a signature.
@@ -21,8 +23,9 @@ pub enum StoreBarrier {
 }
 
 impl StoreBarrier {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::LoginExpired,
+        Self::LoginDamaged,
         Self::NoCredentials,
         Self::WrongClock,
         Self::Refused,
@@ -34,6 +37,7 @@ impl StoreBarrier {
     pub const fn words(self) -> &'static str {
         match self {
             Self::LoginExpired => "the AWS login has expired",
+            Self::LoginDamaged => kleya_core::aws_login::DAMAGED,
             Self::NoCredentials => "there are no AWS credentials",
             Self::WrongClock => "the clock of this host is wrong",
             Self::Refused => "the store refuses access",
@@ -60,7 +64,10 @@ impl StoreBarrier {
     /// Whether the owner of the host has to log in, or to give it credentials.
     #[must_use]
     pub const fn needs_login(self) -> bool {
-        matches!(self, Self::LoginExpired | Self::NoCredentials)
+        matches!(
+            self,
+            Self::LoginExpired | Self::LoginDamaged | Self::NoCredentials
+        )
     }
 }
 
@@ -94,8 +101,8 @@ mod tests {
     }
 
     #[test]
-    fn only_a_login_that_is_missing_or_over_needs_one() {
+    fn only_a_login_that_cannot_be_used_needs_a_new_one() {
         let needing = StoreBarrier::ALL.map(StoreBarrier::needs_login);
-        assert_eq!(needing, [true, true, false, false, false]);
+        assert_eq!(needing, [true, true, true, false, false, false]);
     }
 }

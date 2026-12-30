@@ -30,4 +30,5 @@ zeroize = { version = "1", features = ["derive"] }
 aws-config = { version = "1", default-features = false, features = ["default-https-client", "sso"] }
 serde_json = { workspace = true }
 tempfile = "3"
+time = { version = "0.3", default-features = false, features = ["formatting", "std"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
