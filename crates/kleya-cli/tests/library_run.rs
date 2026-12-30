@@ -486,9 +486,10 @@ async fn a_key_reaches_the_harness_once_and_stops_or_interrupts_it() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_harness_that_is_killed_in_the_background_leaves_the_terminal_alone() {
-    let machine = Machine::new(&format!("echo $$ > \"$HOME/pid\"; kill -STOP $$\n{WAIT}"));
+    // `WAIT` writes to `pid` again once the harness goes on, so the shell reads another file.
+    let machine = Machine::new(&format!("echo $$ > \"$HOME/me\"; kill -STOP $$\n{WAIT}"));
     // Only builtins, because the shell takes the terminal back itself after another program.
-    let script = "set -m; \"$0\" \"$@\"; bg > /dev/null 2>&1; read -r pid < \"$HOME/pid\"; \
+    let script = "set -m; \"$0\" \"$@\"; bg > /dev/null 2>&1; read -r pid < \"$HOME/me\"; \
                   kill -KILL $pid; read -t 1 line; read -r -a stat < /proc/$$/stat; \
                   echo ${stat[4]} ${stat[7]}; wait %1; echo ended $?";
     let out = in_shell(&machine, script, "").await;
