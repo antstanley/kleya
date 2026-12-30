@@ -297,7 +297,7 @@ fn fake_daemon(
     (task, asked)
 }
 
-fn at(state: StoreMoveState, leftover: Option<&str>) -> SpaceIpcResponse {
+pub fn at(state: StoreMoveState, leftover: Option<&str>) -> SpaceIpcResponse {
     SpaceIpcResponse::StoreMove {
         state,
         store_dir: "/old/alpha".into(),

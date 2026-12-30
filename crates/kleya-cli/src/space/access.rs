@@ -3,11 +3,11 @@
 //! "Revoking access and rotating keys" in `06-ipc-and-daemon.md` specifies the steps and exits.
 
 use super::{
-    ask_space_on_node, confirm_on_terminal,
+    ask_space_on_node, builds, confirm_on_terminal,
     grants::describe_access,
     map_space_err, mint_worker_authority,
     owner::{overtaken, unexpected, Owner, Query},
-    parse_ws_name, send_local_space_ipc, utc, NodeAnswer,
+    parse_ws_name, send_local_space_ipc, utc, NodeAnswer, UNREADABLE,
 };
 use crate::{
     bindings::BindingStore,
@@ -815,19 +815,33 @@ impl<'a> Command<'a> {
             key_id,
         };
         let limit = Duration::from_secs(ACCESS_NOTICE_TIMEOUT_SECONDS);
+        // An interrupt drops the tasks.
+        let never = CancellationToken::new();
         if has_local_daemon(name.as_str()) {
-            let (name, request) = (name.clone(), request.clone());
+            let (name, request, never) = (name.clone(), request.clone(), never.clone());
             notices.spawn(async move {
                 let told = send_local_space_ipc(name.as_str(), &request);
                 let told = tokio::time::timeout(limit, told).await;
+                // Not within the limit, which would hide the reason.
+                let told = match told {
+                    Ok(told) => Ok(builds::explained_answer(&name, None, told, &never).await),
+                    late => late,
+                };
                 ("this host".to_owned(), Notice::of_local(told))
             });
         }
         for binding in self.nodes.paired() {
             let (cfg, name, request) = (self.cfg.clone(), name.clone(), request.clone());
+            let never = never.clone();
             notices.spawn(async move {
                 let told = ask_space_on_node(&cfg, &binding, &name, &request);
                 let told = tokio::time::timeout(limit, told).await;
+                let told = match told {
+                    Ok(Ok(told)) => {
+                        Ok(builds::explained_by_node(&name, &binding, told, &never).await)
+                    }
+                    other => other,
+                };
                 (format!("node '{}'", binding.host_id), Notice::of_node(told))
             });
         }
@@ -897,7 +911,7 @@ impl Notice {
                 ..
             } => Self::NotAttached,
             SpaceIpcResponse::Error { reason, .. } => Self::Refused(reason),
-            _ => Self::Refused("the answer cannot be read".into()),
+            _ => Self::Refused(UNREADABLE.into()),
         }
     }
 
@@ -913,6 +927,7 @@ impl Notice {
         match told {
             Ok(Ok(NodeAnswer::Space(answer))) => Self::of(*answer),
             Ok(Ok(NodeAnswer::NotAttached)) => Self::NotAttached,
+            Ok(Ok(NodeAnswer::Unreadable)) => Self::Refused(UNREADABLE.into()),
             Ok(Ok(NodeAnswer::Failed { reason, .. })) => Self::NotTold(reason),
             Ok(Err(err)) => Self::of_failure(&err),
             Err(_) => Self::no_answer(),
@@ -921,7 +936,7 @@ impl Notice {
 
     /// An answer that breaks the protocol is one, and does not say that the host follows.
     fn of_failure(err: &Error) -> Self {
-        if is_invalid_reply(err) {
+        if is_invalid_reply(err) || matches!(err, Error::RevisionMismatch { .. }) {
             Self::Refused(err.to_string())
         } else {
             Self::NotTold(err.to_string())

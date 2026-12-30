@@ -892,6 +892,19 @@ pub struct SpaceInitArgs {
 }
 
 impl SpaceCommand {
+    /// Whether the daemon that the command asks is that of a Node.
+    #[must_use]
+    pub fn is_for_node(&self) -> bool {
+        match self {
+            Self::Attach { .. } => true,
+            Self::Creds { action } => match action {
+                SpaceCredsCommand::Sync(args) => args.node.is_some(),
+                SpaceCredsCommand::Revoke { node, .. } => node.is_some(),
+            },
+            _ => false,
+        }
+    }
+
     /// The Space that the command is about, if a daemon of this host could know it.
     #[must_use]
     pub fn space(&self) -> Option<&str> {
