@@ -4,9 +4,9 @@
 //! and the bytes of each file in the order of the index.
 
 use super::{
-    index::LibraryIndex,
+    index::{canonical_json, IndexedFile, IndexedServer, LibraryIndex},
     limits::{LIBRARY_BUNDLE_BYTES_MAX, LIBRARY_INDEX_BYTES_MAX},
-    names::SkillName,
+    names::{LibraryServerName, SkillName},
     skill::{self, SKILL_FILE},
 };
 use crate::config_invalid;
@@ -24,6 +24,14 @@ pub struct Library {
     /// Where the contents of each file are in the bundle, in the order of the index.
     ranges: Vec<Range<usize>>,
     digest: Blake3Digest,
+}
+
+/// What the digest of a server covers, apart from the contents of the files.
+#[derive(Serialize)]
+struct ServerDefinition<'a> {
+    entry: &'a IndexedServer,
+    /// Every file of its plugin, in the order of the index.
+    files: Vec<&'a IndexedFile>,
 }
 
 /// Size and digest of a bundle.
@@ -156,6 +164,36 @@ impl Library {
     #[must_use]
     pub fn digest(&self) -> &Blake3Digest {
         &self.digest
+    }
+
+    /// The digest of the whole definition of one server, or `None` if there is none of this name.
+    ///
+    /// It is that of a small bundle: the length of the definition as four bytes, big-endian, the
+    /// definition as canonical JSON, and the bytes of each file of the plugin. Nothing else of the
+    /// Library changes it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::ConfigInvalid`] if the definition cannot be written as JSON.
+    pub fn server_digest(&self, name: &LibraryServerName) -> Result<Option<Blake3Digest>> {
+        let Some(entry) = self.index.servers.get(name) else {
+            return Ok(None);
+        };
+        let prefix = entry.plugin.as_ref().map(|it| format!("plugins/{it}/"));
+        let is_own = |path: &str| prefix.as_ref().is_some_and(|it| path.starts_with(it));
+        let files = self.index.files.iter();
+        let json = canonical_json(&ServerDefinition {
+            entry,
+            files: files.filter(|file| is_own(&file.path)).collect(),
+        })?;
+        let length = u32::try_from(json.len()).map_err(|_| too_large())?;
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&length.to_be_bytes()).update(json.as_bytes());
+        for (_, contents) in self.files().filter(|(path, _)| is_own(path)) {
+            hasher.update(contents);
+        }
+        let digest = hasher.finalize();
+        Ok(Some(Blake3Digest::from_bytes(digest.as_bytes())))
     }
 
     /// Size and digest of the bundle.

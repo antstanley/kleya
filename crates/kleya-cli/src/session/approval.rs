@@ -1,20 +1,22 @@
 //! Whether an approval in advance allows one delivery without a question, or why not.
 
-use super::{now_unix, plan::HOUR_SECONDS, Result};
+use super::{now_unix, plan::HOUR_SECONDS, servers::ToServers, Result};
 use crate::{
     caller::Kleya,
-    creds::{utc_minutes, SecretApproval, SecretInfo, SecretStore, Standing},
+    creds::{utc_minutes, SecretApproval, SecretInfo, SecretStore, ServerDigests, Standing},
+    launch_rest::operand,
 };
 use kleya_core::{limits::SECRET_COPY_HOURS, remote::Enrollment, Error};
+use node_core::library::LibraryServerName;
 use std::fmt;
 
 /// What is to happen with a secret, as far as an approval depends on it.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Use {
+pub(super) struct Use<'a> {
     /// How this machine came to trust the Node. `None` if the receiver is this machine itself.
     pub enrollment: Option<Enrollment>,
-    /// Whether MCP servers of a Library get it.
-    pub for_servers: bool,
+    /// The MCP servers that get it. `None` for programs.
+    pub servers: Option<ToServers<'a>>,
     /// Life of the copy in a daemon. `None` for the programs of one command.
     pub copy_hours: Option<u64>,
     /// Unix time at which that copy ends, once it is settled.
@@ -24,7 +26,6 @@ pub(super) struct Use {
 /// Why a person has to be asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Reason {
-    Servers,
     ThisMachine,
     EnrolledByHand,
     LongCopy,
@@ -36,6 +37,15 @@ pub(super) enum Reason {
     /// The clock was set back after the end of the copy was settled.
     SetBack,
     Ended(u64),
+    /// The approval is for programs, and servers would get the secret.
+    OnlyPrograms,
+    /// The approval is for servers, and programs would get the secret.
+    OnlyServers,
+    /// The approval is for servers, and not for all of these as they are now.
+    OtherServers {
+        changed: Vec<LibraryServerName>,
+        added: Vec<LibraryServerName>,
+    },
 }
 
 /// No approval covers a delivery.
@@ -49,9 +59,6 @@ pub(super) struct NotCovered {
 impl fmt::Display for Reason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Servers => {
-                f.write_str("an approval covers programs, and not the MCP servers of a Library")
-            }
             Self::ThisMachine => f.write_str("an approval covers Nodes, and not this machine"),
             Self::EnrolledByHand => f.write_str(
                 "the Node was enrolled by hand, and an approval covers only those that this \
@@ -76,15 +83,30 @@ impl fmt::Display for Reason {
                  last longer than the {SECRET_COPY_HOURS} hours that an approval covers"
             ),
             Self::Ended(at) => write!(f, "its approval ended at {}", utc_minutes(*at)),
+            Self::OnlyPrograms => f.write_str(
+                "its approval is for programs, and not for the MCP servers of a Library",
+            ),
+            Self::OnlyServers => f.write_str(
+                "its approval is for the MCP servers of a Library, and not for programs",
+            ),
+            Self::OtherServers { changed, added } => {
+                let changed = changed
+                    .iter()
+                    .map(|name| format!("the server '{name}' has changed since it was approved"));
+                let added = added
+                    .iter()
+                    .map(|name| format!("the server '{name}' is not in its approval"));
+                f.write_str(&changed.chain(added).collect::<Vec<_>>().join(", and "))
+            }
         }
     }
 }
 
 impl NotCovered {
-    /// What the operator can do about it.
-    pub(super) fn way_out(&self, info: &SecretInfo) -> String {
+    /// What the operator can do about it, for the servers of `library` if there is one.
+    pub(super) fn way_out(&self, info: &SecretInfo, library: Option<&str>) -> String {
         let one = match self.reason {
-            Reason::Servers | Reason::ThisMachine | Reason::EnrolledByHand => {
+            Reason::ThisMachine | Reason::EnrolledByHand => {
                 return "The operator can repeat the command at a terminal".to_owned();
             }
             Reason::LongCopy => {
@@ -97,10 +119,15 @@ impl NotCovered {
             Reason::NotUsed(_) | Reason::OtherValue | Reason::NotYet | Reason::Ended(_) => {
                 "a new one"
             }
+            Reason::OnlyPrograms | Reason::OnlyServers | Reason::OtherServers { .. } => {
+                "a new one, which replaces it,"
+            }
         };
+        let library = library.map(|it| format!(" --library {}", operand(it)));
         format!(
-            "The operator can give {one} at a terminal: {Kleya} creds approve {}",
-            info.name
+            "The operator can give {one} at a terminal: {Kleya} creds approve {}{}",
+            info.name,
+            library.unwrap_or_default()
         )
     }
 }
@@ -119,7 +146,7 @@ struct Found {
 pub(super) fn check(
     store: &SecretStore,
     infos: &[SecretInfo],
-    what: Use,
+    what: Use<'_>,
 ) -> Result<Vec<std::result::Result<u64, NotCovered>>> {
     let found: Vec<Found> = infos.iter().map(|info| look_up(store, info)).collect();
     // After the files, so that one of them is not from a time that this command has not seen yet.
@@ -146,7 +173,7 @@ fn look_up(store: &SecretStore, info: &SecretInfo) -> Found {
 fn decide(
     info: &SecretInfo,
     found: &Found,
-    what: Use,
+    what: Use<'_>,
     now: u64,
 ) -> std::result::Result<u64, NotCovered> {
     let refuse = |reason| {
@@ -156,9 +183,6 @@ fn decide(
         })
     };
     // First what no approval could change.
-    if what.for_servers {
-        return refuse(Reason::Servers);
-    }
     match what.enrollment {
         None => return refuse(Reason::ThisMachine),
         Some(Enrollment::Fingerprint) => return refuse(Reason::EnrolledByHand),
@@ -182,27 +206,58 @@ fn decide(
     }
     let copy_max = now.saturating_add(SECRET_COPY_HOURS * HOUR_SECONDS);
     match approval.standing(current, now) {
-        Standing::InForce if what.copy_until.is_some_and(|until| until > copy_max) => {
-            refuse(Reason::SetBack)
-        }
-        Standing::InForce => Ok(approval.expires),
-        Standing::OtherValue => refuse(Reason::OtherValue),
-        Standing::NotYet => refuse(Reason::NotYet),
-        Standing::Ended => refuse(Reason::Ended(approval.expires)),
+        Standing::InForce => {}
+        Standing::OtherValue => return refuse(Reason::OtherValue),
+        Standing::NotYet => return refuse(Reason::NotYet),
+        Standing::Ended => return refuse(Reason::Ended(approval.expires)),
     }
+    let wanted = what.servers.map(|it| it.of(&info.name));
+    if let Some(reason) = for_others(approval.servers(), wanted.as_ref()) {
+        return refuse(reason);
+    }
+    if what.copy_until.is_some_and(|until| until > copy_max) {
+        return refuse(Reason::SetBack);
+    }
+    Ok(approval.expires)
+}
+
+/// Why an approval for the servers `approved` is not for `wanted`. `None` if it covers each of
+/// them, or if both are `None`, which means programs.
+fn for_others(approved: Option<&ServerDigests>, wanted: Option<&ServerDigests>) -> Option<Reason> {
+    let (approved, wanted) = match (approved, wanted) {
+        (None, None) => return None,
+        (None, Some(_)) => return Some(Reason::OnlyPrograms),
+        (Some(_), None) => return Some(Reason::OnlyServers),
+        (Some(approved), Some(wanted)) => (approved, wanted),
+    };
+    assert!(!wanted.is_empty(), "every secret is there for a server");
+    let (mut changed, mut added) = (Vec::new(), Vec::new());
+    for (name, digest) in wanted {
+        match approved.get(name) {
+            Some(same) if same == digest => {}
+            Some(_) => changed.push(name.clone()),
+            None => added.push(name.clone()),
+        }
+    }
+    let is_covered = changed.is_empty() && added.is_empty();
+    (!is_covered).then_some(Reason::OtherServers { changed, added })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::creds::{store_tests, SecretFingerprint};
+    use crate::{
+        creds::{store_tests, SecretFingerprint},
+        session::{needs_of, servers::tests::library},
+    };
+    use kleya_core::Blake3Digest;
 
     const GIVEN: u64 = 1_000_000;
     const HOUR: u64 = 3_600;
     const ENDS: u64 = GIVEN + 12 * HOUR;
-    const TO_LAUNCHED: Use = Use {
+    const TO_LAUNCHED: Use<'_> = Use {
         enrollment: Some(Enrollment::Secret),
-        for_servers: false,
+        servers: None,
         copy_hours: None,
         copy_until: None,
     };
@@ -226,7 +281,7 @@ mod tests {
         }
     }
 
-    fn why(info: &SecretInfo, found: &Found, what: Use, now: u64) -> Reason {
+    fn why(info: &SecretInfo, found: &Found, what: Use<'_>, now: u64) -> Reason {
         decide(info, found, what, now).unwrap_err().reason
     }
 
@@ -275,13 +330,8 @@ mod tests {
             copy_hours,
             ..TO_LAUNCHED
         };
-        let to_servers = Use {
-            for_servers: true,
-            ..TO_LAUNCHED
-        };
         let by_hand = of(Some(Enrollment::Fingerprint), None);
         for (what, reason) in [
-            (to_servers, Reason::Servers),
             (of(None, None), Reason::ThisMachine),
             (by_hand, Reason::EnrolledByHand),
             (of(Some(Enrollment::Secret), Some(25)), Reason::LongCopy),
@@ -290,7 +340,9 @@ mod tests {
                 let refused = decide(&info("a"), &found, what, GIVEN).unwrap_err();
                 assert_eq!(refused.reason, reason);
                 assert_eq!(refused.was_approved, was_approved);
-                assert!(!refused.way_out(&info("a")).contains("approve"));
+                assert!(!refused
+                    .way_out(&info("a"), Some("team"))
+                    .contains("approve"));
             }
         }
         assert_eq!(
@@ -334,7 +386,112 @@ mod tests {
             text,
             "its approval counts as none: '/x/npm.json' is not used"
         );
-        let way_out = refused.way_out(&info("a"));
+        let way_out = refused.way_out(&info("a"), None);
         assert!(way_out.ends_with("a new one at a terminal: kleya creds approve npm"));
+        let way_out = refused.way_out(&info("a"), Some("-my team/x"));
+        let command = "kleya creds approve npm --library './-my team/x'";
+        assert!(way_out.ends_with(command), "{way_out}");
+    }
+
+    /// Servers with these definitions, all of which get `npm`.
+    fn servers(definitions: &[(&str, char)]) -> ServerDigests {
+        let of = |(name, digit): &(&str, char)| {
+            let digest = Blake3Digest::new(digit.to_string().repeat(64)).unwrap();
+            (LibraryServerName::new(*name).unwrap(), digest)
+        };
+        definitions.iter().map(of).collect()
+    }
+
+    #[test]
+    fn an_approval_for_servers_covers_these_as_they_were_and_nothing_else() {
+        let names = |names: &[&str]| -> Vec<_> {
+            let names = names.iter();
+            names
+                .map(|it| LibraryServerName::new(*it).unwrap())
+                .collect()
+        };
+        let others = |changed: &[&str], added: &[&str]| {
+            Some(Reason::OtherServers {
+                changed: names(changed),
+                added: names(added),
+            })
+        };
+        let approved = servers(&[("docs", '1'), ("search", '2')]);
+        for (wanted, expected) in [
+            (&[("docs", '1'), ("search", '2')][..], None),
+            // Fewer servers do not matter.
+            (&[("docs", '1')], None),
+            (&[("search", '2')], None),
+            (&[("docs", '2')], others(&["docs"], &[])),
+            (&[("docs", '1'), ("web", '1')], others(&[], &["web"])),
+            (&[("web", '1')], others(&[], &["web"])),
+            (
+                &[("docs", '3'), ("search", '1'), ("web", '1')],
+                others(&["docs", "search"], &["web"]),
+            ),
+        ] {
+            let wanted = servers(wanted);
+            assert_eq!(for_others(Some(&approved), Some(&wanted)), expected);
+        }
+        let reason = others(&["docs"], &["web"]).unwrap().to_string();
+        assert_eq!(
+            reason,
+            "the server 'docs' has changed since it was approved, and the server 'web' is not in \
+             its approval"
+        );
+        assert_eq!(for_others(None, None), None);
+        let only = for_others(Some(&approved), None);
+        assert_eq!(only, Some(Reason::OnlyServers));
+        assert_eq!(
+            for_others(None, Some(&approved)),
+            Some(Reason::OnlyPrograms)
+        );
+    }
+
+    #[test]
+    fn servers_change_nothing_about_the_other_rules() {
+        const COPY: u64 = SECRET_COPY_HOURS * HOUR;
+        let mcp = serde_json::json!({"docs": {
+            "url": "https://mcp.example.com", "bearer": {"credential": "npm"},
+        }});
+        let library = library(&mcp);
+        let needs = needs_of(&library).unwrap();
+        let to = ToServers {
+            library: "team",
+            needs: &needs,
+        };
+        let what = Use {
+            servers: Some(to),
+            copy_hours: Some(SECRET_COPY_HOURS),
+            copy_until: Some(GIVEN + COPY),
+            ..TO_LAUNCHED
+        };
+        let mut found = approved();
+        assert_eq!(why(&info("a"), &found, what, GIVEN), Reason::OnlyPrograms);
+        found.approval = Ok(Some(
+            serde_json::from_value(serde_json::json!({
+                "version": "1", "fingerprint": "a".repeat(16), "given": GIVEN, "expires": ENDS,
+                "servers": to.of(&store_tests::name("npm")),
+            }))
+            .unwrap(),
+        ));
+        assert_eq!(decide(&info("a"), &found, what, GIVEN), Ok(ENDS));
+        let of = |what, now| why(&info("a"), &found, what, now);
+        assert_eq!(of(TO_LAUNCHED, GIVEN), Reason::OnlyServers);
+        assert_eq!(why(&info("b"), &found, what, GIVEN), Reason::OtherValue);
+        assert_eq!(of(what, GIVEN - 1), Reason::NotYet);
+        assert_eq!(of(what, ENDS), Reason::Ended(ENDS));
+        let with = |enrollment, copy_hours, copy_until| Use {
+            enrollment,
+            copy_hours: Some(copy_hours),
+            copy_until: Some(copy_until),
+            ..what
+        };
+        let launched = Some(Enrollment::Secret);
+        let by_hand = with(Some(Enrollment::Fingerprint), 24, GIVEN);
+        assert_eq!(of(by_hand, GIVEN), Reason::EnrolledByHand);
+        assert_eq!(of(with(launched, 25, GIVEN), GIVEN), Reason::LongCopy);
+        let late = with(launched, 24, GIVEN + COPY + 1);
+        assert_eq!(of(late, GIVEN), Reason::SetBack);
     }
 }

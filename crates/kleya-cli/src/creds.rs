@@ -10,7 +10,7 @@ mod status;
 mod store;
 mod value;
 
-pub use approvals::{SecretApproval, Standing};
+pub use approvals::{SecretApproval, ServerDigests, Standing};
 pub use deliveries::{DeliveredAs, Deliveries, SecretDelivery};
 pub use keychain::Keychain;
 pub use store::{SecretInfo, SecretStore};
@@ -50,11 +50,16 @@ pub async fn run(
             run_store(&name, variable.as_deref(), cfg, cancel).await
         }
         CredsCommand::Remove { name } => run_remove(&name),
-        CredsCommand::Approve { names, hours, end } => {
+        CredsCommand::Approve {
+            names,
+            hours,
+            library,
+            end,
+        } => {
             if end {
                 return approve::end(&names);
             }
-            approve::give(&names, hours, cfg, cancel).await
+            approve::give(&names, library.as_deref(), hours, cfg, cancel).await
         }
         CredsCommand::Status { name, json } => status::run(name.as_deref(), json, cfg),
     }
@@ -177,12 +182,14 @@ async fn run_store(
     let store = SecretStore::open_default()?;
     let value = enter_value(&name, cancel).await?;
     let now = session::now_unix()?;
-    let was_approved = approved_until(&store, &name, now).is_some();
+    let ended = approval_in_force(&store, &name, now);
     let info = store.store(&name, variable, value, now)?;
-    if was_approved {
+    if let Some(ended) = ended {
+        // Its file does not say which Library it was.
+        let servers = ended.servers().map_or("", |_| " --library <LIBRARY>");
         output::hint(format_args!(
             "the approval of {name} has ended, because it was for the value before. To approve \
-             this one: {Kleya} creds approve {name}"
+             this one: {Kleya} creds approve {name}{servers}"
         ));
     }
     output::line(format_args!(
@@ -193,12 +200,12 @@ async fn run_store(
     Ok(0)
 }
 
-/// Until when `name` is approved, if it is at `now`. What cannot be read approves nothing.
-fn approved_until(store: &SecretStore, name: &SecretName, now: u64) -> Option<u64> {
+/// The approval of `name` that counts at `now`. What cannot be read approves nothing.
+fn approval_in_force(store: &SecretStore, name: &SecretName, now: u64) -> Option<SecretApproval> {
     let info = store.info(name).ok()??;
     let approval = store.approval(name).ok()??;
     let standing = approval.standing(Some(&info.fingerprint), now);
-    (standing == Standing::InForce).then_some(approval.expires)
+    (standing == Standing::InForce).then_some(approval)
 }
 
 /// Ask for a value, or read it from stdin. An end of the session of the terminal counts as an

@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     bus::KleyadBus,
-    creds::{DeliveredAs, SecretStore},
+    creds::{DeliveredAs, SecretInfo, SecretStore, ServerDigests},
 };
 use kleya_core::{util::shell_word, Blake3Digest, Error, SecretName};
 use kleya_ipc::HostBinding;
@@ -47,6 +47,8 @@ const SHOWN_CHARS_MAX: usize = 256;
 #[derive(Debug, Clone)]
 pub struct Need<'a> {
     name: &'a LibraryServerName,
+    /// Of the whole definition of the server.
+    digest: Blake3Digest,
     credential: ServerCredential<'a>,
     /// Its command or URL, as the operator reads it.
     shown: String,
@@ -61,10 +63,17 @@ pub struct Need<'a> {
 pub(crate) fn needs_of(library: &Library) -> Result<Vec<Need<'_>>> {
     let mut needs = Vec::new();
     for (name, entry) in &library.index().servers {
-        for credential in entry.server.credentials(name)? {
+        let credentials = entry.server.credentials(name)?;
+        if credentials.is_empty() {
+            continue;
+        }
+        let digest = library.server_digest(name)?;
+        let digest = digest.ok_or_else(|| io("a server was left out"))?;
+        for credential in credentials {
             check_variable(name, &credential)?;
             needs.push(Need {
                 name,
+                digest: digest.clone(),
                 credential,
                 shown: shown(&entry.server),
             });
@@ -145,6 +154,48 @@ impl Need<'_> {
     }
 }
 
+/// The servers among `needs` that get the secret `secret`, each with the digest of its definition.
+pub(crate) fn servers_with(needs: &[Need<'_>], secret: &SecretName) -> ServerDigests {
+    let own = needs.iter().filter(|need| need.secret() == secret);
+    own.map(|need| (need.name.clone(), need.digest.clone()))
+        .collect()
+}
+
+/// One line for each server that gets one of `secrets`: name, fingerprint and server.
+pub(crate) fn table_of_servers<'s>(
+    secrets: impl Iterator<Item = &'s SecretInfo>,
+    needs: &[Need<'_>],
+) -> Vec<String> {
+    let secrets: Vec<_> = secrets.collect();
+    let width = secrets.iter().map(|it| it.name.as_str().len()).max();
+    let width = width.unwrap_or(0);
+    let rows = secrets.iter().flat_map(|info| {
+        let own = needs.iter().filter(|need| *need.secret() == info.name);
+        let (name, print) = (info.name.as_str(), &info.fingerprint);
+        own.map(move |need| format!("  {name:width$}  {print}  for {}", need.server()))
+    });
+    let mut rows: Vec<String> = rows.collect();
+    // A server can use one secret twice.
+    rows.dedup();
+    debug_assert!(rows.len() >= secrets.len());
+    rows
+}
+
+/// The servers of a Library as the receivers of stored secrets.
+#[derive(Debug, Clone, Copy)]
+pub struct ToServers<'a> {
+    /// The Library, as the operator named it.
+    pub library: &'a str,
+    pub needs: &'a [Need<'a>],
+}
+
+impl ToServers<'_> {
+    /// The servers that get the secret `name`.
+    pub(super) fn of(&self, name: &SecretName) -> ServerDigests {
+        servers_with(self.needs, name)
+    }
+}
+
 /// Values for the servers of one Library, which the operator has agreed to send to one Node.
 pub(crate) struct ForServers<'a> {
     store: &'a SecretStore,
@@ -152,6 +203,7 @@ pub(crate) struct ForServers<'a> {
     packet: LibraryPacket,
     stored: Vec<StoredUse>,
     copy_hours: Option<u64>,
+    to: ToServers<'a>,
 }
 
 impl<'a> ForServers<'a> {
@@ -159,8 +211,9 @@ impl<'a> ForServers<'a> {
     pub(crate) fn issue(
         consented: &Consented<'_, 'a>,
         library: &Library,
-        needs: &[Need<'_>],
+        to: ToServers<'a>,
     ) -> Result<Self> {
+        let needs = to.needs;
         let (all, expires) = consented.values()?;
         let mut stored = Vec::new();
         let mut packet = LibraryPacket {
@@ -190,6 +243,7 @@ impl<'a> ForServers<'a> {
             packet,
             stored,
             copy_hours: consented.copy_hours(),
+            to,
         })
     }
 
@@ -204,7 +258,7 @@ impl<'a> ForServers<'a> {
         check_size(&request)?;
         let outgoing = Outgoing {
             stored: &self.stored,
-            for_servers: true,
+            servers: Some(self.to),
             copy_hours: self.copy_hours,
             expires,
         };

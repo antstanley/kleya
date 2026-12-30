@@ -4,19 +4,30 @@
 use super::{
     files::{self, at, invalid, read_private},
     store::FileVersion,
-    SecretFingerprint, SecretInfo, SecretStore,
+    utc_minutes, SecretFingerprint, SecretInfo, SecretStore,
 };
 use crate::bindings::write_private_atomic;
-use kleya_core::{limits::APPROVAL_HOURS_MAX, model::primitives::SecretName, Error, Result};
-use serde::{Deserialize, Serialize};
+use kleya_core::{
+    limits::APPROVAL_HOURS_MAX, model::primitives::SecretName, sources::unique_map, Blake3Digest,
+    Error, Result,
+};
+use node_core::library::{limits::LIBRARY_SERVERS_MAX, LibraryServerName};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::{
+    collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
 };
 
 const HOUR_SECONDS: u64 = 60 * 60;
 /// Longest file of an approval.
-const FILE_BYTES_MAX: usize = 1_024;
+const FILE_BYTES_MAX: usize = 8_192;
+/// Longest entry of a server in it: the name, the digest and what JSON needs around them.
+const SERVER_BYTES_MAX: usize = 32 + 64 + 6;
+const _: () = assert!(LIBRARY_SERVERS_MAX * SERVER_BYTES_MAX + 1_024 <= FILE_BYTES_MAX);
+
+/// MCP servers, and the digest of the whole definition of each.
+pub type ServerDigests = BTreeMap<LibraryServerName, Blake3Digest>;
 
 /// `creds/approvals/<name>.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,6 +40,25 @@ pub struct SecretApproval {
     given: u64,
     /// Unix time from which the approval does not count any more.
     pub expires: u64,
+    /// The only receivers of the secret, which are servers of a Library. Without it, programs are.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "some_servers"
+    )]
+    servers: Option<ServerDigests>,
+}
+
+/// Refuse `null` and a name that is there twice, so that no file is read as one for more.
+fn some_servers<'de, D: Deserializer<'de>>(
+    from: D,
+) -> std::result::Result<Option<ServerDigests>, D::Error> {
+    let raw: BTreeMap<String, Blake3Digest> = unique_map(from)?;
+    let named = raw.into_iter().map(|(name, digest)| {
+        let name = LibraryServerName::new(name).map_err(serde::de::Error::custom)?;
+        Ok((name, digest))
+    });
+    named.collect::<std::result::Result<_, _>>().map(Some)
 }
 
 /// What an approval is worth at some time.
@@ -43,8 +73,14 @@ pub enum Standing {
 }
 
 impl SecretApproval {
-    /// Approve the value that `info` describes, from `now` on.
-    pub(super) fn new(info: &SecretInfo, hours: u64, now: u64) -> Result<Self> {
+    /// Approve the value that `info` describes, from `now` on: for `servers` and nothing else, or
+    /// for programs.
+    pub(super) fn new(
+        info: &SecretInfo,
+        servers: Option<ServerDigests>,
+        hours: u64,
+        now: u64,
+    ) -> Result<Self> {
         if !(1..=APPROVAL_HOURS_MAX).contains(&hours) {
             return Err(invalid(format!(
                 "--hours takes 1 to {APPROVAL_HOURS_MAX} hours"
@@ -55,13 +91,30 @@ impl SecretApproval {
             fingerprint: info.fingerprint.clone(),
             given: now,
             expires: now.saturating_add(hours * HOUR_SECONDS),
+            servers,
         };
         assert!(approval.is_valid());
         Ok(approval)
     }
 
-    /// Whether its length is one that the operator can have agreed to.
+    /// The servers that may get the secret. `None` if it is for programs, and for no server.
+    #[must_use]
+    pub const fn servers(&self) -> Option<&ServerDigests> {
+        self.servers.as_ref()
+    }
+
+    /// Its end, and the servers if it is for some, as in `until 2026-12-26 19:12 UTC for the
+    /// server docs`.
+    pub(super) fn shown(&self) -> String {
+        shown(self.expires, self.servers.iter().flat_map(BTreeMap::keys))
+    }
+
+    /// Whether its length and its servers are some that the operator can have agreed to.
     fn is_valid(&self) -> bool {
+        let count = self.servers.as_ref().map(BTreeMap::len);
+        if count.is_some_and(|count| !(1..=LIBRARY_SERVERS_MAX).contains(&count)) {
+            return false;
+        }
         let length = self.expires.checked_sub(self.given);
         length.is_some_and(|it| (HOUR_SECONDS..=APPROVAL_HOURS_MAX * HOUR_SECONDS).contains(&it))
     }
@@ -79,6 +132,20 @@ impl SecretApproval {
         } else {
             Standing::InForce
         }
+    }
+}
+
+/// The end of an approval, and its servers if it is for some.
+pub(super) fn shown<'a>(
+    expires: u64,
+    servers: impl Iterator<Item = &'a LibraryServerName>,
+) -> String {
+    let names: Vec<_> = servers.map(LibraryServerName::as_str).collect();
+    let until = format!("until {}", utc_minutes(expires));
+    match names.len() {
+        0 => until,
+        1 => format!("{until} for the server {}", names[0]),
+        _ => format!("{until} for the servers {}", names.join(", ")),
     }
 }
 
@@ -210,7 +277,7 @@ mod tests {
 
         fn approve(&self, raw: &str) -> SecretInfo {
             let info = self.put(raw);
-            let approval = SecretApproval::new(&info, 12, NOW).unwrap();
+            let approval = SecretApproval::new(&info, None, 12, NOW).unwrap();
             self.store.approve(&name(raw), &approval).unwrap();
             info
         }
@@ -242,7 +309,7 @@ mod tests {
             (169, false),
             (u64::MAX, false),
         ] {
-            let approval = SecretApproval::new(&info, hours, NOW);
+            let approval = SecretApproval::new(&info, None, hours, NOW);
             assert_eq!(approval.is_ok(), is_allowed, "{hours}");
             if let Ok(approval) = approval {
                 assert_eq!(approval.expires - NOW, hours * HOUR_SECONDS);
@@ -290,6 +357,16 @@ mod tests {
             with("given", (NOW + 2 * HOUR_SECONDS).into()),
             with("given", (-1).into()),
             with("nodes", "all".into()),
+            // None of these may be taken for an approval for programs.
+            with("servers", serde_json::Value::Null),
+            with("servers", serde_json::json!({})),
+            with("servers", serde_json::json!(["docs"])),
+            with("servers", serde_json::json!({"docs": "abc"})),
+            with("servers", serde_json::json!({"Docs": "a".repeat(64)})),
+            with("servers", serde_json::json!({"docs": "a".repeat(64)})).replace(
+                "{\"docs\"",
+                &format!("{{\"docs\":\"{}\",\"docs\"", "b".repeat(64)),
+            ),
             format!("{}{}", file(HOUR_SECONDS), " ".repeat(FILE_BYTES_MAX)),
         ] {
             write(&bad);
@@ -299,6 +376,47 @@ mod tests {
             lab.approve("npm");
             assert_eq!(lab.standing("npm"), Some(Standing::InForce));
         }
+    }
+
+    #[test]
+    fn an_approval_names_1_to_32_servers() {
+        let lab = Lab::new();
+        let info = lab.put("npm");
+        let of = |count: usize| -> ServerDigests {
+            // As long as a name can be.
+            let name = |at| LibraryServerName::new(format!("s{at:031}")).unwrap();
+            let digest = Blake3Digest::new("a".repeat(64)).unwrap();
+            (0..count).map(|at| (name(at), digest.clone())).collect()
+        };
+        for count in [1, 31, 32] {
+            let approval = SecretApproval::new(&info, Some(of(count)), 1, NOW).unwrap();
+            lab.store.approve(&name("npm"), &approval).unwrap();
+            let read = lab.store.approval(&name("npm")).unwrap().unwrap();
+            assert_eq!(read, approval);
+            assert_eq!(read.servers().unwrap().len(), count);
+        }
+        let mut file = serde_json::to_value(lab.store.approval(&name("npm")).unwrap()).unwrap();
+        file["servers"] = serde_json::to_value(of(33)).unwrap();
+        fs::write(path_of(&lab.root, &name("npm")), file.to_string()).unwrap();
+        lab.refusal("npm");
+    }
+
+    #[test]
+    fn an_approval_for_servers_names_them() {
+        let lab = Lab::new();
+        let info = lab.put("npm");
+        let shown = |names: &[&str]| {
+            let digest = Blake3Digest::new("a".repeat(64)).unwrap();
+            let names = names.iter().map(|it| LibraryServerName::new(*it).unwrap());
+            let servers: ServerDigests = names.map(|it| (it, digest.clone())).collect();
+            let servers = Some(servers).filter(|it| !it.is_empty());
+            SecretApproval::new(&info, servers, 1, NOW).unwrap().shown()
+        };
+        let until = "until 1970-01-12 14:46 UTC";
+        assert_eq!(shown(&[]), until);
+        assert_eq!(shown(&["docs"]), format!("{until} for the server docs"));
+        let both = format!("{until} for the servers docs, search");
+        assert_eq!(shown(&["search", "docs"]), both);
     }
 
     #[test]
