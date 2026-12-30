@@ -12,11 +12,15 @@
 - **A spot Node that AWS took back is named as such.** If a command loses its connection to a Node, `kleya` asks the provider once what became of it, and the message says that the Node was stopped or terminated, and whether its spot capacity was taken back. Update `kleya` together with `kleya-node-aws`: an older `kleya` cannot read an answer about such a Node.
 - **The hint for a Node that does not answer names its provider**, as in `kleya list --provider aws`. Without `default_provider` in the configuration, the command as printed before did not work.
 - **A launch says `the Node is still booting`** while the Node has not connected yet. Before, it said `no connection with the Node was reached in time`, which looked like an error in each launch that worked. If the Node never connects, the message at the end still has the reason.
+- **New Nodes get `jj` 0.48.0**, the version that Kleya is tested with. Before, a Node had whatever was newest on the day of its launch. On your own machine, your package manager decides as before.
 
 ### Spaces
 
 - **A message that asks for `kleya space attach` no longer hides that it replaces the last grant.** After an attach that leaves out a workspace, the hint is the whole command, with the `--ws` of the last grant too, if Kleya could verify that grant. It never suggests `--shared-write`. Everywhere else it says that every `--ws` has to be repeated. Before, whoever typed the command as printed took the other workspaces away from the Node.
 - **`jj` signs your commits in `kleya space exec`**, with the key of the workspace, when you push them. Until then they are unsigned. A commit gets a new ID when it is signed, and `jj sign` signs work that is never pushed. Your own settings of `jj` stay, except those for signing. See [Signing with `jj`](docs/spaces.md#signing-with-jj).
+- **An empty workspace says how to begin.** A new workspace is an empty directory, in which `git` and `jj` find no repository. `kleya space mount --ws`, `ws attach`, `attach`, `launch --space` and `node harness --space` now say so on stderr, with the command that helps.
+- **`kleya space ws attach <NAME> <WS> --from <REVISION>`** checks out a branch or commit in an empty workspace, ready for `jj`. [Begin with `jj`](docs/spaces.md#begin-with-jj) shows every line from a new Space to the first commit. It never removes or replaces a file of yours, also if it fails.
+- **`kleya space status` warns about a workspace with a repository of its own**, whose commits no other host sees. [Bring them over](docs/troubleshooting.md#a-workspace-has-a-repository-of-its-own). `--json` has the new field `checkouts`.
 - **`kleya space verify-commit` says that a commit is not signed.** Before, it said `instance not found: name=not found: 'gpgsig header'`. It now exits `2` for such a commit, and no longer `3`.
 
 ### Credentials

@@ -588,6 +588,8 @@ Shows Space name, `space_id`, mount state, mountpoint, online peer count, leased
 
 `store_dir=` is the directory that has the local store. If the [configuration](spaces.md#put-the-local-store-on-another-disk) names another one, `configured_store_dir=` shows it. `--json` always has both as `store_dir` and `configured_store_dir`. If the directory is not there, the command exits `2`.
 
+A line on stderr names each workspace that [has a repository of its own](troubleshooting.md#a-workspace-has-a-repository-of-its-own), whose commits no other host sees. `--json` has `checkouts` in place of that: the branch to begin at (`branch`) and the `workspaces` that are `empty` or have an `own-repository`. It is `null` if the Space is not mounted or `kleya-spaced` is older.
+
 One line for each workspace has its `state`, `unflushed_files`, `unflushed_bytes`, `last_flush` and `last_error`:
 
 | State | Meaning |
@@ -638,12 +640,15 @@ The place goes to stdout, and progress to stderr. `--json` prints `space_name`, 
 
 ```text
 kleya space ws attach <NAME> <WS> [--lease-mode strict|optimistic] [--takeover]
+                      [--from <REVISION>]
 kleya space ws flush <NAME> <WS>
 kleya space ws release <NAME> <WS>
 kleya space ws list <NAME> [--json]
 ```
 
 - `attach`: creates or leases `<WS>` (`--lease-mode` defaults to the mode with which the Space was last mounted or attached on this host, or else `strict`). `--takeover` takes the workspace from another host, for example one that is gone.
+- `attach --from <REVISION>`: also checks out a branch, tag or commit in the workspace, which must be empty. In a Space made for `jj`, as by default, the workspace is then [ready for `jj`](spaces.md#begin-with-jj), and needs `jj` 0.48.0 or newer. With `--vcs git`, it is on a new branch with the name of the workspace. Exits `2` if there is no such revision, the workspace has files, or the Space is not mounted here, and `74` if `git` or `jj` fails. If it fails or you interrupt it (`130`), what it has made is removed and the workspace stays attached. It never removes or replaces a file of yours.
+- `attach` without `--from` says on stderr if the workspace is empty, with the command that fills it. So do `kleya space mount --ws`, `kleya space attach`, `kleya launch --space` and `kleya node harness --space`.
 - `flush`: waits until every edit made so far is in the bucket. Edits are also [stored in the background](spaces.md#when-edits-are-stored), so this is only needed to be certain. If you interrupt it, it exits `130` and the flush goes on. Exits `74` if the edits cannot be stored, and `75` if another host has taken the workspace.
 - Ctrl-C while `attach` or `release` waits for `kleya-spaced` exits `130`. The daemon goes on, and `kleya space status` shows the result.
 - `release`: makes the workspace read-only, flushes its edits and releases the S3 lease. If it fails, the workspace is writable again and still held. Commits made here go with it, and the release fails if they cannot be stored. Names what a host that attaches the workspace does not get, such as a stash.

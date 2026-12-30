@@ -10,6 +10,7 @@ These come up most often:
 | A launch fails, or the Node is not ready | [Exit `8` and `6`](#bootstrap-readiness-timeout-exit-8-or-launch-wait-timeout-exit-6), [`secret enrollment needs`](#secret-enrollment-needs--exit-2), [no capacity or quota](#no-capacity-exit-71-or-quota-reached-exit-72) |
 | After an update, a Node has another version | [Revision mismatch](#revision-mismatch-between-kleya-and-kleya-noded-exit-74) |
 | `the AWS login has expired` for a Space | [Nothing complete from its bucket](#nothing-complete-from-its-bucket-since-) |
+| `not a git repository` in a workspace, or `The target repo already exists` | [The workspace has no checkout yet](#the-target-repo-already-exists-or-not-a-git-repository) |
 | A Space cannot be mounted | [Mounting a Space](#mounting-a-space-macos-and-linux) |
 | A Space is not there any more | [A Space is no longer mounted](#a-space-is-no-longer-mounted) |
 | A workspace is read-only, or exit `75` | [Another machine has your workspace](#exit-code-75-leasefenced-recovery) |
@@ -613,6 +614,45 @@ After a takeover, `kleya-spaced` switches the workspace read-only, stores your v
    Commits that this host has not stored yet go out with the next workspace that it attaches, so attach one and wait for `state=clean` in the `shared` line of `kleya space status <SPACE>`. See [Getting edits back from a quarantine](spaces.md#getting-edits-back-from-a-quarantine) for what happens to each file, to commits, and to quarantines of a host that is gone.
 
 If `restore` exits `74`, its message says what is missing: the restored files are not in the bucket yet, so keep the quarantine until `kleya space ws flush` succeeds; or its commits and artifacts are not all shown, so repeat the command once the named problem is solved; or the content of a file is gone from the bucket. In that case, look for it in `ws/.quarantine/` on the host that made the edits before you delete anything.
+
+### `The target repo already exists`, or `not a git repository`
+
+`git status` in a workspace says `not a git repository`, or `jj git init` in `repo/` says `The target repo already exists`. The workspace is still empty: a checkout is missing. This makes one, from the branch `main`:
+
+```bash
+kleya space ws attach <SPACE> <WS> --from main
+```
+
+Do not run `jj git init` in `repo/`, or in an empty workspace. In a new Space there is no `main` yet, so [make the first commit](spaces.md#begin-with-jj).
+
+- **`no revision '...'`:** the Space has no such branch, tag or commit. `git -C ~/space/<SPACE>/repo branch -a` lists the branches.
+- **`could not be read within 60 seconds`:** this host cannot reach the bucket, or is still reading. Look at `last_error` in the `shared` line of `kleya space status <SPACE>`, and repeat the command.
+- **`is attached and has files`:** `--from` never writes over files. Move them away first, including those whose names begin with a dot.
+- **`has files that the checkout did not make`:** the checkout has failed and is removed, and somebody has written files into the workspace meanwhile. They are still there. Move them away before you repeat the command.
+- **`is not jj 0.48.0 or newer`, or `jj is not installed`:** install a newer `jj`, or use the Git command in the message.
+- **`unknown repository extension found: relativeworktrees`:** your `git` is older than 2.48. Install a newer one. On a Mac, `brew install git` does that.
+- **`is a missing but already registered worktree`:** somebody has deleted the files of the workspace together with its `.git`. Run `git -C ~/space/<SPACE>/repo worktree prune`, and repeat the command.
+
+### A workspace `has a repository of its own`
+
+Somebody has run `git init`, `git clone` or `jj git init` in an empty workspace. The commits there are not in the repository of the Space, so no other host shows them. If that is what you want, ignore the line in `kleya space status`.
+
+To bring the commits into the Space, give your work a bookmark, fetch it, move the old files away, and check it out again. For the workspace `agent-1` of the Space `work`:
+
+```bash
+cd ~/space/work/ws/agent-1
+jj bookmark create rescued -r @
+cd ~/space/work/repo
+git fetch ../ws/agent-1 rescued:rescued
+mkdir ~/agent-1-old
+find ../ws/agent-1 -mindepth 1 -maxdepth 1 -exec mv {} ~/agent-1-old/ ';'
+kleya space ws attach work agent-1 --from rescued
+```
+
+- **Without `jj`**, commit everything, and run `git branch rescued` in place of the line with `jj`.
+- **If `git fetch` says that `../ws/agent-1` does not appear to be a git repository**, the repository of `jj` is not colocated. Run `jj git export` in the workspace, and then `git fetch ../ws/agent-1/.jj/repo/store/git rescued:rescued` in `repo/`.
+- **Other branches** come over in the same way, each with its name in place of `rescued`.
+- Delete `~/agent-1-old` once you have everything. It also has the files that Git ignores.
 
 ### `jj may hide commits`, or files disappeared after a `jj` command
 
