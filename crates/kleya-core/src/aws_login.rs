@@ -71,7 +71,7 @@ impl Look {
         let Some(end) = first_object(&text) else {
             return Self::Damaged(text);
         };
-        if !text[end..].iter().all(u8::is_ascii_whitespace) {
+        if !text[end..].iter().all(is_json_space) {
             return Self::Damaged(text);
         }
         let until = Fields::of(&text[..end]).and_then(|fields| fields.until());
@@ -115,9 +115,14 @@ impl Fields {
     }
 }
 
+/// Whether `byte` may stand beside a JSON object. Others do not, such as a form feed.
+const fn is_json_space(byte: &u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
+}
+
 /// Where the JSON object ends with which `text` begins.
 fn first_object(text: &[u8]) -> Option<usize> {
-    let start = text.iter().position(|byte| !byte.is_ascii_whitespace())?;
+    let start = text.iter().position(|byte| !is_json_space(byte))?;
     if text[start] != b'{' {
         return None;
     }

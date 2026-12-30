@@ -107,13 +107,14 @@ fn a_login_lasts_only_if_it_ends_after_the_limit() {
 #[test]
 fn only_one_json_object_is_whole() {
     let look = |text: &str| Look::of(Zeroizing::new(text.as_bytes().to_vec()));
-    let spaced = format!(" \n{WHOLE}\n");
+    let spaced = format!(" \n\t{WHOLE}\r\n");
     for whole in [WHOLE, OVER, "{}", r#"{"a":[1,{"b":"}"}]}"#, &spaced] {
         assert!(matches!(look(whole), Look::Whole { .. }), "{whole}");
     }
+    let fed = format!("{WHOLE}\u{c}");
     let (rest, two) = (format!("{WHOLE}0Z\"}}"), format!("{WHOLE}{WHOLE}"));
     let cut = &WHOLE[..WHOLE.len() - 1];
-    for damaged in ["", " ", "[]", "3", "null", cut, &rest, &two] {
+    for damaged in ["", " ", "[]", "3", "null", cut, &rest, &two, &fed] {
         assert!(matches!(look(damaged), Look::Damaged(_)), "{damaged}");
     }
     // The end is known only if it is a time.
