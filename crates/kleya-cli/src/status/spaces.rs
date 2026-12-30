@@ -527,6 +527,7 @@ mod tests {
                 is_configured,
                 mountpoint: None,
                 form: facts.form(),
+                runs_ours: true,
             },
             now: NOW,
         };

@@ -115,6 +115,8 @@ async fn the_format_is_raised_before_a_grant_or_the_grant_is_refused() {
                 }
                 None if before.is_some() => {
                     has(&out, &["is older than what the Space is used with"]);
+                    // What helps if its access has ended while edits were waiting.
+                    has(&out, &["repeat it with --offline"]);
                 }
                 _ => assert!(!out.stderr.contains("outdated"), "{case}"),
             }
@@ -263,10 +265,19 @@ async fn the_status_on_this_host_names_the_commands_for_it() {
     }));
     let daemon = local_daemon(&bench.machine, status.unwrap());
     let out = bench.machine.run(&["status", "alpha"]).await.exits(0);
-    daemon.abort();
     assert!(out.stdout.contains("shared state=outdated"), "{out:#?}");
     let ends = "kleya space unmount alpha --offline, and mount it again\n";
     assert!(out.stdout.contains(ends), "{out:#?}");
+
+    // A Node cannot mount the Space itself, so only its owner can run what helps.
+    std::fs::remove_file(bench.machine.path("spaces/alpha.json")).unwrap();
+    let out = bench.machine.run(&["status", "alpha"]).await.exits(0);
+    daemon.abort();
+    assert!(!out.stdout.contains("mount it again"), "{out:#?}");
+    let commands =
+        "run on the machine of its owner: `kleya cap update spaces --node <NODE>`, then \
+                    `kleya node exec <NODE> -- kleya space unmount alpha --offline`";
+    assert!(out.stdout.contains(commands), "{out:#?}");
 }
 
 /// What each host says about its `kleya-spaced`. One from before format 2 says nothing, and gets

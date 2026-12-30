@@ -66,15 +66,21 @@ pub fn local_daemon(machine: &Machine, answer: SpaceIpcResponse) -> tokio::task:
     let spaces = CapabilityName::new("spaces").unwrap();
     let path = capability_socket_path(&machine.path("run"), &spaces, "alpha").unwrap();
     let listener = PrivateUnixListener::bind(path).unwrap();
+    let no_mount = SpaceIpcResponse::Error {
+        code: SpaceIpcErrorCode::Invalid,
+        reason: "this Space has no mount".into(),
+    };
     tokio::spawn(async move {
         loop {
             let mut stream = listener.accept().await;
             let request: SpaceIpcRequest = read_frame(&mut stream).await.unwrap();
-            assert!(matches!(
-                request,
-                SpaceIpcRequest::RefreshAccess { .. } | SpaceIpcRequest::Status { .. }
-            ));
-            write_frame(&mut stream, &answer).await.unwrap();
+            let answer = match &request {
+                SpaceIpcRequest::RefreshAccess { .. } | SpaceIpcRequest::Status { .. } => &answer,
+                // `status` asks for them afterwards, and does without.
+                SpaceIpcRequest::Checkouts { .. } => &no_mount,
+                _ => panic!("unexpected request {request:?}"),
+            };
+            write_frame(&mut stream, answer).await.unwrap();
         }
     })
 }

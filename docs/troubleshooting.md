@@ -908,6 +908,10 @@ A saved access record is damaged, too large or of another Space. The message nam
 - **`<name>.access`**, on a machine with the root key: do not delete it at once. Follow [A damaged local copy](spaces.md#a-damaged-local-copy).
 - **`access.signed`**, in the state directory of a host's `kleya-spaced`: delete it and attach the Space on that host again. The host then accepts the record in the bucket.
 
+### `the saved format record '...' cannot be used`
+
+`format.signed` in the state directory of `kleya-spaced` is damaged, or of an earlier Space with the same name. It says up to which [format](spaces.md#update-the-hosts-of-a-space) the Space is used. Delete the file that the message names, and repeat the command: this host then goes by the record in the bucket. If you are not sure that the Kleya on this host is the newest one that uses the Space, update it first.
+
 ### `no last good lease is known`
 
 A revoked host has replaced the lease of a workspace after it was revoked, and the access record does not say which lease was the last good one.
@@ -972,7 +976,7 @@ Your edits are not yet safely in the bucket. They are kept on this host. In a mo
 `kleya` and the `kleya-spaced` of the Space are of different versions, and one of them does not know what the other has sent. Most often you have run `kleya update` while the Space was mounted: the mount goes on with the program that it was started with. Most commands work all the same, and only this one does not. Your edits are safe.
 
 - **On your machine,** end the programs that use the mount, run `kleya space unmount <NAME>`, and mount the Space again with the options that you used before.
-- **For a Node,** run the three commands of the message on your machine. They send the new program to the Node, unmount the Space there and attach it again. The new attach replaces the last grant, so repeat each `--ws`, or `--shared-write`. The program has to be built for the Node, so the first command fails from a Mac to a Node with Linux. Let [the Node download it](getting-started.md#6-update-kleya) instead, and go on with the second.
+- **For a Node,** run the three commands of the message on your machine. They send the new program to the Node, unmount the Space there and attach it again. The new attach replaces the last grant, so repeat each `--ws`, or `--shared-write`. The program has to be built for the Node. If your machine is a Mac and the Node runs Linux, the first command makes [the Node download it](getting-started.md#6-update-kleya) instead. Use that one as well if the two have different processors.
 - **If the message says that what was asked may have been done,** look before you repeat the command, for example with `kleya space status <NAME>`.
 - **If it still fails after a new mount,** your `kleya` is the older one. Run `kleya update`.
 
@@ -981,12 +985,12 @@ Your edits are not yet safely in the bucket. They are kept on this host. In a mo
 Another host stores shared data that the `kleya-spaced` of this host does not know. This one could damage it, so it neither stores nor takes shared branches, artifacts and `shared/` any more. Your edits and commits are kept, and [your workspaces go on](spaces.md#update-the-hosts-of-a-space).
 
 - **On your machine,** run `kleya update`, then the `kleya space unmount` of the message, and mount the Space again. If the message has `--offline`, shared changes wait on this host: a plain `unmount` fails until they are stored, and `--offline` keeps them here for the next mount. Never use `--discard` instead.
-- **For a Node,** run the commands of the message on your machine. They are those of [the entry above](#kleya-spaced-of-space--is-of-build--exit-74).
+- **For a Node,** run the commands of the message on your machine. They are those of [the entry above](#kleya-spaced-of-space--is-of-build--exit-74). A message that you read on the Node itself says so too, because only the machine of the owner can attach the Space again.
 - `kleya space ws attach` of a workspace that another host stored and `kleya space quarantine restore` end with this message and exit `2`. They work after the update.
 
 ### `is older than what the Space is used with ... It got no access` (exit `2`)
 
-The Space has a newer format, and the `kleya-spaced` that you wanted to give access is of `v0.1.0-rc.9` or older. It would not notice that it is outdated, and could damage shared branches. Run the commands of the message, which update it. Nothing was changed.
+The Space has a newer format, and the `kleya-spaced` that you wanted to give access is of `v0.1.0-rc.9` or older. It would not notice that it is outdated, and could damage shared branches. Run the commands of the message, which update it. If the access of that host has ended while edits were waiting there, it refuses the `unmount`. Repeat it with `--offline`, which keeps the edits for the next mount. Never use `--discard` instead. Nothing was changed.
 
 ### `is newer than this kleya and stores data of format ...` (exit `2`)
 

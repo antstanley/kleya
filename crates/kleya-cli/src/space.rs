@@ -8,8 +8,8 @@ use crate::interrupt::in_thread;
 use crate::{
     bindings::{read_bounded_file, read_private_secret_file},
     bus::{
-        ask_space, invalid_reply, is_invalid_reply, name_of_node, resolve_bin_dir,
-        resolve_runtime_paths, KleyadBus, NODE_SPACED, SPACE_REPLY,
+        ask_space, invalid_reply, is_invalid_reply, resolve_bin_dir, resolve_runtime_paths,
+        KleyadBus, NODE_SPACED, SPACE_REPLY,
     },
     caller::Kleya,
     cap::{map_core_error, REMOTE_FAILURE, REMOTE_KLEYAD},
@@ -91,6 +91,7 @@ mod unmount;
 
 pub(crate) use access::Change;
 use access::INTERRUPTED;
+pub(crate) use builds::Program;
 use checkout::Checkouts;
 pub(crate) use exec::Terminal;
 pub(crate) use grants::{attach_new_node, enter_on_node, Scope, DEFAULT_WORKSPACE};
@@ -1009,9 +1010,7 @@ fn check_can_copy(
         AttachHost::Local { .. } => {
             format!("`{Kleya} update` and `{Kleya} space unmount {space}`")
         }
-        AttachHost::Node(binding) => {
-            builds::replacement_on_node(space, &name_of_node(&binding.host_id))
-        }
+        AttachHost::Node(binding) => builds::replacement_on_node(space, binding),
     };
     Err(Error::ConfigInvalid {
         reason: format!(
@@ -1208,7 +1207,7 @@ async fn ask_space_on_node(
     Ok(match answer {
         Ok(answer) => match read_node_answer(answer.frame) {
             NodeAnswer::Space(answer) => {
-                NodeAnswer::Space(Box::new(builds::answer_of_node(space, binding, *answer)))
+                NodeAnswer::Space(Box::new(builds::answer_of(space, Some(binding), *answer)))
             }
             answer => answer,
         },
@@ -1470,7 +1469,12 @@ pub(crate) async fn send_local_space_ipc(
             let text = enter::not_served(&space);
             Err(Error::Io(io::Error::new(err.kind(), text)))
         }
-        answer => answer,
+        Ok(answer) => Ok(builds::answer_of(
+            &parse_space_name(space_name)?,
+            None,
+            answer,
+        )),
+        Err(err) => Err(err),
     }
 }
 
@@ -1494,7 +1498,7 @@ async fn send_remote_space_ipc(
                 parse_space_name(space_name)?,
                 read_space_reply(&payload_b64),
             );
-            let answer = answer.map(|it| builds::answer_of_node(&space, binding, it));
+            let answer = answer.map(|it| builds::answer_of(&space, Some(binding), it));
             builds::explained_answer(&space, Some(binding), answer, cancel).await
         }
         CoreFrame::Error { code, reason } => Err(map_core_error(code, &reason)),

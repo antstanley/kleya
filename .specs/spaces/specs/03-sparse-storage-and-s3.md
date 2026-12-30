@@ -334,7 +334,7 @@ A host with an unlimited grant publishes the [shared slices](02-namespace-and-vc
 | Higher than the record, and not higher than that of this `kleya` | Raises the record to it |
 | Not higher than the record | Leaves the record. If the daemon is outdated, the grant is signed all the same, because edits wait there, and stderr says what [`status`](06-ipc-and-daemon.md#kleya-space-command-mapping) says |
 | Higher than that of this `kleya` | Signs no grant and exits `2`: this `kleya` has to be updated first. Otherwise a Node could name any number and stop all other hosts |
-| None, and the Space has a record | Signs no grant and exits `2`, with the command that updates that daemon. It would not notice that it is outdated |
+| None, and the Space has a record | Signs no grant and exits `2`, with the commands that update that daemon. It would not notice that it is outdated. Without a live grant it refuses a plain `unmount` while edits wait, so the message names `--offline` too |
 
 The same is done for `kleya` itself before a worker command that stores signed records, which are `recover` with a repair, `revoke` and `rotate-keys`. The worker reads the record and writes it with `If-Match` or `If-None-Match: "*"`, reads it back as [every other](#authority-of-stored-records), and after a `412` begins again. If that fails, the command ends with `Io` (74), and nothing was signed.
 
@@ -344,7 +344,7 @@ In an [empty prefix](#s3-prefix-layout) the worker stores nothing and answers wi
 
 - Each pass over the shared slices reads the roots and lists what else it needs, then reads this record, with `If-None-Match`, so an unchanged one costs one small request. After a `412` for a root both are read again. A call in `shared/` that replaces the `coord` root does the same if the root is not the one of the last pass.
 - An attach of a workspace that this host does not hold, a takeover and the restore of a quarantine read it after the lease or the record.
-- Whoever meets a record or snapshot that is missing, cannot be read or does not verify reads it before anything is repaired, replaced or deleted for that reason. This holds for a root, for a claim that would be written over, and for `gc` and `recover`. If the Space has a higher format, the object is newer and not damaged.
+- Whoever meets a record or snapshot that is missing, cannot be read or does not verify reads it before anything is repaired, replaced or deleted for that reason. This holds for a root, for a claim that would be written over, and for `gc` and `recover`. An attach that cannot read `manifest.sealed` reads it too, and then fails with the message of an outdated host. If the Space has a higher format, the object is newer and not damaged.
 
 A host without a mount and one with a local copy follow the same rules.
 

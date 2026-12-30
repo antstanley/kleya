@@ -12,7 +12,7 @@ use super::{
 use crate::{
     bus::{state_at, BusFailure, KleyadBus, RemoteAnswer, RuntimePaths, LOCAL_REVISION},
     caller::Kleya,
-    space::read_space_reply,
+    space::{read_space_reply, Program},
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use kleya_core::{
@@ -412,6 +412,7 @@ fn report_space(
         is_configured: asker.configured.contains(space),
         mountpoint: None,
         form: facts.form(),
+        runs_ours: Program::of(&paired.name, paired.binding.node_kind).runs_ours,
     };
     Judge {
         host,

@@ -75,7 +75,9 @@ pub(super) async fn prepare_grant(
         (Verdict::Unaware, _) => Err(Error::ConfigInvalid {
             reason: format!(
                 "{} is older than what the Space is used with, whose shared branches and files it \
-                 could damage. It got no access. To give it the new one{}",
+                 could damage. It got no access. To give it the new one{}. If the unmount is \
+                 refused because edits wait, repeat it with --offline, which keeps them there for \
+                 the next mount",
                 update.daemon(),
                 update.commands()
             ),
