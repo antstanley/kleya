@@ -423,6 +423,12 @@ The Node may be starting, stopped or gone. The other lines are complete all the 
 - If it was ended without `kleya`, for example a spot instance that was taken back, remove its record with `kleya terminate dev-3` and the `--region` and `--profile` of its launch. For a Node that you enrolled by hand, use `kleya node revoke dev-3`, which cannot be undone. Until then, `kleya status` exits with `74` or `1`.
 - `does not accept this host` means that the Node is paired with another machine, or no longer with this one. Pair it again with [`kleya node enroll`](cli-reference.md#kleya-node-enroll).
 
+### `kleya status` says `how full its disk and memory are`
+
+The Node answered and its `kleya-noded` did not, or not in time. Everything else in the output counts. Run `kleya status dev` again. If it stays so, look at the log of the daemon with `kleya node exec dev -- journalctl -u kleya-noded -n 50`. That command needs the same daemon. If it does not answer either, the daemon or the whole Node hangs: use the console of your provider, or another login that you have there, and run `sudo systemctl restart kleya-noded`. This ends the programs that `kleya` has started on the Node.
+
+If only `how full its volumes are` is unknown, a disk of the Node does not answer, for example a network disk whose server is gone. `kleya node exec dev -- df` shows which one, or waits for it too.
+
 ### LAN / loopback peer dialing
 
 When testing or running Nodes on a private network without public iroh discovery/relays, supply direct address hints:

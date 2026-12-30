@@ -220,7 +220,7 @@ This asks your own machine and every Node that you have paired, at the same time
 problem	dev	space 'work': access ends in 1h 40m. Before that, run kleya space attach work --node dev with every --ws, or the --shared-write, that it should have
 unknown	dev-3	did not answer within 15 s. It may be starting, stopped or gone. 'kleya list --provider aws' shows its state. 'kleya terminate dev-3 --provider aws' with the --region and --profile of its launch removes the record if it is gone, and asks before it ends one that is not
 host	this-host	ok	disk 61%	memory 48%	load 2.1/10	-
-host	dev	problem	-	-	-	-
+host	dev	problem	disk 61%	memory 71%	load 14.2/16	3 sessions
 host	dev-3	unknown	-	-	-	-
 space	this-host	work	9h 5m left	main clean
 space	dev	work	1h 40m left	api pending 3 files, web clean
@@ -228,7 +228,9 @@ space	dev	work	1h 40m left	api pending 3 files, web clean
 
 Below that is a line for each host, and one for each Space on it with the time until its access ends and its workspaces. The command exits `0` if all is well, `1` if something needs attention, and `74` if nothing does but something could not be asked. A Node that does not answer holds up none of the others, and the command takes about 15 seconds then.
 
-- **Disk, memory and load** are those of the machine on which you run the command. For those of a Node, run it there: `kleya node exec dev -- kleya status`. This needs a `kleya` on the Node. Only the disks of the home directory and of `/tmp` are measured, and not another one on which you [keep the local store of a Space](spaces.md#put-the-local-store-on-another-disk).
+- **Disk, memory and load** are those of each machine. If a limit for memory applies to the programs on it, as on every Node that `kleya launch` starts, `memory` is the share of that limit. Only the disks of the home directory and of `/tmp` are measured, and not another one on which you [keep the local store of a Space](spaces.md#put-the-local-store-on-another-disk).
+- **The last column** counts the programs that `kleya node exec`, `kleya node harness` and `kleya connect` have started on the Node and that still run. It is `idle` if there is none, and `-` for your own machine. No program is named.
+- **Credentials of a Library** that end within two hours, or have ended, are a problem of their Node. [Send new ones](library.md#send-credentials-to-a-node), or take them back with `kleya library creds revoke --node dev`.
 - **Some Nodes only:** `kleya status dev dev-2`.
 - **More than 16 Nodes** are asked in turns, so it can take 15 seconds for each 16 that do not answer.
 - **Do not take it as proof.** A Node reports about itself. Before you delete something, look at the Node or let `kleya terminate` unmount its Spaces.
