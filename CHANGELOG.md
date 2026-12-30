@@ -37,6 +37,7 @@
 
 ### Fixed: Spaces
 
+- **On a Mac, `jj` no longer adds files such as `._README.md`** to your commits. macOS keeps extended attributes in them. `jj` now leaves out what `repo/.git/info/exclude` names, as Git does, in every workspace and from the first command on. Unmount a Space and mount it again after the update. Commits that have such files already stay as they are: [take the files out](docs/troubleshooting.md#files-_name-are-in-a-commit).
 - **Tags and remote-tracking refs such as `origin/main` follow a workspace to its next host.** Before, a bookmark that you had pushed with `jj`, or a tag, was deleted in `jj` after the move. No other host sees them. If the next host has another tag of the same name, both are kept. **Update all hosts of a Space:** one with an earlier version still leaves them behind. See [Commits of other hosts](docs/spaces.md#commits-of-other-hosts).
 - `git fsck` no longer says `missing tree 4b825dc6…` on a host that has taken over a workspace with a `jj` repository. No file of yours was missing.
 - The operations of `jj` arrive together with the branches and tags that they name, also if `kleya-spaced` is killed meanwhile.

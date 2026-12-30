@@ -272,8 +272,12 @@ async fn a_link_in_the_state_of_a_worktree_does_not_move() {
         .await;
     b.sh("cd ws/agent-1; echo two > two.txt; git add .; git commit -qm two")
         .await;
-    b.prints("find repo/.git -type l | wc -l | tr -d ' '", "0")
-        .await;
+    // The only one is what the host has made itself.
+    b.prints(
+        "find repo/.git -type l",
+        "repo/.git/worktrees/agent-1/info/exclude",
+    )
+    .await;
     b.stop().await;
     a.stop().await;
 }

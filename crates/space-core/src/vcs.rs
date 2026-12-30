@@ -39,6 +39,20 @@ pub fn canonical_worktree_backpointer(workspace: &WorkspaceName) -> String {
 /// Canonical `commondir` content stored inside `repo/.git/worktrees/<ws>/commondir`.
 pub const CANONICAL_WORKTREE_COMMONDIR: &str = "../..\n";
 
+/// Where `jj` looks for ignored names in the directory `repo/.git/worktrees/<ws>/`, if its
+/// repository points to the worktree. Git reads the file of the repository in every worktree.
+pub const WORKTREE_EXCLUDE: &str = "info/exclude";
+/// Target of the link that every host makes there: `info/exclude` of the repository.
+pub const WORKTREE_EXCLUDE_TARGET: &str = "../../../info/exclude";
+
+/// Whether a link to `target` at `path` in the Space is the one that every host makes itself.
+#[must_use]
+pub fn is_worktree_exclude_link(path: &str, target: &str) -> bool {
+    let below = path.strip_prefix("repo/.git/worktrees/");
+    let file = below.and_then(|path| path.split_once('/'));
+    target == WORKTREE_EXCLUDE_TARGET && file.is_some_and(|(_, file)| file == WORKTREE_EXCLUDE)
+}
+
 /// Rewrite any absolute mount-root prefix written by older Git clients inside `ws/<ws>/.git`
 /// into the portable relative form `gitdir: ../../repo/.git/worktrees/<ws>\n`.
 #[must_use]
@@ -359,6 +373,25 @@ fn value_and_comment(line: &[u8]) -> (Option<Vec<u8>>, &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_link_of_a_worktree_is_one_that_a_host_makes_itself() {
+        let link = "repo/.git/worktrees/dev/info/exclude";
+        assert!(is_worktree_exclude_link(link, WORKTREE_EXCLUDE_TARGET));
+        assert!(!is_worktree_exclude_link(link, "../../info/exclude"));
+        for path in [
+            "repo/.git/worktrees/info/exclude",
+            "repo/.git/worktrees/dev/logs/info/exclude",
+            "repo/.git/worktrees/dev/info/exclude/x",
+            "repo/.git/info/exclude",
+            "ws/dev/.git/worktrees/dev/info/exclude",
+        ] {
+            assert!(
+                !is_worktree_exclude_link(path, WORKTREE_EXCLUDE_TARGET),
+                "{path}"
+            );
+        }
+    }
 
     #[test]
     fn versions_are_read_as_jj_prints_them() {

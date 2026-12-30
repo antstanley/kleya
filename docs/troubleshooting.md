@@ -682,6 +682,20 @@ jj rebase -s @ -d rescued               # put your current work on top of it
 
 `jj op restore` brings them back too, but it also takes everything out of the workspace that you have done since.
 
+### Files `._<name>` are in a commit
+
+On a Mac, an earlier version of Kleya let `jj` add the files in which macOS keeps [extended attributes](spaces.md#extended-attributes-on-macos), such as `._README.md`. Git left them out. The present version leaves them out with `jj` too, but `jj` goes on with a file that a commit has already, and Kleya changes no commit of yours. To take them out, mount the Space with the present version, and run this in the workspace:
+
+```bash
+cd ~/space/work/ws/agent-1
+jj file untrack 'glob:**/._*'
+jj commit -m "chore: remove attribute files of macOS"
+```
+
+The files stay on your Mac, with the attributes. Earlier commits still have them. Then move your bookmark to the new commit, for example with `jj bookmark set main -r @-`. Do this in each branch that has such files, or merge the commit into it.
+
+If `jj` says that a file is `not ignored`, the Space is still mounted by the earlier version, the file is one that a `.gitignore` brings back, or `repo/.git/info/exclude` is a file of your own without the line `._*`. Add the line there, or to a `.gitignore`.
+
 ### `Ref was in a conflicted state from the last import`
 
 Two hosts have changed a branch, and `jj git export` does not write it until you have imported. Nothing is lost. Run `jj git import`, set the bookmark again and export. See [Merging a branch that has diverged](spaces.md#merging-a-branch-that-has-diverged).

@@ -12,6 +12,7 @@ mod conflicts;
 mod copied;
 mod divided;
 mod following;
+mod ignored;
 mod jj_files;
 mod jj_setting;
 pub(super) mod killed;

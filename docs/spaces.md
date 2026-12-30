@@ -210,7 +210,7 @@ macOS keeps extended attributes, such as Finder tags, in files named `._<name>`,
 - If it has the format of these files (AppleDouble), as in some archives from a Mac, it is never stored in the bucket, and `kleya space status` does not say so.
 - Several hosts can each create the same `._<name>` in `shared/` exclusively, so it does not work as a lock.
 
-**Git and `jj` do not add these files**, because `repo/.git/info/exclude` of a new Space repository names them. If you replace that file with your own, add the line `._*`. `git add -f` adds them all the same. In `repo/`, and in each `.git` and `.jj` in a workspace, `ls` does not show them, and you can remove a directory that has nothing else. In a bare repository of your own in a workspace, `git fsck` complains about them.
+**Git and `jj` do not add these files**, because `repo/.git/info/exclude` of a new Space repository names them. If you replace that file with your own, add the line `._*`. What you add there counts for Git and `jj` in every workspace on this host. `git add -f` adds the files all the same. If a commit of an earlier version has some, [take them out](troubleshooting.md#files-_name-are-in-a-commit). In `repo/`, and in each `.git` and `.jj` in a workspace, `ls` does not show them, and you can remove a directory that has nothing else. In a bare repository of your own in a workspace, `git fsck` complains about them.
 
 **If a command fails because of them:**
 

@@ -16,6 +16,7 @@ use super::{
     },
     bases_name,
     carried::{carried_name, is_carried, last_refs, Carried},
+    excludes::link_exclude,
     tools::{Before, RefEdit},
     trial::Trial,
     without_room, without_room_name, Copies, Unrestored,
@@ -984,6 +985,7 @@ fn put_pointers(
     change.put(&format!("{worktree}/gitdir"), file(&back))?;
     let common = file(CANONICAL_WORKTREE_COMMONDIR);
     change.put(&format!("{worktree}/commondir"), common)?;
+    link_exclude(change, worktree)?;
     if let Some(RefValue::Symbolic(name)) = &plan.checked_out {
         // Its operations are not in the contribution if all hosts have them.
         let is_jj = plan.is_jj || change.exists(&format!("ws/{}/.jj", plan.workspace))?;

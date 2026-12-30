@@ -106,6 +106,29 @@ fn what_was_copied_in_is_no_edit_and_is_not_read_again() {
     assert_eq!(copy.git("ws/dev", &["branch", "--show-current"]), "dev");
 }
 
+/// The mount makes such a link for `jj` in every worktree.
+#[test]
+fn a_link_in_a_worktree_comes_back_and_is_no_edit() {
+    let dir = disk_dir();
+    let mut copy = filled(dir.path());
+    let link = copy.at("repo/.git/worktrees/dev/info/exclude");
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    symlink("../../../info/exclude", &link).unwrap();
+    copy.settled_pass();
+    copy.assert_same();
+    let trees = [dev(), DiskTree::Repository];
+    for tree in &trees {
+        assert_eq!(copy.end(tree), [""; 0]);
+    }
+    copy.place(&DiskTree::Repository).unwrap();
+    copy.place(&dev()).unwrap();
+    let target = fs::read_link(&link).unwrap();
+    assert_eq!(target.to_str(), Some("../../../info/exclude"));
+    let report = copy.settled_pass();
+    assert_eq!((report.edits, report.edited.len()), (0, 0));
+    copy.git("ws/dev", &["fsck", "--strict"]);
+}
+
 /// A copy with nothing on the disk, whose store has two workspaces with a worktree each.
 fn two_worktrees(dir: &std::path::Path) -> Copy {
     let mut copy = Copy::with_repository(dir);
