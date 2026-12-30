@@ -143,3 +143,35 @@ async fn an_outdated_host_contributes_its_commits_and_publishes_them_after_an_up
     updated.stop().await;
     newer.stop().await;
 }
+
+/// Large files are fetched after a pass, and the workspace may have been stored anew by then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_outdated_host_fetches_no_large_object_that_a_pass_has_left() {
+    if !can_mount() {
+        return;
+    }
+    for is_outdated in [false, true] {
+        let mut lab = Lab::new(0xBA);
+        let (a, b) = (lab.host().await, lab.host().await);
+        a.attach("agent-1", false).await;
+        a.sh(GIT_REPOSITORY).await;
+        let bytes = CONTRIBUTED_OBJECT_MEMORY_BYTES + 1;
+        let big = format!("cd ws/agent-1; head -c {bytes} /dev/urandom > big; git add big");
+        a.sh(&format!("{big}; git commit -qm big")).await;
+        let oid = a.sh("git -C ws/agent-1 rev-parse HEAD:big").await;
+        a.publish("agent-1").await;
+        let daemon = b.daemon.daemon();
+        Box::pin(daemon.apply_contributions()).await;
+        if is_outdated {
+            lab.renew().await;
+        }
+        Box::pin(daemon.fetch_large_objects()).await;
+        let (directory, file) = oid.split_at(2);
+        let object = format!("repo/.git/objects/{directory}/{file}");
+        assert_eq!(b.served(&object).await.is_none(), is_outdated);
+        let is_shown = b.shared().await.state == SharedPublicationState::Outdated;
+        assert_eq!(is_shown, is_outdated);
+        a.stop().await;
+        b.stop().await;
+    }
+}

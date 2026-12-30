@@ -472,6 +472,67 @@ async fn an_outdated_host_without_shared_changes_unmounts_as_usual() {
     host.stop().await;
 }
 
+/// The state says that changes wait also before the next pass over the shared data, which holds them
+/// back: `kleya` names the command that keeps them by it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changes_wait_as_soon_as_a_host_knows_that_it_is_outdated() {
+    let lab = Lab::new(0xDA).await;
+    let (host, newer) = (lab.host().await, newer_host(&lab).await);
+    let theirs = released_by(&newer).await;
+    host.put("shared/plan", b"of the older").await;
+    raise(&lab, Some(NEWER)).await.unwrap();
+    // It has not looked at the shared data since, and learns of the format in another way.
+    let refused = invalid(host.attach(&theirs, false).await);
+    assert!(refused.contains("unmount alpha --offline"), "{refused}");
+    let shared = host.shared().await;
+    assert_eq!(shared.state, SharedPublicationState::Outdated);
+    assert!(shared.is_pending(), "{shared:?}");
+    stop_all([host, newer]).await;
+}
+
+/// A host whose grant is limited publishes nothing for all, but its commits and artifacts wait for
+/// the next flush all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_outdated_host_with_a_limited_grant_says_what_it_has_not_contributed() {
+    let lab = Lab::new(0xDB).await;
+    let host = lab.contributor().await;
+    host.hold(false).await;
+    host.put("artifacts/out", b"out").await;
+    raise(&lab, Some(NEWER)).await.unwrap();
+    assert!(host.try_exchange().await.is_err());
+    host.says_outdated().await;
+    assert!(host.shared().await.is_pending());
+    host.flush().await.unwrap();
+    host.says_outdated().await;
+    assert!(!host.shared().await.is_pending());
+    host.stop().await;
+}
+
+/// What an outdated host cannot read is newer. If it is the manifest, the Space cannot be attached
+/// there, and only an update helps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_attach_that_cannot_read_the_manifest_says_that_the_host_is_outdated() {
+    for is_outdated in [false, true] {
+        let lab = Lab::new(0xDC).await;
+        if is_outdated {
+            put_record(&lab, NEWER).await;
+        }
+        let any = PutCondition::Unconditional;
+        let put = lab
+            .disk
+            .put(s3_keys::manifest(), b"of a later format".into(), any);
+        put.await.unwrap();
+        let mut host = lab.idle_host().await;
+        host.spawn();
+        let SpaceIpcResponse::Error { reason, .. } = host.deliver_grant().await else {
+            panic!("attached without the manifest");
+        };
+        let says_so = reason.contains("this host is outdated");
+        assert_eq!(says_so, is_outdated, "{reason}");
+        host.stop().await;
+    }
+}
+
 /// A Node usually has a grant for its workspaces only. It publishes nothing for all, so its data
 /// is seen only where somebody looks at the workspace itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

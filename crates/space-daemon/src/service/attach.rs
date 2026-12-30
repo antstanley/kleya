@@ -344,9 +344,13 @@ impl SpaceDaemon {
         self.read_format(&source).await?;
         let subkeys = self.current_keys(&grant, subkeys, &followed)?;
         let store = Arc::clone(&source.store);
-        let settings = self.load_settings(&config, &subkeys, store.as_ref());
+        let settings = self.load_settings(&config, &subkeys, store.as_ref()).await;
+        if settings.is_err() {
+            // A manifest that this host cannot read may be newer, and the user has to hear that.
+            source.check_format().await?;
+        }
         Ok(Access {
-            settings: settings.await?,
+            settings: settings?,
             config,
             grant,
             subkeys,

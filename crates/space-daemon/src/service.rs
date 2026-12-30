@@ -606,7 +606,10 @@ impl SpaceDaemon {
             return answer;
         };
         if let Ok(attached) = self.lock_attached().await {
-            outdated.changes_wait = attached.local.store().edits()?.has_held_back();
+            // The refusal says more than why this cannot be read.
+            let durability = attached.durability(&BTreeSet::new(), &self.shared_reports());
+            outdated.changes_wait =
+                durability.is_ok_and(|durability| durability.status.shared.is_pending());
         }
         Err(SpaceError::Outdated(outdated))
     }

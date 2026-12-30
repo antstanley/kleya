@@ -509,6 +509,8 @@ impl SpaceDaemon {
         if !is_stored(named.digest()) {
             return Ok(None);
         }
+        // The workspace may have been stored anew, by a newer host, since the pass looked.
+        job.check_format().await?;
         let authority = job.authority();
         let trust = Trust::Named(&authority, &named);
         let source = self.snapshot_source(job).await;

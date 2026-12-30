@@ -346,7 +346,10 @@ impl Durability {
             },
         };
         if let Some(outdated) = &reports.outdated {
-            show_outdated(&mut status.shared, outdated, edits.has_held_back());
+            // The pass that holds the changes back may be still to come. A host with a limited grant
+            // holds nothing back, but a workspace may have commits to contribute.
+            let changes_wait = edits.has_held_back() || status.shared.is_pending();
+            show_outdated(&mut status.shared, outdated, changes_wait);
         }
         let must_retain = !leases.is_empty()
             || edits.unflushed().next().is_some()
