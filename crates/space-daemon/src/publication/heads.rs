@@ -10,7 +10,6 @@ use crate::{
         apply::{is_locked, locked_ref, pack_refs},
         repository::find,
         restore::{local_refs, operation_heads},
-        tools::check_jj,
         trial::Trial,
     },
     limits::{ANNOUNCED_REMOVALS_MAX, JJ_HEADS_MAX},
@@ -315,7 +314,7 @@ impl SliceJob {
         }
         // Users can have another `jj` than this process, or install it later. So these wait until
         // it can be asked, or until another host has merged them.
-        if let Err(reason) = check_jj().await? {
+        if let Err(reason) = self.applier.tools.check_jj().await? {
             if !is_merge {
                 return Ok(None);
             }

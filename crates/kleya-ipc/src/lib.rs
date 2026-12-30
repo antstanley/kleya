@@ -31,7 +31,7 @@ pub use protocol::{
     BusErrorCode, BusHello, BusRequest, BusResponse, CapabilityAuthPolicy, CapabilityDescriptor,
     CoreErrorCode, CoreFrame, CoreProofMode, EnrollOpenRequest, EnrollOpenResponse, HostBinding,
     HostBindingState, NodeKind, RemoteCoreOptions, RestartMode, StreamClaimToken, StreamDirection,
-    ENROLL_PROVIDER_PROTOCOL_V1,
+    ENROLL_PROVIDER_PROTOCOL_V1, PAIRING_NOT_PREPARED,
 };
 pub use socket::{
     claim_stream, close_inherited_fds, connect_verified, forbid_core_dumps, hide_memory,

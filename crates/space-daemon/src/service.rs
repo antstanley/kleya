@@ -420,6 +420,7 @@ impl SpaceDaemon {
         let access = saved_access_path(&options.state_dir, &options.space);
         let access = Arc::new(AccessFollower::new(access));
         let store_dir = StoreDir::new(&options.state_dir, &options.space);
+        let home = options.home_dir.clone();
         let host_files = HostFiles::new(options.cache_home.clone(), store_dir.clone());
         let leases = Arc::new(LeaseWatch::new(Arc::clone(&options.clock)));
         let store_clock = Arc::new(StoreClock::default());
@@ -450,7 +451,7 @@ impl SpaceDaemon {
             access,
             store_clock,
             repo_reader: Arc::default(),
-            contributions: Contributions::default(),
+            contributions: Contributions::new(home),
             publications: Publications::default(),
             flushes: Flushes::default(),
             copy_wanted: tokio::sync::Notify::new(),

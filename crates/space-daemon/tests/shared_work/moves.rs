@@ -2,7 +2,7 @@
 
 use super::*;
 use space_core::limits::FILE_NAME_BYTES_MAX;
-use std::{ffi::OsString, path::Path};
+use std::{ffi::OsString, os::unix::fs::PermissionsExt as _, path::Path};
 
 /// The repository of [`GIT_REPOSITORY`] in another workspace, with other commits and branches.
 fn repository_in(workspace: &str, branch: &str) -> String {
@@ -450,7 +450,31 @@ async fn operations_go_through_a_host_without_jj() {
         b.sh("echo two > ws/agent-1/two.txt").await;
         b.publish("agent-1").await;
         let left = b.shared().await.unpublished;
-        assert_eq!(left, ["jj: jj is not installed"]);
+        // A service manager starts the daemon without the `PATH` of its user. The one of Homebrew is
+        // found then, whose directories the group `admin` can write to.
+        let elsewhere = ["/opt/homebrew/bin/jj", "/usr/local/bin/jj"];
+        if elsewhere.iter().any(|jj| Path::new(jj).is_file()) {
+            assert_eq!(left, [""; 0]);
+        } else {
+            assert_eq!(left, ["jj: jj is not installed"]);
+            let bin = b.home().join(".cargo/bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let shared = std::fs::Permissions::from_mode(0o777);
+            std::fs::set_permissions(&bin, shared).unwrap();
+            let jj = std::env::split_paths(&path).map(|dir| dir.join("jj"));
+            let jj = jj.into_iter().find(|jj| jj.is_file()).unwrap();
+            std::os::unix::fs::symlink(jj, bin.join("jj")).unwrap();
+            b.sh("echo three > ws/agent-1/three.txt").await;
+            b.publish("agent-1").await;
+            let left = b.shared().await.unpublished;
+            assert!(left[0].contains(".cargo/bin/jj is not used"), "{left:?}");
+
+            let own = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(&bin, own).unwrap();
+            b.sh("echo four > ws/agent-1/four.txt").await;
+            b.publish("agent-1").await;
+            assert_eq!(b.shared().await.unpublished, [""; 0]);
+        }
         b.release("agent-1").await;
         std::env::set_var("PATH", path);
     }

@@ -14,6 +14,7 @@
 - **The help of `kleya launch --wait-bootstrap` says that the option changes nothing:** a launch with `--enrollment secret` waits until the Node is ready anyway, and one with `fingerprint` never does.
 - **A launch says `the Node is still booting`** while the Node has not connected yet. Before, it said `no connection with the Node was reached in time`, which looked like an error in each launch that worked. If the Node never connects, the message at the end still has the reason.
 - **New Nodes get `jj` 0.48.0**, the version that Kleya is tested with. Before, a Node had whatever was newest on the day of its launch. On your own machine, your package manager decides as before.
+- **A command that cannot finish an interrupted launch says why.** If your cloud provider gives no access, the message names the cause and what to repeat, `--profile` and `--region` of the launch. Before, it said `unauthorized on kleyad bus`. Long messages of a provider now keep their end, where the cause is.
 
 ### Spaces
 
@@ -27,6 +28,9 @@
 - **`kleya space exec` no longer calls an author invented that you gave to one program**, for example with `kleya node harness --space work --preset git`. The note comes only if the program gets an invented name or email, for the author or the committer.
 - **A command about a Space that is not mounted here says so,** with the name of the Space and `kleya space mount`. Before, `kleya space status` of an unknown Space printed only `No such file or directory (os error 2)`. The exit code is still `74`.
 - **A bucket that does not exist is an error for every command.** Reading one record of a Space from such a bucket looked as if only that record were missing, so a check could call a good commit not verified.
+- **A `kleya-spaced` that a signal ended is named as such.** Before, `kleya` said that the worker had sent an invalid response. On a Mac, the message after `SIGKILL` also says how to replace a program that was copied over an older one.
+- **`kleya space init --help` says which key stores `init` refuses.** Before, it said that `--key-store op` needs `--key-selector`, and `init` then refused `op` all the same. It now refuses `op` at once and says what to do.
+- **Prefetch no longer asks twice for a chunk that is on its way.** Sometimes a request was made for a chunk that another request already brought. It was then dropped, and up to 64 small chunks that it was to bring as well were asked for one by one.
 - **`kleya space exec` says which signal ended your program.** It now exits with 128 and the number of the signal, as a shell does, for example `137` for `SIGKILL`. Before, it was always `1`.
 - **`kleya space exec` leaves the terminal to your shell.** If a program in the background had to be stopped, `kleya` took the terminal from the shell, which then hung. Ctrl-C in a program also no longer prints `SIGINT received; cancelling outstanding work`.
 
@@ -63,6 +67,7 @@
 - **New hosts of a Space get all branches again.** Once a Space had many commits, `kleya` could list a Git pack in a way that hosts which joined later did not find it. They showed no branches at all, and every host said `clean`. Your data was in the bucket all the time. This heals by itself: a new host finds such a pack, and after the update a host with access to the whole Space lists it again for older ones. Unmount the Space and mount it again after the update.
 - **A host publishes what the shared data lacks.** If the host has commits that a shared branch needs and that are not in the bucket, it stores them, and says `unpublished=repo/` until that is done.
 - **`kleya space status` says `state=incomplete`** in place of `clean` if commits of shared branches are missing on this host, and what to do. `last_applied` stays at the time when everything was there, and `kleya status` reports a problem after five minutes. A script that waits for `clean` should end at `incomplete` too, because nothing of this host waits then. An older `kleya` cannot read the new state, so update your own machine before the Nodes. See [Troubleshooting](docs/troubleshooting.md#commits-of--are-missing-here-and-in-the-shared-data).
+- **`kleya-spaced` finds the `jj` in `~/.local/bin` and `~/.cargo/bin` for everything it does,** also when a service manager starts it, as on a Node. Before, it found it there for one setting only, and bookmarks and operations of `jj` did not reach the branches of other hosts. It passes over a directory of the Space itself and one that other users can write to, and `kleya space status` names it.
 - A copy of a diverged branch whose commits are missing no longer keeps other branches from moving.
 
 ### Fixed: Nodes

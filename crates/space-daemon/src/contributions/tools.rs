@@ -5,7 +5,7 @@
 //! user and without hooks, and see nothing of the environment of the daemon.
 
 use super::jj_setting::{may_ask, Unasked, NOT_INSTALLED};
-use crate::limits::{CONNECTIVITY_CHECKS_MAX, GIT_TIMEOUT, JJ_SETTING_PAUSE};
+use crate::limits::{CONNECTIVITY_CHECKS_MAX, GIT_TIMEOUT, JJ_LINKS_MAX, JJ_SETTING_PAUSE};
 use space_core::{
     limits::{JJ_VERSION_MIN, REPO_TOOL_OUTPUT_BYTES_MAX},
     model::WorkspaceName,
@@ -16,9 +16,10 @@ use space_core::{
 use space_nfs::beside_tasks;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::OsString,
+    ffi::OsStr,
     future::Future,
     io::ErrorKind,
+    os::unix::fs::{MetadataExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -78,6 +79,8 @@ impl Failed {
 /// How often it is made if it is not there afterwards. When the user changes settings at the same
 /// moment, one of the two changes can be lost.
 const SETTING_ATTEMPTS: usize = 2;
+/// A program that is not there.
+const NO_JJ: &str = "/nonexistent/jj";
 /// Where users have `jj`, below their home directory or not. A service manager starts the daemon
 /// without these in its `PATH`.
 const JJ_DIRS: [&str; 4] = [
@@ -199,6 +202,8 @@ pub struct RepoTools {
     in_use: Arc<MountUse>,
     /// Configuration directory of the `jj` that asks about operations.
     jj_config: Option<PathBuf>,
+    /// Home directory of the user, below which `jj` may be.
+    home: Option<PathBuf>,
     /// How long one command may take.
     limit: Duration,
     /// When the last one has to end.
@@ -261,7 +266,7 @@ fn is_not_installed(error: &SpaceError) -> bool {
 ///
 /// Its directory is never in the mount. This process waits until the new one has entered it, and
 /// the thread that waits may be the one that has to answer the kernel.
-fn plain_command(program: &str) -> Command {
+fn plain_command(program: impl AsRef<OsStr>) -> Command {
     let mut command = Command::new(program);
     command
         .env_clear()
@@ -276,13 +281,85 @@ fn plain_command(program: &str) -> Command {
     command
 }
 
-/// The `PATH` of this process, and then where `jj` usually is for a user with this `home`.
-fn path_with_jj(home: &Path) -> OsString {
+/// The `jj` on the `PATH` of this process, or else where it usually is for a user with this
+/// `home`. The error says why there is none to use.
+///
+/// The owner of the process has chosen its `PATH`. Only a directory in the Space at `mountpoint`
+/// does not count: other hosts can change what is in there, and the shell from which the daemon was
+/// started may have been in a project. Nobody has chosen the other directories, so one of them
+/// counts only if nobody else can put a program there.
+///
+/// This may wait for a disk, or for a mount that this process serves.
+fn find_jj(home: Option<&Path>, mountpoint: &Path) -> std::result::Result<PathBuf, String> {
+    let is_program = |file: &PathBuf| {
+        let found = std::fs::metadata(file);
+        found.is_ok_and(|found| found.is_file() && found.permissions().mode() & 0o111 != 0)
+    };
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let more = JJ_DIRS.iter().map(|dir| home.join(dir));
-    let dirs = std::env::split_paths(&path).chain(more);
-    // A directory whose name has a colon cannot be in it.
-    std::env::join_paths(dirs).unwrap_or(path)
+    let on_path = std::env::split_paths(&path).map(|dir| dir.join("jj"));
+    let mut on_path = on_path.filter(|jj| jj.is_absolute() && !jj.starts_with(mountpoint));
+    if let Some(jj) = on_path.find(is_program) {
+        return Ok(jj);
+    }
+    let home = home.unwrap_or(Path::new("/nonexistent"));
+    let mut refused = None;
+    for dir in JJ_DIRS.map(Path::new) {
+        // This leaves an absolute `dir` as it is.
+        let jj = home.join(dir).join("jj");
+        if !is_program(&jj) {
+            continue;
+        }
+        if is_only_ours(&jj) {
+            return Ok(jj);
+        }
+        refused.get_or_insert(jj);
+    }
+    Err(refused.map_or_else(
+        || NOT_INSTALLED.to_owned(),
+        |jj| {
+            let jj = jj.display();
+            format!("{jj} is not used, because other users can change it or a directory it is in")
+        },
+    ))
+}
+
+/// Whether only this user and root can change `program`, by the rules for `bin_dir`. It can be a
+/// link, as package managers make them. Then this holds for each link up to the file, because
+/// whoever can replace one of them chooses the program.
+fn is_only_ours(program: &Path) -> bool {
+    let mut at = program.to_owned();
+    for _ in 0..=JJ_LINKS_MAX {
+        let dir = at.parent().and_then(|dir| dir.canonicalize().ok());
+        let Some(dir) = dir.filter(|dir| dir.metadata().is_ok_and(|it| is_private(&it))) else {
+            return false;
+        };
+        let Ok(found) = at.symlink_metadata() else {
+            return false;
+        };
+        if !found.is_symlink() {
+            return found.is_file() && is_private(&found);
+        }
+        let Ok(target) = at.read_link() else {
+            return false;
+        };
+        at = dir.join(target);
+    }
+    false
+}
+
+/// Whether only this user and root can write to what `found` is about.
+fn is_private(found: &std::fs::Metadata) -> bool {
+    let owner = (found.uid(), nix::unistd::geteuid().as_raw());
+    may_be_trusted(owner, found.gid(), found.mode(), cfg!(target_os = "macos"))
+}
+
+/// Homebrew lets the group `admin` write to its directories. On a Mac, whoever is in it can become
+/// root, so it counts like root.
+fn may_be_trusted((owner, own): (u32, u32), group: u32, mode: u32, is_macos: bool) -> bool {
+    const ADMIN: u32 = 80;
+    let is_owner_trusted = owner == own || owner == 0;
+    let is_group_trusted = mode & 0o020 == 0 || (is_macos && group == ADMIN);
+    is_owner_trusted && is_group_trusted && mode & 0o002 == 0
 }
 
 /// The errors in what `jj` has printed, on one line and without the warnings before them.
@@ -517,15 +594,8 @@ async fn edit_file(
     Ok(tokio::fs::read(file).await?)
 }
 
-/// Whether the installed `jj` is recent enough. The inner error says why it cannot be used, and the
-/// outer one why that is not known now.
-///
-/// Older ones write absolute paths into a workspace.
-pub async fn check_jj() -> Result<std::result::Result<(), String>> {
-    check_version_of("jj").await
-}
-
-async fn check_version_of(program: &str) -> Result<std::result::Result<(), String>> {
+/// Whether `program` is a recent enough `jj`. See [`RepoTools::check_jj`].
+async fn check_version_of(program: impl AsRef<OsStr>) -> Result<std::result::Result<(), String>> {
     let mut command = plain_command(program);
     command.arg("--version");
     let finished = match run_elsewhere(command, b"").await {
@@ -574,8 +644,37 @@ impl RepoTools {
             mountpoint,
             in_use,
             jj_config: None,
+            home: None,
             limit,
             until: None,
+        }
+    }
+
+    /// The same tools, which also find a `jj` that the user with this home directory has there.
+    #[must_use]
+    pub fn with_home(mut self, home: Option<PathBuf>) -> Self {
+        self.home = home;
+        self
+    }
+
+    fn find_jj(&self) -> std::result::Result<PathBuf, String> {
+        beside_tasks(|| find_jj(self.home.as_deref(), &self.mountpoint))
+    }
+
+    /// The command `jj`. Without one, it fails as not installed.
+    fn jj_command(&self) -> Command {
+        // The name alone would be looked up again, also where it does not count.
+        plain_command(self.find_jj().unwrap_or_else(|_| NO_JJ.into()))
+    }
+
+    /// Whether the installed `jj` is recent enough. The inner error says why it cannot be used,
+    /// and the outer one why that is not known now.
+    ///
+    /// Older ones write absolute paths into a workspace.
+    pub async fn check_jj(&self) -> Result<std::result::Result<(), String>> {
+        match self.find_jj() {
+            Ok(jj) => check_version_of(jj).await,
+            Err(reason) => Ok(Err(reason)),
         }
     }
 
@@ -617,7 +716,7 @@ impl RepoTools {
     /// Whether `jj` can open the repository in the directory `dir`, which is not in the mount but
     /// has links into it. If it cannot, the inner error is what it says.
     pub async fn opens_in_jj(&self, dir: &Path) -> Result<std::result::Result<(), String>> {
-        let mut command = plain_command("jj");
+        let mut command = self.jj_command();
         command
             .arg("--repository")
             .arg(dir)
@@ -843,7 +942,7 @@ impl RepoTools {
 
     fn jj(&self, workspace: &WorkspaceName, operation: &str) -> Command {
         let dir = self.mountpoint.join("ws").join(workspace.as_str());
-        let mut command = plain_command("jj");
+        let mut command = self.jj_command();
         // Without these, `jj` would merge concurrent operations and write one of its own.
         command
             .arg("--repository")
@@ -871,8 +970,12 @@ impl RepoTools {
         let Some(home) = &user.home else {
             return Ok(Err("the home directory of the user is not known".to_owned()));
         };
+        let jj = match beside_tasks(|| find_jj(Some(home), &self.mountpoint)) {
+            Ok(jj) => jj,
+            Err(reason) => return Ok(Err(reason)),
+        };
         let config = |action: &str, more: &[&str]| {
-            let mut command = self.jj_config_command(workspace, (home, user), action);
+            let mut command = self.jj_config_command(workspace, (&jj, home, user), action);
             command.args(more).arg(ABANDON_UNREACHABLE);
             command
         };
@@ -911,16 +1014,15 @@ impl RepoTools {
     fn jj_config_command(
         &self,
         workspace: &WorkspaceName,
-        (home, user): (&Path, &UserConfig),
+        (jj, home, user): (&Path, &Path, &UserConfig),
         action: &str,
     ) -> Command {
-        let mut command = plain_command("jj");
+        let mut command = plain_command(jj);
         command
             .arg("--repository")
             .arg(self.mountpoint.join("ws").join(workspace.as_str()))
             .args(["--ignore-working-copy", "--no-pager", "--color", "never"])
             .args(["config", action, "--repo"])
-            .env("PATH", path_with_jj(home))
             .env("HOME", home)
             .env("JJ_CONFIG", "/dev/null");
         if let Some(config_home) = &user.config_home {
@@ -1006,6 +1108,9 @@ impl RepoTools {
             Err(Unasked::Elsewhere(reason)) => return Ok(Err(reason)),
             // This says nothing about the operations, and will change.
             Err(Unasked::OldSettings(reason)) => return Err(failed(&reason)),
+        }
+        if let Err(reason) = self.find_jj() {
+            return Ok(Err(reason));
         }
         let mut command = self.jj(workspace, descendant);
         command.args(["op", "log", "--no-graph", "-T", "id ++ \"\\n\""]);
@@ -1176,6 +1281,144 @@ mod tests {
         assert!(other.contains("is not jj"), "{other}");
         // A directory cannot be run, which says nothing about whether the program is there.
         assert!(check_version_of("/").await.is_err());
+    }
+
+    #[test]
+    fn jj_is_found_on_the_path_and_else_only_where_nobody_else_can_put_it() {
+        let elsewhere = ["/opt/homebrew/bin/jj", "/usr/local/bin/jj"];
+        if elsewhere.iter().any(|jj| Path::new(jj).exists()) {
+            return;
+        }
+        let chmod = |at: &Path, mode| {
+            std::fs::set_permissions(at, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let put = |dir: &Path, mode| {
+            std::fs::create_dir_all(dir).unwrap();
+            chmod(dir, 0o755);
+            std::fs::write(dir.join("jj"), "").unwrap();
+            chmod(&dir.join("jj"), mode);
+        };
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        // Nextest runs each test in a process of its own.
+        std::env::set_var("PATH", home.join("none"));
+        let mountpoint = home.join("space");
+        let find = || find_jj(Some(&home), &mountpoint);
+        assert_eq!(find(), Err(NOT_INSTALLED.to_owned()));
+
+        let (local, cargo) = (home.join(".local/bin"), home.join(".cargo/bin"));
+        put(&local, 0o644);
+        assert_eq!(find(), Err(NOT_INSTALLED.to_owned()), "it cannot be run");
+        put(&local, 0o755);
+        assert_eq!(find(), Ok(local.join("jj")));
+        for (dir_mode, file_mode) in [(0o775, 0o755), (0o757, 0o755), (0o755, 0o775)] {
+            chmod(&local, dir_mode);
+            chmod(&local.join("jj"), file_mode);
+            let reason = find().unwrap_err();
+            assert!(reason.contains(".local/bin/jj is not used"), "{reason}");
+        }
+        // A link counts like the file that it leads to.
+        std::fs::create_dir_all(&cargo).unwrap();
+        chmod(&cargo, 0o755);
+        std::os::unix::fs::symlink(local.join("jj"), cargo.join("jj")).unwrap();
+        assert!(find().is_err());
+        chmod(&local.join("jj"), 0o755);
+        assert_eq!(find(), Ok(local.join("jj")));
+        std::fs::remove_file(local.join("jj")).unwrap();
+        put(&home.join("cellar"), 0o755);
+        std::fs::remove_file(cargo.join("jj")).unwrap();
+        std::os::unix::fs::symlink(home.join("cellar/jj"), cargo.join("jj")).unwrap();
+        assert_eq!(find(), Ok(cargo.join("jj")));
+        // Whoever can replace a link in between chooses the program.
+        std::fs::remove_file(cargo.join("jj")).unwrap();
+        std::fs::create_dir(home.join("between")).unwrap();
+        std::os::unix::fs::symlink("../cellar/jj", home.join("between/jj")).unwrap();
+        std::os::unix::fs::symlink("../../between/jj", cargo.join("jj")).unwrap();
+        chmod(&home.join("between"), 0o755);
+        assert_eq!(find(), Ok(cargo.join("jj")));
+        chmod(&home.join("between"), 0o777);
+        assert!(find().unwrap_err().contains(".cargo/bin/jj is not used"));
+
+        // The owner of the daemon has chosen the `PATH`.
+        put(&home.join("own"), 0o755);
+        chmod(&home.join("own"), 0o775);
+        std::env::set_var("PATH", home.join("own"));
+        assert_eq!(find(), Ok(home.join("own/jj")));
+        assert_eq!(find_jj(None, &mountpoint), Ok(home.join("own/jj")));
+        // Not what a project in the Space has put there.
+        let project = mountpoint.join("ws/agent-1/node_modules/.bin");
+        put(&project, 0o755);
+        let path = std::env::join_paths([project.clone(), home.join("own")]).unwrap();
+        std::env::set_var("PATH", path);
+        assert_eq!(find(), Ok(home.join("own/jj")));
+        std::env::set_var("PATH", project);
+        assert!(find().is_err());
+        let tools = RepoTools::new(mountpoint, Duration::from_secs(1), Arc::default());
+        assert_eq!(tools.jj_command().as_std().get_program(), NO_JJ);
+    }
+
+    #[tokio::test]
+    async fn the_version_of_the_jj_that_was_found_is_checked() {
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::env::set_var("PATH", home.path().join("none"));
+        let tools = RepoTools::new(home.path().join("space"), GIT_TIMEOUT, Arc::default());
+        let tools = tools.with_home(Some(home.path().to_owned()));
+        let (major, minor, patch) = JJ_VERSION_MIN;
+        let recent = format!("jj {major}.{minor}.{patch}");
+        for (printed, is_enough) in [("jj 0.1.0", false), (&*recent, true)] {
+            let new = home.path().join("new");
+            std::fs::write(&new, format!("#!/bin/sh\necho {printed}\n")).unwrap();
+            for at in [&bin, &new] {
+                std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            std::fs::rename(&new, bin.join("jj")).unwrap();
+            let checked = tools.check_jj().await.unwrap();
+            assert_eq!(checked.is_ok(), is_enough, "{checked:?}");
+        }
+    }
+
+    #[test]
+    fn a_chain_of_links_is_followed_up_to_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mode = std::fs::Permissions::from_mode;
+        std::fs::set_permissions(dir.path(), mode(0o755)).unwrap();
+        let at = |number: usize| dir.path().join(number.to_string());
+        std::fs::write(at(0), "").unwrap();
+        std::fs::set_permissions(at(0), mode(0o755)).unwrap();
+        for number in 0..=JJ_LINKS_MAX {
+            std::os::unix::fs::symlink(at(number), at(number + 1)).unwrap();
+        }
+        for (links, is_ours) in [
+            (0, true),
+            (JJ_LINKS_MAX - 1, true),
+            (JJ_LINKS_MAX, true),
+            (JJ_LINKS_MAX + 1, false),
+        ] {
+            assert_eq!(is_only_ours(&at(links)), is_ours, "{links}");
+        }
+        assert!(!is_only_ours(dir.path()) && !is_only_ours(&dir.path().join("none")));
+    }
+
+    #[test]
+    fn only_the_user_root_and_on_a_mac_the_administrators_may_write() {
+        let (own, other, admin, staff) = (501, 502, 80, 20);
+        for (owner, group, mode, is_macos, expected) in [
+            (own, staff, 0o755, false, true),
+            (0, staff, 0o755, false, true),
+            (other, staff, 0o755, false, false),
+            (own, staff, 0o775, false, false),
+            (own, staff, 0o775, true, false),
+            // `/opt/homebrew/bin` as Homebrew makes it.
+            (own, admin, 0o775, true, true),
+            (own, admin, 0o775, false, false),
+            (own, admin, 0o777, true, false),
+            (other, admin, 0o775, true, false),
+        ] {
+            let trusted = may_be_trusted((owner, own), group, mode, is_macos);
+            assert_eq!(trusted, expected, "{owner} {group} {mode:o} {is_macos}");
+        }
     }
 
     #[tokio::test]

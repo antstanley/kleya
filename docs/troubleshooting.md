@@ -144,6 +144,17 @@ Kleya refuses to execute `kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-*`
 | `compute provider plugin 'kleya-node-aws' is not installed` | Plugin missing from `bin_dir` | Run `kleya node provider enable aws` |
 | `kleya-spaced is not installed` | Spaces daemon missing from `bin_dir` | Run `kleya cap enable spaces` |
 
+### `the kleya-spaced worker was ended by SIGKILL` (exit `74`)
+
+`kleya` runs `kleya-spaced` for a short task, and something ended it. On a Mac, this can happen if you copied a new `kleya-spaced` over the old one: macOS remembers the signature of the old file and ends the new program. Put it under a new name first, and then rename it:
+
+```bash
+cp ./target/release/kleya-spaced ~/.local/bin/kleya-spaced.new
+mv ~/.local/bin/kleya-spaced.new ~/.local/bin/kleya-spaced
+```
+
+`kleya update` does this by itself. On Linux, look for `Out of memory` in the kernel log (`journalctl -k`).
+
 ## Stored secrets
 
 ### `NAME is not stored on this machine` (exit `2`)
@@ -203,6 +214,16 @@ An `invalid NodeFrame`, `CoreFrame` or `SpaceIpcResponse` (exit `74`) means that
 An `invalid NodeProviderResponse` comes from the provider plugin on your own host, such as `kleya-node-aws`. It is probably newer than your `kleya`, which then cannot read all of its answers. Run `kleya update`, which brings both to one version. Until then `kleya list` and `kleya terminate` can fail although the Nodes run.
 
 ## AWS EC2 & KMS enrollment errors
+
+### A Node that a launch left pending
+
+If you interrupt `kleya launch` before the Node has connected, the next command for this Node pairs with it. That needs the same access to your cloud account as the launch. Without it, the command says:
+
+```text
+this host could not prepare the pairing with Node 'i-0123456789abcdef0': plugin aws failed (enrollment-seal): ...
+```
+
+Repeat the command with the `--profile` and `--region` of the launch, for example `kleya --profile launch --region eu-west-1 node exec dev -- true`. Once this has worked, the Node is paired and you can leave them out. To always use them, set `profile` and `region` in `[providers.aws]`.
 
 ### `secret enrollment needs …` (exit `2`)
 
@@ -677,7 +698,8 @@ kleya space ws attach work agent-1 --from rescued
 `kleya-spaced` sets `git.abandon-unreachable-commits = false` in each `jj` repository of a Space. Without that, `jj` prints `Abandoned <n> commits that are no longer reachable` when a branch is gone, and removes the files of these commits. If `last_error` in the `shared` line of `kleya space status <SPACE>` says `jj may hide commits in ws/<ws>`, the setting is missing there. The reason follows:
 
 - **`Permission denied` or `Read-only file system`:** `kleya-spaced` cannot write to `~/.config/jj/`, or to `$XDG_CONFIG_HOME/jj/`. Correct the permissions.
-- **`jj is not installed`:** `kleya-spaced` looks on its own `PATH` and in `~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. Install `jj` in one of them. If nobody uses `jj` on this host, you can ignore the line.
+- **`jj is not installed`:** `kleya-spaced` looks on its own `PATH`, but not in the Space itself, and in `~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. Install `jj` in one of them. If nobody uses `jj` on this host, you can ignore the line.
+- **`<path>/jj is not used`:** other users can write to the program, to its directory, or to one that a link on the way is in, so one of them could have put it there. If you trust it, take the right away, for example with `chmod go-w ~/.local/bin ~/.local/bin/jj`. The next flush looks again. A directory that Homebrew has made on a Mac is fine as it is.
 - **`Configuration cannot be parsed`:** correct the file that the message names.
 - **`jj has not answered within 5 seconds`:** the host is busy, or your home directory is slow. If the line stays, run `jj config list --repo` in the workspace to see what `jj` waits for.
 
