@@ -250,7 +250,8 @@ impl LoginFile {
         }
     }
 
-    /// The file of the `[sso-session]` with the name `session`, unless this process has no home directory.
+    /// The file of the `[sso-session]` with the name `session`, unless this process has no home
+    /// directory.
     #[must_use]
     pub fn of_session(session: &str) -> Option<Self> {
         // The SDK asks for no other variable on Unix.

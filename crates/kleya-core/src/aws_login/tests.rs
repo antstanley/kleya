@@ -118,12 +118,11 @@ fn a_login_lasts_only_if_it_ends_after_the_limit() {
         (Form::Session, AWS_LOGIN_RENEW_SECONDS),
         (Form::Console, AWS_CONSOLE_RENEW_SECONDS),
     ] {
-        let limit = Duration::from_secs(limit);
         for (left, lasts) in [
             (Duration::ZERO, false),
-            (limit - second, false),
-            (limit, false),
-            (limit + second, true),
+            (Duration::from_secs(limit - 1), false),
+            (Duration::from_secs(limit), false),
+            (Duration::from_secs(limit + 1), true),
         ] {
             let until = Some(now + left);
             assert_eq!(whole(until).lasts(form, now), lasts, "{form:?} {left:?}");
