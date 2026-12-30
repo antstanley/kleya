@@ -1,6 +1,6 @@
 # 02 — CLI Surface
 
-**Status:** Draft · **Date:** 2026-12-27 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-30 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 The CLI is a `clap` derive tree rooted at [`clap_args::Cli`](../crates/kleya-cli/src/clap_args.rs). `main.rs` parses argv, constructs the Tokio runtime, installs the SIGINT handler, and hands a parsed `Cli` to `dispatch::run`. See [`cli/specs/01-command-tree.md`](cli/specs/01-command-tree.md) for the complete per-package command matrix.
 
@@ -40,7 +40,7 @@ Clap handles `-h` / `--help` and top-level `-V` / `--version` before setup. Flag
 | `KLEYA_ALLOW_REVISION_MISMATCH` | `kleya launch`, `kleya connect`, `kleya node`, `kleya cap --node`, and the local `kleyad` that `kleya` starts | When set to `1`, permit operations against a paired `kleyad` or `kleya-noded` announcing a different build revision. `kleya node update` does not need it |
 | `KLEYA_UPDATE_API_URL` | `kleya update`, `kleya cap`, `kleya node provider`, `kleya launch` | Override the HTTPS GitHub Releases API base URL for release, `blake3.sum` and [`SHA256SUMS`](cli/specs/02-capability-lifecycle.md#first-boot-digests) lookups |
 
-Provider-specific environment variables (such as `KLEYA_AWS_ENDPOINT_URL`) are documented and read exclusively by `kleya-node-aws` (see [`nodes/specs/05-compute-provider-plugins.md`](nodes/specs/05-compute-provider-plugins.md)). `kleya` links zero `iroh` and always routes mesh operations through `kleyad.sock` (auto-starting `kleyad` on demand and falling back to `/tmp/kleya-<uid>/` when `$HOME` paths exceed `SUN_LEN`). `kleya` discards the output of a `kleyad` that it starts. If that `kleyad` is not ready within 5 seconds, the command fails with `Io` (74). The error gives the exit status if `kleyad` has exited, and says to run `kleyad serve`, which prints the reason.
+Provider-specific environment variables (such as `KLEYA_AWS_ENDPOINT_URL`) are documented and read exclusively by `kleya-node-aws` (see [`nodes/specs/05-compute-provider-plugins.md`](nodes/specs/05-compute-provider-plugins.md)). `kleya` links zero `iroh` and always routes mesh operations through `kleyad.sock` (auto-starting `kleyad` on demand and falling back to `/tmp/kleya-<uid>/` when `$HOME` paths exceed `SUN_LEN`). A daemon that `kleya` starts gets only [some variables](11-credentials-and-sso.md#environment-of-a-daemon) of its environment. `kleya` discards the output of a `kleyad` that it starts. If that `kleyad` is not ready within 5 seconds, the command fails with `Io` (74). The error gives the exit status if `kleyad` has exited, and says to run `kleyad serve`, which prints the reason.
 
 ---
 
@@ -86,7 +86,7 @@ kleya completions <shell>
 - `kleya list [--provider NAME] [--json]` lists managed `ProviderNode` records of all backends from the selected compute plugin: ID, name, state, backend, size, market, scope, start and, if the provider ends the Node by itself, its end, with `-` for what is not known. `summary` is only in `--json`. A Node without a name at the provider gets the one of its local `HostBinding`. stderr names each backend that could not be read.
 - Every `HANDLE` is an ID or an exact name, and never a pattern. See [Handle resolution](06-launch-and-connect.md#handle-resolution-connect-node-terminate).
 - `kleya list` compares its answer with the paired `HostBinding` records of the same provider. For those that the answer lacks, stderr gets one line, with at most `LIST_MISSING_NODES_MAX` (10) names and the number of the others: `paired, but not in this answer: dev (123456789012/us-west-1). They are in another region or account, or were ended without kleya. 'kleya terminate NAME --provider aws' with the --region and --profile of its launch removes the record of one that is gone, and asks before it ends one that is not`. A `pending` or `revoked` record is never named. The line is left out if a backend could not be read, because a Node of that backend is not gone. stdout, `--json` and the exit code do not change.
-- `kleya status [HANDLE...] [--json]` shows this host and all paired Nodes, with or without a provider: what needs attention, then disk, memory and load of this host, and on every host the Spaces and when access ends. It exits `0`, `1` for a problem, and `74` if there is none but something could not be asked. See [Status of all hosts](cli/specs/01-command-tree.md#status-of-all-hosts).
+- `kleya status [HANDLE...] [--json]` shows this host and all paired Nodes, with or without a provider: what needs attention, then disk, memory, load, running work, Spaces and when access ends. It exits `0`, `1` for a problem, and `74` if there is none but something could not be asked. See [Status of all hosts](cli/specs/01-command-tree.md#status-of-all-hosts).
 - `kleya connect HANDLE` opens an interactive `kleya/node/1` PTY login shell via `kleyad` (requires a local terminal).
 - `kleya node exec` and `kleya connect` accept `--ignore-readiness` to examine a Node whose bootstrap has failed or is still running. See [Commands on a Node that is not ready](06-launch-and-connect.md#commands-on-a-node-that-is-not-ready).
 - `kleya terminate HANDLE [--provider NAME] [--yes] [--discard-unflushed]` asks with the ID and the name of the Node, unmounts the Node's Spaces, then invokes `Terminate` on `kleya-node-<provider>` and removes the local `HostBinding` upon authoritative confirmation. If the machine is [gone](06-launch-and-connect.md#a-machine-that-is-gone), it only removes the `HostBinding`. stdout has `terminated: id=<id> name=<name>` or `gone: id=<id> name=<name>`. If a Space does not confirm that its edits are stored, it asks once more, for at most 60 seconds, before it terminates the Node. `--yes` skips the first question and `--discard-unflushed` the second. Refusal exits with `UserAborted` (10). See [Terminate](06-launch-and-connect.md#terminate).
@@ -107,6 +107,7 @@ kleya completions <shell>
   kleya creds store NAME [--variable VARIABLE]
   kleya creds remove NAME
   kleya creds approve NAME... [--hours HOURS]
+  kleya creds approve NAME... --library LIBRARY [--hours HOURS]
   kleya creds approve --end [NAME...]
   kleya creds status [NAME] [--json]
   kleya node exec HANDLE [--preset NAME[=VARIABLE]]... -- ARGV...
@@ -115,7 +116,7 @@ kleya completions <shell>
   kleya node apply HANDLE FILE [--preset NAME[=VARIABLE]]...
   kleya space creds sync NAME --preset NAME[=VARIABLE]... [--ttl-hours HOURS] [--persist-s3] [--node HANDLE]
   ```
-- `kleya library` checks a [Library](changes/2026-12-26-node_library.md#specsnodesspecs06-librarymd-add-new-page) of skills, MCP servers and plugins, uses it [on this machine](cli/specs/04-local-library.md) or in one project, attaches it to paired Nodes, compares and removes it, and sends the credentials of its servers. See [Library](cli/specs/01-command-tree.md#library).
+- `kleya library` checks a [Library](nodes/specs/06-library.md) of skills, MCP servers and plugins, uses it [on this machine](cli/specs/04-local-library.md) or in one project, attaches it to paired Nodes, compares and removes it, and sends the credentials of its servers. See [Library](cli/specs/01-command-tree.md#library).
 - `kleya launch` attaches the Library of `--library`, or else `default_library`. `--no-library` attaches none. If the Library needs credentials, stderr names the `kleya library creds sync` command. See [Library of a launch](06-launch-and-connect.md#library-of-a-launch).
 
 ### `kleya update` (alias `upgrade`)
@@ -145,7 +146,7 @@ Any clap parse error exits 2 before `code_for` is reached. `kleya` prints clap's
 - Kleya writes result payloads to stdout. Diagnostics, consent summaries, fingerprint guidance, and confirmation prompts go to stderr. Log format affects diagnostics only.
 - `--log-format json` changes the formatter only. See [logging filters](architecture-principles.md#logging-shape).
 - Confirmation prompts (`terminate`, `update`, `space unmount --discard` and `space quarantine delete` without `--yes`) write to **stderr** and read one line from stdin. Only trimmed `y` or `yes`, ignoring ASCII case, confirms. Blank input or EOF declines (`UserAborted`, 10). The second question of `terminate` and the question of `node revoke` are asked only when stdin and stderr are both terminals, have a time limit, and discard input typed before they appeared. Declining the latter keeps the exit code of the Node's own revocation.
-- `kleya creds approve` asks like the second question of `terminate`: only when stdin and stderr are both terminals, with a time limit, and without input typed before. No option answers it. The approval that it stores replaces later questions, and only those about the secrets that it names.
+- `kleya creds approve` asks like the second question of `terminate`: only when stdin and stderr are both terminals, with a time limit, and without input typed before. No option answers it. The approval that it stores replaces later questions, and only those about the secrets that it names, for programs or for the MCP servers that a Library had then.
 - Errors are rendered via `tracing::error!(error = %e)` and the process exits with `code_for(&e)`.
 - Every result line, prompt and diagnostic is escaped as described in [Text from other hosts](design-guidelines.md#text-from-other-hosts). List columns are separated by single tabs, and a value never contains a raw tab or line feed.
 - Results, diagnostics, help and usage errors carry no color. Redirected and interactive output have the same bytes, except that help wraps at the terminal's width.
@@ -175,7 +176,7 @@ SIGINT during `kleya library attach` or `detach` ends the wait and exits `130`. 
 
 `kleya library creds sync` exits `10` after SIGINT at a question, and nothing was sent. While it or `creds revoke` waits for the Node, SIGINT exits `130`. If `sync` has begun to send, the Node can have the credentials. stderr then says so and names the command that wipes them there.
 
-SIGINT during `kleya library use` changes nothing if no file was written yet, and ends the search of a history. Otherwise the change is completed first. Both exit `130`.
+SIGINT during `kleya library use` changes nothing if no file was written yet, and ends the search of a history or a question about secrets. Otherwise the change is completed first. Both exit `130`.
 
 SIGINT at the first question of `kleya terminate` declines it (`10`). At the second question, or while the Spaces unmount, it ends the command with `130` and the Node is not terminated.
 

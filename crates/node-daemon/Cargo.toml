@@ -37,6 +37,7 @@ tokio-util = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 zeroize = "1"
+zeroizing-alloc = "0.1"
 
 [dev-dependencies]
 kleya-net = { path = "../kleya-net" }

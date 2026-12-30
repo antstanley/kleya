@@ -4,17 +4,23 @@
 //! never made, and for a network that is down.
 
 use crate::config::S3StoreConfig;
-use aws_config::profile::{self, Profile, ProfileSet};
-use aws_credential_types::provider::error::CredentialsError;
+use aws_config::profile::{self, ProfileSet};
+use aws_credential_types::{
+    provider::{
+        error::CredentialsError, future, ProvideCredentials, Result as Provided,
+        SharedCredentialsProvider,
+    },
+    Credentials,
+};
 use aws_runtime::env_config::file::EnvConfigFiles;
 use aws_smithy_runtime_api::client::result::ConnectorError;
 use aws_types::os_shim_internal::{Env, Fs};
-use kleya_core::util::shell_word;
+use kleya_core::{
+    aws_login::{base_profile, has_environment_keys, DamagedLogin, LoginError, LoginFile},
+    util::shell_word,
+};
 use space_core::store_access::StoreBarrier;
 use std::error::Error;
-
-/// Profiles that are followed by `source_profile` before the search for a login is given up.
-const SOURCE_PROFILES_MAX: usize = 16;
 
 /// What the SDK and AWS say if a login or a session has ended. The types of these errors are
 /// private to the SDK, or belong to the client of another service.
@@ -29,6 +35,9 @@ const EXPIRED: [&str; 6] = [
     // `AssumeRole` with credentials of a session.
     "ExpiredToken",
 ];
+
+/// What the SDK says if the program of a `credential_process` gave no login, or was not run.
+const PROGRAM_FAILED: [&str; 2] = ["external process", "credentials-process"];
 
 /// What AWS says to a login that may not have the role of the profile.
 const REFUSED: [&str; 2] = ["ForbiddenException", "AccessDenied"];
@@ -62,8 +71,10 @@ pub(crate) enum Login {
     SsoSession(String),
     /// `aws sso login` for a profile that names its start URL itself.
     SsoProfile(String),
-    /// `aws login` for this profile.
-    Console(String),
+    /// `aws login` for this profile, which names this `login_session`.
+    Console { profile: String, session: String },
+    /// The program that this profile names as its `credential_process`.
+    Process(String),
     /// A profile that gets them in another way.
     Profile(String),
     /// Nothing is configured, so that at most the machine itself can have some.
@@ -75,15 +86,11 @@ impl Login {
         if cfg.static_credentials.is_some() {
             return Self::Given;
         }
-        let env = Env::real();
-        let is_set = |name| env.get(name).is_ok_and(|value| !value.trim().is_empty());
-        // The SDK goes on to the profile if one of the two is missing.
-        let has_secret = is_set("AWS_SECRET_ACCESS_KEY") || is_set("SECRET_ACCESS_KEY");
-        if is_set("AWS_ACCESS_KEY_ID") && has_secret {
+        if has_environment_keys() {
             return Self::Environment;
         }
         let files = EnvConfigFiles::default();
-        match profile::load(&Fs::real(), &env, &files, None).await {
+        match profile::load(&Fs::real(), &Env::real(), &files, None).await {
             Ok(profiles) => Self::of_profile(&profiles),
             Err(_) => Self::Machine,
         }
@@ -91,38 +98,41 @@ impl Login {
 
     /// The login that the selected profile, or the one that it takes its role from, depends on.
     fn of_profile(profiles: &ProfileSet) -> Self {
-        let mut name = profiles.selected_profile();
-        for _ in 0..SOURCE_PROFILES_MAX {
-            let Some(profile) = profiles.get_profile(name) else {
-                break;
-            };
-            match profile.get("source_profile") {
-                Some(source) if profile.get("role_arn").is_some() && source != name => {
-                    name = source;
-                    // The SDK prefers the keys of such a profile to a login that it names too.
-                    let source = profiles.get_profile(source);
-                    if source.is_some_and(|it| it.get("aws_access_key_id").is_some()) {
-                        return Self::Profile(name.to_owned());
-                    }
-                }
-                _ => return Self::of_base(name, profile),
-            }
+        let key = |name: &str, key: &str| profiles.get_profile(name)?.get(key);
+        let base = base_profile(profiles.selected_profile(), key);
+        let Some(base) = base.filter(|base| profiles.get_profile(base.name).is_some()) else {
+            return Self::Machine;
+        };
+        let name = base.name.to_owned();
+        if base.is_without_login {
+            return Self::Profile(name);
         }
-        Self::Machine
-    }
-
-    fn of_base(name: &str, profile: &Profile) -> Self {
-        let name = name.to_owned();
-        if let Some(session) = profile.get("sso_session") {
+        if let Some(session) = key(&name, "sso_session") {
             return Self::SsoSession(session.to_owned());
         }
-        if profile.get("sso_start_url").is_some() {
+        if key(&name, "sso_start_url").is_some() {
             return Self::SsoProfile(name);
         }
-        if profile.get("login_session").is_some() {
-            return Self::Console(name);
+        if let Some(session) = key(&name, "login_session") {
+            let session = session.to_owned();
+            return Self::Console {
+                profile: name,
+                session,
+            };
+        }
+        if key(&name, "credential_process").is_some() {
+            return Self::Process(name);
         }
         Self::Profile(name)
+    }
+
+    /// The file with the login, if it is one that the SDK renews.
+    pub(crate) fn file(&self) -> Option<LoginFile> {
+        match self {
+            Self::SsoSession(name) => LoginFile::of_session(name),
+            Self::Console { profile, session } => LoginFile::of_console(profile, session),
+            _ => None,
+        }
     }
 
     /// What gives the host credentials again after `barrier`.
@@ -136,7 +146,14 @@ impl Login {
                 format!("run `aws sso login --sso-session {}`", shell_word(name))
             }
             Self::SsoProfile(name) => format!("run `aws sso login --profile {}`", shell_word(name)),
-            Self::Console(name) => format!("run `aws login --profile {}`", shell_word(name)),
+            Self::Console { profile, .. } => {
+                format!("run `aws login --profile {}`", shell_word(profile))
+            }
+            Self::Process(name) => format!(
+                "check the credential_process of the AWS profile {}. A daemon runs it without \
+                 most variables of your shell, and without the programs of a project",
+                shell_word(name)
+            ),
             Self::Profile(name) => {
                 format!("renew those of the AWS profile {}", shell_word(name))
             }
@@ -178,6 +195,10 @@ impl Login {
 
     /// What a request that got no answer says to the operator.
     pub(crate) fn explain_failure(&self, error: &(dyn Error + 'static)) -> String {
+        // Its text names the file and what helps.
+        if let Some(damaged) = causes(error).find_map(|it| it.downcast_ref::<DamagedLogin>()) {
+            return damaged.to_string();
+        }
         // The SDK ends an error that it does not know with all its fields. One is the request ID,
         // which helps nobody.
         let said = causes(error).map(|cause| {
@@ -198,11 +219,22 @@ impl Login {
         if CLOCK.iter().any(|it| said.contains(it)) {
             return format!("{}: {said}", StoreBarrier::WrongClock);
         }
-        if EXPIRED.iter().any(|it| said.contains(it)) {
+        let is_expired = EXPIRED.iter().any(|it| said.contains(it));
+        // Only the program knows what is wrong, so its own words are needed.
+        if matches!(self, Self::Process(_)) && PROGRAM_FAILED.iter().any(|it| said.contains(it)) {
+            let barrier = if is_expired {
+                StoreBarrier::LoginExpired
+            } else {
+                StoreBarrier::NoCredentials
+            };
+            return format!("{}: {said}", self.asks_for(barrier));
+        }
+        if is_expired {
             return self.asks_for(StoreBarrier::LoginExpired);
         }
         let is_missing = matches!(credentials, CredentialsError::CredentialsNotLoaded(_))
-            || said.contains("failed to load the cached SSO token");
+            || said.contains("failed to load the cached SSO token")
+            || (matches!(self, Self::Console { .. }) && is_file_missing(error));
         if is_missing {
             return self.asks_for(StoreBarrier::NoCredentials);
         }
@@ -214,6 +246,39 @@ impl Login {
     }
 }
 
+/// Asks the SDK for credentials that depend on the login in a file, which other programs use too.
+#[derive(Debug)]
+pub(crate) struct Guarded {
+    pub(crate) file: LoginFile,
+    pub(crate) inner: SharedCredentialsProvider,
+}
+
+impl Guarded {
+    async fn credentials(&self) -> Provided {
+        let ask = || self.inner.provide_credentials();
+        let answer = self
+            .file
+            .guard(ask, |repaired| tracing::warn!("{repaired}"));
+        answer.await.map_err(|error| match error {
+            LoginError::Damaged(damaged) => CredentialsError::provider_error(damaged),
+            LoginError::Other(error) => error,
+        })
+    }
+}
+
+impl ProvideCredentials for Guarded {
+    fn provide_credentials<'a>(&'a self) -> future::ProvideCredentials<'a>
+    where
+        Self: 'a,
+    {
+        future::ProvideCredentials::new(self.credentials())
+    }
+
+    fn fallback_on_interrupt(&self) -> Option<Credentials> {
+        self.inner.fallback_on_interrupt()
+    }
+}
+
 fn causes<'a>(
     error: &'a (dyn Error + 'static),
 ) -> impl Iterator<Item = &'a (dyn Error + 'static)> + 'a {
@@ -222,10 +287,45 @@ fn causes<'a>(
     })
 }
 
+/// Whether a file is not there. For `aws login`, the SDK says no more than that.
+fn is_file_missing(error: &(dyn Error + 'static)) -> bool {
+    let mut files = causes(error).filter_map(|it| it.downcast_ref::<std::io::Error>());
+    files.any(|it| it.kind() == std::io::ErrorKind::NotFound)
+}
+
 /// Whether nobody has answered in time, or at all.
 fn is_unanswered(error: &(dyn Error + 'static), credentials: Option<&CredentialsError>) -> bool {
     let mut connections = causes(error).filter_map(|it| it.downcast_ref::<ConnectorError>());
     connections.any(|it| it.is_io() || it.is_timeout())
         || matches!(credentials, Some(CredentialsError::ProviderTimedOut(_)))
         || causes(error).any(|it| it.to_string() == "request has timed out")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn explain(login: &Login, said: &str) -> String {
+        login.explain_failure(&CredentialsError::provider_error(said.to_owned()))
+    }
+
+    #[test]
+    fn a_program_is_blamed_only_for_what_it_has_said() {
+        let login = Login::Process("work".into());
+        let ended = "Error retrieving credentials: external process exited with code 1. Stderr: ";
+        for (words, barrier) in [
+            ("VAULT_ADDR is not set", StoreBarrier::NoCredentials),
+            ("AccessDenied by the vault", StoreBarrier::NoCredentials),
+            ("Your session has expired", StoreBarrier::LoginExpired),
+        ] {
+            let text = explain(&login, &format!("{ended}{words}"));
+            assert_eq!(StoreBarrier::named_in(&text), Some(barrier), "{text}");
+            assert!(text.contains("credential_process of the AWS profile work"));
+            assert!(text.contains(words), "{text}");
+        }
+        // It gave a login, which AWS does not let take the role.
+        let text = explain(&login, "AssumeRole: AccessDenied");
+        assert_eq!(StoreBarrier::named_in(&text), Some(StoreBarrier::Refused));
+        assert!(!text.contains("credential_process"), "{text}");
+    }
 }

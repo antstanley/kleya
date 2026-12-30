@@ -21,8 +21,11 @@ pub use kleya_core::secrets::SessionPacket;
 pub use plan::{
     Authorized, Consented, Outgoing, Plan, Purpose, Receiver, Sources, StoredUse, Terms,
 };
-pub use servers::Need;
-pub(crate) use servers::{needs_of, withhold_from, ForServers, Taken};
+pub(crate) use servers::{
+    is_for_a_server, needs_of, needs_of_some, rest_of_needs, rest_of_servers, servers_with,
+    table_of_servers, ForServers, Taken,
+};
+pub use servers::{Need, ToServers};
 
 use kleya_core::{
     limits::SECRET_COPY_HOURS_MAX,

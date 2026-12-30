@@ -6,6 +6,7 @@
 
 mod begin;
 mod bench;
+mod builds;
 #[cfg(target_os = "linux")]
 mod copies;
 mod grants;

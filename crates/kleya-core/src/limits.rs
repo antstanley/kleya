@@ -30,6 +30,33 @@ pub const AWS_CALL_TIMEOUT_SECONDS: u32 = 30;
 pub const AWS_RETRY_ATTEMPTS_MAX: u32 = 5;
 pub const AWS_RETRY_BACKOFF_BASE_MS: u32 = 200;
 pub const AWS_RETRY_BACKOFF_CAP_MS: u32 = 5_000;
+/// A login of IAM Identity Center that lasts for longer than this is not renewed now, in seconds.
+pub const AWS_LOGIN_RENEW_SECONDS: u64 = 600;
+/// The same for a login of `aws login`. It lasts for 15 minutes in all, so the reserve is smaller.
+pub const AWS_CONSOLE_RENEW_SECONDS: u64 = 360;
+/// How long before its end the AWS SDK renews a login of either kind, in seconds.
+pub const AWS_SDK_RENEW_SECONDS: u64 = 300;
+/// Longest wait for the program that renews an AWS login now, in seconds.
+pub const AWS_LOGIN_LOCK_SECONDS: u64 = 5;
+/// Pause between two attempts to take the lock beside the file with an AWS login.
+pub const AWS_LOGIN_LOCK_POLL_MS: u64 = 50;
+/// Pause after which a damaged file with an AWS login is read again, because somebody may write it.
+pub const AWS_LOGIN_RECHECK_MS: u64 = 200;
+/// Largest file with an AWS login that is looked at, in bytes (64 KiB).
+pub const AWS_LOGIN_BYTES_MAX: u64 = 64 * 1024;
+/// What the AWS SDK takes at worst for its three attempts to get credentials, in seconds.
+pub const AWS_SDK_CREDENTIALS_SECONDS: u64 = 22;
+/// Limit on getting AWS credentials through a login, with the lock and a repair, in seconds.
+pub const AWS_CREDENTIALS_SECONDS: u64 = 30;
+
+const _: () = assert!(AWS_LOGIN_RENEW_SECONDS > AWS_SDK_RENEW_SECONDS);
+const _: () = assert!(AWS_CONSOLE_RENEW_SECONDS > AWS_SDK_RENEW_SECONDS);
+const _: () = assert!(AWS_LOGIN_LOCK_POLL_MS > 0);
+const _: () = assert!(AWS_LOGIN_LOCK_POLL_MS < AWS_LOGIN_LOCK_SECONDS * 1_000);
+const _: () = assert!(
+    AWS_CREDENTIALS_SECONDS * 1_000
+        > (AWS_LOGIN_LOCK_SECONDS + AWS_SDK_CREDENTIALS_SECONDS) * 1_000 + AWS_LOGIN_RECHECK_MS
+);
 pub const HEX_DIGEST_BYTES: usize = 64;
 pub const CAPABILITY_NAME_BYTES_MAX: usize = 32;
 pub const PLUGIN_NAME_BYTES_MAX: usize = 32;
@@ -170,6 +197,13 @@ pub const SESSION_MEMORY_BYTES_MAX: u64 = 16 << 40;
 pub const SESSION_OOM_SCORE_ADJ: i32 = 500;
 /// Linux: variable that tells glibc how many arenas a process may have.
 pub const MALLOC_ARENAS_VARIABLE: &str = "MALLOC_ARENA_MAX";
+/// Links from one to the next up to a program that a daemon starts by name. Version managers have
+/// three.
+pub const PROGRAM_LINKS_MAX: usize = 8;
+/// Directories in a `PATH` that a daemon looks at when it starts. Later ones are left out.
+pub const SEARCH_PATH_DIRS_MAX: usize = 256;
+/// Limit on that look. A directory on a mount whose server is gone never answers.
+pub const SEARCH_PATH_LOOK_MILLIS: u64 = 1_000;
 /// Linux: arenas of a Space's daemon. By default it may have 8 for each processor, and glibc keeps
 /// freed memory in every one.
 pub const SPACE_MALLOC_ARENAS_MAX: u32 = 4;

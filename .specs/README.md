@@ -39,9 +39,7 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 ### Proposed
 
 - [Recognise the end of the first boot](changes/2026-12-26-first_boot_readiness.md)
-- [Attach a Library of skills, MCP servers and plugins to Nodes](changes/2026-12-26-node_library.md)
 - [AWS resource setup and teardown](changes/2026-12-26-aws_resource_setup.md)
-- [Keep the file with the AWS login whole](changes/2026-12-30-aws_login_file.md)
 - [More AWS compute backends for Nodes](changes/2026-12-26-aws_compute_backends.md)
 - [Keep installed packages and build files outside the mount](changes/2026-12-26-packages_outside_the_mount.md)
 - [Shared cache of compiled results for Spaces](changes/2026-12-26-spaces_cache.md)
@@ -50,19 +48,24 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 - [Keep macOS attribute files local and make checkouts on a mount faster](changes/2026-12-26-macos_mount_files.md)
 - [Bring a repository into a Space and check out workspaces](changes/2026-12-26-space_repository.md)
 - [Give Space commands a profile, a quiet log and complete answers](changes/2026-12-26-space_command_output.md)
-- [Name the writes that a Space has refused](changes/2026-12-30-refused_writes.md)
 - [Start an agent on a Node in one step](changes/2026-12-26-node_agents.md)
 - [Keep a lack of memory inside one session](changes/2026-12-26-node_session_limits.md)
 - [Let agents on a Node go on without the caller](changes/2026-12-26-node_agent_jobs.md)
 - [See the state of all Nodes at once](changes/2026-12-26-node_health.md)
 - [Show Nodes that have ended in one line, and remove their records together](changes/2026-12-30-ended_nodes.md)
+- [Choose the harnesses and tools of a Node](changes/2026-12-30-node_harnesses.md)
+- [Languages and terminal tools for Nodes](changes/2026-12-30-node_tools.md)
+- [One login for each harness](changes/2026-12-30-harness_logins.md)
 - [Serve OMP and Kiro from a Library, and complete Antigravity](changes/2026-12-27-library_harnesses.md)
-- [Use a Library on the operator's own machine and in one project](changes/2026-12-27-library_use.md)
 - [Notice hosts of a Space with an older Kleya, and keep them from harming the others](changes/2026-12-30-space_versions.md)
 - [Update all of Kleya on a Node with one command](changes/2026-12-30-node_update_all.md)
 
 ### Merged
 
+- [Name the writes that a Space has refused](changes/merged/2026-12-30-refused_writes.md)
+- [Keep the file with the AWS login whole](changes/merged/2026-12-30-aws_login_file.md)
+- [Use a Library on the operator's own machine and in one project](changes/merged/2026-12-27-library_use.md)
+- [Attach a Library of skills, MCP servers and plugins to Nodes](changes/merged/2026-12-26-node_library.md)
 - [Say how to begin in an empty workspace, and make its worktree](changes/merged/2026-12-29-space_begin.md)
 - [Check with a logged-in Kiro CLI that it understands a Library](changes/merged/2026-12-28-library_kiro_checks.md)
 - [New Nodes get Node.js from mise](changes/merged/2026-12-28-node_mise.md)

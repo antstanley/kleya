@@ -10,14 +10,14 @@ mod status;
 mod store;
 mod value;
 
-pub use approvals::{SecretApproval, Standing};
+pub use approvals::{SecretApproval, ServerDigests, Standing};
 pub use deliveries::{DeliveredAs, Deliveries, SecretDelivery};
 pub use keychain::Keychain;
 pub use store::{SecretInfo, SecretStore};
 pub use value::{Salt, SecretFingerprint, SecretValue};
 
 #[cfg(test)]
-pub(crate) use store::tests as store_tests;
+pub(crate) use {keychain::tests::Fake as KeychainFake, store::tests as store_tests};
 
 use crate::{
     bus::resolve_bin_dir,
@@ -50,11 +50,16 @@ pub async fn run(
             run_store(&name, variable.as_deref(), cfg, cancel).await
         }
         CredsCommand::Remove { name } => run_remove(&name),
-        CredsCommand::Approve { names, hours, end } => {
+        CredsCommand::Approve {
+            names,
+            hours,
+            library,
+            end,
+        } => {
             if end {
                 return approve::end(&names);
             }
-            approve::give(&names, hours, cfg, cancel).await
+            approve::give(&names, library.as_deref(), hours, cfg, cancel).await
         }
         CredsCommand::Status { name, json } => status::run(name.as_deref(), json, cfg),
     }
@@ -177,12 +182,14 @@ async fn run_store(
     let store = SecretStore::open_default()?;
     let value = enter_value(&name, cancel).await?;
     let now = session::now_unix()?;
-    let was_approved = approved_until(&store, &name, now).is_some();
+    let ended = approval_in_force(&store, &name, now);
     let info = store.store(&name, variable, value, now)?;
-    if was_approved {
+    if let Some(ended) = ended {
+        // Its file does not say which Library it was.
+        let servers = ended.servers().map_or("", |_| " --library <LIBRARY>");
         output::hint(format_args!(
             "the approval of {name} has ended, because it was for the value before. To approve \
-             this one: kleya creds approve {name}"
+             this one: {Kleya} creds approve {name}{servers}"
         ));
     }
     output::line(format_args!(
@@ -193,12 +200,12 @@ async fn run_store(
     Ok(0)
 }
 
-/// Until when `name` is approved, if it is at `now`. What cannot be read approves nothing.
-fn approved_until(store: &SecretStore, name: &SecretName, now: u64) -> Option<u64> {
+/// The approval of `name` that counts at `now`. What cannot be read approves nothing.
+fn approval_in_force(store: &SecretStore, name: &SecretName, now: u64) -> Option<SecretApproval> {
     let info = store.info(name).ok()??;
     let approval = store.approval(name).ok()??;
     let standing = approval.standing(Some(&info.fingerprint), now);
-    (standing == Standing::InForce).then_some(approval.expires)
+    (standing == Standing::InForce).then_some(approval)
 }
 
 /// Ask for a value, or read it from stdin. An end of the session of the terminal counts as an
@@ -239,7 +246,7 @@ fn run_remove(name: &str) -> Result<i32> {
 }
 
 /// What supplies a secret in place of the stored one.
-struct OtherSource {
+pub(crate) struct OtherSource {
     /// It, and the name that it is used for.
     what: String,
     /// What the operator does to have the stored secret used.
@@ -247,7 +254,7 @@ struct OtherSource {
 }
 
 /// What is used for `name` in place of the stored secret, wherever that is sent to.
-fn other_source(name: &SecretName, cfg: &ParsedConfig) -> Result<Option<OtherSource>> {
+pub(crate) fn other_source(name: &SecretName, cfg: &ParsedConfig) -> Result<Option<OtherSource>> {
     let used = format!("is used for {name} in place of the stored secret");
     if let Some(program) = std::env::var_os("KLEYA_SESSION_PROVIDER") {
         let program = program.to_string_lossy();
@@ -273,6 +280,37 @@ fn other_source(name: &SecretName, cfg: &ParsedConfig) -> Result<Option<OtherSou
         ),
         way_out: format!("remove credentials.{name} from {}", shown_file(cfg)),
     }))
+}
+
+/// The secret `name`, if a server on this machine can get it at each start without a person. If
+/// not, why, and what helps.
+pub(crate) fn for_each_start(
+    store: &SecretStore,
+    name: &SecretName,
+    cfg: &ParsedConfig,
+) -> std::result::Result<SecretInfo, String> {
+    if !can_be_stored(name) {
+        return Err(format!(
+            "{name} is issued anew each time, which needs a person at each start"
+        ));
+    }
+    let other = other_source(name, cfg).map_err(|error| error.to_string())?;
+    if let Some(OtherSource { what, way_out }) = other {
+        return Err(format!(
+            "{what}, and could need a person at each start. To use the stored one, {way_out}"
+        ));
+    }
+    match store.info(name) {
+        Ok(Some(info)) => Ok(info),
+        Ok(None) if is_node() => Err(format!(
+            "{name} is not stored here, because this machine is a Node, which keeps no secrets"
+        )),
+        Ok(None) => Err(format!(
+            "{name} is not stored on this machine. Store it with: {}",
+            store_example(name)
+        )),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 /// Say on stderr if something else is used in place of the stored secret.

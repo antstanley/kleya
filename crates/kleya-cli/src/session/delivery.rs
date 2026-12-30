@@ -121,16 +121,17 @@ fn still_paired(asked: &HostBinding) -> Result<HostBinding> {
 /// goes without a question, and until when it is approved.
 ///
 /// A secret about which a person has just answered needs no approval.
-pub(super) fn still_approved(
+pub(super) fn still_approved<'a>(
     store: &SecretStore,
     receiver: Receiver<'_>,
-    outgoing: &Outgoing<'_>,
-) -> Result<Vec<(SecretInfo, u64)>> {
+    outgoing: &Outgoing<'a>,
+) -> Result<Vec<(&'a StoredUse, u64)>> {
     let approved = outgoing.stored.iter().filter(|it| it.approved);
-    let infos: Vec<SecretInfo> = approved.map(|it| it.info.clone()).collect();
+    let approved: Vec<&StoredUse> = approved.collect();
+    let infos: Vec<SecretInfo> = approved.iter().map(|it| it.info.clone()).collect();
     let what = Use {
         enrollment: receiver.enrollment(),
-        for_servers: outgoing.for_servers,
+        servers: outgoing.servers,
         copy_hours: outgoing.copy_hours,
         copy_until: outgoing.copy_hours.map(|_| outgoing.expires),
     };
@@ -144,20 +145,22 @@ pub(super) fn still_approved(
             Some(_) => "Nothing was sent",
             None => "No program was started",
         };
-        explain_not_sent(&ended, receiver, left_undone);
+        let library = outgoing.servers.map(|it| it.library);
+        explain_not_sent(&ended, receiver, library, left_undone);
         return Err(Error::UserAborted);
     }
     let until: Vec<u64> = checked.into_iter().flatten().collect();
-    Ok(infos.into_iter().zip(until).collect())
+    Ok(approved.into_iter().zip(until).collect())
 }
 
 /// Tell the operator what goes to `receiver` although nobody was asked.
-fn say_sending(approved: &[(SecretInfo, u64)], receiver: Receiver<'_>) {
-    for (info, until) in approved {
+fn say_sending(approved: &[(&StoredUse, u64)], receiver: Receiver<'_>) {
+    for (stored, until) in approved {
+        let info = &stored.info;
         output::hint(format_args!(
             "sending {} as {} ({}) to {receiver} without asking: approved until {}",
             info.name,
-            info.variable,
+            stored.delivered_as,
             info.fingerprint,
             utc_minutes(*until)
         ));
@@ -167,11 +170,11 @@ fn say_sending(approved: &[(SecretInfo, u64)], receiver: Receiver<'_>) {
 /// Refuse to send what this machine would not send any more: to a Node that it does not trust now,
 /// under an approval that has ended, or after the end of the credentials. Returns each secret that
 /// goes without a question, and until when it is approved.
-fn look_again(
+fn look_again<'a>(
     store: &SecretStore,
     node: Option<(&str, &HostBinding)>,
-    outgoing: &Outgoing<'_>,
-) -> Result<Vec<(SecretInfo, u64)>> {
+    outgoing: &Outgoing<'a>,
+) -> Result<Vec<(&'a StoredUse, u64)>> {
     let current = node.map(|(_, binding)| still_paired(binding)).transpose()?;
     let receiver = match (node, &current) {
         (Some((handle, _)), Some(binding)) => Receiver::node(handle, binding),
@@ -323,14 +326,24 @@ pub(crate) async fn check_takes_secrets(bus: &mut KleyadBus, binding: &HostBindi
     }
     // An older one says that all is well, whatever it is sent.
     let request = NodeControlRequest::Health {};
-    let answer = ask_noded(bus, binding, &request, "nothing was sent").await;
-    if matches!(answer, Ok(NodeControlReply::Health { .. })) {
+    let answer = ask_noded_raw(bus, binding, &request, "nothing was sent").await;
+    if answer.is_ok_and(|answer| is_health(&answer)) {
         return Ok(());
     }
     Err(io(&format!(
         "kleya-noded on this Node cannot take secrets; nothing was sent. Update it with {Kleya} \
          node update"
     )))
+}
+
+/// Whether `answer` is one to `health` of any build that can take secrets. What it says of the Node
+/// differs between builds, and nobody needs that here.
+fn is_health(answer: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Answer {
+        kind: String,
+    }
+    serde_json::from_slice(answer).is_ok_and(|it: Answer| it.kind == "health")
 }
 
 /// What follows for a command that starts a program.
@@ -352,6 +365,16 @@ pub(crate) async fn ask_noded(
     request: &NodeControlRequest,
     what_follows: &str,
 ) -> Result<NodeControlReply> {
+    let reply = ask_noded_raw(bus, binding, request, what_follows).await?;
+    serde_json::from_slice(&reply).map_err(|_| unreadable(what_follows))
+}
+
+async fn ask_noded_raw(
+    bus: &mut KleyadBus,
+    binding: &HostBinding,
+    request: &NodeControlRequest,
+    what_follows: &str,
+) -> Result<Vec<u8>> {
     // With all its room at the start, because growing leaves copies behind.
     let mut payload = Zeroizing::new(Vec::with_capacity(IPC_FRAME_BYTES_MAX));
     serde_json::to_writer(&mut *payload, request).map_err(|_| io("cannot encode the secrets"))?;
@@ -363,10 +386,8 @@ pub(crate) async fn ask_noded(
     };
     match bus.remote_core(binding.clone(), frame).await? {
         CoreFrame::CapabilityControlReply { payload_b64 } => {
-            let reply = B64
-                .decode(payload_b64)
-                .map_err(|_| unreadable(what_follows))?;
-            serde_json::from_slice(&reply).map_err(|_| unreadable(what_follows))
+            let reply = B64.decode(payload_b64);
+            reply.map_err(|_| unreadable(what_follows))
         }
         CoreFrame::Error { code, reason } => Err(map_core_error(code, &reason)),
         _ => Err(unreadable(what_follows)),
@@ -388,6 +409,24 @@ pub(crate) fn say_how_to_go_on(commands: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_node_of_another_build_can_take_secrets_whatever_it_says_of_itself() {
+        for (answer, expected) in [
+            // The last build whose answer does not say how the Node is.
+            (
+                r#"{"kind":"health","capability":"nodes","instance":"default","revision":"r","status":"ok"}"#,
+                true,
+            ),
+            (r#"{"kind":"health","something":{"new":1}}"#, true),
+            // The first ones, which said that all is well whatever they were sent.
+            (r#"{"capability":"nodes","status":"ok"}"#, false),
+            (r#"{"kind":"ok"}"#, false),
+            ("ok", false),
+        ] {
+            assert_eq!(is_health(answer.as_bytes()), expected, "{answer}");
+        }
+    }
 
     #[test]
     fn a_payload_leaves_room_for_what_is_around_it() {

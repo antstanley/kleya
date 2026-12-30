@@ -129,6 +129,8 @@ pub(super) async fn run(mut command: Command) -> Result<i32> {
             format!("{name} cannot be started: {error}"),
         ))
     })?;
+    // It can have credentials for the harness, which this process needs no more.
+    drop(command);
     let ended = loop {
         tokio::select! {
             biased;

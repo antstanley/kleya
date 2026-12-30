@@ -2624,6 +2624,8 @@ dependencies = [
  "aws-sdk-sts",
  "aws-types",
  "kleya-core",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -2686,9 +2688,14 @@ dependencies = [
  "minijinja",
  "once_cell",
  "regex",
+ "rustix",
  "serde",
  "serde_json",
+ "sha1 0.10.7",
+ "sha2 0.10.9",
+ "tempfile",
  "thiserror 2.0.21",
+ "time",
  "tokio",
  "tokio-util",
  "zeroize",
@@ -2782,6 +2789,7 @@ dependencies = [
  "async-trait",
  "aws-config",
  "aws-credential-types",
+ "aws-runtime",
  "aws-sdk-ec2",
  "aws-sdk-iam",
  "aws-sdk-kms",
@@ -3255,6 +3263,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "zeroize",
+ "zeroizing-alloc",
 ]
 
 [[package]]
@@ -4506,6 +4515,7 @@ dependencies = [
  "space-core",
  "tempfile",
  "thiserror 2.0.21",
+ "time",
  "tokio",
  "tracing",
  "zeroize",
@@ -5869,6 +5879,12 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "zeroizing-alloc"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1b5564c80013ee0edbfc4e4d7d66d1a5a44b8adaffbf0103069f51ce0efc5031"
 
 [[package]]
 name = "zerotrie"

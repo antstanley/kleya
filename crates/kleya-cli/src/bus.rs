@@ -5,6 +5,7 @@
 use crate::{
     bindings::{is_manual, BindingStore},
     caller::Kleya,
+    daemon_env::pass_on,
     output,
     plugin::build_provider_config,
 };
@@ -112,6 +113,17 @@ pub(crate) fn invalid_reply(sender: &str, what: &str) -> Error {
 /// Whether the error is that of [`invalid_reply`], and not that there is no answer.
 pub(crate) fn is_invalid_reply(error: &Error) -> bool {
     matches!(error, Error::Io(e) if e.kind() == io::ErrorKind::InvalidData)
+}
+
+/// How [`invalid_reply`] names the daemon of a Space on this host, one on a Node, and its answer.
+pub(crate) const SPACED: &str = "kleya-spaced";
+pub(crate) const NODE_SPACED: &str = "the Node's kleya-spaced";
+pub(crate) const SPACE_REPLY: &str = "SpaceIpcResponse";
+
+/// Whether the error is that the daemon of a Space has sent an answer that cannot be read.
+pub(crate) fn is_invalid_space_reply(error: &Error) -> bool {
+    let is_from = |sender| error.to_string() == invalid_reply(sender, SPACE_REPLY).to_string();
+    is_invalid_reply(error) && [SPACED, NODE_SPACED].into_iter().any(is_from)
 }
 
 /// Read a frame and name its sender if it is too large or not a `what`.
@@ -712,7 +724,7 @@ pub(crate) async fn ask_space(
 ) -> Result<SpaceIpcResponse> {
     let mut stream = connect_verified(socket).await?;
     write_frame(&mut stream, request).await?;
-    let (sender, what) = ("kleya-spaced", "SpaceIpcResponse");
+    let (sender, what) = (SPACED, SPACE_REPLY);
     let response: SpaceIpcResponse = read_frame_from(&mut stream, sender, what).await?;
     let valid = response.validate();
     valid.map_err(|_| invalid_reply(sender, what))?;
@@ -786,7 +798,7 @@ fn spawn_detached_kleyad(kleyad: &Path, run_dir: &Path, bin_dir: &Path) -> Resul
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0);
-    crate::session::withhold_from(&mut cmd);
+    pass_on(&mut cmd, std::env::vars_os());
     cmd.spawn().map_err(|e| {
         Error::Io(std::io::Error::other(format!(
             "failed to auto-start {}: {e}",

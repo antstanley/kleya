@@ -93,6 +93,14 @@ impl Noded {
         ended.stdout.trim().to_owned()
     }
 
+    /// When `kleya status` hears that the credentials end.
+    async fn end(&self) -> Option<u64> {
+        match self.host.control(br#"{"kind":"health"}"#).await {
+            NodeControlReply::Health { health, .. } => health.library_credentials_expire_at,
+            other => panic!("no health: {other:?}"),
+        }
+    }
+
     async fn status(&self) -> LibraryReport {
         self.host.library(NodeRequest::LibraryStatus, None).await
     }
@@ -264,7 +272,9 @@ async fn credentials_end_at_their_time() {
     let noded = Noded::start().await;
     let library = library("team");
     noded.attach(&library).await;
+    assert_eq!(noded.end().await, None);
     noded.deliver(&library).await;
+    assert_eq!(noded.end().await, Some(u64::MAX));
     let expires = now() + 3;
     let short = request(&library, expires, &[(DOCS, &format!("Bearer {MARKER}"))]);
     assert_eq!(noded.host.control(&short).await, NodeControlReply::Ok);
@@ -277,6 +287,10 @@ async fn credentials_end_at_their_time() {
     let status = noded.status().await;
     assert_eq!(status.credentials_expire, None);
     assert_eq!(status.credentials_needed.len(), 2);
+    // Only that they have ended is still known, until somebody does something about it.
+    assert_eq!(noded.end().await, Some(expires));
+    noded.host.library(DETACH, None).await;
+    assert_eq!(noded.end().await, None);
 }
 
 #[tokio::test(flavor = "multi_thread")]

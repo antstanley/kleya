@@ -40,7 +40,7 @@ Guidance for coding agents working in the `kleya` repository. Read the relevant 
 |---|---|---|
 | **Core (`kleyad`)** | [`.specs/core/README.md`](.specs/core/README.md)<br>[`canonical-types.schema.json`](.specs/core/specs/canonical-types.schema.json) | [`00-overview`](.specs/core/specs/00-overview.md) · [`01-identity-and-enrollment`](.specs/core/specs/01-identity-and-enrollment.md) · [`02-transport-and-alpn-router`](.specs/core/specs/02-transport-and-alpn-router.md) · [`03-capability-bus-ipc`](.specs/core/specs/03-capability-bus-ipc.md) · [`04-supervision-and-updates`](.specs/core/specs/04-supervision-and-updates.md) |
 | **CLI (`kleya`)** | [`.specs/cli/README.md`](.specs/cli/README.md)<br>[`canonical-types.schema.json`](.specs/cli/specs/canonical-types.schema.json) | [`00-overview`](.specs/cli/specs/00-overview.md) · [`01-command-tree`](.specs/cli/specs/01-command-tree.md) · [`02-capability-lifecycle`](.specs/cli/specs/02-capability-lifecycle.md) · [`03-provisioning-and-orchestration`](.specs/cli/specs/03-provisioning-and-orchestration.md) · [`04-local-library`](.specs/cli/specs/04-local-library.md) |
-| **Nodes (`kleya-noded`, `kleya-node-aws`)** | [`.specs/nodes/README.md`](.specs/nodes/README.md)<br>[`canonical-types.schema.json`](.specs/nodes/specs/canonical-types.schema.json) | [`00-overview`](.specs/nodes/specs/00-overview.md) · [`01-protocol-and-readiness`](.specs/nodes/specs/01-protocol-and-readiness.md) · [`02-machine-and-jobs`](.specs/nodes/specs/02-machine-and-jobs.md) · [`03-process-io-and-terminals`](.specs/nodes/specs/03-process-io-and-terminals.md) · [`04-file-copy`](.specs/nodes/specs/04-file-copy.md) · [`05-compute-provider-plugins`](.specs/nodes/specs/05-compute-provider-plugins.md) |
+| **Nodes (`kleya-noded`, `kleya-node-aws`)** | [`.specs/nodes/README.md`](.specs/nodes/README.md)<br>[`canonical-types.schema.json`](.specs/nodes/specs/canonical-types.schema.json) | [`00-overview`](.specs/nodes/specs/00-overview.md) · [`01-protocol-and-readiness`](.specs/nodes/specs/01-protocol-and-readiness.md) · [`02-machine-and-jobs`](.specs/nodes/specs/02-machine-and-jobs.md) · [`03-process-io-and-terminals`](.specs/nodes/specs/03-process-io-and-terminals.md) · [`04-file-copy`](.specs/nodes/specs/04-file-copy.md) · [`05-compute-provider-plugins`](.specs/nodes/specs/05-compute-provider-plugins.md) · [`06-library`](.specs/nodes/specs/06-library.md) |
 | **Spaces (`kleya-spaced`)** | [`.specs/spaces/README.md`](.specs/spaces/README.md)<br>[`canonical-types.schema.json`](.specs/spaces/specs/canonical-types.schema.json) | [`00-overview`](.specs/spaces/specs/00-overview.md) · [`01-domain-model`](.specs/spaces/specs/01-domain-model.md) · [`02-namespace-and-vcs`](.specs/spaces/specs/02-namespace-and-vcs.md) · [`03-sparse-storage-and-s3`](.specs/spaces/specs/03-sparse-storage-and-s3.md) · [`04-mesh-and-credentials`](.specs/spaces/specs/04-mesh-and-credentials.md) · [`05-loopback-nfs-and-recovery`](.specs/spaces/specs/05-loopback-nfs-and-recovery.md) · [`06-ipc-and-daemon`](.specs/spaces/specs/06-ipc-and-daemon.md) · [`08-local-copy`](.specs/spaces/specs/08-local-copy.md) · [`09-host-files`](.specs/spaces/specs/09-host-files.md) |
 
 ### Change Spec Workflow
@@ -71,7 +71,7 @@ Guidance for coding agents working in the `kleya` repository. Read the relevant 
 | `crates/kleya-auth-aws` | lib | Lightweight AWS SSO + STS `GetCallerIdentity` session auth for `kleya` | `.specs/11-credentials-and-sso.md` |
 | `crates/kleya-cli` | `kleya` | Thin operator/agent CLI over `kleya-ipc` and Tier 2 stdio plugins | `.specs/cli/`, `.specs/02-cli-surface.md` |
 | `crates/node-core` | lib | `kleya/node/1` frames, readiness probes, `RemoteMachine`/`RemoteJob`, `node-provider/v1` types | `.specs/nodes/` |
-| `crates/library-store` | lib | Applies a Library to a home directory or a project, for `kleya` and `kleya-noded`: ownership record, merge, journal, home lock | `.specs/changes/2026-12-26-node_library.md`, `.specs/cli/specs/04-local-library.md`, `.specs/architecture-principles.md` |
+| `crates/library-store` | lib | Applies a Library to a home directory or a project, for `kleya` and `kleya-noded`: ownership record, merge, journal, home lock | `.specs/nodes/specs/06-library.md`, `.specs/cli/specs/04-local-library.md`, `.specs/architecture-principles.md` |
 | `crates/node-daemon` | `kleya-noded` | Remote Node capability daemon: `.config/`, PTY/pipe `exec` & `harness`, resumable BLAKE3 `copy` | `.specs/nodes/specs/01..04` |
 | `crates/kleya-node-aws` | `kleya-node-aws` | Reference `node-provider/v1` plugin (EC2/SSM/IAM/KMS/STS) + Floci & `insta` tests | `.specs/nodes/specs/05-compute-provider-plugins.md` |
 | `crates/space-core` | lib | Spaces domain model, hybrid PQ crypto, FastCDC, `.spack`, leases, `jj`/`git` helpers | `.specs/spaces/specs/01..04` |
@@ -132,7 +132,7 @@ cargo metadata --locked --format-version 1 > /dev/null   # CI only, first: Cargo
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo nextest run --workspace --no-fail-fast
-cargo llvm-cov nextest --workspace --fail-under-lines 50
+cargo llvm-cov nextest --workspace --fail-under-lines 50 --failure-mode all
 cargo deny check
 ```
 

@@ -10,6 +10,7 @@ use super::{
     owner::access_copy_path,
     place::{both_places, Setting},
     quarantine::Unrestored,
+    refused,
     silence::Silence,
     spaces_config_dir,
     unmount::hint_each,
@@ -27,8 +28,9 @@ use space_core::{
     limits::IPC_VERSION_V1,
     model::{
         DurabilityStatus, HydrationStatus, KeyId, LocalCopyRecord, LocalCopyStatus,
-        LocalStoreRecord, SharedPublicationStatus, SpaceGrant, SpaceId, SpaceIpcRequest,
-        SpaceIpcResponse, SpaceName, UnpublishedArea, WorkspaceDurability, WorkspaceName,
+        LocalStoreRecord, RefusedWrites, SharedPublicationStatus, SpaceGrant, SpaceId,
+        SpaceIpcRequest, SpaceIpcResponse, SpaceName, UnpublishedArea, WorkspaceDurability,
+        WorkspaceName,
     },
 };
 use std::io;
@@ -186,6 +188,8 @@ fn print_kept(
             "grant": null,
             "stuck_mount": null,
             "lost_writes": null,
+            "refused_writes": [],
+            "refused_writes_left_out": 0,
             "copy": copy,
             "quarantines": null,
             "manifest_missing": null,
@@ -245,6 +249,8 @@ fn print_status(
         grant,
         stuck_mount,
         lost_writes,
+        refused_writes,
+        refused_writes_left_out,
         copy,
         store_dir: _,
         quarantines,
@@ -281,6 +287,8 @@ fn print_status(
             "grant": grant.as_deref().map(grant_json),
             "stuck_mount": stuck_mount,
             "lost_writes": lost_writes,
+            "refused_writes": refused_writes,
+            "refused_writes_left_out": refused_writes_left_out,
             "copy": copy,
             "quarantines": quarantines,
             "host_files": outside,
@@ -316,7 +324,15 @@ fn print_status(
     for status in &outside {
         output::line(host_files::line(status))?;
     }
-    hint_each([stuck_mount, lost_writes]);
+    let refused = RefusedWrites {
+        writes: refused_writes,
+        left_out: refused_writes_left_out,
+    };
+    hint_each([
+        stuck_mount,
+        lost_writes,
+        refused::note(space.as_str(), &refused),
+    ]);
     if let Some(silent) = silent {
         silent.hint();
     }
@@ -494,20 +510,29 @@ pub(super) async fn after_attach(space: &SpaceName, cancel: &CancellationToken) 
     }
 }
 
-/// Say which parts of the repository do not travel with a released workspace. That the daemon does
-/// not answer any more is no reason to fail, because the release is done.
-pub(super) async fn warn_of_local_commits(
+/// Status after a command that has done its work. That the daemon does not answer any more is no
+/// reason to fail.
+pub(super) async fn after_command(
     space: &SpaceName,
-    workspace: &WorkspaceName,
     cancel: &CancellationToken,
-) {
+) -> Option<SpaceIpcResponse> {
     let request = SpaceIpcRequest::Status {
         ipc_version: IPC_VERSION_V1,
     };
-    let Ok(SpaceIpcResponse::Status {
+    ask_local_space(space, &request, cancel).await.ok()
+}
+
+/// Say which parts of the repository do not travel with a released workspace. That the daemon does
+/// not answer any more is no reason to fail, because the release is done.
+pub(super) fn warn_of_local_commits(
+    space: &SpaceName,
+    workspace: &WorkspaceName,
+    status: &SpaceIpcResponse,
+) {
+    let SpaceIpcResponse::Status {
         durability: Some(durability),
         ..
-    }) = ask_local_space(space, &request, cancel).await
+    } = status
     else {
         return;
     };

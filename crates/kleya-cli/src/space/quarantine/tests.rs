@@ -135,6 +135,8 @@ fn a_daemon_of_an_earlier_version_does_not_say_which_quarantines_there_are() {
         grant: None,
         stuck_mount: None,
         lost_writes: None,
+        refused_writes: Vec::new(),
+        refused_writes_left_out: 0,
         copy: None,
         store_dir: None,
         quarantines,

@@ -58,6 +58,11 @@ const fn object(ino: u64) -> Option<Object> {
     }
 }
 
+/// Whether an inode number is that of the directory or of a file in it.
+pub(super) const fn is_claims(ino: u64) -> bool {
+    object(ino).is_some()
+}
+
 const fn ino_of(file: &ClaimFile) -> u64 {
     assert!(file.number < CLAIM_INO_MIN);
     CLAIM_INO_MIN + file.number

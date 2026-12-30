@@ -14,6 +14,15 @@ use node_daemon::{
 use std::{ffi::OsString, path::PathBuf};
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
+use zeroizing_alloc::ZeroAlloc;
+
+/// Wipes all memory of the heap when it is freed.
+///
+/// A secret for a program is in more places than those that are wiped by themselves: the parser of
+/// JSON unescapes it in a buffer of its own, and the standard library makes a copy of it for the
+/// environment of the program that it starts.
+#[global_allocator]
+static HEAP: ZeroAlloc<std::alloc::System> = ZeroAlloc(std::alloc::System);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -216,6 +225,8 @@ fn main() -> std::process::ExitCode {
         }
     };
 
+    // Before other threads run. The programs of a session get a `PATH` of their own.
+    kleya_ipc::keep_own_search_path(Some(opts.home_dir.clone()));
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

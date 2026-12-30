@@ -24,6 +24,9 @@ const LIBRARY: &str = "library";
 /// Contents that are not complete yet. No digest and no other name is equal to it.
 const INCOMING: &str = "library/incoming";
 const DATA: &str = "library/data";
+/// An empty directory in which servers with a secret start, so that no file of a project decides
+/// what gets it.
+const START_NAME: &str = "start";
 /// No path of the index is equal to it, because each begins with `skills/` or `plugins/`.
 const INDEX: &str = "index.json";
 
@@ -57,6 +60,20 @@ impl Contents<'_> {
     /// Path of the contents, for a person or a program.
     pub fn path(&self, digest: &Blake3Digest) -> PathBuf {
         self.state.join(directory(digest))
+    }
+
+    /// Path of the directory in which a server with a secret starts if nothing names another.
+    pub fn start_directory(&self) -> PathBuf {
+        self.state.join(LIBRARY).join(START_NAME)
+    }
+
+    pub fn has_start_directory(&self) -> Result<bool> {
+        self.tree.has_directory(&format!("{LIBRARY}/{START_NAME}"))
+    }
+
+    pub fn create_start_directory(&self) -> Result<()> {
+        self.tree
+            .create_directory(&format!("{LIBRARY}/{START_NAME}"))
     }
 
     /// Store the contents of a Library, unless they are there and complete.
@@ -165,7 +182,7 @@ impl Contents<'_> {
             .flatten()
             .map(ToString::to_string)
             .collect();
-        kept.insert("data".into());
+        kept.extend(["data".into(), START_NAME.into()]);
         self.keep_only(LIBRARY, &kept)?;
         if record.set.is_some() {
             // An operator who tries another Library for a while gets everything back.
