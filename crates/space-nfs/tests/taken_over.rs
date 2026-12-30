@@ -94,6 +94,19 @@ fn open_with(dir: &Path, hydrator: Arc<dyn ChunkHydrator>) -> SpaceVfs {
     vfs
 }
 
+/// Say that a snapshot has all edits of the workspace.
+fn confirm(vfs: &SpaceVfs) {
+    let ws = WorkspaceName::new("dev").unwrap();
+    let until = vfs.begin_capture(&ws, false).unwrap().until_ns;
+    let mut tx = vfs.store().begin(Room::Reserve).unwrap();
+    tx.update_edits(|edits| {
+        edits.confirm(&ws, until);
+        true
+    })
+    .unwrap();
+    tx.commit().unwrap();
+}
+
 /// Type, mode, modification time, and content. The time is 0 for a directory, and for the link in
 /// a worktree that each side has made at its own time.
 type Entry = (String, u32, u64, blake3::Hash);
@@ -289,14 +302,7 @@ fn only_what_changes_after_a_flush_is_uploaded_again() {
     let ws = WorkspaceName::new("dev").unwrap();
     let unflushed = |copy: &Copy| copy.vfs().unflushed_content(&ws).unwrap().files;
     assert_eq!(unflushed(&copy), 2);
-    let until = copy.vfs().begin_capture(&ws, false).unwrap().until_ns;
-    let mut tx = copy.vfs().store().begin(Room::Reserve).unwrap();
-    tx.update_edits(|edits| {
-        edits.confirm(&ws, until);
-        true
-    })
-    .unwrap();
-    tx.commit().unwrap();
+    confirm(copy.vfs());
     assert_eq!(unflushed(&copy), 0);
     // The same content again, as a build or a checkout writes it, is another file on the disk.
     write(&mut copy, "ws/dev/a", b"one", 1);

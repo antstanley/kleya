@@ -104,6 +104,9 @@ impl Copy {
         assert!(copy.apply(&head(), 0));
         let first = copy.pass(PassPurpose::Awaited);
         assert!(first.contains(&"repo/.git/HEAD".to_owned()), "{first:?}");
+        // The daemon notes the files that it places in a copy. Here a pass has taken the link of
+        // the worktree over, which is an edit of the workspace that no history has made.
+        super::confirm(copy.vfs());
         copy
     }
 
