@@ -398,3 +398,44 @@ async fn take_stops(listener: PrivateUnixListener, stops: mpsc::Sender<UnixStrea
         });
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use node_core::{RemoteArgv, TaskNote};
+
+    /// `kleya-noded` can be gone before it knows that the program runs. Then nobody knows the task.
+    #[tokio::test]
+    async fn a_start_that_is_given_up_leaves_no_program_and_no_files() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("3fa91c02");
+        std::fs::create_dir(&dir).unwrap();
+        let argv = RemoteArgv::new(vec!["sleep".into(), "300".into()]).unwrap();
+        let note = serde_json::json!({ "argv": ["sleep", "300"] });
+        let note: TaskNote = serde_json::from_value(note).unwrap();
+        let start = StartTask {
+            dir: dir.clone(),
+            op_id: "3fa91c02".repeat(8),
+            argv,
+            cwd: root.path().into(),
+            env: [("PATH".into(), "/usr/bin:/bin".into())].into(),
+            memory: None,
+            library: None,
+            input_bytes: 0,
+            note,
+        };
+        let mut task = Undo(Some(Task::start(start, b"", None).unwrap()));
+        task.begun().await.unwrap();
+        let group = task.0.as_ref().unwrap().group;
+        assert!(killpg(group, None).is_ok() && dir.join("record.json").exists());
+        drop(task);
+        assert!(!dir.exists());
+        let gone = async {
+            while killpg(group, None).is_ok() {
+                tokio::time::sleep(BEGIN_POLL).await;
+            }
+        };
+        tokio::time::timeout(STOP_GRACE, gone).await.unwrap();
+    }
+}

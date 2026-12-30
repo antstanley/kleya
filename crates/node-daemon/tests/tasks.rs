@@ -133,6 +133,8 @@ async fn a_task_outlives_its_controller_and_both_daemons() {
     let status = noded.host.task_status(&id).await;
     assert_eq!(ended(&status), Some(7));
     assert!(status.note.unwrap().input && status.output_seconds_ago.is_some());
+    let socket = noded.host.path("run/tasks").join(id.as_str());
+    wait_for("the supervisor", || !socket.exists()).await;
 }
 
 /// The end of a terminal or of a login session ends everything in it.
