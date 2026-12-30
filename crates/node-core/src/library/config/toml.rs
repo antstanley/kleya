@@ -273,6 +273,12 @@ fn value_of_value(value: &TomlValue) -> Value {
     }
 }
 
+/// A value of an adapter on one line, for a command line.
+pub(super) fn on_one_line(value: &Value) -> Option<String> {
+    let text = toml(value)?.to_string();
+    (!text.contains(['\n', '\r'])).then_some(text)
+}
+
 /// What an adapter writes: text, truth values, and lists and tables of them.
 fn toml(value: &Value) -> Option<TomlValue> {
     match value {

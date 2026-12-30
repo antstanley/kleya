@@ -148,7 +148,7 @@ stdout has `terminated: id=... name=...`, or `gone: id=... name=...` if the mach
 
 Exit `10` from `kleya terminate --yes` means that the Node still runs and that edits in the Spaces named on stderr may not be stored. Report those Spaces and the reasons. **Never add `--discard-unflushed` unless the user accepts the loss of those edits in this turn.**
 
-Commits made in a Space reach the other hosts by themselves, usually within a minute. A host with access to the whole Space (the user's own machine, or a Node attached with `--shared-write`) shares its branches, tags, artifacts and `shared/`: a branch moves on every host. If two hosts changed it, the second value is at `space-diverged/<branch>-<host>`; merge it into the branch (with `jj`, run `jj git import` first). If the branch is checked out here, the new value is at `space-shared/<branch>`. With `jj`, commits of deleted branches stay visible until `jj abandon`; do not set `git.abandon-unreachable-commits` to `true`, or `jj` can remove files. The work of a host limited to workspaces with `--ws` appears beside your branches: read it at `space/<ws>/<branch>` or `space/<ws>/head` (`git log space/agent-1/head`; with `jj`, first run `jj git import`), and merge them like any branch. To merge the work of several agents, use a Node of its own, attached with `--shared-write`, and do not build or test their work there. A limited host shares its commits only while it holds a workspace, never moves a branch of another host, keeps its tags to itself and can only read `shared/`, except for claims. Stashes and Git settings stay on every host. A file in `artifacts/` is shared once it is renamed into place: write `artifacts/.x.tmp`, then `mv` it. Before terminating a Node, run `kleya space ws flush` and check the `shared` line of `kleya space status`. `state=incomplete` there means that commits of other hosts are missing in the bucket: `last_error` says what to do, and the user's own machine usually has them, so tell the user to update `kleya` and mount the Space there. Do not create the missing branches again. `kleya terminate` names what would be lost but does not stop for it.
+Commits made in a Space reach the other hosts by themselves, usually within a minute. A host with access to the whole Space (the user's own machine, or a Node attached with `--shared-write`) shares its branches, tags, artifacts and `shared/`: a branch moves on every host. If two hosts changed it, the second value is at `space-diverged/<branch>-<host>`; merge it into the branch (with `jj`, run `jj git import` first). If the branch is checked out here, the new value is at `space-shared/<branch>`. With `jj`, commits of deleted branches stay visible until `jj abandon`; do not set `git.abandon-unreachable-commits` to `true`, or `jj` can remove files. The work of a host limited to workspaces with `--ws` appears beside your branches: read it at `space/<ws>/<branch>` or `space/<ws>/head` (`git log space/agent-1/head`; with `jj`, first run `jj git import`), and merge them like any branch. To merge the work of several agents, use a Node of its own, attached with `--shared-write`, and do not build or test their work there. A limited host shares its commits only while it holds a workspace, never moves a branch of another host, gives its tags only to the next host that attaches the workspace, and can only read `shared/`, except for claims. Stashes and Git settings stay on every host. A file in `artifacts/` is shared once it is renamed into place: write `artifacts/.x.tmp`, then `mv` it. Before terminating a Node, run `kleya space ws flush` and check the `shared` line of `kleya space status`. `state=incomplete` there means that commits of other hosts are missing in the bucket: `last_error` says what to do, and the user's own machine usually has them, so tell the user to update `kleya` and mount the Space there. Do not create the missing branches again. `kleya terminate` names what would be lost but does not stop for it.
 
 ## Space workflows
 
@@ -218,7 +218,8 @@ kleya space quarantine list work --json
 kleya space quarantine restore work main@epoch-3 --dry-run --json
 kleya space quarantine restore work main@epoch-3
 # Its commits are only shown, at refs/remotes/space/main@epoch-3/. Merge what is needed; `delete`
-# removes them. Do not add --discard-commits to `delete` without asking the user.
+# removes them. Tags are not shown: if some would be lost, `delete --yes` stops and names them.
+# Do not add --discard-commits to `delete` without asking the user.
 
 # Reclaim S3 objects that nothing has referenced for 24 hours, and cleanly unmount
 kleya space gc work --dry-run
@@ -312,6 +313,7 @@ kleya library use team              # this machine, without any Node
 kleya library use --none            # this machine: as it was before
 kleya library use data --project    # only the project of the current directory
 kleya library use --none --project
+kleya library run data -- claude    # only this session, and no file in the project
 kleya library attach team --node dev --node ci --dry-run
 kleya library attach team --node dev --node ci
 kleya library status --json         # this machine, this project and every paired Node
@@ -324,6 +326,7 @@ kleya launch --name dev --library team   # checked before anything is started
 - Exit `1` of `attach` means that the Library is attached and a command or credential is missing on the Node. Exit `2` with a `refused` row means that nothing was changed there. Show the user the `conflict`, `modified` and `missing` rows.
 - `use` changes the settings of the user's own harnesses, perhaps also yours. Show the `--dry-run` first, and run it only if the user asked for this machine. A Library in use is replaced. Exit `1` means that it is in use and a program is missing or a server that needs a credential was left out, which stderr names. Before `--none`, the user should end the harnesses that run.
 - `--project` adds files for one project and hides them from Git and `jj`. Never commit them, for example with `git add --force`, and do not delete their `.gitignore`. If the reason is `is or was in the repository of the project`, the repository has a file in that place: do not remove it to get past the conflict, but name the other harnesses with `--harness`. The user has to answer when a harness asks whether the folder is trusted.
+- `run` starts `claude`, `opencode` 1 or `codex` with the Library for that session only, and returns its exit code. It works in a Space, where `--project` is refused. `codex` gets no skills: add `--without-skills` only after telling the user. If `run` says that the harness `would mix the two`, let the user rename a server. An agent that already runs, such as you, does not get the Library this way.
 - Never edit or delete `~/.config/kleya/in-use/`: it has the record and the copies that bring the settings of the user back. If `kleya` says that the record cannot be read, change nothing and point the user to the Troubleshooting guide.
 - If `use` is refused because of a symlink, stderr shows where it leads. Ask before you add `--follow-links`: the files then appear in that repository. To leave out a harness that is in the way, name the others with `--harness`.
 - `default_library = "team"` in `config.toml` makes every launch attach that Library, and stderr says so. `--no-library` leaves it out. Set it only if the user asks for it.
@@ -474,6 +477,7 @@ kleya library attach <name-or-path> --node <handle>... [--dry-run] [--force] [--
 kleya library detach --node <handle>... [--dry-run] [--force] [--json]
 kleya library use <name-or-path> [--project[=<dir>]] [--harness <h>]... [--follow-links] [--dry-run] [--force] [--json]
 kleya library use --none [--project[=<dir>]] [--dry-run] [--force] [--json]
+kleya library run <name-or-path> [--without-skills] -- <claude|opencode|codex> [arg]...
 kleya library status [<name-or-path>] [--here] [--node <handle>...] [--json]
 kleya library creds sync <name-or-path> --node <handle> [--ttl-hours <h>]     # asks at a terminal
 kleya library creds revoke --node <handle>

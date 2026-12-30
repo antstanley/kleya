@@ -60,10 +60,12 @@ async fn work_on_macos_is_stored_as_a_whole_and_git_finds_no_damage() {
     a.publish("agent-1").await;
     assert_eq!(a.artifacts().await, [("out".to_owned(), true)]);
     // Work that no other host gets is still named.
-    a.on_macos("git -C repo/.git tag v1").await;
+    a.on_macos("git -C repo/.git update-ref refs/notes/mine main")
+        .await;
     a.publish("agent-1").await;
-    assert_eq!(a.shared().await.unpublished, ["refs/tags/v1"]);
-    a.on_macos("git -C repo/.git tag -d v1").await;
+    assert_eq!(a.shared().await.unpublished, ["refs/notes/mine"]);
+    a.on_macos("git -C repo/.git update-ref -d refs/notes/mine")
+        .await;
     a.publish("agent-1").await;
 
     let head = a.sh("git -C ws/agent-1 rev-parse HEAD").await;

@@ -1,12 +1,30 @@
 //! What an interrupt (SIGINT) does to a command that works with a Node.
 
 use kleya_core::{Error, Result};
-use std::{future::Future, io};
+use std::{
+    future::Future,
+    io,
+    sync::atomic::{AtomicBool, Ordering},
+};
 use tokio::{
     signal::unix::{signal, SignalKind},
     sync::oneshot,
 };
 use tokio_util::sync::CancellationToken;
+
+/// Whether a program of the user runs in the place of `kleya`.
+static IS_FOR_PROGRAM: AtomicBool = AtomicBool::new(false);
+
+/// From now on, an interrupt is a matter between a program in the foreground and the terminal. It
+/// cancels nothing any more.
+pub(crate) fn leave_to_program() {
+    IS_FOR_PROGRAM.store(true, Ordering::Relaxed);
+}
+
+/// Whether [`leave_to_program`] was called.
+pub fn is_left_to_program() -> bool {
+    IS_FOR_PROGRAM.load(Ordering::Relaxed)
+}
 
 /// Run `work`, which talks to `node`, to its end or until the user interrupts it.
 ///

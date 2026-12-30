@@ -57,6 +57,10 @@ pub const LIBRARY_HISTORY_ANSWER_BYTES_MAX: usize = 67_108_864;
 pub const LIBRARY_GITIGNORE_BYTES_MAX: usize = 65_536;
 /// Projects with a Library on one machine.
 pub const LIBRARY_PROJECTS_MAX: usize = 256;
+/// Longest wait for a harness that says its version, in seconds.
+pub const LIBRARY_HARNESS_VERSION_SECONDS: u64 = 10;
+/// What is read of the answer of a harness that says its version, in bytes.
+pub const LIBRARY_HARNESS_VERSION_BYTES_MAX: usize = 4_096;
 /// Longest wait for a Node to install or remove a Library, in seconds.
 pub const LIBRARY_CHANGE_TIMEOUT_SECONDS: u64 = 300;
 /// Items named in one report.

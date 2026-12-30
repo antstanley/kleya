@@ -27,7 +27,7 @@ You can give these to every command. They count more than environment variables 
   - Single-object commands (`node revoke --json`, `space status --json`, `space verify-commit --json`, `creds status --json`, `library check --json`, `update --check --json`) emit `{"version": "1", "data": {...}}`.
 - **Control characters are shown, not sent to your terminal.** Names, reasons and paths can come from a Node, a plugin or a bucket. In everything `kleya` prints, a line feed, carriage return or tab in such a value appears as `\n`, `\r` or `\t`, and other control characters and bidirectional controls as `\u001b` and the like. A list row therefore always has the same number of columns. Text in any language is printed as it is.
 - **Use `--json` for exact values.** Text output is for reading. JSON output escapes the same characters, and a parser restores them.
-- **Raw output:** `kleya connect`, `node exec`, `node harness`, the steps of `node apply`, and `space exec` pass the program's bytes through unchanged, including control sequences. If you do not trust the program, redirect its output to a file. `completions` and `config show` are not escaped either.
+- **Raw output:** `kleya connect`, `node exec`, `node harness`, the steps of `node apply`, `library run`, and `space exec` pass the program's bytes through unchanged, including control sequences. If you do not trust the program, redirect its output to a file. `completions` and `config show` are not escaped either.
 - **No color:** Results, logs, help and usage errors have none, on a terminal and in a pipe.
 - **Output that cannot be written** ends the command with exit `74`, for example `kleya config show | true`. What the command changed stays changed. The same holds for lost output of `node exec`, `node harness` and `connect`, unless the remote program itself failed: then its status is returned. A lost log line or progress hint on stderr does not.
 
@@ -611,7 +611,7 @@ If there is something to say about `repo/`, `artifacts/` and `shared/`, a line s
 | `state` | `clean`, `pending`, `publishing` or `failing`: whether [shared data](spaces.md#branches-that-all-hosts-share) waits to be stored, or on a host limited to workspaces its [commits and artifacts](spaces.md#commits-of-other-hosts). `incomplete`: nothing waits, but [commits of other hosts are missing](troubleshooting.md#commits-of--are-missing-here-and-in-the-shared-data) |
 | `last_published`, `last_applied` | When this host last stored its own, and last had everything of the others, both their shared data and their contributions |
 | `diverged_refs`, `conflict_paths` | Copies of branches and files that this host and another one had changed differently. A copy of a branch disappears once you have merged it. Delete the others when you no longer need them |
-| `local_only` | What stays on this host, such as `refs/tags/v1`, `config remote.origin.url` or `artifacts/report.txt`, if that file was not renamed into place |
+| `local_only` | What stays on this host, such as `refs/stash`, `config remote.origin.url` or `artifacts/report.txt`, if that file was not renamed into place |
 | `last_error` | Why something is not stored, or shared data or a contribution of another host not shown. `jj may hide commits in ws/<ws>: …` says that a [setting of `jj`](spaces.md#using-jj-in-a-space) could not be made |
 
 If the daemon runs, a line for each connected host and for S3 shows how file contents are read from it: `source`, `site`, `strategy`, `inflight`, `hits`, `misses`, `failures`, `hedge_wins`, and `p50_ms` and `p95_ms` once 8 recent requests have been measured. The last line has the `site` of this host, `policy_blocked_reads`, and the use, limit, evictions and uncached chunks of the chunk cache.
@@ -727,7 +727,7 @@ Works on edits that a host made to a workspace which another one had taken over.
 - Exits `74`, after printing the result, if a file is `missing`, if the restored files are not stored in the bucket yet, or if not all commits and artifacts are shown. Keep the quarantine until `kleya space ws flush` succeeds, or until another `restore` shows the commits.
 - Exits `3` if this host does not hold the workspace. Attach it first with `kleya space ws attach`.
 
-`delete` deletes one quarantine on this host and in the bucket, and asks first. Without `--yes` and a terminal it exits `10`. With `--yes`, it exits `2` and deletes nothing if the quarantine has commits, branches or artifacts that this host has nowhere else, or if that cannot be told. Merge the branches and copy the artifacts that `restore` shows, or add `--discard-commits`. That of another host needs `--host` and a grant for the whole Space.
+`delete` deletes one quarantine on this host and in the bucket, and asks first. Without `--yes` and a terminal it exits `10`. With `--yes`, it exits `2` and deletes nothing if the quarantine has commits, branches, tags or artifacts that this host has nowhere else, or if that cannot be told. Merge the branches and copy the artifacts that `restore` shows, make the tags that the message names, or add `--discard-commits`. That of another host needs `--host` and a grant for the whole Space.
 
 `--host` takes the ID of a host or its first 8 or more characters. `list --json` prints whole IDs. Ctrl-C ends the wait with status `130`, but the daemon can still finish.
 
@@ -998,6 +998,26 @@ The rows are those of `attach`, with `this machine` or the root of the project i
 | `74` | Another command is changing the Library, or a write failed and the earlier state is back |
 | `130` | Interrupted. Before the first write nothing was changed, and after it the change was completed |
 
+### `kleya library run`
+
+```text
+kleya library run <LIBRARY> [--without-skills] -- <HARNESS> [ARG]...
+```
+
+[Starts a coding harness with a Library that only this session has](library.md#use-it-for-one-session), in the current directory. Writes nothing into the project or the settings of the harness. `<HARNESS>` is `claude`, `opencode` (version 1) or `codex`, or a path that ends in one of these names.
+
+| Flag | Description |
+|---|---|
+| `--without-skills` | Leave the skills of the Library out. `codex` needs it for a Library with skills |
+
+Returns the exit code of the harness, or 128 and the number of the signal that ended it. Before the start:
+
+| Exit | Meaning |
+|---|---|
+| `2` | The Library or the harness [is refused](troubleshooting.md#kleya-library-run-is-refused-exit-2). Nothing was started |
+| `74` | Another command is changing a Library, or a file cannot be written |
+| `130` | Interrupted |
+
 ### `kleya library attach` and `kleya library detach`
 
 ```text
@@ -1122,7 +1142,7 @@ A command that runs a program, such as `kleya node exec`, returns the exit code 
 | `77` | A program on a Node failed after its session [ran out of memory](nodes.md#memory). stderr has the limit that was reached and the status of the program. Repeat it with fewer parallel jobs or on a larger Node |
 | `130` | Cancelled via `SIGINT` / Ctrl-C, also while a program ran on the Node, or while `kleya space` waited for `kleya-spaced` or for a key store. `kleya-spaced` completes a mount, an unmount, a flush, or the attach or release of a workspace that it has begun |
 
-`kleya connect`, `kleya node exec`, `kleya node harness`, `kleya node apply` and `kleya space exec` return the exit code of the program, unless `space exec` had to stop the program (`75`), or the program of `node exec`, `node harness` or `node apply` failed after its session ran out of memory (`77`).
+`kleya connect`, `kleya node exec`, `kleya node harness`, `kleya node apply`, `kleya library run` and `kleya space exec` return the exit code of the program, unless `space exec` had to stop the program (`75`), or the program of `node exec`, `node harness` or `node apply` failed after its session ran out of memory (`77`).
 
 ---
 

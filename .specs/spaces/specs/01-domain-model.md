@@ -68,7 +68,8 @@
 | `JJ_VERSION_MIN` | `0.39.0` | Oldest `jj` whose bookmarks are contributed, and that signs commits |
 | `JJ_SYSTEM_CONFIG_VERSION` | `0.43.0` | Oldest `jj` that reads settings in `/etc/jj` |
 | `JJ_SIGN_REVSET_VERSION` | `0.47.1` | Oldest `jj` that knows `revsets.git-sign-on-push` |
-| `CONNECTIVITY_CHECKS_MAX` | `1_024` | Commands that look for the contributed branches with missing commits, by halving. Branches that are not decided by then count as incomplete (`space-daemon`) |
+| `CONNECTIVITY_CHECKS_MAX` | `1_024` | Commands that look for the contributed branches with missing commits, by halving, and again as many for the refs that only go to the next holder. Those that are not decided by then count as incomplete (`space-daemon`) |
+| `ANCESTRY_QUESTIONS_AT_ONCE` | `8` | Git processes that say at the same time which of two commits contains the other, when a workspace is taken over (`space-daemon`) |
 | `PACK_BEGIN_BYTES_MIN` | `64` | Bytes at the beginning of an unfinished Git pack that have to be the same as those of a contributed one before it is deleted (`space-nfs`) |
 | `JJ_HEADS_MAX` | `16` | Concurrent `jj` operations that a snapshot can contribute (`space-daemon`) |
 | `CONTRIBUTED_OBJECT_MEMORY_BYTES` | `10_485_760` | Largest contributed Git object that is checked in memory. A larger one, or a larger pack, is downloaded while other contributions are applied (10 MiB) |

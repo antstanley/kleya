@@ -18,7 +18,9 @@ use crate::{
 use kleya_core::{Error, Result};
 use node_core::library::{
     config::{is_strict_json, ConfigFile, Edited, Entry, Fields},
-    harness::{rival_keys, second_file, ConfigTable, FileSource, Rendered, IGNORE_FILE},
+    harness::{
+        rival_keys, second_file, ConfigTable, FileSource, Rendered, RenderedFile, IGNORE_FILE,
+    },
     limits::{LIBRARY_BUNDLE_BYTES_MAX, LIBRARY_CONFIG_BYTES_MAX},
     machine::{directories_to, managed, moved, Managed},
     Library, LibraryCause, LibraryServerName,
@@ -34,6 +36,29 @@ pub struct Plan {
     pub seen: Seen,
 }
 
+/// The bytes of the file that an adapter writes to `path`, and where they come from.
+pub fn contents_of<'l>(
+    library: &'l Library,
+    path: &str,
+    file: &'l RenderedFile,
+) -> Result<(&'l [u8], Source)> {
+    match &file.source {
+        FileSource::Bundle(from) => {
+            let bytes = library.contents(from);
+            let bytes = bytes.ok_or_else(|| crate::failure("a file has no contents"))?;
+            Ok((bytes, Source::Bundle(from.clone())))
+        }
+        FileSource::Generated(text) => {
+            if text.len() > LIBRARY_CONFIG_BYTES_MAX {
+                return Err(Error::ConfigInvalid {
+                    reason: format!("{path} would be larger than 1 MiB"),
+                });
+            }
+            Ok((text.as_bytes(), Source::Text(text.clone())))
+        }
+    }
+}
+
 /// The files of a Library by their real paths, before anything on the disk is known.
 pub fn files(
     library: &Library,
@@ -42,21 +67,7 @@ pub fn files(
 ) -> Result<BTreeMap<String, FileRecord>> {
     let mut files = BTreeMap::new();
     for (path, file) in &rendered.files {
-        let (bytes, source) = match &file.source {
-            FileSource::Bundle(from) => {
-                let bytes = library.contents(from);
-                let bytes = bytes.ok_or_else(|| crate::failure("a file has no contents"))?;
-                (bytes, Source::Bundle(from.clone()))
-            }
-            FileSource::Generated(text) => {
-                if text.len() > LIBRARY_CONFIG_BYTES_MAX {
-                    return Err(Error::ConfigInvalid {
-                        reason: format!("{path} would be larger than 1 MiB"),
-                    });
-                }
-                (text.as_bytes(), Source::Text(text.clone()))
-            }
-        };
+        let (bytes, source) = contents_of(library, path, file)?;
         let record = FileRecord {
             blake3: digest(bytes),
             mode: mode(file.executable),

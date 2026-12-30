@@ -4425,6 +4425,7 @@ dependencies = [
  "blake3",
  "ciborium",
  "hex",
+ "icu_normalizer",
  "kleya-core",
  "serde",
  "serde_json",
