@@ -10,6 +10,8 @@ use std::fmt;
 pub(super) struct Use {
     /// How this machine came to trust the Node. `None` if the receiver is this machine itself.
     pub enrollment: Option<Enrollment>,
+    /// Whether MCP servers of a Library get it.
+    pub for_servers: bool,
     /// Life of the copy in a daemon. `None` for the programs of one command.
     pub copy_hours: Option<u64>,
     /// Unix time at which that copy ends, once it is settled.
@@ -19,6 +21,7 @@ pub(super) struct Use {
 /// Why a person has to be asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Reason {
+    Servers,
     ThisMachine,
     EnrolledByHand,
     LongCopy,
@@ -43,6 +46,9 @@ pub(super) struct NotCovered {
 impl fmt::Display for Reason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Servers => {
+                f.write_str("an approval covers programs, and not the MCP servers of a Library")
+            }
             Self::ThisMachine => f.write_str("an approval covers Nodes, and not this machine"),
             Self::EnrolledByHand => f.write_str(
                 "the Node was enrolled by hand, and an approval covers only those that this \
@@ -75,7 +81,7 @@ impl NotCovered {
     /// What the operator can do about it.
     pub(super) fn way_out(&self, info: &SecretInfo) -> String {
         let one = match self.reason {
-            Reason::ThisMachine | Reason::EnrolledByHand => {
+            Reason::Servers | Reason::ThisMachine | Reason::EnrolledByHand => {
                 return "The operator can repeat the command at a terminal".to_owned();
             }
             Reason::LongCopy => {
@@ -147,6 +153,9 @@ fn decide(
         })
     };
     // First what no approval could change.
+    if what.for_servers {
+        return refuse(Reason::Servers);
+    }
     match what.enrollment {
         None => return refuse(Reason::ThisMachine),
         Some(Enrollment::Fingerprint) => return refuse(Reason::EnrolledByHand),
@@ -190,6 +199,7 @@ mod tests {
     const ENDS: u64 = GIVEN + 12 * HOUR;
     const TO_LAUNCHED: Use = Use {
         enrollment: Some(Enrollment::Secret),
+        for_servers: false,
         copy_hours: None,
         copy_until: None,
     };
@@ -257,16 +267,22 @@ mod tests {
             approval: Ok(None),
             ..approved()
         };
-        for (enrollment, copy_hours, reason) in [
-            (None, None, Reason::ThisMachine),
-            (Some(Enrollment::Fingerprint), None, Reason::EnrolledByHand),
-            (Some(Enrollment::Secret), Some(25), Reason::LongCopy),
+        let of = |enrollment, copy_hours| Use {
+            enrollment,
+            copy_hours,
+            ..TO_LAUNCHED
+        };
+        let to_servers = Use {
+            for_servers: true,
+            ..TO_LAUNCHED
+        };
+        let by_hand = of(Some(Enrollment::Fingerprint), None);
+        for (what, reason) in [
+            (to_servers, Reason::Servers),
+            (of(None, None), Reason::ThisMachine),
+            (by_hand, Reason::EnrolledByHand),
+            (of(Some(Enrollment::Secret), Some(25)), Reason::LongCopy),
         ] {
-            let what = Use {
-                enrollment,
-                copy_hours,
-                copy_until: None,
-            };
             for (found, was_approved) in [(approved(), true), (none(), false)] {
                 let refused = decide(&info("a"), &found, what, GIVEN).unwrap_err();
                 assert_eq!(refused.reason, reason);

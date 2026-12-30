@@ -786,6 +786,7 @@ fn spawn_detached_kleyad(kleyad: &Path, run_dir: &Path, bin_dir: &Path) -> Resul
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0);
+    crate::session::withhold_from(&mut cmd);
     cmd.spawn().map_err(|e| {
         Error::Io(std::io::Error::other(format!(
             "failed to auto-start {}: {e}",

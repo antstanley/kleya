@@ -283,6 +283,36 @@ async fn a_checkout_for_git_is_on_a_branch_and_refuses_what_it_cannot_do() {
     host.end().await;
 }
 
+/// `jj` does not import the work of others, and has their commit after the checkout all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_checkout_can_begin_at_the_work_of_another_host() {
+    if !can_mount() {
+        return;
+    }
+    let host = live(VcsMode::Both).await;
+    host.prints(COMMIT).await;
+    // Only the ref at the place for such work has the commit.
+    let theirs = "cd repo; tree=$(git rev-parse 'main^{tree}')
+                  oid=$(git commit-tree -p main -m theirs $tree)
+                  git update-ref refs/space/agent-9/feature $oid; echo $oid";
+    let mut out = None;
+    for _ in 0..3 {
+        // No host has contributed it, so the daemon may remove the ref in between.
+        let oid = host.prints(theirs).await;
+        let ended = host.from("space/agent-9/feature").await;
+        let is_done = ended.code == Some(0);
+        out = Some((oid, ended));
+        if is_done {
+            break;
+        }
+    }
+    let (oid, out) = out.unwrap();
+    assert_eq!(out.code, Some(0), "{out:#?}");
+    let parent = "cd ws/agent-2; jj log --no-graph -r @- -T 'commit_id ++ \" \" ++ description'";
+    assert_eq!(host.prints(parent).await, format!("{oid} theirs"));
+    host.end().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_checkout_that_fails_or_is_interrupted_leaves_nothing() {
     if !can_mount() {

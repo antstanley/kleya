@@ -3,11 +3,12 @@
 
 use crate::{
     credentials::RunCredentials,
-    failure,
+    failure, invalid,
+    library_credentials::LibraryCredentials,
     programs::Programs,
     session::{
-        close_session_on_bus, sanitize_reason, serve_session, ControlChannel, SessionContext,
-        SessionStreams,
+        close_session_on_bus, library, sanitize_reason, serve_session, ControlChannel,
+        SessionContext, SessionStreams,
     },
     LOCAL_REVISION,
 };
@@ -19,6 +20,7 @@ use kleya_ipc::{
 };
 use library_store::private_dir;
 use node_core::{
+    library::limits::{LIBRARY_CONTROL_BYTES_MAX, LIBRARY_CONTROL_LOCK_SECONDS},
     NodeControlReply, NodeControlRequest, NodeReadinessProbe, OpReplayRing, StreamRole, HEALTH_OK,
 };
 use std::{
@@ -45,6 +47,8 @@ const UNI_STREAM_QUEUE_MAX: usize = 16;
 const BI_STREAM_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 const LOCAL_CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 
+// A refusal has to arrive before the connection is given up.
+const _: () = assert!(LIBRARY_CONTROL_LOCK_SECONDS < LOCAL_CONTROL_TIMEOUT.as_secs());
 const _: () = assert!(RECONNECT_MIN.as_millis() == 200);
 const _: () = assert!(RECONNECT_MAX.as_millis() == 2000);
 
@@ -126,7 +130,7 @@ fn resolve_sockets(opts: &NodeDaemonOptions) -> Result<(PathBuf, PathBuf, PathBu
 /// Serve `<run>/caps/nodes/default.sock`, which gets the payload of `CoreFrame::CapabilityControl`.
 async fn serve_control_socket(
     listener: PrivateUnixListener,
-    credentials: Arc<RunCredentials>,
+    ctx: Arc<SessionContext>,
     cancel: CancellationToken,
 ) {
     loop {
@@ -134,43 +138,57 @@ async fn serve_control_socket(
             () = cancel.cancelled() => return,
             stream = listener.accept() => stream,
         };
-        let credentials = Arc::clone(&credentials);
+        let ctx = Arc::clone(&ctx);
         tokio::spawn(async move {
-            let answered = handle_local_control(stream, &credentials);
+            let answered = handle_local_control(stream, &ctx);
             let _ = tokio::time::timeout(LOCAL_CONTROL_TIMEOUT, answered).await;
         });
     }
 }
 
 /// Answer one request. Neither the answer nor the log quotes it, because it can have secrets.
-fn answer_control(payload: &[u8], credentials: &RunCredentials) -> NodeControlReply {
-    let refused = |reason: String| NodeControlReply::Invalid { reason };
-    match serde_json::from_slice(payload) {
-        Err(_) => refused("not a request of this revision".into()),
-        Ok(NodeControlRequest::Health {}) => NodeControlReply::Health {
-            capability: CAPABILITY_NAME.into(),
-            instance: CAPABILITY_INSTANCE.into(),
-            revision: LOCAL_REVISION.into(),
-            status: HEALTH_OK.into(),
-        },
-        Ok(NodeControlRequest::RunCredentials { id, packet }) => {
-            match credentials.keep(id, packet) {
-                Ok(()) => NodeControlReply::Ok,
-                Err(error) => refused(sanitize_reason(&error)),
+async fn answer_control(payload: Zeroizing<Vec<u8>>, ctx: &SessionContext) -> NodeControlReply {
+    let size = payload.len();
+    let request = serde_json::from_slice(&payload);
+    drop(payload);
+    let done = match request {
+        Err(_) => Err(invalid("not a request of this revision")),
+        Ok(NodeControlRequest::Health {}) => {
+            return NodeControlReply::Health {
+                capability: CAPABILITY_NAME.into(),
+                instance: CAPABILITY_INSTANCE.into(),
+                revision: LOCAL_REVISION.into(),
+                status: HEALTH_OK.into(),
             }
         }
-    }
+        Ok(NodeControlRequest::RunCredentials { id, packet }) => ctx.credentials.keep(id, packet),
+        Ok(NodeControlRequest::LibraryCredentials { .. }) if size > LIBRARY_CONTROL_BYTES_MAX => {
+            Err(invalid("the credentials are too large"))
+        }
+        Ok(NodeControlRequest::LibraryCredentials { library, packet }) => {
+            library::keep_credentials(ctx, library, packet).await
+        }
+        Ok(NodeControlRequest::LibraryCredentialsRevoke {}) => {
+            ctx.library_credentials.wipe();
+            Ok(())
+        }
+    };
+    done.map_or_else(
+        |error| NodeControlReply::Invalid {
+            reason: sanitize_reason(&error),
+        },
+        |()| NodeControlReply::Ok,
+    )
 }
 
-async fn handle_local_control(mut stream: UnixStream, credentials: &RunCredentials) -> Result<()> {
+async fn handle_local_control(mut stream: UnixStream, ctx: &SessionContext) -> Result<()> {
     let len = stream.read_u32().await? as usize;
     if len == 0 || len > kleya_ipc::FRAME_MAX {
         return Err(failure("invalid capability control payload length"));
     }
     let mut payload = Zeroizing::new(vec![0u8; len]);
     stream.read_exact(&mut payload).await?;
-    let reply = answer_control(&payload, credentials);
-    drop(payload);
+    let reply = answer_control(payload, ctx).await;
     let reply = serde_json::to_vec(&reply)
         .map_err(|_| failure("failed to encode capability status reply"))?;
     let reply_len = u32::try_from(reply.len()).map_err(|_| failure("reply length overflow"))?;
@@ -193,11 +211,6 @@ pub async fn run_node_daemon(opts: NodeDaemonOptions, cancel: CancellationToken)
     let control_sock_path = ensure_capability_socket_dir(&run_dir, &cap_name, CAPABILITY_INSTANCE)?;
     let control_listener = PrivateUnixListener::bind(control_sock_path.clone())?;
 
-    let ctrl_cancel = cancel.child_token();
-    let credentials = Arc::new(RunCredentials::default());
-    let serve = serve_control_socket(control_listener, Arc::clone(&credentials), ctrl_cancel);
-    let ctrl_task = tokio::spawn(serve);
-
     let programs = Programs::prepare(opts.helper.clone(), &opts.state_dir);
     let ctx = Arc::new(SessionContext {
         kleyad_sock: kleyad_sock.clone(),
@@ -208,9 +221,12 @@ pub async fn run_node_daemon(opts: NodeDaemonOptions, cancel: CancellationToken)
         readiness: opts.readiness.clone(),
         replay_ring: Arc::new(Mutex::new(OpReplayRing::default())),
         programs,
-        credentials,
+        credentials: RunCredentials::default(),
+        library_credentials: LibraryCredentials::default(),
         last_refusal: Mutex::new(None),
     });
+    let serve = serve_control_socket(control_listener, Arc::clone(&ctx), cancel.child_token());
+    let ctrl_task = tokio::spawn(serve);
 
     let mut backoff = RECONNECT_MIN;
     let mut attempt: u64 = 0;
@@ -245,6 +261,7 @@ pub async fn run_node_daemon(opts: NodeDaemonOptions, cancel: CancellationToken)
     }
 
     ctrl_task.abort();
+    ctx.library_credentials.wipe();
     Ok(())
 }
 

@@ -341,7 +341,7 @@ async fn commits_cross_a_copy_that_was_left_and_whose_store_was_moved() {
     let mut second = Copied::idle(&lab, &["agent-1", "agent-2"]).await;
     assert_eq!(second.mount("agent-2").await, SpaceIpcResponse::Ok);
     second.copy_in().await;
-    let shown = "refs/remotes/space/agent-1/agent-1";
+    let shown = "refs/space/agent-1/agent-1";
     Box::pin(second.host.daemon().daemon().apply_contributions()).await;
     assert_eq!(second.git("repo", &["rev-parse", shown]), early);
 

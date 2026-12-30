@@ -135,7 +135,9 @@ fn what_programs_change_in_places_of_the_daemon_is_not_stored() {
     let dir = disk_dir();
     let mut copy = Copy::with_repository(dir.path());
     let head = copy.git("repo", &["rev-parse", "HEAD"]);
-    copy.git("repo", &["update-ref", "refs/remotes/space/x/main", &head]);
+    for shown in ["refs/space/x/main", "refs/remotes/space/x/main"] {
+        copy.git("repo", &["update-ref", shown, &head]);
+    }
     copy.write("repo/.git/kleya-space/allowed_signers", "forged");
     copy.write("repo/.git/HEAD.lock", "");
     let outside = dir.path().join("outside").display().to_string();
@@ -149,6 +151,7 @@ fn what_programs_change_in_places_of_the_daemon_is_not_stored() {
     assert!(report.has_git_state && !report.problems.loses_content());
     let stored = copy.stored(&REPOSITORY);
     for path in [
+        "refs/space",
         "refs/remotes/space",
         "kleya-space/allowed_signers",
         "HEAD.lock",

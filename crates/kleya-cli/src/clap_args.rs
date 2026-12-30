@@ -274,6 +274,9 @@ pub enum LibraryCommand {
         #[command(flatten)]
         change: LibraryChangeArgs,
     },
+    /// Send credentials to the MCP servers of an attached Library, or wipe them
+    #[command(subcommand)]
+    Creds(LibraryCredsCommand),
     /// Compare the Library in use here and on each Node with its files and with its source
     Status {
         /// Library to compare with. Default: the one that was used here, and for a Node the one
@@ -289,6 +292,37 @@ pub enum LibraryCommand {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum LibraryCredsCommand {
+    /// Send the credentials that the servers of a Library name, after a question
+    ///
+    /// The Node keeps them in memory only, and gives them to programs of `kleya node harness`,
+    /// `kleya node terminal` and `kleya connect`.
+    #[command(
+        override_usage = "kleya library creds sync [OPTIONS] <LIBRARY>\n       --node <HANDLE>"
+    )]
+    Sync(LibraryCredsSyncArgs),
+    /// Wipe the credentials on a Node. Programs that run keep what they got
+    Revoke {
+        /// Node whose credentials are wiped
+        #[arg(long, value_name = "HANDLE")]
+        node: String,
+    },
+}
+
+#[derive(Args, Debug)]
+pub struct LibraryCredsSyncArgs {
+    /// Name below ~/.config/kleya/libraries, or a path that contains a '/'
+    pub library: String,
+    /// Node that has this Library
+    #[arg(long, value_name = "HANDLE")]
+    pub node: String,
+    /// Hours until the Node wipes its copy, 1 to 168 [default: when the source ends, and 24 for a
+    /// stored secret]
+    #[arg(long, value_name = "HOURS")]
+    pub ttl_hours: Option<u64>,
 }
 
 #[derive(Args, Debug)]

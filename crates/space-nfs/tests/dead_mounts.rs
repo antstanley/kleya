@@ -35,9 +35,9 @@ use std::{
     time::{Duration, Instant},
 };
 #[cfg(target_os = "linux")]
-use support::kernel::{mount_table, run_ok, text, unmount, Tap};
+use support::kernel::{mount_table, text, unmount, Tap};
 use support::{
-    kernel::{blocking, can_mount, MountGuard},
+    kernel::{blocking, can_mount, run_ok, MountGuard},
     private_dir, space,
 };
 

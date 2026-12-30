@@ -130,6 +130,7 @@ fn run(script: &str) -> NodeRequest {
         zstd: false,
         memory: None,
         credentials: None,
+        library_env: false,
     }
 }
 

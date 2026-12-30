@@ -2,6 +2,7 @@
 //! start. The daemons are real and run in this process, one for each program that `kleya` starts.
 
 use crate::{
+    bench::finish,
     place::{has, has_store, quoted, Site},
     store_move::{read, write},
     Signal,
@@ -10,6 +11,7 @@ use space_daemon::run::{start, RunningDaemon};
 use std::{
     fs,
     os::unix::fs::{symlink, PermissionsExt as _},
+    path::Path,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
@@ -167,4 +169,46 @@ async fn a_daemon_that_cannot_start_says_why() {
     );
     has(&out, &["kleya-spaced for 'alpha' cannot start: ", &reason]);
     assert_eq!((programs.count(), out.stdout.as_str()), (1, ""));
+}
+
+/// A daemon outlives the harness or shell on a Node in which somebody runs `kleya`, and the end of
+/// the credentials that Kleya has put into the environment there.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_daemon_inherits_the_credentials_of_mcp_servers() {
+    let (site, ending) = just_unmounted().await;
+    ending.wait().await.unwrap();
+    let config = fs::read_to_string(site.config()).unwrap();
+    let bin = config.split("bin_dir = \"").nth(1).unwrap();
+    let bin = Path::new(bin.split('"').next().unwrap());
+    let machine = &site.bench.machine;
+    let spaced = fs::read_to_string(bin.join("kleya-spaced")).unwrap();
+    let (shell, worker) = spaced.split_once('\n').unwrap();
+    for (name, rest) in [("kleya-spaced", worker), ("kleyad", "")] {
+        let seen = machine.path(&format!("environment of {name}"));
+        let text = format!(
+            "{shell}\nif [ \"$1\" = serve ]; then\n  env >'{}'\n  exit 2\nfi\n{rest}",
+            seen.display()
+        );
+        fs::write(bin.join(name), text).unwrap();
+        fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    // In a directory of its own nothing runs yet, so there it begins with `kleyad`.
+    let empty = tempfile::tempdir_in("/tmp").unwrap();
+    fs::set_permissions(empty.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let runs = machine.path("run");
+    for (name, run_dir, code) in [
+        ("kleya-spaced", runs.as_path(), 2),
+        ("kleyad", empty.path(), 74),
+    ] {
+        let mut mount = machine.command(&["mount", "alpha"]);
+        mount
+            .env("KLEYA_RUNTIME_DIR", run_dir)
+            .env("KLEYA_MCP_DOCS__AUTHORIZATION", "Bearer marker-value-0815")
+            .env("KEPT_VARIABLE", "kept");
+        finish(mount.spawn().unwrap()).await.exits(code);
+        let seen = machine.path(&format!("environment of {name}"));
+        let seen = fs::read_to_string(seen).unwrap();
+        assert!(seen.contains("KEPT_VARIABLE=kept"), "{name}");
+        assert!(!seen.contains("KLEYA_MCP_") && !seen.contains("marker"));
+    }
 }

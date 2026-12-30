@@ -453,7 +453,7 @@ async fn an_incomplete_contribution_holds_no_other_one_back() {
     let b = lab.host_for(&["agent-4"]).await;
     Box::pin(b.daemon.daemon().publish_shared()).await.unwrap();
     Box::pin(b.daemon.daemon().apply_contributions()).await;
-    let shown = "refs/remotes/space/agent-3/head\nrefs/remotes/space/agent-3/own";
+    let shown = "refs/space/agent-3/head\nrefs/space/agent-3/own";
     b.prints(REFS, shown).await;
     let shared = b.shared().await;
     assert_eq!(shared.state, SharedPublicationState::Incomplete);
