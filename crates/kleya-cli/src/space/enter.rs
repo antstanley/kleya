@@ -1,6 +1,6 @@
 //! What a program in a workspace is started with: its directory, its login, or a shell.
 
-use super::{grants::DEFAULT_WORKSPACE, load_space_config};
+use super::{grants::DEFAULT_WORKSPACE, load_space_config, spaces_config_path};
 use crate::caller::Kleya;
 use kleya_core::{
     secrets::{is_credential_variable, AGENT_VARIABLES},
@@ -61,6 +61,11 @@ pub(super) fn start_dir(
     Ok(inside.unwrap_or(root))
 }
 
+/// What an owner has to know before a command that attaches a Space again.
+const REPLACES_GRANT: &str =
+    "That replaces the last grant, so repeat every other option that this \
+                              host had: each --ws, or --shared-write";
+
 /// Say how to mount a Space. Only a host that has its configuration can do that itself.
 pub(super) fn not_mounted(space: &SpaceName, workspace: &WorkspaceName) -> Error {
     let command = if load_space_config(space.as_str()).is_ok() {
@@ -68,8 +73,7 @@ pub(super) fn not_mounted(space: &SpaceName, workspace: &WorkspaceName) -> Error
     } else {
         format!(
             "run on the machine of its owner: kleya space attach {space} --node <NODE> --ws \
-             {workspace}. That replaces the last grant, so repeat every other option that this \
-             host had: each --ws, or --shared-write"
+             {workspace}. {REPLACES_GRANT}"
         )
     };
     Error::ConfigInvalid {
@@ -79,7 +83,9 @@ pub(super) fn not_mounted(space: &SpaceName, workspace: &WorkspaceName) -> Error
 
 /// Say that no daemon on this host serves `space`, and where the Space can be mounted.
 pub(super) fn not_served(space: &SpaceName) -> String {
-    if load_space_config(space.as_str()).is_ok() {
+    // Settings that are not valid are no reason to doubt the name. The mount says what is wrong.
+    let settings = spaces_config_path().map(|dir| dir.join(format!("{space}.json")));
+    if settings.is_ok_and(|path| path.exists()) {
         return format!(
             "space '{space}' is not mounted on this host; to mount it, run: {Kleya} space mount \
              {space}"
@@ -89,7 +95,7 @@ pub(super) fn not_served(space: &SpaceName) -> String {
         "space '{space}' is not mounted on this host, which has no settings for it either. Check \
          the name. A Space is mounted on the machine of its owner with \
          `kleya space mount {space}`, and on a Node from there with \
-         `kleya space attach {space} --node <NODE>`"
+         `kleya space attach {space} --node <NODE>`. {REPLACES_GRANT}"
     )
 }
 

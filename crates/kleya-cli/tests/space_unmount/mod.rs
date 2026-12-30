@@ -229,6 +229,7 @@ async fn a_space_that_nothing_serves_is_named_with_the_command_that_mounts_it() 
             "Check the name",
             mount,
             "attach demo --node",
+            "repeat every other option",
         ] {
             assert!(stderr.contains(part), "no {part}: {stderr}");
         }
@@ -242,11 +243,14 @@ async fn a_space_that_nothing_serves_is_named_with_the_command_that_mounts_it() 
         "space_name": "demo", "space_id": "1".repeat(64), "bucket": "test-bucket",
         "prefix": "", "key_store": "file",
     });
-    fs::write(spaces.join("demo.json"), config.to_string()).unwrap();
-    let (code, _, stderr) = host.run(&["status", "demo"]).await;
-    assert_eq!(code, 74, "{stderr}");
-    let ends = stderr.trim_end().ends_with(mount);
-    assert!(ends && !stderr.contains("Check the name"), "{stderr}");
+    // The mount says what is wrong with settings that are not valid.
+    for settings in [config.to_string(), "{".to_owned()] {
+        fs::write(spaces.join("demo.json"), settings).unwrap();
+        let (code, _, stderr) = host.run(&["status", "demo"]).await;
+        assert_eq!(code, 74, "{stderr}");
+        let ends = stderr.trim_end().ends_with(mount);
+        assert!(ends && !stderr.contains("Check the name"), "{stderr}");
+    }
 }
 
 /// The error of the daemon has the command. What it cannot say is for how long this goes on.
