@@ -1146,6 +1146,84 @@ fn with_refs(packed: &[u8], refs: &Branches, peeled: &BTreeMap<Oid, Oid>) -> Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::contributions::earlier::drop_earlier_refs;
+    use space_core::model::SpaceName;
+    use space_nfs::{ColdReadPolicy, EncryptedLocalStore, OfflineChunkHydrator};
+
+    fn open_store(dir: &std::path::Path) -> SpaceVfs {
+        let store = EncryptedLocalStore::open(&dir.join("store"), [7; 32], 1 << 20).unwrap();
+        SpaceVfs::new(
+            SpaceName::new("work").unwrap(),
+            Arc::new(store),
+            Arc::new(OfflineChunkHydrator),
+            ColdReadPolicy::default(),
+        )
+        .unwrap()
+    }
+
+    fn put(vfs: &SpaceVfs, name: &str, content: &str) {
+        let content = Staged::local(FILE_MODE, content.as_bytes().to_vec());
+        let path = format!("{GIT_DIR}/{name}");
+        let made = vfs.change_shared(|change| change.put(&path, content).map(Some));
+        made.unwrap();
+    }
+
+    fn shows(vfs: &SpaceVfs, place: &str) -> bool {
+        let mut shows = false;
+        let look = |change: &mut SharedChange<'_>| {
+            shows = is_shown(change, place)?;
+            Ok(None::<()>)
+        };
+        vfs.change_shared(look).unwrap();
+        shows
+    }
+
+    #[test]
+    fn a_place_is_shown_and_hidden_wherever_git_has_its_refs() {
+        let dir = tempfile::tempdir().unwrap();
+        let vfs = open_store(dir.path());
+        let (place, oid) = ("a@epoch-1", "1".repeat(40));
+        create_repository(&vfs).unwrap();
+        assert!(!shows(&vfs, place));
+        for refs in [CONTRIBUTED_REFS, EARLIER_CONTRIBUTED_REFS] {
+            for is_packed in [true, false] {
+                let name = format!("{refs}/{place}/topic");
+                if is_packed {
+                    let line = format!("{oid} {name}\n");
+                    put(&vfs, "packed-refs", &line);
+                } else {
+                    put(&vfs, &name, &oid);
+                }
+                assert!(shows(&vfs, place), "{name} {is_packed}");
+                assert!(!shows(&vfs, "a@epoch-2") && !shows(&vfs, "a"));
+                let hidden = vfs.change_shared(|change| hide(change, place).map(Some));
+                assert_eq!(hidden.unwrap(), Some(true));
+                assert!(!shows(&vfs, place), "{name} {is_packed}");
+            }
+        }
+    }
+
+    #[test]
+    fn earlier_refs_stay_while_git_has_locked_one() {
+        let earlier = format!("{EARLIER_CONTRIBUTED_REFS}/a/main");
+        let oid = "1".repeat(40);
+        for lock in [format!("{earlier}.lock"), "packed-refs.lock".to_owned()] {
+            let dir = tempfile::tempdir().unwrap();
+            let vfs = open_store(dir.path());
+            create_repository(&vfs).unwrap();
+            put(&vfs, &earlier, &oid);
+            put(&vfs, &lock, "");
+            assert!(!drop_earlier_refs(&vfs).unwrap(), "{lock}");
+            assert!(shows(&vfs, "a"));
+            let path = format!("{GIT_DIR}/{lock}");
+            let removed = vfs.change_shared(|change| change.remove(&path).map(Some));
+            removed.unwrap();
+            assert!(drop_earlier_refs(&vfs).unwrap());
+            assert!(!drop_earlier_refs(&vfs).unwrap());
+            // It was never copied before, so it is now.
+            assert!(shows(&vfs, "a"));
+        }
+    }
 
     #[test]
     fn refs_are_added_to_the_list_where_git_looks_for_them() {
