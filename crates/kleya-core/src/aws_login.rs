@@ -1,0 +1,379 @@
+//! The file in which the AWS tools keep a login of IAM Identity Center.
+//!
+//! The AWS CLI and every SDK renew the login in place. If two of them do that at the same moment,
+//! the end of one text can stay behind the other, and then none of them can read the file.
+//! [`LoginFile::guard`] lets the programs of Kleya renew it one at a time, and repairs what others
+//! have done.
+
+mod profile;
+
+pub use profile::{base_profile, has_environment_keys, session_of_profile, BaseProfile};
+
+use crate::{
+    limits::{
+        AWS_LOGIN_BYTES_MAX, AWS_LOGIN_LOCK_POLL_MS, AWS_LOGIN_LOCK_SECONDS, AWS_LOGIN_RECHECK_MS,
+        AWS_LOGIN_RENEW_SECONDS,
+    },
+    util::shell_word,
+};
+use rustix::{fs::OFlags, process::geteuid};
+use serde::{de::IgnoredAny, Deserialize};
+use sha1::{Digest as _, Sha1};
+use std::{
+    fmt::{self, Write as _},
+    fs::{File, OpenOptions},
+    future::Future,
+    io::{self, Read as _, Write as _},
+    os::unix::fs::{MetadataExt as _, OpenOptionsExt as _},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
+use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+use tokio::{
+    task::spawn_blocking,
+    time::{sleep, Instant},
+};
+use zeroize::Zeroizing;
+
+/// The words with which an error says that the file cannot be used and was not repaired.
+pub const DAMAGED: &str = "the file with the AWS login is damaged";
+
+/// What the file holds. It has secrets, so it is wiped and never shown.
+type Text = Zeroizing<Vec<u8>>;
+
+/// The lock among the programs of Kleya. It ends with the last copy of it, or with the program.
+type Lock = Arc<File>;
+
+/// The file with the login of one `[sso-session]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginFile {
+    session: String,
+    path: PathBuf,
+}
+
+/// What is in the file.
+#[derive(PartialEq, Eq)]
+enum Look {
+    /// There is no file, or none that Kleya may look at.
+    Nothing,
+    /// One JSON object, and the end of its login if it says one.
+    Whole {
+        until: Option<SystemTime>,
+        text: Text,
+    },
+    /// Anything else.
+    Damaged(Text),
+}
+
+impl Look {
+    fn of(text: Text) -> Self {
+        let Some(end) = first_object(&text) else {
+            return Self::Damaged(text);
+        };
+        if !text[end..].iter().all(u8::is_ascii_whitespace) {
+            return Self::Damaged(text);
+        }
+        let until = Fields::of(&text[..end]).and_then(|fields| fields.until());
+        Self::Whole { until, text }
+    }
+
+    /// Whether no program will renew the login soon.
+    fn lasts(&self, now: SystemTime) -> bool {
+        let Self::Whole {
+            until: Some(until), ..
+        } = self
+        else {
+            return false;
+        };
+        let left = until.duration_since(now).unwrap_or_default();
+        left > Duration::from_secs(AWS_LOGIN_RENEW_SECONDS)
+    }
+}
+
+/// The two fields that every login has.
+#[derive(Deserialize)]
+struct Fields {
+    #[serde(rename = "accessToken")]
+    access_token: Option<IgnoredAny>,
+    #[serde(rename = "expiresAt")]
+    expires_at: Option<String>,
+}
+
+impl Fields {
+    fn of(object: &[u8]) -> Option<Self> {
+        serde_json::from_slice(object).ok()
+    }
+
+    fn until(&self) -> Option<SystemTime> {
+        let until = OffsetDateTime::parse(self.expires_at.as_deref()?, &Rfc3339).ok()?;
+        Some(until.into())
+    }
+
+    const fn is_login(&self) -> bool {
+        self.access_token.is_some() && self.expires_at.is_some()
+    }
+}
+
+/// Where the JSON object ends with which `text` begins.
+fn first_object(text: &[u8]) -> Option<usize> {
+    let start = text.iter().position(|byte| !byte.is_ascii_whitespace())?;
+    if text[start] != b'{' {
+        return None;
+    }
+    let mut values = serde_json::Deserializer::from_slice(text).into_iter::<IgnoredAny>();
+    values.next()?.ok()?;
+    let end = values.byte_offset();
+    assert!(end > start && end <= text.len());
+    std::str::from_utf8(&text[..end]).ok()?;
+    Some(end)
+}
+
+/// The login at the start of a damaged `text`, if it is whole.
+fn salvage(text: &[u8]) -> Option<&[u8]> {
+    let object = &text[..first_object(text)?];
+    Fields::of(object)
+        .is_some_and(|it| it.is_login())
+        .then_some(object)
+}
+
+/// The file was damaged, and Kleya has repaired it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Repaired {
+    path: PathBuf,
+}
+
+impl fmt::Display for Repaired {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "repaired the file with the AWS login, which other programs had damaged: {}",
+            self.path.display()
+        )
+    }
+}
+
+/// The file is damaged, and what is in it does not allow a repair.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{DAMAGED}: {}; run `aws sso login --sso-session {}`", .path.display(), shell_word(.session))]
+pub struct DamagedLogin {
+    path: PathBuf,
+    session: String,
+}
+
+/// Why nobody has given credentials for a login.
+#[derive(Debug, thiserror::Error)]
+pub enum LoginError<E> {
+    /// The file with the login is damaged for good.
+    #[error(transparent)]
+    Damaged(#[from] DamagedLogin),
+    /// What the program was told that asks AWS.
+    #[error("{0}")]
+    Other(E),
+}
+
+impl LoginFile {
+    /// The file that the AWS tools use for `session`, unless this process has no home directory.
+    #[must_use]
+    pub fn of_session(session: &str) -> Option<Self> {
+        // The SDK asks for no other variable on Unix.
+        let home = std::env::var("HOME").ok()?;
+        Some(Self::in_home(Path::new(&home), session))
+    }
+
+    /// The same below `home`.
+    #[must_use]
+    pub fn in_home(home: &Path, session: &str) -> Self {
+        // AWS has chosen the digest. It names a file and protects nothing.
+        let mut name = String::with_capacity(45);
+        for byte in Sha1::digest(session.as_bytes()) {
+            // Writing into a `String` cannot fail.
+            let _ = write!(name, "{byte:02x}");
+        }
+        assert_eq!(name.len(), 40, "a SHA-1 digest has 20 bytes");
+        name.push_str(".json");
+        let session = session.to_owned();
+        let path = home.join(".aws/sso/cache").join(name);
+        Self { session, path }
+    }
+
+    /// Where the file is.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Get something from AWS with `ask`, which reads the login and may renew it.
+    ///
+    /// If the login ends soon or the file is damaged, one program after the other does this. A
+    /// damaged file is repaired if it begins with a whole login, and `on_repair` hears of it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoginError::Damaged`] if `ask` has failed and the file is still damaged, and
+    /// otherwise the error of `ask`.
+    pub async fn guard<T, E, F: Future<Output = Result<T, E>>>(
+        &self,
+        ask: impl Fn() -> F,
+        on_repair: impl Fn(&Repaired),
+    ) -> Result<T, LoginError<E>> {
+        let mut turn = Turn::default();
+        match self.look().await {
+            Look::Nothing => {}
+            found if found.lasts(SystemTime::now()) => {}
+            _ => {
+                self.take(&mut turn).await;
+                match self.look().await {
+                    Look::Damaged(text) => self.mend(text, &turn, &on_repair).await,
+                    // Another program has renewed the login meanwhile.
+                    found if found.lasts(SystemTime::now()) => turn.lock = None,
+                    _ => {}
+                }
+            }
+        }
+        let before = self.look().await;
+        let answer = ask().await;
+        // Programs that do not know the lock can have written at the same time.
+        let mut after = self.look().await;
+        let was_damaged = matches!(after, Look::Damaged(_));
+        if was_damaged {
+            self.take(&mut turn).await;
+            if let Look::Damaged(text) = self.look().await {
+                self.mend(text, &turn, &on_repair).await;
+            }
+            after = self.look().await;
+        }
+        let Err(error) = answer else {
+            return answer.map_err(LoginError::Other);
+        };
+        if matches!(after, Look::Damaged(_)) {
+            let (path, session) = (self.path.clone(), self.session.clone());
+            return Err(DamagedLogin { path, session }.into());
+        }
+        if was_damaged || after != before {
+            // The SDK can have read what was there for a moment only.
+            return ask().await.map_err(LoginError::Other);
+        }
+        Err(LoginError::Other(error))
+    }
+
+    async fn look(&self) -> Look {
+        let path = self.path.clone();
+        // The home directory can be on a slow volume.
+        let looked = spawn_blocking(move || read(&path)).await;
+        looked.map_or(Look::Nothing, |text| text.map_or(Look::Nothing, Look::of))
+    }
+
+    /// Take the lock, or go on without it after a while. A lock must not stop everything.
+    async fn take(&self, turn: &mut Turn) {
+        if std::mem::replace(&mut turn.has_waited, true) {
+            return;
+        }
+        let path = self.path.with_file_name("kleya.lock");
+        let opened = spawn_blocking(move || open_lock(&path)).await;
+        let Ok(Ok(file)) = opened else {
+            return;
+        };
+        let end = Instant::now() + Duration::from_secs(AWS_LOGIN_LOCK_SECONDS);
+        loop {
+            match file.try_lock() {
+                Ok(()) => {
+                    turn.lock = Some(Arc::new(file));
+                    return;
+                }
+                Err(std::fs::TryLockError::WouldBlock) if Instant::now() < end => {
+                    sleep(Duration::from_millis(AWS_LOGIN_LOCK_POLL_MS)).await;
+                }
+                Err(_) => return,
+            }
+        }
+    }
+
+    /// Repair the file, which held `text`, unless somebody is writing it.
+    async fn mend(&self, text: Text, turn: &Turn, on_repair: &impl Fn(&Repaired)) {
+        sleep(Duration::from_millis(AWS_LOGIN_RECHECK_MS)).await;
+        if !matches!(self.look().await, Look::Damaged(now) if now == text) {
+            return;
+        }
+        let (path, lock) = (self.path.clone(), turn.lock.clone());
+        // The lock goes along, so that it lasts as long as the work if nobody waits any more.
+        let replaced = spawn_blocking(move || replace(&path, &text, lock.as_ref())).await;
+        if matches!(replaced, Ok(Ok(true))) {
+            let path = self.path.clone();
+            on_repair(&Repaired { path });
+        }
+    }
+}
+
+/// The turn of one program at the file.
+#[derive(Default)]
+struct Turn {
+    lock: Option<Lock>,
+    /// Whether it has tried to take the lock. It does that once.
+    has_waited: bool,
+}
+
+/// Flags to open what may be something else than a file: never a link, and never wait.
+fn careful() -> i32 {
+    // The flags are bits, so the sign means nothing.
+    (OFlags::NOFOLLOW | OFlags::NONBLOCK).bits().cast_signed()
+}
+
+/// What the file holds, if it is one of this user and not too large.
+fn read(path: &Path) -> Option<Text> {
+    let mut options = OpenOptions::new();
+    let file = options.read(true).custom_flags(careful()).open(path).ok()?;
+    let found = file.metadata().ok()?;
+    let is_own = found.is_file() && found.uid() == geteuid().as_raw();
+    if !is_own || found.len() > AWS_LOGIN_BYTES_MAX {
+        return None;
+    }
+    // Room for all of it at once, so that no copy stays behind in memory.
+    let room = usize::try_from(AWS_LOGIN_BYTES_MAX + 1).ok()?;
+    let mut text = Zeroizing::new(Vec::with_capacity(room));
+    file.take(AWS_LOGIN_BYTES_MAX + 1)
+        .read_to_end(&mut text)
+        .ok()?;
+    // It can have grown.
+    (text.len() < room).then_some(text)
+}
+
+/// Open the lock file, and make it if it is not there.
+fn open_lock(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(false).mode(0o600);
+    options.custom_flags(careful()).open(path)
+}
+
+/// Put the login at the start of `text` in the place of the file, unless that has changed. Says
+/// whether it did.
+fn replace(path: &Path, text: &Text, lock: Option<&Lock>) -> io::Result<bool> {
+    let Some(login) = salvage(text) else {
+        return Ok(false);
+    };
+    assert!(login.len() < text.len(), "a whole file needs no repair");
+    let spare = path.with_extension("kleya");
+    if lock.is_some() {
+        // Nobody else is here, so it is left from a program that was killed.
+        let _ = std::fs::remove_file(&spare);
+    }
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true).mode(0o600);
+    let mut file = options.custom_flags(careful()).open(&spare)?;
+    let done = (|| {
+        file.write_all(login)?;
+        file.sync_all()?;
+        if read(path).as_ref() != Some(text) {
+            return Ok(false);
+        }
+        std::fs::rename(&spare, path)?;
+        Ok(true)
+    })();
+    if !matches!(done, Ok(true)) {
+        let _ = std::fs::remove_file(&spare);
+    }
+    done
+}
+
+#[cfg(test)]
+mod tests;

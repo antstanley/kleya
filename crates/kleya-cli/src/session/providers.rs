@@ -3,6 +3,7 @@ use super::{
     allowed, fingerprint, invalid, io, now, parse, source, stores, tool, Error, Grant, Identity,
     Result,
 };
+use crate::output;
 use kleya_core::sources::{Provider as P, SessionSource};
 use serde::Deserialize;
 use std::{
@@ -218,7 +219,9 @@ fn aws(provider: P, selector: &str, identity: &str) -> Result<Grant> {
             expiry(&p.expiration)?,
         )
     } else {
-        let c = tool::run(kleya_auth_aws::sso(selector))?;
+        let c = tool::run(kleya_auth_aws::sso(selector, |repaired| {
+            output::hint(repaired);
+        }))?;
         (
             c.access_key_id().into(),
             c.secret_access_key().into(),

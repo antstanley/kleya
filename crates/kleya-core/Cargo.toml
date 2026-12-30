@@ -22,6 +22,9 @@ minijinja   = { workspace = true }
 flate2      = { workspace = true }
 base64      = { workspace = true }
 crc32fast   = "1"
+rustix      = { version = "1", features = ["fs", "process"] }
+sha1        = "0.10"
+time        = { version = "0.3", default-features = false, features = ["parsing", "std"] }
 tokio       = { workspace = true }
 tokio-util  = { workspace = true }
 
@@ -29,4 +32,5 @@ tokio-util  = { workspace = true }
 path = "../kleya-bootstrap-assets"
 
 [dev-dependencies]
+tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }

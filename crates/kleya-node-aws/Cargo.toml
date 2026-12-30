@@ -23,6 +23,8 @@ kleya-core = { path = "../kleya-core" }
 kleya-bootstrap-assets = { path = "../kleya-bootstrap-assets" }
 node-core = { path = "../node-core" }
 aws-config = { version = "1", features = ["credentials-login"] }
+aws-credential-types = "1"
+aws-runtime = { version = "1", default-features = false }
 aws-sdk-ec2 = "1"
 aws-sdk-iam = "1"
 aws-sdk-kms = "1"
@@ -43,7 +45,6 @@ tracing-subscriber = { workspace = true }
 zeroize = "1"
 
 [dev-dependencies]
-aws-credential-types = "1"
 aws-smithy-async = { version = "1", features = ["rt-tokio"] }
 aws-smithy-runtime-api = { version = "1", features = ["client", "http-1x"] }
 aws-smithy-types = "1"
