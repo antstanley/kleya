@@ -86,7 +86,8 @@ impl Display for Mismatch<'_> {
             " is of build {revision} and this kleya is {LOCAL_REVISION}, and they do not \
              understand each other in this. {} To give it the new one",
             match self.unread {
-                Unread::Request => "The Space stays mounted.",
+                // It may also be a local copy, or a daemon that has not got the Space yet.
+                Unread::Request => "The Space stays as it is.",
                 Unread::Answer =>
                     "Only the answer could not be read, so what was asked may have been done.",
             }
@@ -94,30 +95,40 @@ impl Display for Mismatch<'_> {
         match self.place {
             Place::Here => write!(
                 f,
-                ": {Kleya} space unmount {space}, then {Kleya} space mount {space}"
+                ": {Kleya} space unmount {space}, then {Kleya} space mount {space} with the \
+                 options that it had"
             ),
             Place::Attached => write!(
                 f,
                 ", run on the machine of its owner: {}",
                 renewal(&"kleya", space, "<NODE>")
             ),
-            Place::Node(node) => write!(f, ": {}", renewal_on_node(space, node)),
+            Place::Node(node) => write!(f, ": {}", renewal(&Kleya, space, &shell_word(node))),
         }
     }
 }
 
-/// The commands with which `node` gets the `kleya-spaced` of this machine for a Space.
+/// The commands after which the next attach of a Space to `node` runs the `kleya-spaced` of this
+/// machine.
 ///
 /// `kleya node update` leaves out this program, and a daemon that runs goes on with its own.
-pub(super) fn renewal_on_node(space: &SpaceName, node: &str) -> String {
-    renewal(&Kleya, space, &shell_word(node))
+pub(super) fn replacement_on_node(space: &SpaceName, node: &str) -> String {
+    replacement(&Kleya, space, &shell_word(node))
 }
 
-fn renewal(kleya: &dyn Display, space: &SpaceName, node: &str) -> String {
+fn replacement(kleya: &dyn Display, space: &SpaceName, node: &str) -> String {
     format!(
         "`{kleya} cap update spaces --node {node}`, then `{kleya} node exec {node} -- kleya space \
-         unmount {space}`, then `{kleya} space attach {space} --node {node}` with each --ws, or \
-         the --shared-write, that it had"
+         unmount {space}`"
+    )
+}
+
+/// [`replacement`], and the attach after it.
+fn renewal(kleya: &dyn Display, space: &SpaceName, node: &str) -> String {
+    format!(
+        "{}, then `{kleya} space attach {space} --node {node}` with each --ws, or the \
+         --shared-write, that it had",
+        replacement(kleya, space, node)
     )
 }
 
@@ -260,12 +271,13 @@ mod tests {
         let expected = format!(
             "kleya-spaced of space 'work' is of build 33804d0e7f58 and this kleya is \
              {LOCAL_REVISION}, and they do not understand each other in this. The Space stays \
-             mounted. To give it the new one: kleya space unmount work, then kleya space mount work"
+             as it is. To give it the new one: kleya space unmount work, then kleya space mount \
+             work with the options that it had"
         );
         assert_eq!(told(Place::Here, Unread::Request), expected);
         let answer = told(Place::Here, Unread::Answer);
         assert!(answer.contains("what was asked may have been done"));
-        assert!(!answer.contains("stays mounted"), "{answer}");
+        assert!(!answer.contains("stays as it is"), "{answer}");
     }
 
     #[test]

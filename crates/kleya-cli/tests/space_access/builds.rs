@@ -199,7 +199,7 @@ async fn a_failure_between_two_builds_names_both_and_what_helps() {
     let there = "To give it the new one: `kleya cap update spaces --node box-1`, then";
     for (args, helps) in [(&RELEASE[..], here), (&FROM_NODE, there)] {
         for (answer, says) in [
-            (invalid(UNKNOWN), "The Space stays mounted."),
+            (invalid(UNKNOWN), "The Space stays as it is."),
             (unreadable(), "what was asked may have been done."),
         ] {
             let daemons = Daemons::start(machine, &answer, Some(Listed::Build(OTHER)));
@@ -364,12 +364,14 @@ async fn a_node_whose_daemon_makes_no_copies_is_told_how_to_get_one_that_does() 
     assert_eq!(asked.grants.len(), 0);
     for command in [
         "`kleya cap update spaces --node box-1`",
-        "`kleya node exec box-1 -- kleya space unmount alpha`",
-        "`kleya space attach alpha --node box-1`",
+        "`kleya node exec box-1 -- kleya space unmount alpha`, and repeat the command",
     ] {
         assert!(out.stderr.contains(command), "{out:?}");
     }
-    assert!(!out.stderr.contains("node update"), "{out:?}");
+    // An attach in between would mount the Space, and a mount does not become a copy.
+    for wrong in ["node update", "space attach"] {
+        assert!(!out.stderr.contains(wrong), "{out:?}");
+    }
 }
 
 /// The user hears both: which builds these are, and that no edit is lost.

@@ -983,7 +983,7 @@ fn check_can_copy(
             format!("`{Kleya} update` and `{Kleya} space unmount {space}`")
         }
         AttachHost::Node(binding) => {
-            builds::renewal_on_node(space, &name_of_node(&binding.host_id))
+            builds::replacement_on_node(space, &name_of_node(&binding.host_id))
         }
     };
     Err(Error::ConfigInvalid {
