@@ -39,12 +39,13 @@ on:
 # merge the run of the merge before it, because main has those files too and
 # macOS runners are scarce. The group is that of the whole run: jobs with a
 # group of their own could start in another order than their runs, and an old
-# one would then cancel a newer one. A run that somebody has started by hand
-# has a group of its own, so nothing cancels it and it cancels nothing.
+# one would then cancel a newer one. A run that somebody has started by hand,
+# or has started again on main, has a group of its own, so nothing cancels it
+# and it cancels nothing: it can be that of an older merge.
 concurrency:
   group: >-
     ci-${{ github.event.pull_request.number
-    || (github.event_name == 'push' && 'main') || github.run_id }}
+    || (github.event_name == 'push' && github.run_attempt == 1 && 'main') || github.run_id }}
   cancel-in-progress: true
 jobs:
   # Lists the jobs that need not run on main, because they passed on the pull
