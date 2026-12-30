@@ -30,6 +30,9 @@ const EXPIRED: [&str; 6] = [
     "ExpiredToken",
 ];
 
+/// What the SDK says if the program of a `credential_process` gave no login, or was not run.
+const PROGRAM_FAILED: [&str; 2] = ["external process", "credentials-process"];
+
 /// What AWS says to a login that may not have the role of the profile.
 const REFUSED: [&str; 2] = ["ForbiddenException", "AccessDenied"];
 
@@ -144,7 +147,7 @@ impl Login {
             Self::Console(name) => format!("run `aws login --profile {}`", shell_word(name)),
             Self::Process(name) => format!(
                 "check the credential_process of the AWS profile {}. A daemon runs it without \
-                 most variables of your shell",
+                 most variables of your shell, and without the programs of a project",
                 shell_word(name)
             ),
             Self::Profile(name) => {
@@ -208,16 +211,23 @@ impl Login {
         if CLOCK.iter().any(|it| said.contains(it)) {
             return format!("{}: {said}", StoreBarrier::WrongClock);
         }
-        if EXPIRED.iter().any(|it| said.contains(it)) {
+        let is_expired = EXPIRED.iter().any(|it| said.contains(it));
+        // Only the program knows what is wrong, so its own words are needed.
+        if matches!(self, Self::Process(_)) && PROGRAM_FAILED.iter().any(|it| said.contains(it)) {
+            let barrier = if is_expired {
+                StoreBarrier::LoginExpired
+            } else {
+                StoreBarrier::NoCredentials
+            };
+            return format!("{}: {said}", self.asks_for(barrier));
+        }
+        if is_expired {
             return self.asks_for(StoreBarrier::LoginExpired);
         }
         let is_missing = matches!(credentials, CredentialsError::CredentialsNotLoaded(_))
             || said.contains("failed to load the cached SSO token");
         if is_missing {
             return self.asks_for(StoreBarrier::NoCredentials);
-        }
-        if matches!(self, Self::Process(_)) {
-            return format!("{}: {said}", self.asks_for(StoreBarrier::NoCredentials));
         }
         if REFUSED.iter().any(|it| said.contains(it)) {
             let refused = StoreBarrier::Refused;
@@ -241,4 +251,33 @@ fn is_unanswered(error: &(dyn Error + 'static), credentials: Option<&Credentials
     connections.any(|it| it.is_io() || it.is_timeout())
         || matches!(credentials, Some(CredentialsError::ProviderTimedOut(_)))
         || causes(error).any(|it| it.to_string() == "request has timed out")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn explain(login: &Login, said: &str) -> String {
+        login.explain_failure(&CredentialsError::provider_error(said.to_owned()))
+    }
+
+    #[test]
+    fn a_program_is_blamed_only_for_what_it_has_said() {
+        let login = Login::Process("work".into());
+        let ended = "Error retrieving credentials: external process exited with code 1. Stderr: ";
+        for (words, barrier) in [
+            ("VAULT_ADDR is not set", StoreBarrier::NoCredentials),
+            ("AccessDenied by the vault", StoreBarrier::NoCredentials),
+            ("Your session has expired", StoreBarrier::LoginExpired),
+        ] {
+            let text = explain(&login, &format!("{ended}{words}"));
+            assert_eq!(StoreBarrier::named_in(&text), Some(barrier), "{text}");
+            assert!(text.contains("credential_process of the AWS profile work"));
+            assert!(text.contains(words), "{text}");
+        }
+        // It gave a login, which AWS does not let take the role.
+        let text = explain(&login, "AssumeRole: AccessDenied");
+        assert_eq!(StoreBarrier::named_in(&text), Some(StoreBarrier::Refused));
+        assert!(!text.contains("credential_process"), "{text}");
+    }
 }
