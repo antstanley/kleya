@@ -61,6 +61,11 @@
 - **A plugin may bring its entry for a marketplace.** A directory such as `.agents/` that only has a `marketplace.json` is left out of the package and no longer needs `omit = ["extensions"]`. If something else in it is refused, the message names the file.
 - **The Library Guide says what to look out for.** In a run without a terminal, Kiro also asks before it reads a skill, so allow the skills as well as the servers. Its V2 engine, which such a run uses by default, ignores all of `mcp.json` for one comment or trailing comma. `127.0.0.1` works in a `url` like `localhost`. See [Kiro](docs/library.md#kiro) and [Sessions without a terminal](docs/library.md#sessions-without-a-terminal).
 
+### Agent skill
+
+- **Your coding agent can update Kleya.** The skill `using-kleya` has the whole procedure: what to ask you, what to save before, the order of your machine, Spaces and Nodes, a Linux Node from a Mac, and what to do if a step fails.
+- **The commands that check a download by hand work.** They used an option that `b3sum` does not have.
+
 ### Fixed: Spaces
 
 - **On a Mac, `jj` no longer adds files such as `._README.md`** to your commits. macOS keeps extended attributes in them. `jj` now leaves out what `repo/.git/info/exclude` names, as Git does, in every workspace and from the first command on. Unmount a Space and mount it again after the update. Commits that have such files already stay as they are: [take the files out](docs/troubleshooting.md#files-_name-are-in-a-commit).

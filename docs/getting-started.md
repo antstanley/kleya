@@ -110,7 +110,7 @@ for archive in "kleya-cli-${TARGET}.tar.xz" "kleya-daemon-${TARGET}.tar.xz"; do
     --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
     "${archive}"
 done
-b3sum -c --ignore-missing blake3.sum
+grep -F -e "  kleya-cli-${TARGET}.tar.xz" -e "  kleya-daemon-${TARGET}.tar.xz" blake3.sum | b3sum -c
 ```
 
 ### Build from source
@@ -356,7 +356,9 @@ The Node can read the whole Space, but change only the workspaces that you name 
 
 ## 6. Update Kleya
 
-Update `kleya` and all the other programs of Kleya that are installed on this machine:
+**First save your work on the Nodes.** After the update of your machine, a Node takes no command but `kleya node update` until it has the same version, and that ends every program that `kleya` has started there. End your agents and jobs, and run `kleya space ws flush` for each workspace. If you want to replace a Node by a new one, run `kleya terminate` before the update.
+
+Then update `kleya` and all the other programs of Kleya that are installed on this machine:
 
 ```bash
 kleya update --check   # shows what would change
