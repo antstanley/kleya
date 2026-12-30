@@ -1302,6 +1302,28 @@ mod tests {
         assert_eq!(tools.jj_command().as_std().get_program(), NO_JJ);
     }
 
+    #[tokio::test]
+    async fn the_version_of_the_jj_that_was_found_is_checked() {
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::env::set_var("PATH", home.path().join("none"));
+        let tools = RepoTools::new(home.path().join("space"), GIT_TIMEOUT, Arc::default());
+        let tools = tools.with_home(Some(home.path().to_owned()));
+        let (major, minor, patch) = JJ_VERSION_MIN;
+        let recent = format!("jj {major}.{minor}.{patch}");
+        for (printed, is_enough) in [("jj 0.1.0", false), (&*recent, true)] {
+            let new = home.path().join("new");
+            std::fs::write(&new, format!("#!/bin/sh\necho {printed}\n")).unwrap();
+            for at in [&bin, &new] {
+                std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            std::fs::rename(&new, bin.join("jj")).unwrap();
+            let checked = tools.check_jj().await.unwrap();
+            assert_eq!(checked.is_ok(), is_enough, "{checked:?}");
+        }
+    }
+
     #[test]
     fn a_chain_of_links_is_followed_up_to_the_limit() {
         let dir = tempfile::tempdir().unwrap();
