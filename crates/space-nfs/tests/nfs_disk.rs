@@ -24,9 +24,9 @@ use std::{
     time::{Duration, Instant},
 };
 use support::{
-    kernel::can_mount,
+    kernel::{can_mount, is_password_wanted},
     private_dir,
-    volume::{fill, is_busy, Volume, VOLUME_BYTES},
+    volume::{fill, is_busy, why_not_attached, Volume, VOLUME_BYTES},
     Attrs, RpcClient,
 };
 
@@ -535,6 +535,22 @@ async fn a_directory_too_large_to_publish_on_a_full_disk_stays_where_it_was() {
     assert_eq!(at.client.mkdir(&at.dev, "directory").await.0, 0);
     assert_eq!(at.vfs.list_artifacts(None).await.unwrap().artifacts, []);
     at.server.shutdown().await;
+}
+
+#[test]
+fn what_this_machine_lacks_is_said() {
+    let dir = std::path::Path::new("/Volumes/external/tmp");
+    let refused = b"hdiutil: WARNING: deprecated.\nhdiutil: attach failed - Permission denied\n";
+    let why = why_not_attached(refused, dir);
+    assert!(
+        why.contains("/Volumes/external/tmp") && why.contains("TMPDIR="),
+        "{why}"
+    );
+    let other = b"hdiutil: attach failed - no mountable file systems\n";
+    assert_eq!(why_not_attached(other, dir), "");
+    assert!(is_password_wanted(b"sudo: a password is required\n"));
+    assert!(!is_password_wanted(b"cat: a password is required\n"));
+    assert!(!is_password_wanted(b""));
 }
 
 #[test]

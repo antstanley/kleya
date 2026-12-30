@@ -112,6 +112,24 @@ cargo deny check
 cargo nextest run -p kleya-core --lib error::tests::cancelled_display_contains_instance
 ```
 
+### What some tests need on a Mac
+
+Nothing is skipped on macOS, so these tests fail on a machine that lacks what they need, and say so:
+
+| Tests | Need |
+|---|---|
+| Of a full disk: `nfs_disk` in `space-nfs`, and `a_file_that_does_not_fit_on_the_disk_is_not_published` in `kleya-cli` | A temporary directory on an internal volume. macOS refuses to attach a disk image that lies on an external one (`hdiutil: attach failed - Permission denied`) |
+| `a_file_keeps_a_group_that_is_not_the_first_one_of_the_operator` in `library-store` | The same, because external volumes ignore the owner and group of a file |
+| Of other users, in `kernel_mount` of `space-nfs`: `other_users_and_root_are_refused_through_the_kernel`, `delayed_writes_carry_the_uid_of_the_owner_whoever_causes_them`, `another_user_cannot_talk_to_the_server` and `another_user_cannot_use_the_token_before_the_owner` | `sudo` without a password, as the runners of GitHub have it |
+
+If your `TMPDIR` is on an external volume, run the first two rows with that of the system. Tests that write much are also faster there:
+
+```bash
+TMPDIR=$(getconf DARWIN_USER_TEMP_DIR) cargo nextest run -p space-nfs -p library-store
+```
+
+To leave out what needs `sudo`, add `-E 'not (binary(kernel_mount) & test(/other_user|whoever/))'`. CI runs these tests.
+
 ### Floci integration tests (optional)
 
 `crates/kleya-node-aws/tests/floci_node_lifecycle.rs` is marked `#[ignore]` and exercises `kleya-node-aws` against [Floci](https://floci.io/), a local AWS emulator. Requires Docker:
