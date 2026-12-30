@@ -927,14 +927,9 @@ pub(super) fn show_refs(
         return Ok(false);
     }
     let mut refs = shown.clone();
-    let before = refs_at(change, &place)?;
-    for name in incomplete {
-        let content = before.get(name.as_str());
-        let content = content.and_then(|content| std::str::from_utf8(content).ok());
-        if let Some(oid) = content.and_then(|content| Oid::new(content.trim_end()).ok()) {
-            refs.insert(name.clone(), oid);
-        }
-    }
+    let before = own_refs_at(change, &place)?;
+    let kept = before.into_iter();
+    refs.extend(kept.filter(|(name, _)| incomplete.contains(name)));
     replace_refs(change, &place, &refs)?;
     Ok(true)
 }

@@ -192,6 +192,8 @@ async fn a_large_object_holds_up_no_other_commit() {
     a.sh(GIT_REPOSITORY).await;
     a.publish("agent-1").await;
     b.follow().await;
+    // As `git gc` does. The value that stays meanwhile is then in no file of its own.
+    b.sh("git -C repo/.git pack-refs --all").await;
     let first = a.sh(HEAD).await;
     a.sh(COMMIT_TWO).await;
     a.sh("git -C ws/agent-1 branch next").await;
