@@ -336,6 +336,34 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_name_without_a_variable_stands_for_one_value() {
+        let library = with_argument("x");
+        let need = &needs_of(&library).unwrap()[0];
+        let values = |names: &[&str]| -> Values {
+            let marked = |name: &&str| ((*name).to_owned(), "marker-value".to_owned().into());
+            names.iter().map(marked).collect()
+        };
+        assert_eq!(need.pick(&values(&["A_TOKEN"])).unwrap(), "marker-value");
+        // Which of two is meant is not for kleya to guess.
+        for names in [&[][..], &["A_TOKEN", "B_TOKEN"]] {
+            let refused = need.pick(&values(names)).unwrap_err().to_string();
+            assert!(refused.contains("nothing was sent") && !refused.contains("marker"));
+        }
+    }
+
+    #[test]
+    fn a_variable_of_the_same_name_is_shown_once() {
+        let library = library(&serde_json::json!({"cloud": {
+            "command": "sh",
+            "env": {"AWS_SESSION_TOKEN": {
+                "credential": "aws", "variable": "AWS_SESSION_TOKEN",
+            }},
+        }}));
+        let needs = needs_of(&library).unwrap();
+        assert_eq!(needs[0].credential(), "aws as AWS_SESSION_TOKEN");
+    }
+
+    #[test]
     fn a_request_has_a_limit() {
         let request = |bytes: usize| {
             let library = with_argument("x");
