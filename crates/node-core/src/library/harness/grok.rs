@@ -6,6 +6,8 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 pub(super) const FILES: &[&str] = &[".grok/config.toml"];
+/// Its own directory in a project. The documentation names no other one there.
+pub(super) const PROJECT_SKILLS: &str = ".grok/skills";
 
 pub(super) fn table(servers: &BTreeMap<LibraryServerName, Resolved>) -> ConfigTable {
     ConfigTable {

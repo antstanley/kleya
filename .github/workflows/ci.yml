@@ -102,7 +102,8 @@ jobs:
       - run: cargo install cargo-deny --locked
       - run: cargo install cargo-llvm-cov --locked
       # Tests that mount a Space through the kernel fail in CI if one of the two is missing.
-      - run: cargo install jj-cli --locked --bin jj
+      # The version is `JJ_CLI_VERSION` of `kleya-bootstrap-assets`, which new Nodes get too.
+      - run: cargo install jj-cli --version 0.48.0 --locked --bin jj
       - name: Install the NFS client
         run: |
           sudo apt-get update

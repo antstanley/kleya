@@ -293,7 +293,7 @@ kleya library attach team --node dev     # for the agents on the Node
 kleya library status
 ```
 
-Kleya writes the server into the settings of Claude Code, Codex, OpenCode, Grok Build, Antigravity CLI, Kiro CLI and OMP, and leaves your own settings there alone. Restart an agent that is already running. `kleya library use --none` brings back what you had on this machine.
+Kleya writes the server into the settings of Claude Code, Codex, OpenCode, Grok Build, Antigravity CLI, Kiro CLI and OMP, and leaves your own settings there alone. Restart an agent that is already running. `kleya library use --none` brings back what you had on this machine. With `--project`, only the project that you are in gets the Library.
 
 The [Library Guide](library.md) shows how to add skills, plugins and credentials.
 
@@ -326,6 +326,8 @@ kleya space ws list work
 ```
 
 `init` makes a key and writes it to `~/.config/kleya/spaces/work.key`. **Keep a copy of this file in a safe place.** Without it nobody can open the Space as its owner, and there is no way to restore it.
+
+The workspace is still empty, and `mount` says so. To make the first commit in it, or to bring a project that you have, go on with [Begin with `jj`](spaces.md#begin-with-jj).
 
 In `~/space/work/` you find:
 

@@ -3,7 +3,7 @@
 use crate::output;
 use kleya_core::{Blake3Digest, LibraryName, Result};
 use node_core::library::{
-    harness::{self, SHARED_SKILLS},
+    harness::{self, Scope, SHARED_SKILLS},
     HarnessId, IndexedServer, Library, LibraryServer, LibraryServerName, Note, Setting, SkillName,
     Transport,
 };
@@ -62,8 +62,8 @@ pub(super) fn print(library: &Library, check: &LibraryCheck) -> Result<()> {
         print_server(name, entry)?;
     }
     for harness in &check.harnesses {
-        let skills = format!("skills in ~/{}", harness.skills_directory());
-        let servers = format!("servers in ~/{}", harness.servers_file());
+        let skills = format!("skills in ~/{}", harness.skills_directory(Scope::User));
+        let servers = format!("servers in ~/{}", harness.servers_file(Scope::User));
         output::row(&[&"harness", harness, &skills, &servers])?;
     }
     for note in &check.notes {

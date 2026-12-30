@@ -588,6 +588,8 @@ Shows Space name, `space_id`, mount state, mountpoint, online peer count, leased
 
 `store_dir=` is the directory that has the local store. If the [configuration](spaces.md#put-the-local-store-on-another-disk) names another one, `configured_store_dir=` shows it. `--json` always has both as `store_dir` and `configured_store_dir`. If the directory is not there, the command exits `2`. If the Space is not mounted and nothing of it is kept on this host, it exits `74` and [names the command that mounts it](troubleshooting.md#space-name-is-not-mounted-on-this-host-exit-74).
 
+A line on stderr names each workspace that [has a repository of its own](troubleshooting.md#a-workspace-has-a-repository-of-its-own), whose commits no other host sees. `--json` has `checkouts` in place of that: the branch to begin at (`branch`) and the `workspaces` that are `empty` or have an `own-repository`. It is `null` if the Space is not mounted or `kleya-spaced` is older.
+
 One line for each workspace has its `state`, `unflushed_files`, `unflushed_bytes`, `last_flush` and `last_error`:
 
 | State | Meaning |
@@ -638,12 +640,15 @@ The place goes to stdout, and progress to stderr. `--json` prints `space_name`, 
 
 ```text
 kleya space ws attach <NAME> <WS> [--lease-mode strict|optimistic] [--takeover]
+                      [--from <REVISION>]
 kleya space ws flush <NAME> <WS>
 kleya space ws release <NAME> <WS>
 kleya space ws list <NAME> [--json]
 ```
 
 - `attach`: creates or leases `<WS>` (`--lease-mode` defaults to the mode with which the Space was last mounted or attached on this host, or else `strict`). `--takeover` takes the workspace from another host, for example one that is gone.
+- `attach --from <REVISION>`: also checks out a branch, tag or commit in the workspace, which must be empty. In a Space made for `jj`, as by default, the workspace is then [ready for `jj`](spaces.md#begin-with-jj), and needs `jj` 0.48.0 or newer. With `--vcs git`, it is on a new branch with the name of the workspace. Exits `2` if there is no such revision, the workspace has files, or the Space is not mounted here, and `74` if `git` or `jj` fails. If it fails or you interrupt it (`130`), what it has made is removed and the workspace stays attached. It never removes or replaces a file of yours.
+- `attach` without `--from` says on stderr if the workspace is empty, with the command that fills it. So do `kleya space mount --ws`, `kleya space attach`, `kleya launch --space` and `kleya node harness --space`.
 - `flush`: waits until every edit made so far is in the bucket. Edits are also [stored in the background](spaces.md#when-edits-are-stored), so this is only needed to be certain. If you interrupt it, it exits `130` and the flush goes on. Exits `74` if the edits cannot be stored, and `75` if another host has taken the workspace.
 - Ctrl-C while `attach` or `release` waits for `kleya-spaced` exits `130`. The daemon goes on, and `kleya space status` shows the result.
 - `release`: makes the workspace read-only, flushes its edits and releases the S3 lease. If it fails, the workspace is writable again and still held. Commits made here go with it, and the release fails if they cannot be stored. Names what a host that attaches the workspace does not get, such as a stash.
@@ -974,8 +979,9 @@ An invalid Library exits `2` and names the first rule that it breaks. A file tha
 ### `kleya library use`
 
 ```text
-kleya library use <LIBRARY> [--harness NAME]... [--follow-links] [--dry-run] [--force] [--json]
-kleya library use --none [--dry-run] [--force] [--json]
+kleya library use <LIBRARY> [--project[=DIR]] [--harness NAME]... [--follow-links]
+                  [--dry-run] [--force] [--json]
+kleya library use --none [--project[=DIR]] [--dry-run] [--force] [--json]
 ```
 
 [Gives a Library to the coding harnesses on this machine](library.md#use-it-on-this-machine), in place of the one in use. `--none` removes it and brings back what was there before. Needs no Node, starts no daemon and ignores `default_library`.
@@ -983,18 +989,19 @@ kleya library use --none [--dry-run] [--force] [--json]
 | Option | Effect |
 |---|---|
 | `--none` | Remove the Library in use. Without one, this is a success |
+| `--project[=DIR]` | Only for the [project](library.md#use-it-in-one-project) that `DIR` is in. Default: the current directory. Not with `--follow-links` |
 | `--harness <NAME>` | Only for this harness of the Library: `antigravity`, `claude-code`, `codex`, `grok`, `kiro`, `omp` or `opencode`. Repeat it for more. Default: all |
 | `--follow-links` | Write through your own symlinks, for example from `~/.codex` into a repository. Needed once for each link |
 | `--dry-run` | Print what would change, and change nothing |
 | `--force` | Also overwrite or remove what was changed since Kleya wrote it. Never replaces what Kleya did not write |
 
-The rows are those of `attach`, with `this machine` in place of the Node.
+The rows are those of `attach`, with `this machine` or the root of the project in place of the Node.
 
 | Exit | Meaning |
 |---|---|
 | `0` | Done, or a `--dry-run` without a conflict |
 | `1` | The Library is in use, but a program is missing, or a server that needs a credential was left out |
-| `2` | The Library is not valid, or something is [in the way](troubleshooting.md#kleya-library-use-is-refused-exit-2). Nothing was changed |
+| `2` | The Library is not valid, or something is [in the way](troubleshooting.md#kleya-library-use-is-refused-exit-2). With `--project`, also if the directory cannot be a project or its history cannot be searched. Nothing was changed |
 | `74` | Another command is changing the Library, or a write failed and the earlier state is back |
 | `130` | Interrupted. Before the first write nothing was changed, and after it the change was completed |
 
@@ -1032,9 +1039,9 @@ If Nodes end differently, the first of `74`, `2` and `1` is the exit code.
 kleya library status [<LIBRARY>] [--here] [--node HANDLE...] [--json]
 ```
 
-Shows this machine and every paired Node, or with `--here` only this machine, or with `--node` only the named Nodes, as `current`, `outdated`, `drifted`, `unknown`, `none` or `unreachable`, with the rows of `attach` for what is wrong. See the [Library Guide](library.md#status). Exits `0` if all are `current` with nothing missing, `74` if one is `unreachable`, and otherwise `1`. A Node without a Library counts only if you name it, and this machine only with `--here`. Without a paired Node, no daemon is started.
+Shows this machine, the project of the current directory if it has a Library, and every paired Node, or with `--here` only this machine and all its projects, or with `--node` only the named Nodes, as `current`, `outdated`, `drifted`, `unknown`, `none` or `unreachable`, with the rows of `attach` for what is wrong. See the [Library Guide](library.md#status). Exits `0` if all are `current` with nothing missing, `74` if one is `unreachable`, and otherwise `1`. A Node without a Library counts only if you name it, and this machine only with `--here`. Without a paired Node, no daemon is started.
 
-`--json` of `use`, `attach`, `detach` and `status` emits items with `place` (`machine` or `node`), `node` (null for this machine), `path` (the home directory of this machine, null for a Node), `state` (null for a change that was not made), `report` (null if there is none) and `reason`. `report.loose_files` lists each `mcp.json` that a run of Kiro can ignore.
+`--json` of `use`, `attach`, `detach` and `status` emits items with `place` (`machine`, `project` or `node`), `node` (null except for a Node), `path` (the home directory of this machine or the root of the project, null for a Node), `state` (null for a change that was not made), `report` (null if there is none) and `reason`. `report.loose_files` lists each `mcp.json` that a run of Kiro can ignore.
 
 ---
 

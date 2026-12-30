@@ -1,6 +1,6 @@
 # 02 — Logical Namespace and Version Control Semantics
 
-**Status:** Draft · **Date:** 2026-12-28 · **Owner:** Ant Stanley · **Scope:** spaces
+**Status:** Draft · **Date:** 2026-12-29 · **Owner:** Ant Stanley · **Scope:** spaces
 
 Every host that can mount shows a Space as a single directory tree divided into the four consistency slices defined in [`01-domain-model.md`](01-domain-model.md) (see [`00-overview.md`](00-overview.md) for system shape). Slice rules align filesystem operations with Jujutsu (`jj`) and Git (`git`) on-disk invariants so concurrent multi-geo agents avoid lock contention and repository corruption.
 
@@ -262,6 +262,25 @@ An agent that only assigns or follows work needs no full access, unless it write
 
 ---
 
+## Beginning in a workspace
+
+A new workspace is an empty directory. A program finds the repository of the Space in it only once it is a Git worktree. `jj` then works on the same Git repository:
+
+| `vcs` | What makes the checkout of `<revision>`, in `repo/` | Then, in `ws/<ws>/` |
+|---|---|---|
+| `git` | `git worktree add -b <ws> ../ws/<ws> <revision>`: a new branch with the name of the workspace. If that branch exists and is at `<revision>`, `git worktree add ../ws/<ws> <ws>` | — |
+| `jj`, `both` | `git worktree add --detach ../ws/<ws> <revision>`. No branch is checked out, because a branch that is does not follow other hosts | `jj git init --colocate` |
+
+In a Space without a commit there is no revision. A new project begins with `git worktree add --orphan -b main ../ws/<ws>`, and with `jj git init --colocate` after it.
+
+**`jj` has a repository of its own in the workspace**, `ws/<ws>/.jj/repo/`, whose Git repository is that of the Space. Its commits and bookmarks are commits and branches in `repo/.git/`, and reach other hosts [like these](#contributions). Its operations are files of the workspace, and move with it.
+
+**A repository of its own**, on the other hand, is any other one at the top of a workspace: a directory `.git`, a file `.git` that names no worktree in `repo/.git/worktrees/`, or a `jj` repository whose Git repository is neither that of the Space nor the one that `.git` names. Its commits are only files of the workspace: no other host shows them. `kleya` changes nothing about it, and `kleya space status` says so. One in a directory further down is not looked for, because a test or a tool can make many of them.
+
+**`jj git init` in `repo/`** fails with `The target repo already exists`. That is intended: a checkout there would have no place for its files, since [nothing can be created in `repo/`](#directory-layout-and-slice-routing).
+
+---
+
 ## Unattended commit signing (`git` and `jj`)
 
 When `SpaceConfig.commit_signing` is `true` (default), acquiring or attaching a writer lease (`ws attach`, `space attach --node`) mints an ephemeral per-(workspace, epoch) composite `mldsa65-ed25519` subkey in `kleya-spaced`'s `Zeroizing` RAM (`cert_id = blake3::hash(b"kleya-space-commit-key-v1\0" || mldsa65_pub_1952b || ed25519_pub_32b)`), and publishes a signed `CommitSigningCert` to `commits/certs/<cert_mac>.sealed` (where `<cert_mac>` is hex `blake3::keyed_hash(&k_name, cert_id.as_bytes())`, attested either directly by the operator's root `HybridSigningPublicKey` or by the holder's writer `SpaceGrant`, with `expires_at` capped by `SpaceGrant.expires_at`).
@@ -356,6 +375,9 @@ Before an NFS client replaces or removes a file that a program has open, it rena
 - *Check contributed objects.* **Download and verify them before Git can see them.** Git looks in packs before loose objects, so a writer could otherwise replace a file in the history of others. The cost is that contributions do not hydrate on demand.
 - *Never move the branch of another workspace.* **Keep the contributed value beside it.** Moving it would make the next commit there undo the other host's work without a word.
 - *Hooks and config stay on the host.* **Both can run commands.** Sharing them would let a writer run code on every other host.
+- *A repository of `jj` for each workspace.* **`jj git init --colocate` in the worktree**, and not `jj workspace add` from a repository of the Space. It is one command that a user can type, and Kleya itself is developed that way in a Space. What is lost is one operation log for all workspaces, which [a change spec](../../changes/2026-12-26-space_repository.md) would bring.
+- *A new branch only with `git`.* **`jj` gets a detached `HEAD`.** A branch that is checked out does not follow other hosts, and `jj` would set its bookmark back. With Git alone, commits on a detached `HEAD` are easily lost.
+- *The empty directories in `repo/.jj/repo/` stay.* **The message of `jj` is explained, not avoided.** Without them, the operations of other hosts would have no place, and `jj git init` in `repo/` would succeed and then fail at the first file.
 
 **Open questions**
 

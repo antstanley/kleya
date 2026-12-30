@@ -98,6 +98,13 @@
       "prompt": "i have a kleya library called team in ~/.config/kleya/libraries. can claude code and codex on this laptop have it too, not only my nodes? my ~/.codex is a symlink into my dotfiles repo. and how do i get rid of it again?",
       "expected_output": "Should run `kleya library check team` and `kleya library use team --harness claude-code --harness codex --dry-run`, show what would change, and explain that the symlink is refused without `--follow-links`, that the files of the Library then appear in the dotfiles repository, and ask before adding it. Then the same command without `--dry-run`, without `--force`. Should name `kleya library status --here`, say that `kleya library use --none` brings the settings back, and that running harnesses should be ended before it. Should say that servers that need a credential are left out. Must NOT start a Node or daemon, use `attach` for this machine, edit the harness configuration by hand, or replace the symlink without asking.",
       "files": []
+    },
+    {
+      "id": 14,
+      "name": "use-a-library-in-one-project",
+      "prompt": "in this repo i want codex and claude code to have my kleya library called data, but not in my other repos, and my team must not get any of it in a commit. how?",
+      "expected_output": "Should run `kleya library check data` and `kleya library use data --project --harness codex --harness claude-code --dry-run` in the repository, show what would change, and then run it without `--dry-run`. Should say that the files are only added and are hidden from Git and `jj` by `.gitignore` files of their own, so nothing has to be added to the `.gitignore` of the team, and must NOT edit that file or `.git/info/exclude`. Should say that both harnesses ask whether the folder is trusted and that Claude Code has to be started in the root for the servers. Should name `kleya library status` and `kleya library use --none --project`. If a path is refused because it is or was in the repository, should not delete the file of the team.",
+      "files": []
     }
   ]
 }

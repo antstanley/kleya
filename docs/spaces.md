@@ -240,8 +240,13 @@ Packages of pnpm and uv, and most of what Cargo writes, are [outside the mount](
 A workspace is a checkout of its own in `ws/<ws>/`: a worktree of Git, or a workspace of `jj`. Give one to each person and each agent. One host holds it at a time, and only that host can change its files. This is called its **lease**.
 
 ```bash
-# Attach a workspace locally
+# Attach a workspace locally. A new one is an empty directory
 kleya space ws attach work agent-1
+
+# Attach it, and check out a branch or commit in it
+kleya space ws attach work agent-1 --from main
+
+# With another lease mode
 kleya space ws attach work agent-1 --lease-mode strict
 
 # List workspaces leased on this host
@@ -257,6 +262,8 @@ kleya space ws release work agent-1
 # Take over a workspace from another host, for example one that is gone
 kleya space ws attach work agent-1 --takeover
 ```
+
+An attach without `--from` says on stderr if the workspace is empty, and shows the command that fills it. See [Begin with `jj`](#begin-with-jj).
 
 In every Space, Git checks files out with 16 processes from 100 files on, because each new file waits for the disk. `kleya-spaced` keeps `checkout.workers` in `repo/.git/config` at 16. To use another number for one command, run `git -c checkout.workers=4 worktree add ...`.
 
@@ -313,6 +320,56 @@ With `jj`, run `jj git import` first. The bookmarks are then `agent-1/feature@sp
 **When another host attaches the workspace**, it goes on where the last one stopped: with the files, the branch, what was staged, an unfinished rebase, and the history of `jj operation log`. If both hosts have changed a branch differently, yours stays and the other one is kept as `space-diverged/<branch>-<host>`. An artifact with other content becomes `<name>.conflict-<host>`. `kleya space status` lists both until you delete them. If the operations of `jj` on both hosts exclude each other, yours stay. Then make a new `jj` workspace from the branch that you need. Work that had no bookmark is at `space-diverged/<ws>-<host>`. The repositories of submodules stay on their host. On the new one, Git fails with `not a git repository` until you delete the file `.git` in the directory of each submodule and run `git submodule update --init`.
 
 This needs Git 2.48 or newer, and `jj` 0.39.0 or newer if you use `jj`, installed where `kleya-spaced` runs. Older versions of Git refuse the repository of a Space with `unknown repository extension found: relativeworktrees`. A repository with SHA-256 objects or the `reftable` format, and a partial or shallow clone, stay on their host. `status` says why.
+
+### Begin with `jj`
+
+**A new workspace is an empty directory.** Before Git or `jj` can work in it, it has to become a worktree of the repository in `repo/`. Then `jj` can use it. You need `jj` 0.48.0 or newer, and a Space that was not made with `--vcs git`. Type the lines one by one.
+
+**In a new Space**, begin the project and make the first commit:
+
+```bash
+kleya space ws attach work agent-1
+cd ~/space/work/repo
+git worktree add --orphan -b main ../ws/agent-1
+cd ../ws/agent-1
+jj git init --colocate
+echo "# My project" > README.md
+jj commit -m "docs: begin"
+jj bookmark create main -r @-
+jj log
+```
+
+**For every other workspace**, `--from` does all of this in one step. Give it the branch or commit to begin at:
+
+```bash
+kleya space ws attach work agent-2 --from main
+cd ~/space/work/ws/agent-2
+echo "Try the new parser" > notes.md
+jj commit -m "docs: add notes"
+jj bookmark create notes -r @-
+jj log
+```
+
+**If you have a project already**, bring it into the new Space first:
+
+```bash
+cd ~/space/work/repo
+git remote add origin https://github.com/example/project.git
+git fetch origin
+git branch main origin/main
+kleya space ws attach work agent-1 --from main
+cd ../ws/agent-1
+jj log
+```
+
+If the main branch of your project has another name, such as `master`, use that in place of `main`.
+
+- **On a Node**, put `kleya node exec dev -- ` before the `kleya` command. `kleya launch --space` and `kleya node harness --space` print it for you if the workspace is empty.
+- **The bookmark makes your work a branch.** Hosts with access to the whole Space [share it](#branches-that-all-hosts-share), and the work of a limited one appears [below the name of its workspace](#commits-of-other-hosts). Move it with `jj bookmark set main -r @-` after more commits.
+- **`jj` warns that it is `inside a Git worktree`** and proposes `jj workspace add`. Ignore that here.
+- **Do not run `jj git init` in an empty workspace.** It would make a new repository, and no other host sees its commits. `kleya space status` [warns about that](troubleshooting.md#a-workspace-has-a-repository-of-its-own). In `repo/` it fails with [`The target repo already exists`](troubleshooting.md#the-target-repo-already-exists-or-not-a-git-repository).
+- **With Git alone**, leave out the lines with `jj`, and commit with `git add .` and `git commit -m "docs: begin"`. In a Space made with `--vcs git`, `--from` makes a new branch with the name of the workspace. In any other, `--from` needs `jj`, and without it prints the Git command to use instead.
+- **To have your commits signed**, work in [`kleya space exec`](#signing-with-jj).
 
 ### Using `jj` in a Space
 

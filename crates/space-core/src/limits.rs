@@ -174,6 +174,9 @@ pub const EXEC_STOP_GRACE_SECONDS: u64 = 10;
 pub const EXEC_JJ_TIMEOUT_SECONDS: u64 = 5;
 /// Oldest `jj` that a Space supports: major, minor and patch.
 pub const JJ_VERSION_MIN: (u32, u32, u32) = (0, 39, 0);
+/// Oldest `jj` with which `kleya space ws attach --from` makes a checkout. An older one was not
+/// tested beside a Git worktree.
+pub const JJ_CHECKOUT_VERSION: (u32, u32, u32) = (0, 48, 0);
 /// Oldest `jj` that reads settings in `/etc/jj`.
 pub const JJ_SYSTEM_CONFIG_VERSION: (u32, u32, u32) = (0, 43, 0);
 /// Oldest `jj` that knows `revsets.git-sign-on-push`, and warns of `git.sign-on-push`.
@@ -214,6 +217,8 @@ pub const CLAIM_REUSE_LOCK_SECONDS: u64 = 2_505_600;
 /// Interval at which a host looks in the store for claims and for what other hosts contribute, in
 /// seconds.
 pub const SHARED_POLL_SECONDS: u64 = 30;
+/// Longest time that `kleya space ws attach --from` waits for what other hosts share, in seconds.
+pub const SHARED_READ_WAIT_SECONDS: u64 = 60;
 /// Packlet headers that `kleya space gc` or `kleya space recover` reads at the same time.
 pub const RECOVER_READS_MAX: usize = 32;
 /// Merge-and-retry attempts in one publication of shared data before backing off.
@@ -555,6 +560,8 @@ const _: () = assert!(CLAIM_TIMEOUT_SECONDS < GIT_LOCK_TTL_SECONDS);
 // Whoever finds a claim too young for the lock has replaced it long before it may be deleted.
 const _: () = assert!(CLAIM_REUSE_LOCK_SECONDS + GC_RETENTION_SECONDS <= CLAIM_RETENTION_SECONDS);
 const _: () = assert!(CLAIM_TIMEOUT_SECONDS < SHARED_POLL_SECONDS);
+// One look that fails does not end the wait.
+const _: () = assert!(SHARED_READ_WAIT_SECONDS >= 2 * SHARED_POLL_SECONDS);
 // One look at the bucket that fails or takes long is not yet a problem in `kleya status`.
 const _: () = assert!(
     kleya_core::limits::STATUS_BUCKET_SILENT_SECONDS

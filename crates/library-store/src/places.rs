@@ -6,7 +6,7 @@
 //! ways to one file are then one item, and a harness that moved has other items than before.
 
 use node_core::library::{
-    harness::{config_files, directory_of},
+    harness::{config_files, directory_of, Scope},
     limits::LIBRARY_REPORT_ITEM_BYTES_MAX,
     HarnessId,
 };
@@ -24,7 +24,7 @@ pub fn places_of(harnesses: &[HarnessId]) -> BTreeSet<&'static str> {
     let of_one = |harness: &HarnessId| {
         let (files, second) = config_files(*harness);
         let files = files.iter().copied().chain(second);
-        files.chain([harness.skills_directory()])
+        files.chain([harness.skills_directory(Scope::User)])
     };
     harnesses.iter().flat_map(of_one).collect()
 }

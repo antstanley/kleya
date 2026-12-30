@@ -58,7 +58,10 @@ impl Items {
         let parts = self.0.entry(item).or_default();
         parts.states.insert(part);
         if let Finding::Conflict(cause) = finding {
-            parts.cause.get_or_insert(cause);
+            // It says more than the others: without the file, the repository would still have it.
+            if parts.cause.is_none() || cause == LibraryCause::Tracked {
+                parts.cause = Some(cause);
+            }
         }
     }
 
@@ -157,6 +160,24 @@ mod tests {
             assert_eq!(items.is_empty(), state.is_none());
             let cause = (state == Some(State::Conflict)).then_some(LibraryCause::Exists);
             assert_eq!(list.first().and_then(|item| item.cause), cause);
+        }
+    }
+
+    #[test]
+    fn the_first_cause_counts_unless_the_repository_has_the_path() {
+        let [exists, hidden, tracked] = [
+            LibraryCause::Exists,
+            LibraryCause::Hidden,
+            LibraryCause::Tracked,
+        ]
+        .map(Finding::Conflict);
+        for (parts, cause) in [
+            ([exists, hidden], LibraryCause::Exists),
+            ([exists, tracked], LibraryCause::Tracked),
+            ([tracked, exists], LibraryCause::Tracked),
+        ] {
+            let (list, _) = items(&parts.map(|part| ("a", part))).list(true);
+            assert_eq!(list[0].cause, Some(cause));
         }
     }
 

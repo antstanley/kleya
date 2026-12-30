@@ -1,6 +1,6 @@
 # 06 — Local Spaces IPC, Daemon Lifecycle and CLI Dispatch
 
-**Status:** Draft · **Date:** 2026-12-27 · **Owner:** Ant Stanley · **Scope:** spaces
+**Status:** Draft · **Date:** 2026-12-29 · **Owner:** Ant Stanley · **Scope:** spaces
 
 **Read first:** [`../../cli/specs/01-command-tree.md`](../../cli/specs/01-command-tree.md), [`../../core/specs/03-capability-bus-ipc.md`](../../core/specs/03-capability-bus-ipc.md), and [`../../07-error-model.md`](../../07-error-model.md).
 
@@ -19,7 +19,7 @@ kleya space mount <name> [--mountpoint <path>] [--ws <ws>] [--copy] [--lease-mod
                   [--site <label>]
 kleya space unmount <name> [--force] [--offline] [--discard [--yes]]
 kleya space status <name> [--json]
-kleya space ws attach <name> <ws> [--lease-mode strict|optimistic] [--takeover]
+kleya space ws attach <name> <ws> [--lease-mode strict|optimistic] [--takeover] [--from <revision>]
 kleya space ws flush <name> <ws>
 kleya space ws release <name> <ws>
 kleya space ws list <name> [--json]
@@ -229,6 +229,36 @@ Then it prints one line for each source of chunks with its site, strategy, runni
 **`artifact publish`** and **`artifact get`** copy through the mount, as [`02-namespace-and-vcs.md`](02-namespace-and-vcs.md#local-scratch-slice-4-and-artifacts-slice-1) describes. `get` also writes a new file and renames it, so that `<dest>` has the whole artifact or stays as it was. Its unfinished file is beside `<dest>`, begins with `.kleya-get-`, and stays there only if the command is killed. A `<dest>` that is a pipe or device is written directly, and a directory is refused.
 
 **`artifact list`** prints the keys of all published files, including those in directories. It asks the daemon with `list-artifacts`, because an NFS client may go on for some time by what it knew of a file. Each answer has at most `ARTIFACT_PAGE_BYTES_MAX` (32 KiB) of entries, and the next request names the last key. Files that were written directly to their path are not published. They are not on stdout. stderr says how many there are, names one, and shows how to publish them. The answer leaves out files in which macOS keeps [extended attributes](02-namespace-and-vcs.md#directory-layout-and-slice-routing), published or not, on every operating system: regular files whose name begins with `._` and is longer than that, and whose content begins with the four bytes `00 05 16 07` of the format AppleDouble. A file of such a name with other content is listed, and so is an empty one, which holds no attributes. If the content is not on this host, the daemon fetches its beginning, for at most `ARTIFACT_HEADS_SECONDS` in one answer, and lists what it could not look at.
+
+**An empty workspace is named, with the command that helps.** After `mount --ws`, `ws attach`, `attach --node`, `launch --space` and `node harness --space`, `kleya` asks the daemon with `checkouts`. If the workspace has no file, stderr gets one line. It says what is missing, the command of `kleya`, and in the directory where the Space is mounted the commands [by hand](02-namespace-and-vcs.md#beginning-in-a-workspace):
+
+| The repository has | The line |
+|---|---|
+| The branch that `HEAD` names | `workspace 'agent-1' is empty: git and jj find no repository in it yet. To check out 'main' there, run: kleya space ws attach work agent-1 --from main (by hand: cd <mountpoint>/repo && git worktree add --detach ../ws/agent-1 main && cd ../ws/agent-1 && jj git init --colocate)` |
+| Other refs only | The same with `<REVISION>`, and `a revision` in place of `'main'` |
+| No ref | `workspace 'agent-1' is empty, and so is the repository of the Space. To begin a project there, run: cd <mountpoint>/repo && git worktree add --orphan -b main ../ws/agent-1 && cd ../ws/agent-1 && jj git init --colocate` |
+| Not been read from the bucket since the attach, and the branch that `HEAD` names is not there | The second line without the commands by hand, because they would not wait |
+
+For a Node, the line begins with `on node 'dev', `, and its command with `kleya node exec dev -- `. It has the commands by hand only if there is no other, as `kleya node exec dev -- sh -c '<commands>'`. A Space made for `git` gets the commands without `jj`. stdout and the exit code stay as they are, also if the daemon does not answer or is too old to know the request. A [local copy](#local-copies) gets no such line.
+
+**`ws attach NAME WS --from REVISION`** also makes the checkout, with the `git` and `jj` of the user who runs `kleya`, and with their settings:
+
+1. It attaches the workspace. One that this host holds already stays as it is.
+2. The workspace must be empty. If the revision is not there and the shared slices were not read since the attach, it waits for them, for at most `SHARED_READ_WAIT_SECONDS` (60).
+3. `jj` must be 0.48.0 or newer (`JJ_CHECKOUT_VERSION`), if the Space was made for it. An older one was not tested beside a Git worktree.
+4. It runs the commands of the table, with the commit that `REVISION` names. A new branch is made by a `git branch` before them. With `jj`, it then makes the [managed setting](02-namespace-and-vcs.md#jujutsu-jj-workspace-mechanics) of `jj`, because the daemon does so only at its next look.
+
+stdout gets `checked out 'main' in workspace 'agent-1', at 8d481df2c1a0`, or for a new branch `checked out the new branch 'agent-1' in workspace 'agent-1', at 8d481df2c1a0`. If a step fails, or an interrupt ends it, what it has made is removed again: the files of the commit, `.jj`, the worktree, and the new branch if it is still at that commit. The workspace stays attached and is empty. Anything else that appeared in it meanwhile is not touched, and stderr says that it is there: `workspace 'agent-1' has files that the checkout did not make, and they stay there`. If Git has made no worktree, no file is removed.
+
+| Failure | Exit |
+|---|---|
+| `REVISION` is empty, begins with `-` or names no commit, the Space is a local copy or not mounted here, the workspace has files, or with `git` a branch with its name is at another commit or checked out elsewhere | `2` |
+| `git` or `jj` is missing, too old or fails, or the shared slices could not be read in time and lack the revision. The message has the error that the program printed | `74` |
+| Interrupt | `130` |
+
+**A workspace with a repository of its own** gets one line on stderr of `kleya space status`: `workspace 'agent-1' has a repository of its own, which is not the one of the Space: other hosts do not see its commits. How to bring them over is in the troubleshooting guide`. `--json` has all that the daemon answered under `checkouts`, or `null` if it did not.
+
+**`checkouts`** is a request of its own and no field of `status`, because an older `kleya` refuses a `status` with a field that it does not know. The daemon answers from its store, without the mount and without Git.
 
 **`quarantine`** lists, restores and deletes [single quarantines](#single-quarantines).
 
@@ -616,6 +646,9 @@ released workspace 'agent-1'
 - *Any part of a Space blocks `init`.* **Not only `manifest.sealed`.** A Space whose manifest was never stored or was lost can still hold work.
 - *Default by command, not by detection.* **`mount` is `optimistic`; Nodes are `strict`.** Who runs the command says whether a machine may be offline more reliably than a guess from its hardware or network. The cost is that a laptop which works offline while another host takes over its workspace diverges for longer. Its edits then go to quarantine and are not lost.
 - *A request of its own for `exec`.* **`ws-lease` answers from what the heartbeats know.** `status` counts unflushed files, and waits while the state of the daemon is locked, for example for a request to a slow bucket.
+- *No guess of a branch.* **`--from` is needed.** An attach without it stays as fast as it is, and some workspaces are only for files.
+- *A repository of its own is a warning.* **It is not refused.** It can be intended, for example for a second project.
+- *No line in `kleya space exec`.* **Only what attaches says it.** `exec` also runs the commands that make the worktree.
 - *Consent to a loss is a flag of its own.* **`unmount --discard` deletes a store, and `--force` and `--offline` do not.** Those two are used in a hurry, for a busy mountpoint or a lost connection, and neither is a decision about the edits.
 - *Complete snapshots first.* **`recover --ws` restores an older complete snapshot by default and offers the newer one without its lost files only with `--accept-loss`.** The first loses recent changes and the second loses named files. Both losses are printed before the question, and the operator chooses.
 - *The mark in the question.* **It is newer than every known mark and lease, instead of carrying the epoch and time of the snapshot's header.** A lease or another mark can be newer than that header, and the option would then be ignored without a word.

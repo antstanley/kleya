@@ -10,11 +10,18 @@ use super::{
     },
     tree::Found,
 };
-use crate::{home::Home, places::Places};
+use crate::{
+    home::Home,
+    ignore::{usable, IgnoreRecord},
+    places::Places,
+};
 use kleya_core::{Error, Result};
 use node_core::library::{
     config::{is_strict_json, ConfigFile, Edited, Entry, Fields},
-    harness::{may_ignore_loose_json, rival_keys, second_file, ConfigTable, FileSource, Rendered},
+    harness::{
+        may_ignore_loose_json, rival_keys, second_file, ConfigTable, FileSource, Rendered,
+        IGNORE_FILE,
+    },
     limits::{LIBRARY_BUNDLE_BYTES_MAX, LIBRARY_CONFIG_BYTES_MAX},
     machine::{directories_to, managed, moved, Managed},
     Library, LibraryCause, LibraryServerName,
@@ -126,7 +133,9 @@ pub fn next_record(
         directories: old.map_or_default(|old| old.directories.clone()),
         set,
     };
-    record.directories.extend(new_directories(home, &record)?);
+    record
+        .directories
+        .extend(new_directories(home, old, &record)?);
     Ok((record, items))
 }
 
@@ -239,9 +248,20 @@ pub fn read_config(home: &Home, path: &str) -> Result<Edited<Option<Vec<u8>>>> {
     })
 }
 
-fn new_directories(home: &Home, record: &Record) -> Result<BTreeSet<String>> {
+fn new_directories(home: &Home, old: Option<&Record>, record: &Record) -> Result<BTreeSet<String>> {
     let needed: BTreeSet<&str> = record.paths().flat_map(directories_to).collect();
     let mut new = BTreeSet::new();
+    if home.is_careful {
+        // The directory of a new skill is refused if somebody has one. If it is there, it is the
+        // rest of an earlier set, and goes with this one.
+        let places = record.places();
+        let is_new = |path: &&String| old.is_none_or(|old| !old.files.contains_key(*path));
+        for path in record.files.keys().filter(is_new) {
+            let own = places.directory_of(path);
+            let ways = directories_to(path).filter(|way| way.len() >= own.len());
+            new.extend(ways.map(str::to_owned));
+        }
+    }
     for directory in needed {
         if !home.has_directory(directory)? {
             new.insert(directory.to_owned());
@@ -273,6 +293,13 @@ impl Plan {
             };
             let found = home.read(path, LIBRARY_BUNDLE_BYTES_MAX)?;
             let mut finding = assess_file(&found, file(old).as_ref(), file(next).as_ref());
+            if is_ignore_file(path)
+                && file(old).is_none()
+                && file(next).is_some_and(|next| next.is_at(&found))
+            {
+                // It stayed when an earlier set went, because something was beside it.
+                finding = Finding::Create;
+            }
             if force && matches!(finding, Finding::Modified | Finding::Missing) {
                 plan.seen
                     .files
@@ -285,6 +312,16 @@ impl Plan {
         }
         if let Some(next) = next.filter(|_| home.is_careful) {
             plan.compare_directories(home, old, next, &places[0])?;
+        }
+        let paths = records().flat_map(|record| record.ignores().map(|(path, _)| path));
+        for path in paths.collect::<BTreeSet<_>>() {
+            let found = home.read(path, LIBRARY_CONFIG_BYTES_MAX)?;
+            let sides = [old, next].map(|record| record.and_then(|record| record.ignore(path)));
+            let mut finding = assess_ignore(&found, sides);
+            if force && finding == Finding::Missing {
+                finding = Finding::Create;
+            }
+            plan.items.add(path.clone(), finding);
         }
         let paths: BTreeSet<&String> = records().flat_map(|record| record.configs.keys()).collect();
         for path in paths {
@@ -307,7 +344,12 @@ impl Plan {
         };
         let known = old.map_or_default(directories);
         for directory in directories(next).difference(&known) {
-            if home.is_taken(directory)? {
+            let ignore = format!("{directory}/{IGNORE_FILE}");
+            let has_ignore_file = match next.files.get(&ignore) {
+                Some(file) => file.is_at(&home.read(&ignore, LIBRARY_CONFIG_BYTES_MAX)?),
+                None => false,
+            };
+            if home.is_taken(directory, has_ignore_file)? {
                 let conflict = Finding::Conflict(LibraryCause::Exists);
                 self.items.add(places.shown(directory, ""), conflict);
             }
@@ -463,6 +505,34 @@ fn second_servers(bytes: &[u8], keys: &[&str]) -> BTreeSet<String> {
     }
     let names = table.and_then(Value::as_object).into_iter();
     names.flat_map(|table| table.keys().cloned()).collect()
+}
+
+/// Whether `path` is an ignore file in the directory of a skill or plugin. No skill has one of its
+/// own.
+pub fn is_ignore_file(path: &str) -> bool {
+    path.rsplit('/').next() == Some(IGNORE_FILE)
+}
+
+/// Compare an ignore file with the lines that Kleya has added, and with those that it will add.
+fn assess_ignore(found: &Found, [old, next]: [Option<&IgnoreRecord>; 2]) -> Finding {
+    let now = match found {
+        Found::File { bytes, .. } => bytes.as_slice(),
+        _ => &[],
+    };
+    let is_in = |record: Option<&IgnoreRecord>| record.is_some_and(|record| record.is_in(now));
+    match (old, next) {
+        (_, None) if is_in(old) => Finding::Remove,
+        (_, None) => Finding::Gone,
+        (Some(_), Some(_)) if is_in(next) => Finding::Same,
+        (Some(_), Some(_)) if is_in(old) => Finding::Update,
+        (Some(_), Some(_)) => match found {
+            Found::Refused(cause) => Finding::Conflict(*cause),
+            Found::Large { .. } => Finding::Conflict(LibraryCause::Size),
+            Found::Absent | Found::File { .. } => Finding::Missing,
+        },
+        (None, Some(_)) if is_in(next) => Finding::Create,
+        (None, Some(_)) => usable(found).map_or_else(Finding::Conflict, |_| Finding::Create),
+    }
 }
 
 const fn forced(finding: Finding, is_wanted: bool) -> Finding {

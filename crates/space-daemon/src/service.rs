@@ -137,6 +137,7 @@ mod access;
 mod announced;
 mod attach;
 mod author;
+mod checkouts;
 mod contribute;
 mod copy;
 mod durable;
@@ -645,6 +646,11 @@ impl SpaceDaemon {
         self.check_not_moving(request)
     }
 
+    fn ws_lease(&self, workspace: &WorkspaceName) -> SpaceIpcResponse {
+        let state = self.leases.lease_state(workspace);
+        SpaceIpcResponse::WsLease { state }
+    }
+
     async fn dispatch_ipc(&self, req: SpaceIpcRequest) -> Result<SpaceIpcResponse> {
         self.prepare_for(&req).await?;
         match req {
@@ -673,11 +679,10 @@ impl SpaceDaemon {
                 .await
             }
             SpaceIpcRequest::Status { .. } => self.handle_status_with_host_files().await,
+            SpaceIpcRequest::Checkouts { .. } => self.handle_checkouts().await,
             SpaceIpcRequest::UseStoreDir { dir, .. } => self.handle_use_store_dir(dir).await,
             SpaceIpcRequest::MoveStore { dir, cancel, .. } => self.moves.handle(dir, cancel).await,
-            SpaceIpcRequest::WsLease { workspace, .. } => Ok(SpaceIpcResponse::WsLease {
-                state: self.leases.lease_state(&workspace),
-            }),
+            SpaceIpcRequest::WsLease { workspace, .. } => Ok(self.ws_lease(&workspace)),
             SpaceIpcRequest::Unmount {
                 force,
                 offline,

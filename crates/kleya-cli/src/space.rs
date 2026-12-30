@@ -62,6 +62,7 @@ use zeroize::Zeroizing;
 mod access;
 mod artifact;
 mod author;
+mod checkout;
 mod creds;
 pub(crate) mod enter;
 mod exec;
@@ -87,6 +88,7 @@ mod unmount;
 
 pub(crate) use access::Change;
 use access::INTERRUPTED;
+use checkout::Checkouts;
 use exec::Terminal;
 pub(crate) use grants::{attach_new_node, enter_on_node, Scope, DEFAULT_WORKSPACE};
 pub(crate) use local_copy::left_copy;
@@ -521,9 +523,17 @@ async fn run_space_ws(
             ws,
             lease_mode,
             takeover,
+            from,
         } => {
             let space_name = parse_space_name(&name)?;
             let ws_name = parse_ws_name(&ws)?;
+            let from = match &from {
+                Some(revision) => {
+                    let place = (&space_name, &ws_name);
+                    Some(checkout::From::new(place, revision, cancel).await?)
+                }
+                None => None,
+            };
             let request = SpaceIpcRequest::WsAttach {
                 ipc_version: IPC_VERSION_V1,
                 workspace: ws_name.clone(),
@@ -548,6 +558,11 @@ async fn run_space_ws(
                 "attached workspace '{ws_name}' in space '{space_name}'"
             ))?;
             status::after_attach(&space_name, cancel).await;
+            if let Some(from) = from {
+                from.check_out().await?;
+            } else if let Some(found) = Checkouts::here(&space_name, cancel).await {
+                found.hint_begin(checkout::Host::Here, &space_name, &ws_name);
+            }
             Ok(0)
         }
         SpaceWsCommand::Flush { name, ws } => {

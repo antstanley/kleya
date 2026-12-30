@@ -7,6 +7,7 @@ use node_core::library::{
     LibraryVariable,
 };
 use serde::Serialize;
+use std::path::Path;
 
 /// Something is left to do.
 pub(super) const INCOMPLETE: i32 = 1;
@@ -45,6 +46,7 @@ impl State {
 #[serde(rename_all = "kebab-case")]
 pub(super) enum Place {
     Machine,
+    Project,
     Node,
 }
 
@@ -52,18 +54,21 @@ pub(super) enum Place {
 #[derive(Debug, Clone, Copy)]
 pub(super) enum At<'a> {
     /// On this machine, with its home directory.
-    Machine(&'a str),
+    Machine(&'a Path),
+    /// In the project with this root.
+    Project(&'a Path),
     /// On the Node with this handle.
     Node(&'a str),
 }
 
-/// This machine or one Node in `kleya library use`, `attach`, `detach` and `status --json`.
+/// This machine, a project or one Node in the JSON of `kleya library use`, `attach`, `detach` and
+/// `status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(super) struct LibraryNodeStatus {
     pub place: Place,
     /// The handle of a Node.
     pub node: Option<String>,
-    /// The home directory of this machine.
+    /// The home directory of this machine, or the root of a project.
     pub path: Option<String>,
     /// None for a change that was not made.
     pub state: Option<State>,
@@ -160,7 +165,8 @@ impl LibraryNodeStatus {
         report: std::result::Result<LibraryReport, &Error>,
     ) -> Self {
         let (place, node, path) = match at {
-            At::Machine(home) => (Place::Machine, None, Some(home.to_owned())),
+            At::Machine(home) => (Place::Machine, None, Some(home.display().to_string())),
+            At::Project(root) => (Place::Project, None, Some(root.display().to_string())),
             At::Node(handle) => (Place::Node, Some(handle.to_owned()), None),
         };
         let reason = report.as_ref().err().map(|error| reason(error));
@@ -193,9 +199,14 @@ impl LibraryNodeStatus {
         Self::new(at, state, Err(error))
     }
 
-    /// Its name in the first column. No handle has a space.
+    /// Its name in the first column. No handle has a space or a slash.
     fn name(&self) -> &str {
-        self.node.as_deref().unwrap_or("this machine")
+        let name = match self.place {
+            Place::Machine => None,
+            Place::Project => self.path.as_deref(),
+            Place::Node => self.node.as_deref(),
+        };
+        name.unwrap_or("this machine")
     }
 
     /// Why an item is in conflict, in words for its place.
@@ -208,6 +219,10 @@ impl LibraryNodeStatus {
             (Place::Machine, LibraryCause::Machine) => {
                 "moves the files of a harness to where Kleya cannot follow"
             }
+            (Place::Project, LibraryCause::Path) => {
+                "leads through a symlink, is no regular file or cannot be written"
+            }
+            (Place::Project, LibraryCause::Size) => "is too large for Kleya to add lines to it",
             _ => cause.reason(),
         }
     }

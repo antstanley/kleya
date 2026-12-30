@@ -2,7 +2,9 @@
 
 use super::{
     access::INTERRUPTED,
-    attach_space, default_mountpoint, load_space_config,
+    attach_space,
+    checkout::{Checkouts, Host},
+    default_mountpoint, load_space_config,
     local_copy::{Asked, Followed},
     local_site,
     owner::Owner,
@@ -95,6 +97,11 @@ pub(super) async fn run(
         unrestored.hint(&space, None);
     }
     let Some(workspace) = options.copied() else {
+        if let Some(workspace) = &options.workspace {
+            if let Some(found) = Checkouts::here(&space, cancel).await {
+                found.hint_begin(Host::Here, &space, workspace);
+            }
+        }
         return Ok(0);
     };
     let asked = Asked {

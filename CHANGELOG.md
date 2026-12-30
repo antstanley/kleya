@@ -4,7 +4,7 @@
 
 ### Breaking changes
 
-- **`kleya library status` also shows this machine,** as its first row. In `--json`, each item now has `place` (`machine` or `node`) and `path`, and `node` is `null` for this machine. A script that expects a Node in every item has to look at `place`, or name its Nodes with `--node`.
+- **`kleya library status` also shows this machine,** as its first row. In `--json`, each item now has `place` (`machine`, `project` or `node`) and `path`, and `node` is `null` except for a Node. A script that expects a Node in every item has to look at `place`, or name its Nodes with `--node`.
 
 ### Nodes
 
@@ -13,11 +13,15 @@
 - **The hint for a Node that does not answer names its provider**, as in `kleya list --provider aws`. Without `default_provider` in the configuration, the command as printed before did not work.
 - **The help of `kleya launch --wait-bootstrap` says that the option changes nothing:** a launch with `--enrollment secret` waits until the Node is ready anyway, and one with `fingerprint` never does.
 - **A launch says `the Node is still booting`** while the Node has not connected yet. Before, it said `no connection with the Node was reached in time`, which looked like an error in each launch that worked. If the Node never connects, the message at the end still has the reason.
+- **New Nodes get `jj` 0.48.0**, the version that Kleya is tested with. Before, a Node had whatever was newest on the day of its launch. On your own machine, your package manager decides as before.
 
 ### Spaces
 
 - **A message that asks for `kleya space attach` no longer hides that it replaces the last grant.** After an attach that leaves out a workspace, the hint is the whole command, with the `--ws` of the last grant too, if Kleya could verify that grant. It never suggests `--shared-write`. Everywhere else it says that every `--ws` has to be repeated. Before, whoever typed the command as printed took the other workspaces away from the Node.
 - **`jj` signs your commits in `kleya space exec`**, with the key of the workspace, when you push them. Until then they are unsigned. A commit gets a new ID when it is signed, and `jj sign` signs work that is never pushed. Your own settings of `jj` stay, except those for signing. See [Signing with `jj`](docs/spaces.md#signing-with-jj).
+- **An empty workspace says how to begin.** A new workspace is an empty directory, in which `git` and `jj` find no repository. `kleya space mount --ws`, `ws attach`, `attach`, `launch --space` and `node harness --space` now say so on stderr, with the command that helps.
+- **`kleya space ws attach <NAME> <WS> --from <REVISION>`** checks out a branch or commit in an empty workspace, ready for `jj`. [Begin with `jj`](docs/spaces.md#begin-with-jj) shows every line from a new Space to the first commit. It never removes or replaces a file of yours, also if it fails.
+- **`kleya space status` warns about a workspace with a repository of its own**, whose commits no other host sees. [Bring them over](docs/troubleshooting.md#a-workspace-has-a-repository-of-its-own). `--json` has the new field `checkouts`.
 - **`kleya space verify-commit` exits `1` if a commit is not verified,** as the docs always said, and prints `verified=false` with the reason. This covers a commit that is not signed, was not signed in this Space, or whose signature does not count, for example after a revocation. Before, it ended with `2`, `3`, `74` or another code and an error such as `instance not found: name=not found: 'gpgsig header'`. `--json` has `reason` too. If the commit does not exist, it still exits `3`, and if the bucket does not answer, `74`. Update `kleya` and `kleya-spaced` together.
 - **`kleya space exec` no longer calls an author invented that you gave to one program**, for example with `kleya node harness --space work --preset git`. The note comes only if the program gets an invented name or email, for the author or the committer.
 - **A command about a Space that is not mounted here says so,** with the name of the Space and `kleya space mount`. Before, `kleya space status` of an unknown Space printed only `No such file or directory (os error 2)`. The exit code is still `74`.
@@ -29,6 +33,7 @@
 ### Library
 
 - **Use a Library on your own machine.** `kleya library use team` gives its skills and MCP servers to the coding agents on the machine where you run it, without a Node, a daemon or a cloud account. `kleya library use --none` takes them away and puts your configuration files back byte for byte. `--harness` picks some of the agents, `--follow-links` allows settings that are linked into a repository, and `kleya library status --here` shows what is in use. Servers that need a credential are left out for now. See [Use it on this machine](docs/library.md#use-it-on-this-machine).
+- **Use a Library in one project only.** `kleya library use data --project` gives the Library to the agents that you start in this project, in addition to the one of your machine, so two projects can have different tools. Kleya only adds files, hides each from Git and `jj` with a `.gitignore`, and refuses a place that a commit of the repository ever had. `kleya library use --none --project` takes them away. See [Use it in one project](docs/library.md#use-it-in-one-project).
 - **`kleya library use`, `attach` and `status` warn of an `mcp.json` that Kiro can ignore.** With one comment, trailing comma or byte order mark in it, Kiro without a terminal starts none of the servers and says nothing. The warning names the file and what to do. In `--json`, `report` has it in `loose_files`. Update `kleya` and the Node together.
 - **Kiro CLI is checked with a login.** Kiro CLI 3.14.0 on macOS, with both of its engines, reads the servers and skills of a Library, gets every value as you wrote it, and leaves your settings as they were. Nothing changes in what Kleya writes.
 - **A plugin may bring its entry for a marketplace.** A directory such as `.agents/` that only has a `marketplace.json` is left out of the package and no longer needs `omit = ["extensions"]`. If something else in it is refused, the message names the file.

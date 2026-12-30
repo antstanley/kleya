@@ -67,6 +67,10 @@ pub enum LibraryCause {
     Ambiguous,
     /// The machine settings manage the file or move the directory of the harness.
     Machine,
+    /// The repository of the project has it, or had it in a commit.
+    Tracked,
+    /// Claude Code would use the skill of the user in place of that of the project.
+    Hidden,
 }
 
 impl LibraryCause {
@@ -83,6 +87,8 @@ impl LibraryCause {
             Self::Size => "is larger than 1 MiB, or would become so",
             Self::Ambiguous => "exists beside another configuration file of the harness",
             Self::Machine => "is set by the machine settings of the Node",
+            Self::Tracked => "is or was in the repository of the project",
+            Self::Hidden => "is hidden by a skill of the user with the same name",
         }
     }
 }

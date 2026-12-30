@@ -87,8 +87,8 @@ pub(super) fn not_served(space: &SpaceName) -> String {
     }
     format!(
         "space '{space}' is not mounted on this host, which has no settings for it either. Check \
-         the name. A Space is mounted on the machine of its owner with `kleya space mount {space}`, \
-         and on a Node from there with `kleya space attach {space} --node <NODE>`"
+         the name. A Space is mounted on the machine of its owner with \
+         `kleya space mount {space}`, and on a Node from there with `kleya space attach {space} --node <NODE>`"
     )
 }
 

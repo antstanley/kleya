@@ -1,10 +1,13 @@
 //! `kleya library ...`: a set of skills, MCP servers and plugins for coding harnesses.
 
+mod advice;
 mod files;
 mod here;
 mod launch;
 pub(crate) mod mounts;
 mod nodes;
+mod project;
+mod repository;
 mod show;
 mod status;
 
@@ -82,9 +85,11 @@ async fn execute(
             };
             let mut results = Vec::new();
             if nodes.is_empty() {
-                let machine = here::status(library.as_ref(), cancel).await?;
-                let code = machine.code_of_status(*here);
-                results.push((machine, code));
+                let places = here::status(library.as_ref(), *here, cancel).await?;
+                results.extend(places.into_iter().map(|place| {
+                    let code = place.code_of_status(*here);
+                    (place, code)
+                }));
             }
             if let Some(asked) = &asked {
                 let Some(answers) = nodes::status(cfg, asked, library, cancel).await? else {
