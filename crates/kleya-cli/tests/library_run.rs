@@ -27,8 +27,9 @@ for file in $(find "$HOME/.config/kleya/in-use/run" -type f | sort); do
   echo "file:$file"; cat "$file"
 done
 "#;
-/// Says that it runs, and waits for a file to appear.
-const WAIT: &str = "echo $$ > \"$HOME/pid\"\nwhile [ ! -e \"$HOME/end\" ]; do sleep 0.05; done\n";
+/// Says that it runs, and waits for a file to appear, or for the end of a test that was killed.
+const WAIT: &str = "echo $$ > \"$HOME/pid\"\n\
+                    while [ -d \"$HOME\" ] && [ ! -e \"$HOME/end\" ]; do sleep 0.05; done\n";
 const LIMIT: Duration = Duration::from_secs(15);
 
 /// Exit code, stdout and stderr.
