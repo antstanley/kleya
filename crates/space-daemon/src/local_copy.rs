@@ -11,6 +11,7 @@ pub mod disk;
 pub mod end;
 pub mod keeper;
 pub mod listing;
+pub mod names;
 pub mod objects;
 pub mod pass;
 pub mod place;

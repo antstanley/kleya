@@ -15,7 +15,8 @@ const TWO_WORKSPACES: &str = "
     cd ws/agent-2
     jj git init --quiet --colocate 2> /dev/null
     cp -R .jj/repo/. ../../repo/.jj/repo/
-    rm -rf .jj/repo
+    # The daemon configures what is at '.jj/repo', which must not grow while 'rm' empties it.
+    mv .jj/repo .jj/made; rm -rf .jj/made
     printf ../../../repo/.jj/repo > .jj/repo
     printf ../../../.git > ../../repo/.jj/repo/store/git_target
     echo base > base.txt
@@ -29,7 +30,7 @@ const TWO_WORKSPACES: &str = "
     jj -R ../agent-1 status --quiet";
 
 /// The owner, who has full access and works in `agent-2`, and a host that is limited to `agent-1`.
-async fn owner_and_limited(lab: &Lab) -> (Host, Host) {
+pub(super) async fn owner_and_limited(lab: &Lab) -> (Host, Host) {
     let (owner, limited) = (lab.publisher().await, lab.host_for(&["agent-1"]).await);
     owner.attach("agent-1", false).await;
     owner.attach("agent-2", false).await;
@@ -45,12 +46,12 @@ async fn owner_and_limited(lab: &Lab) -> (Host, Host) {
 }
 
 /// Wait for as long as a kernel can go on by what it knew before.
-async fn forget_attributes() {
+pub(super) async fn forget_attributes() {
     tokio::time::sleep(Duration::from_secs(4)).await;
 }
 
 impl Host {
-    async fn in_workspace(&self, script: &str) -> String {
+    pub(super) async fn in_workspace(&self, script: &str) -> String {
         self.sh(&format!("cd ws/agent-1\n{script}")).await
     }
 
@@ -78,8 +79,20 @@ impl Host {
         assert_eq!(self.shared().await.last_error, None);
     }
 
+    /// The bookmarks and tags that `jj` knows, also those of remotes, with their commits. Those of
+    /// a workspace are shown on some hosts only.
+    pub(super) async fn jj_names(&self) -> String {
+        let template =
+            "separate(\" \", name, remote, normal_target.commit_id(), present) ++ \"\\n\"";
+        let names =
+            format!("for of in bookmark tag; do jj $of list --all --quiet -T '{template}'; done");
+        let names = self.in_workspace(&names).await;
+        let names = names.lines().filter(|name| !name.contains(" space"));
+        names.collect::<Vec<_>>().join("\n")
+    }
+
     /// Give the workspace to `next`, whose user has not run anything there yet.
-    async fn hand_to(&self, next: &Self) {
+    pub(super) async fn hand_to(&self, next: &Self) {
         self.release("agent-1").await;
         next.attach("agent-1", false).await;
     }
@@ -131,8 +144,43 @@ async fn pushed_work_stays_on_the_next_host() {
     let (owner, limited) = owner_and_limited(&lab).await;
     let next = lab.host_for(&["agent-1"]).await;
     push_and_go_on(&limited).await;
+    let names = limited.jj_names().await;
+    assert!(names.contains("feat origin "), "{names}");
     limited.hand_to(&next).await;
     next.loses_nothing(&["pushed"]).await;
+    assert_eq!(next.jj_names().await, names);
+    for host in [owner, limited, next] {
+        host.stop().await;
+    }
+}
+
+/// The remote still has the bookmark, so `jj` lists it as deleted, and that of the remote below it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn work_is_stored_after_a_pushed_bookmark_was_deleted() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0x89);
+    let (owner, limited) = owner_and_limited(&lab).await;
+    let next = lab.host_for(&["agent-1"]).await;
+    push_and_go_on(&limited).await;
+    limited.publish("agent-1").await;
+    limited
+        .in_workspace("jj bookmark delete --quiet feat")
+        .await;
+    limited.work(&["later"]).await;
+    limited.publish("agent-1").await;
+    limited.hand_to(&next).await;
+    next.loses_nothing(&["pushed", "later"]).await;
+    let feat = next
+        .in_workspace("jj bookmark list --quiet --all feat -T 'separate(\" \", name, remote, present) ++ \"\\n\"'")
+        .await;
+    assert!(
+        feat.contains("feat false") && feat.contains("feat origin true"),
+        "{feat}"
+    );
+    let branch = "git -C repo/.git rev-parse --verify refs/heads/feat";
+    assert!(!next.try_sh(branch).await.0);
     for host in [owner, limited, next] {
         host.stop().await;
     }
@@ -148,10 +196,16 @@ async fn tagged_work_stays_on_the_next_host() {
     let next = lab.host_for(&["agent-1"]).await;
     limited.work(&["tagged"]).await;
     limited
-        .in_workspace("git tag v1 HEAD; jj status --quiet; jj commit --quiet -m more")
+        .in_workspace(
+            "git tag v1 HEAD; git tag -a v2 -m two HEAD; jj status --quiet
+             jj commit --quiet -m more",
+        )
         .await;
+    let names = limited.jj_names().await;
+    assert!(names.contains("v1 ") && names.contains("v2 "), "{names}");
     limited.hand_to(&next).await;
     next.loses_nothing(&["tagged"]).await;
+    assert_eq!(next.jj_names().await, names);
     for host in [owner, limited, next] {
         host.stop().await;
     }
@@ -260,8 +314,11 @@ async fn pushed_work_stays_with_a_repository_of_jj_in_the_workspace() {
         .await;
     limited.publish("agent-1").await;
     push_and_go_on(&limited).await;
+    let names = limited.jj_names().await;
+    assert!(names.contains("feat origin "), "{names}");
     limited.hand_to(&next).await;
     next.loses_nothing(&["pushed"]).await;
+    assert_eq!(next.jj_names().await, names);
     limited.stop().await;
     next.stop().await;
 }

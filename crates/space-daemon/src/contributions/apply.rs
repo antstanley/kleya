@@ -1043,19 +1043,31 @@ pub(crate) fn change_refs(
 
 /// Add `refs` to the list `packed-refs`, which nothing has locked, in place of those with the same
 /// names there. Thousands of files would take longer to write and to read.
-pub(super) fn pack_refs(change: &mut SharedChange<'_>, refs: &Branches) -> Result<()> {
+///
+/// `peeled` has what each object leads to that a tag can be.
+pub(super) fn pack_refs(
+    change: &mut SharedChange<'_>,
+    refs: &Branches,
+    peeled: &BTreeMap<Oid, Oid>,
+) -> Result<()> {
     if refs.is_empty() {
         return Ok(());
     }
     let path = format!("{GIT_DIR}/packed-refs");
     let packed = change.read(&path)?.unwrap_or_default();
-    let packed = with_refs(&packed, refs);
+    let packed = with_refs(&packed, refs, peeled);
     change.put(&path, Staged::local(FILE_MODE, packed))
 }
 
-/// The list `packed` with `refs`, which name no tags, in the order that its first line promises.
-fn with_refs(packed: &[u8], refs: &Branches) -> Vec<u8> {
-    let mut header = b"# pack-refs with: peeled fully-peeled sorted \n".to_vec();
+/// The list `packed` with `refs`, in the order that its first line promises. That line also says
+/// that a tag is followed by what it leads to: Git takes one that is not for no tag.
+fn with_refs(packed: &[u8], refs: &Branches, peeled: &BTreeMap<Oid, Oid>) -> Vec<u8> {
+    // A list without such a line does not say what its tags lead to, and is not known to be sorted.
+    let mut header: Vec<u8> = if packed.trim_ascii().is_empty() {
+        b"# pack-refs with: peeled fully-peeled sorted \n".to_vec()
+    } else {
+        b"# pack-refs with: sorted \n".to_vec()
+    };
     // The lines of each ref by its name: Git searches the list by the order of its bytes.
     let mut lines: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
     let mut last = None;
@@ -1076,8 +1088,11 @@ fn with_refs(packed: &[u8], refs: &Branches) -> Vec<u8> {
         }
     }
     for (name, oid) in refs {
-        let line = format!("{oid} {name}\n").into_bytes();
-        lines.insert(name.as_str().into(), line);
+        let mut line = format!("{oid} {name}\n");
+        if let Some(target) = peeled.get(oid).filter(|target| *target != oid) {
+            line.extend(["^", &target.to_string(), "\n"]);
+        }
+        lines.insert(name.as_str().into(), line.into_bytes());
     }
     lines.into_values().fold(header, |mut list, line| {
         list.extend(line);
@@ -1115,13 +1130,31 @@ mod tests {
             oid(2),
             oid(3)
         );
-        let listed = with_refs(packed.as_bytes(), &added);
+        let none = BTreeMap::new();
+        let listed = with_refs(packed.as_bytes(), &added, &none);
         assert_eq!(String::from_utf8(listed.clone()).unwrap(), expected);
-        assert_eq!(with_refs(&listed, &added), listed);
+        assert_eq!(with_refs(&listed, &added, &none), listed);
         // A tag that is replaced leaves nothing of the old one.
-        let listed = with_refs(&listed, &refs(&[("refs/tags/v1", 6)]));
-        assert!(!String::from_utf8(listed).unwrap().contains('^'));
-        let listed = with_refs(b"", &refs(&[("refs/jj/keep/a", 4)]));
+        let tag = refs(&[("refs/tags/v1", 6)]);
+        let without = with_refs(&listed, &tag, &[(oid(6), oid(6))].into());
+        assert!(!String::from_utf8(without).unwrap().contains('^'));
+        let with = with_refs(&listed, &tag, &[(oid(6), oid(7))].into());
+        let end = format!("{} refs/tags/v1\n^{}\n", oid(6), oid(7));
+        let with = String::from_utf8(with).unwrap();
+        assert!(
+            with.ends_with(&end) && with.matches('^').count() == 1,
+            "{with}"
+        );
+        // Git would not look for the commit of a tag if the first line said that it is there.
+        let bare = format!("{} refs/tags/v0\n", oid(8));
+        let listed = with_refs(bare.as_bytes(), &tag, &none);
+        let expected = format!(
+            "# pack-refs with: sorted \n{} refs/tags/v0\n{} refs/tags/v1\n",
+            oid(8),
+            oid(6)
+        );
+        assert_eq!(String::from_utf8(listed).unwrap(), expected);
+        let listed = with_refs(b"", &refs(&[("refs/jj/keep/a", 4)]), &none);
         let expected = format!(
             "# pack-refs with: peeled fully-peeled sorted \n{} refs/jj/keep/a\n",
             oid(4)

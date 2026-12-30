@@ -3,12 +3,12 @@
 
 use super::{Job, QuarantinedTree};
 use crate::{
-    contributions::{apply::Large, carried::not_contained, restore::local_refs},
+    contributions::{apply::Large, carried::not_contained, restore::local_refs, tools::RepoTools},
     limits::QUARANTINE_LOST_NAMED_MAX,
 };
 use space_core::{
     model::{InodeEntry, InodePayload, QuarantineId, ShownCommits},
-    shared::{Oid, RefValue, MANAGED_REMOTE},
+    shared::{Branches, ContributedBranches, Oid, RefValue, MANAGED_REMOTE},
     slices::CONTRIBUTED_ARTIFACTS,
     Result, SpaceError,
 };
@@ -103,9 +103,10 @@ pub(super) async fn check_commits_are_kept(
             let named: Vec<&str> = lost.iter().map(String::as_str).collect();
             let named = named[..named.len().min(QUARANTINE_LOST_NAMED_MAX)].join(", ");
             format!(
-                "quarantine {id} has {} commits, branches or artifacts that are nowhere else on \
-                 this host: {named}; restore it, and merge what is in {MANAGED_REMOTE}/{name}/ \
-                 and copy what is in {CONTRIBUTED_ARTIFACTS}/{name}/",
+                "quarantine {id} has {} commits, branches, tags or artifacts that are nowhere else \
+                 on this host: {named}; restore it, merge what is in {MANAGED_REMOTE}/{name}/, \
+                 make each tag that is named here with 'git update-ref <name> <object>', and copy \
+                 what is in {CONTRIBUTED_ARTIFACTS}/{name}/",
                 lost.len(),
                 name = id.name,
             )
@@ -117,7 +118,7 @@ pub(super) async fn check_commits_are_kept(
     })
 }
 
-/// Commits, branches and artifacts of a quarantine that no branch of this host and no file in
+/// Commits, branches, tags and artifacts of a quarantine that no ref of this host and no file in
 /// `artifacts/` has.
 async fn only_there(job: &Job, tree: &QuarantinedTree) -> Result<BTreeSet<String>> {
     let linked = tree.bundle.linked_files()?;
@@ -127,10 +128,12 @@ async fn only_there(job: &Job, tree: &QuarantinedTree) -> Result<BTreeSet<String
             reason: "the Space is not mounted".into(),
         })?;
         let offered = applier.branches(&tree.bundle, &linked).await?;
-        let branches = offered.unwrap_or_default().branches;
+        let offered = offered.unwrap_or_default();
+        let kept = beside_tasks(|| local_tips(&job.vfs))?;
+        lost.extend(lost_tags(&offered, &kept, &applier.tools).await?);
+        let branches = offered.branches;
         let is_named = |head: &Oid| branches.values().any(|oid| oid == head);
         let head = linked.head.filter(|head| !is_named(head));
-        let kept = beside_tasks(|| local_tips(&job.vfs))?;
         let left = not_contained(branches, &kept, Some(&applier.tools)).await;
         lost.extend(left.into_iter().map(|(name, oid)| format!("{name} {oid}")));
         if let Some(head) = head {
@@ -143,6 +146,24 @@ async fn only_there(job: &Job, tree: &QuarantinedTree) -> Result<BTreeSet<String
         beside_tasks(|| lost_artifacts(&job.vfs, &files, &mut lost))?;
     }
     Ok(lost)
+}
+
+/// Tags in `offered` that take something with them that `kept`, the objects that refs of this host
+/// name, do not lead to: a commit, another object, or the message of the tag itself.
+async fn lost_tags(
+    offered: &ContributedBranches,
+    kept: &BTreeSet<Oid>,
+    tools: &RepoTools,
+) -> Result<BTreeSet<String>> {
+    let tags = offered.tags().filter(|(_, oid)| !kept.contains(oid));
+    let tags: Branches = tags.map(|(name, oid)| (name.clone(), oid)).collect();
+    let peeled = tools.peeled(&tags.values().copied().collect()).await?;
+    let (plain, mut lost): (Branches, Branches) = tags
+        .into_iter()
+        .partition(|(_, oid)| peeled.get(oid) == Some(oid));
+    lost.extend(not_contained(plain, kept, Some(tools)).await);
+    let lost = lost.into_iter();
+    Ok(lost.map(|(name, oid)| format!("{name} {oid}")).collect())
 }
 
 /// Commits that the refs of this host name, without those that it only shows.

@@ -21,7 +21,7 @@ Every operator and agent workflow enters through `kleya` ([`crates/kleya-cli/src
 | **Node revocation** | `kleya node revoke HANDLE [--spaces] [--json]` | Only if cloud lookup | Local `kleyad`; the Node is told if it can be reached. Ending its access to Spaces also needs `kleya-spaced`, the root key and the bucket of each |
 | **Spaces (local)** | `kleya space init\|mount\|unmount\|status\|store\|ws\|quarantine\|scratch\|artifact\|creds\|verify-commit\|sign-commit\|exec\|gc\|recover\|members\|revoke\|rotate-keys\|daemon` | No | Local `kleya-spaced` (+ `kleyad` when mounted or copied) |
 | **Spaces (remote attach)** | `kleya space attach SPACE --node HANDLE (--ws WS... \| --shared-write [--ws WS]) [--mountpoint PATH \| --no-mount]` | Only if cloud lookup | Local `kleyad` + `kleya-spaced` with bucket access, remote `kleyad` + `kleya-spaced` |
-| **Library (local)** | `kleya library check\|use`, `kleya library status --here` | No | None |
+| **Library (local)** | `kleya library check\|use\|run`, `kleya library status --here` | No | None |
 | **Library (Nodes)** | `kleya library attach\|detach\|status` | Only if cloud lookup | Local `kleyad` + remote `kleyad` + `kleya-noded`. `status` needs none of them if no Node is paired |
 | **Self-update** | `kleya update [--check] [--yes] [--version V] [--pre] [--json]` | No | None (stops idle `kleyad`) |
 | **Stored secrets** | `kleya creds store\|remove\|approve\|status` | No | None |
@@ -239,6 +239,7 @@ kleya library detach --node HANDLE... [--dry-run] [--force] [--json]
 kleya library use <LIBRARY> [--project[=DIR]] [--harness NAME]... [--follow-links]
                   [--dry-run] [--force] [--json]
 kleya library use --none [--project[=DIR]] [--dry-run] [--force] [--json]
+kleya library run <LIBRARY> [--without-skills] -- <HARNESS> [ARG]...
 kleya library status [<LIBRARY>] [--here] [--node HANDLE...] [--json]
 ```
 
@@ -250,6 +251,7 @@ kleya library status [<LIBRARY>] [--here] [--node HANDLE...] [--json]
 | `attach` | Install or update the Library. Does nothing if the Node has it unchanged |
 | `detach` | Remove it |
 | `use` | Install, replace or remove a Library [on this machine](04-local-library.md), for the user or for one project |
+| `run` | Start a harness here with a Library that [only this process has](04-local-library.md#starting-a-harness-without-files) |
 | `status` | State of this machine, of the project of the current directory, and of every paired Node, or of each named Node only |
 
 `attach` and `detach` resolve every handle first, and then treat the Nodes one after another. A failure does not stop the next. For each Node, stdout gets one row with the outcome (`planned`, `unchanged`, `changed`, `refused` or `failed`), and one for each item that is changed or in conflict, with the reason, and for each server whose command or credential is missing. `--dry-run` prints the same and changes nothing. A report that does not fit the request, such as another digest after an attach, or a change that was made in spite of a conflict, counts as a failure of the Node.
@@ -264,6 +266,8 @@ kleya library status [<LIBRARY>] [--here] [--node HANDLE...] [--json]
 | `use`: another command changes the set, or a write failed and the earlier state is back | `74` |
 
 If Nodes end differently, the first of `74`, `2` and `1` that occurred is the exit code. SIGINT starts no further Node and exits with `130`. With `--json`, stdout then has the Nodes that were done before, if there are any. A Node that has the whole bundle completes the change on its own, and `status` shows the result.
+
+`kleya library run` returns the status of the harness. If a harness or Library is refused, it exits `2` and starts nothing.
 
 ---
 

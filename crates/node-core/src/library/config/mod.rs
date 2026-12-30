@@ -13,7 +13,7 @@ use super::{
 };
 use serde::de::IgnoredAny;
 use serde_json::{Map, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Fields of the entry of a server.
 pub type Fields = Map<String, Value>;
@@ -259,6 +259,48 @@ pub fn server_names(bytes: &[u8], format: ConfigFormat, keys: &[&str]) -> Edited
     let value = parse(text, format)?.value()?;
     let table = table_at(&value, keys).into_iter();
     Ok(table.flat_map(|table| table.keys().cloned()).collect())
+}
+
+/// A value of an adapter as TOML on one line, or none if TOML has no such value.
+#[must_use]
+pub fn to_toml_line(value: &Value) -> Option<String> {
+    toml::on_one_line(value)
+}
+
+/// The first of `entries` whose name has a server at `keys` of a file that is only read, with a
+/// field that the entry lacks. A harness that merges both would mix the two servers.
+///
+/// # Errors
+///
+/// Returns [`LibraryCause::Syntax`] if the file cannot be parsed or has duplicate keys.
+pub fn mixed_server(
+    bytes: &[u8],
+    (format, keys): (ConfigFormat, &[&str]),
+    entries: &BTreeMap<LibraryServerName, Value>,
+) -> Edited<Option<LibraryServerName>> {
+    let text = std::str::from_utf8(bytes).map_err(|_| LibraryCause::Syntax)?;
+    let text = text.strip_prefix(BYTE_ORDER_MARK).unwrap_or(text);
+    let value = parse(text, format)?.value()?;
+    let Some(table) = table_at(&value, keys) else {
+        return Ok(None);
+    };
+    let mut entries = entries.iter();
+    let mixed = entries.find(|(name, entry)| {
+        let other = table.get(name.as_str());
+        other.is_some_and(|other| leaves_something(other, entry))
+    });
+    Ok(mixed.map(|(name, _)| name.clone()))
+}
+
+/// Whether a part of `old` is still there after `new` was merged into it.
+fn leaves_something(old: &Value, new: &Value) -> bool {
+    let (Some(old), Some(new)) = (as_table(old), as_table(new)) else {
+        return false;
+    };
+    old.iter().any(|(key, value)| {
+        let replaced = new.get(key);
+        replaced.is_none_or(|new| leaves_something(value, new))
+    })
 }
 
 /// Whether every JSON parser takes the file: it has neither a comment nor a trailing comma nor a

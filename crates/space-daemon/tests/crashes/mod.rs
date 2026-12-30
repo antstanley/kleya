@@ -4,7 +4,7 @@
 //! local store or to the bucket. The next daemon must find every edit that a program had made,
 //! and what is in the bucket must be complete.
 
-mod bucket;
+pub(super) mod bucket;
 #[cfg(target_os = "linux")]
 mod copies;
 mod quarantines;
@@ -64,7 +64,7 @@ fn workspace() -> WorkspaceName {
 }
 
 /// The same owner in every process.
-fn authority() -> SpaceAuthority {
+pub(super) fn authority() -> SpaceAuthority {
     let mut auth = SpaceAuthority::new("alpha", 0x5C);
     auth.root = HybridSigningKeyPair::from_seeds([3; 32], [4; 32]).unwrap();
     auth.config.space_id = auth.root.space_id();
@@ -578,6 +578,10 @@ async fn act(what: &str, root: &Path) {
         "seed" => return seed(root).await,
         "contribute" => return contribute(root).await,
         "share" => return share(root).await,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        "release a workspace of jj" => return super::shared_work::killed::release(root).await,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        "take a workspace of jj" => return super::shared_work::killed::take(root).await,
         #[cfg(target_os = "linux")]
         "work in a copy" => return copies::work(root).await,
         #[cfg(target_os = "linux")]
@@ -815,7 +819,7 @@ fn at_every_step<F: Future<Output = ()>>(
 
 /// The same for the steps of one part of several, which can run beside each other. All together
 /// have every step.
-fn at_steps<F: Future<Output = ()>>(
+pub(super) fn at_steps<F: Future<Output = ()>>(
     before: &[&str],
     what: &str,
     (part, parts): (u64, u64),

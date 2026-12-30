@@ -4,6 +4,9 @@
 //! The former holder has stopped, so this host is the only one that has the workspace's branches,
 //! index and operations from now on. Until all of this is done, flushes keep the contribution as
 //! it was.
+//!
+//! The heads among the operations come last, with the refs in one transaction or after them: at its
+//! next command, `jj` takes a ref that an operation names and Git does not have for deleted.
 
 use super::{
     applied_name,
@@ -12,13 +15,13 @@ use super::{
         Applier, Large, Offered, Shown, GIT_DIR,
     },
     bases_name,
-    carried::{carried_name, Carried},
+    carried::{carried_name, is_carried, last_refs, Carried},
     tools::{Before, RefEdit},
     trial::Trial,
-    Copies, Unrestored,
+    without_room, without_room_name, Copies, Unrestored,
 };
 use crate::{
-    limits::{CONTRIBUTION_TOOL_TIMEOUT, JJ_HEADS_MAX},
+    limits::{ANCESTRY_QUESTIONS_AT_ONCE, CONTRIBUTION_TOOL_TIMEOUT, JJ_HEADS_MAX},
     local_copy::keeper::LocalCopy,
     publication::CoordRefs,
     snapshot_sync::{stage_file, stage_files},
@@ -29,9 +32,9 @@ use space_core::{
     model::{Blake3Digest, InodePayload, UnpublishedArea, WorkspaceName},
     shared::{
         classify_repo_path, conflict_copy, contributed_branches, encode_branches, read_refs,
-        shown_refs, take_over, Ancestry, AncestryQuestion, Branches, HeldRefs, LinkedFiles, Oid,
-        RefFiles, RefName, RefValue, RepoPath, TakeOver, TakeOverInput, LINKED_REPO,
-        MANAGED_REMOTE,
+        resolve, shown_refs, take_over, take_passed_on, Ancestry, AncestryQuestion, Branches,
+        Folding, HeldRefs, LinkedFiles, Oid, PassedOn, PassedOnInput, Placed, RefFiles, RefName,
+        RefValue, RepoPath, TakeOver, TakeOverInput, WithoutRoom, LINKED_REPO, MANAGED_REMOTE,
     },
     slices::CONTRIBUTED_ARTIFACTS,
     vcs::{canonical_worktree_backpointer, CANONICAL_WORKTREE_COMMONDIR, JJ_GIT_TARGET_POINTER},
@@ -43,6 +46,8 @@ use std::{
     path::Path,
     sync::Arc,
 };
+use tokio::task::JoinSet;
+use tracing::info;
 
 const FILE_MODE: u32 = 0o644;
 const JJ_REPO: &str = "repo/.jj/repo";
@@ -84,7 +89,10 @@ struct Plan {
     /// Ends the names of copies.
     author: String,
     offered: CompleteRefs,
+    /// Branches, tags and remote-tracking refs that this host had with the workspace last.
     bases: Branches,
+    /// Those that came with the workspace before, and that the disk had no room for.
+    without: WithoutRoom,
     /// Other workspaces of this host.
     held: BTreeSet<WorkspaceName>,
     /// The `HEAD` of the worktree.
@@ -94,15 +102,33 @@ struct Plan {
     /// Whether nothing else than a ref can lead to `head`: this host has neither a worktree that
     /// has it checked out nor the operations of `jj` that know it.
     needs_name: bool,
+    /// The heads among the operations of `jj`, if they change.
+    heads: Option<NewHeads>,
+    /// What the objects of tags and remote-tracking refs lead to.
+    peeled: BTreeMap<Oid, Oid>,
+}
+
+/// New heads among the operations of `jj`, whose files are here.
+struct NewHeads {
+    /// Those of this host when that was decided.
+    local: BTreeSet<String>,
+    /// The ones among them that the new ones contain.
+    replaced: BTreeSet<String>,
+    foreign: BTreeSet<String>,
 }
 
 /// The refs of a contribution whose commits are here.
 #[derive(Default)]
 struct CompleteRefs {
+    /// Whether the contribution has a list of them. Without one, another workspace had them, and
+    /// nothing is known about them.
+    has_list: bool,
     head: Option<Oid>,
     branches: Branches,
     /// Marks of `jj` that keep commits.
     kept: Branches,
+    /// Tags and remote-tracking refs.
+    passed_on: Branches,
     /// Names of the others.
     missing: BTreeSet<RefName>,
 }
@@ -111,10 +137,22 @@ struct CompleteRefs {
 enum Operations {
     /// It has none.
     None,
-    /// They are those of this host now.
-    Taken,
+    /// They are those of this host, once these heads are.
+    Taken(Option<NewHeads>),
     /// They are not used, for this reason.
     Aside(String),
+}
+
+impl Operations {
+    /// Whether nothing else than a ref can lead to the current commit of `linked`, the new heads,
+    /// and why the operations are not used.
+    fn split(self, linked: &LinkedFiles<'_>) -> (bool, Option<NewHeads>, Option<String>) {
+        match self {
+            Self::None => (linked.worktree.is_none(), None, None),
+            Self::Taken(heads) => (false, heads, None),
+            Self::Aside(reason) => (true, None, Some(reason)),
+        }
+    }
 }
 
 /// Result of one attempt.
@@ -125,7 +163,10 @@ enum Step {
     /// These have to change on the disk first, in a repository that programs use. After a pass
     /// over it, the next attempt finds them done.
     Move(Moves),
+    /// Git has locked a ref.
     Locked,
+    /// `jj` has made another operation since the heads were decided.
+    HeadsMoved,
 }
 
 /// What the attempts before have found out.
@@ -137,6 +178,8 @@ struct Known {
     /// Whether the repository is one on a disk, and then whether programs can have a branch of it
     /// checked out there.
     has_worktrees: Option<bool>,
+    /// What that disk ignores in the names of refs. The mount ignores nothing.
+    folding: Folding,
 }
 
 /// Changes of branches in a repository that is on a disk.
@@ -146,16 +189,21 @@ struct Moves {
 }
 
 impl Moves {
-    /// Whether no ref that is there changes.
+    /// Whether no branch that is there changes. A worktree can have checked out one, but no tag
+    /// and no remote-tracking ref.
     fn are_new(&self) -> bool {
-        let mut edits = self.edits.iter();
-        edits.all(|edit| edit.before == Before::Missing)
+        let mut branches = self
+            .edits
+            .iter()
+            .filter(|edit| edit.name.branch().is_some());
+        branches.all(|edit| edit.before == Before::Missing)
     }
 }
 
 impl Applier {
-    /// Take over what `bundle`, the snapshot of a workspace, contributes. One transaction does all
-    /// of it but the operations of `jj`. Returns what else the user has to know.
+    /// Take over what `bundle`, the snapshot of a workspace, contributes. Objects and operations
+    /// come first, which nothing leads to yet. One transaction does the rest, but the refs of a
+    /// repository on a disk, which Git changes before it. Returns what else the user has to know.
     pub async fn restore(
         &self,
         takeover: Takeover<'_>,
@@ -166,9 +214,6 @@ impl Applier {
         self.held_packs.forget(linked);
         let mut offered = self.install(bundle, linked, Large::Fetch).await?;
         let mut problem = offered.problem.take();
-        // Without a list of branches, another workspace of the last holder had them. Then nothing
-        // is known about them, and none was deleted.
-        let has_branches = offered.branches.is_some();
         let offered = self.complete_refs(offered).await?;
         let missing = offered.missing.first();
         let lacks_commits = problem.is_none() && missing.is_some();
@@ -186,33 +231,39 @@ impl Applier {
         };
         let fate = if becomes_own {
             Fate::Own
-        } else if Carried::read(bundle)?.is_needed(&offered.branches) {
+        } else if Carried::read(bundle)?.is_needed(&offered.for_carrying()) {
             Fate::Carried
         } else {
             Fate::Shown
         };
-        let bases = self.vfs().store().get_meta(&bases_name(workspace))?;
-        let bases = contributed_branches(&read_refs(bases.as_deref(), [])?).branches;
+        // Without a list, none was deleted.
+        let bases = if offered.has_list {
+            own_bases(self.vfs().store(), workspace)?
+        } else {
+            Branches::new()
+        };
+        let peeled = if becomes_own {
+            let named = offered.passed_on.values().copied().collect();
+            self.tools.peeled(&named).await?
+        } else {
+            BTreeMap::new()
+        };
+        let (needs_name, heads, aside) = operations.split(linked);
         let plan = Arc::new(Plan {
             workspace: workspace.clone(),
             fate,
             has_worktree,
             author: bundle.header.author_endpoint.short_hex(),
             offered,
-            bases: if has_branches { bases } else { Branches::new() },
+            bases,
+            without: without_room(self.vfs().store(), workspace)?,
             held: others,
             checked_out: worktree_head(bundle, linked)?,
             is_jj: !linked.operation_heads.is_empty(),
-            needs_name: match operations {
-                Operations::None => linked.worktree.is_none(),
-                Operations::Taken => false,
-                Operations::Aside(_) => true,
-            },
+            needs_name,
+            heads,
+            peeled,
         });
-        let aside = match operations {
-            Operations::Aside(reason) => Some(reason),
-            Operations::None | Operations::Taken => None,
-        };
         let changed = self.change_until_done(bundle, &plan).await;
         changed?;
         Ok(Shown {
@@ -224,20 +275,27 @@ impl Applier {
 
     /// Leave out the refs of `offered` with commits that are missing.
     async fn complete_refs(&self, offered: Offered) -> Result<CompleteRefs> {
+        let has_list = offered.branches.is_some();
         let offered_refs = offered.branches.unwrap_or_default();
-        let mut refs = offered_refs.branches;
-        refs.extend(offered_refs.kept);
+        let others = offered_refs.for_next_holder();
+        let mut branches = offered_refs.branches;
         let head = RefName::new("HEAD")?;
-        refs.extend(offered.head.map(|oid| (head.clone(), oid)));
-        let (mut refs, missing) = self.complete(refs).await?;
-        let head = refs.remove(&head);
-        let (branches, kept) = refs
+        branches.extend(offered.head.map(|oid| (head.clone(), oid)));
+        // Git is asked only so often. Thousands of other refs must not use that up, because a
+        // branch that is not decided counts as missing.
+        let (mut branches, mut missing) = self.complete(branches).await?;
+        let head = branches.remove(&head);
+        let (others, more) = self.complete(others).await?;
+        missing.extend(more);
+        let (kept, passed_on) = others
             .into_iter()
-            .partition(|(name, _)| name.branch().is_some());
+            .partition(|(name, _)| offered_refs.kept.contains_key(name));
         Ok(CompleteRefs {
+            has_list,
             head,
             branches,
             kept,
+            passed_on,
             missing,
         })
     }
@@ -253,6 +311,7 @@ impl Applier {
             if let Some(copy) = &self.copy {
                 read_branches(copy).await?;
                 known.has_worktrees = Some(copy.has_worktrees().await?);
+                known.folding = copy.folding().await?;
             }
             let (bundle, plan) = (Arc::clone(bundle), Arc::clone(plan));
             let now = known.clone();
@@ -267,15 +326,13 @@ impl Applier {
             match step.await? {
                 Step::Done => return Ok(()),
                 Step::Locked => return Err(locked()),
+                Step::HeadsMoved => {
+                    return Err(SpaceError::Conflict {
+                        reason: "jj has changed the repository meanwhile".into(),
+                    });
+                }
                 Step::Ask(questions) => {
-                    for question in questions {
-                        let AncestryQuestion {
-                            ancestor,
-                            descendant,
-                        } = question;
-                        let answer = self.tools.is_ancestor(&ancestor, &descendant).await?;
-                        known.ancestry.insert(question, answer.unwrap_or(false));
-                    }
+                    self.ask(questions, &mut known.ancestry).await?;
                 }
                 Step::Move(moves) => {
                     let copy = self.copy.as_ref().ok_or_else(locked)?;
@@ -291,8 +348,39 @@ impl Applier {
         })
     }
 
-    /// Take over the operations of `jj`. If this host has others that they do not contain, and `jj`
-    /// cannot merge them, its own stay.
+    /// Have Git answer `questions`, a few at the same time: there can be one for each of thousands
+    /// of remote-tracking refs. What it cannot tell counts as a no.
+    async fn ask(
+        &self,
+        questions: BTreeSet<AncestryQuestion>,
+        ancestry: &mut Ancestry,
+    ) -> Result<()> {
+        let mut waiting = questions.into_iter();
+        let mut asked = JoinSet::new();
+        loop {
+            while asked.len() < ANCESTRY_QUESTIONS_AT_ONCE {
+                let Some(question) = waiting.next() else {
+                    break;
+                };
+                let tools = self.tools.clone();
+                asked.spawn(async move {
+                    let AncestryQuestion {
+                        ancestor,
+                        descendant,
+                    } = question;
+                    (question, tools.is_ancestor(&ancestor, &descendant).await)
+                });
+            }
+            let Some(answered) = asked.join_next().await else {
+                return Ok(());
+            };
+            let (question, answer) = answered.map_err(std::io::Error::other)?;
+            ancestry.insert(question, answer?.unwrap_or(false));
+        }
+    }
+
+    /// Add the operations of `jj`, and decide which of them become heads. If this host has others
+    /// that they do not contain, and `jj` cannot merge them, its own stay.
     async fn restore_operations(
         &self,
         workspace: &WorkspaceName,
@@ -306,26 +394,23 @@ impl Applier {
         for (path, entry) in &linked.operations {
             files.insert(format!("{LINKED_REPO}/{path}"), stage_file(bundle, entry)?);
         }
-        let foreign = linked.operation_heads.clone();
         let added = self.blocking(move |vfs| {
-            vfs.change_shared(|change| add_operations(change, files, &foreign).map(Some))
+            vfs.change_shared(|change| add_operations(change, files).map(Some))
         });
-        let Some(Some(local)) = added.await? else {
-            return Ok(Operations::Taken);
-        };
+        let local = added.await?.unwrap_or_default();
         let foreign = &linked.operation_heads;
         if foreign.is_subset(&local) {
-            return Ok(Operations::Taken);
+            return Ok(Operations::Taken(None));
         }
         if self.copy.is_some() {
-            return self.keep_operations(workspace, local, foreign).await;
+            return Ok(keep_operations(workspace, local, foreign));
         }
         // An error here says nothing about the operations, so this is tried again.
         let is_newer = self.are_contained(workspace, &local, foreign).await?;
         if is_newer == Ok(false) {
             let is_older = self.are_contained(workspace, foreign, &local).await?;
             if is_older == Ok(true) {
-                return Ok(Operations::Taken);
+                return Ok(Operations::Taken(None));
             }
         }
         let mut replaced = local.clone();
@@ -345,28 +430,11 @@ impl Applier {
             // Both stay, and the next command of `jj` merges them.
             replaced.clear();
         }
-        self.replace_heads(local, replaced, foreign.clone()).await?;
-        Ok(Operations::Taken)
-    }
-
-    /// Keep the `foreign` operations beside those of this host, which are `local`. The files of
-    /// `jj` are not on the disk of a local copy, so nobody can say which are newer. The next
-    /// command of `jj` on a host that mounts the Space merges them.
-    async fn keep_operations(
-        &self,
-        workspace: &WorkspaceName,
-        local: BTreeSet<String>,
-        foreign: &BTreeSet<String>,
-    ) -> Result<Operations> {
-        if !has_room(&local, foreign) {
-            return Ok(Operations::Aside(format!(
-                "the jj operations of '{workspace}' from its last host are not used, because this \
-                 host has others, and there would be more than {JJ_HEADS_MAX}"
-            )));
-        }
-        let none = BTreeSet::new();
-        self.replace_heads(local, none, foreign.clone()).await?;
-        Ok(Operations::Taken)
+        Ok(Operations::Taken(Some(NewHeads {
+            local,
+            replaced,
+            foreign: foreign.clone(),
+        })))
     }
 
     /// Whether `jj` can merge the operations of `local` with the `foreign` ones, or why not.
@@ -381,35 +449,6 @@ impl Applier {
         }
         let view = self.blocking(|vfs| vfs.store().view()).await?;
         Trial::new(self, view, heads).run().await
-    }
-
-    /// Add the operations `foreign` to those of this host, which are `local`, in place of the
-    /// `replaced` ones among these.
-    async fn replace_heads(
-        &self,
-        local: BTreeSet<String>,
-        replaced: BTreeSet<String>,
-        foreign: BTreeSet<String>,
-    ) -> Result<()> {
-        assert!(replaced.is_subset(&local));
-        let done = self.blocking(move |vfs| {
-            vfs.change_shared(|change| {
-                if operation_heads(change)? != local {
-                    return Ok(None);
-                }
-                for head in replaced.difference(&foreign) {
-                    change.remove(&format!("{JJ_HEADS}/{head}"))?;
-                }
-                for head in foreign.difference(&local) {
-                    let file = Staged::local(FILE_MODE, Vec::new());
-                    change.put(&format!("{JJ_HEADS}/{head}"), file)?;
-                }
-                Ok(Some(()))
-            })
-        });
-        done.await?.ok_or_else(|| SpaceError::Conflict {
-            reason: "jj has changed the repository meanwhile".into(),
-        })
     }
 
     /// Whether each of `older` is one of `newer` or was made before one of them. The inner error
@@ -434,6 +473,60 @@ impl Applier {
         }
         Ok(Ok(true))
     }
+}
+
+/// The refs that this host has contributed through `workspace` last, or has taken over with it.
+///
+/// Those that it only repeated were never among its own. That it lacks them now does not say that
+/// somebody has deleted them.
+fn own_bases(store: &EncryptedLocalStore, workspace: &WorkspaceName) -> Result<Branches> {
+    if is_carried(store, workspace)? {
+        return Ok(Branches::new());
+    }
+    let last = last_refs(store, workspace)?;
+    Ok(last.branches.into_iter().chain(last.passed_on).collect())
+}
+
+impl CompleteRefs {
+    /// What a host that does not make it its own repeats, beside the marks that operations need.
+    fn for_carrying(&self) -> Branches {
+        let refs = self.branches.iter().chain(&self.passed_on);
+        refs.map(|(name, oid)| (name.clone(), *oid)).collect()
+    }
+}
+
+/// Keep the `foreign` operations beside those of this host, which are `local`. The files of `jj`
+/// are not on the disk of a local copy, so nobody can say which are newer. The next command of `jj`
+/// on a host that mounts the Space merges them.
+fn keep_operations(
+    workspace: &WorkspaceName,
+    local: BTreeSet<String>,
+    foreign: &BTreeSet<String>,
+) -> Operations {
+    if !has_room(&local, foreign) {
+        return Operations::Aside(format!(
+            "the jj operations of '{workspace}' from its last host are not used, because this \
+             host has others, and there would be more than {JJ_HEADS_MAX}"
+        ));
+    }
+    Operations::Taken(Some(NewHeads {
+        local,
+        replaced: BTreeSet::new(),
+        foreign: foreign.clone(),
+    }))
+}
+
+/// Add the new operations to the heads of this host, in place of those that they contain.
+fn replace_heads(change: &mut SharedChange<'_>, heads: &NewHeads) -> Result<()> {
+    assert!(heads.replaced.is_subset(&heads.local));
+    for head in heads.replaced.difference(&heads.foreign) {
+        change.remove(&format!("{JJ_HEADS}/{head}"))?;
+    }
+    for head in heads.foreign.difference(&heads.local) {
+        let file = Staged::local(FILE_MODE, Vec::new());
+        change.put(&format!("{JJ_HEADS}/{head}"), file)?;
+    }
+    Ok(())
 }
 
 /// Whether the operations of both can be the current ones beside each other.
@@ -474,12 +567,11 @@ pub(crate) fn operation_heads(change: &SharedChange<'_>) -> Result<BTreeSet<Stri
 }
 
 /// Add the files of operations, of which nothing sees any without a head. Returns the heads of
-/// this host, or `None` if it had no repository of `jj` and has the `foreign` one now.
+/// this host. If it had no repository of `jj`, it has one without any now.
 fn add_operations(
     change: &mut SharedChange<'_>,
     files: BTreeMap<String, Staged>,
-    foreign: &BTreeSet<String>,
-) -> Result<Option<BTreeSet<String>>> {
+) -> Result<BTreeSet<String>> {
     // Its directories are always there.
     let is_new = !change.exists(&format!("{JJ_REPO}/store/type"))?;
     for (path, file) in files {
@@ -487,16 +579,11 @@ fn add_operations(
             change.put(&path, file)?;
         }
     }
-    if !is_new {
-        return operation_heads(change).map(Some);
+    if is_new {
+        let target = Staged::local(FILE_MODE, JJ_GIT_TARGET_POINTER.as_bytes().to_vec());
+        change.put(&format!("{JJ_REPO}/store/git_target"), target)?;
     }
-    let target = Staged::local(FILE_MODE, JJ_GIT_TARGET_POINTER.as_bytes().to_vec());
-    change.put(&format!("{JJ_REPO}/store/git_target"), target)?;
-    for head in foreign {
-        let file = Staged::local(FILE_MODE, Vec::new());
-        change.put(&format!("{JJ_HEADS}/{head}"), file)?;
-    }
-    Ok(None)
+    operation_heads(change)
 }
 
 /// The `HEAD` in the worktree of a contribution.
@@ -568,6 +655,8 @@ fn choose_refs(
     }
     let (workspace, offered) = (&plan.workspace, &plan.offered);
     let mut bases = plan.bases.clone();
+    let without = &plan.without;
+    bases.extend(without.outdated(&bases, &offered.branches, &offered.missing));
     let shared = CoordRefs::read(change)?;
     for (name, oid) in local {
         // What this host only has from the shared slices is no value of its own.
@@ -601,7 +690,37 @@ fn choose_refs(
         unnamed: unnamed.map(|head| (workspace, head)),
         held: &held,
         ancestry: &known.ancestry,
+        folding: known.folding,
     }))
+}
+
+/// Decide which tags and remote-tracking refs are written, or what Git has to answer first.
+fn choose_passed_on(plan: &Plan, refs: &RefFiles, known: &Known) -> PassedOn {
+    if plan.fate != Fate::Own {
+        return PassedOn::default();
+    }
+    take_passed_on(PassedOnInput {
+        author_short: &plan.author,
+        bases: &plan.bases,
+        local: refs,
+        contributed: &plan.offered.passed_on,
+        ancestry: &known.ancestry,
+        folding: known.folding,
+    })
+}
+
+/// Write tags, remote-tracking refs and marks of `jj` into the list of refs. `before` are the refs
+/// of this host: a file of its own that one of them has would hide the new value.
+fn write_listed(
+    change: &mut SharedChange<'_>,
+    plan: &Plan,
+    listed: &Branches,
+    before: &RefFiles,
+) -> Result<()> {
+    for name in listed.keys().filter(|name| before.refs.contains_key(*name)) {
+        change.remove(&format!("{GIT_DIR}/{name}"))?;
+    }
+    pack_refs(change, listed, &plan.peeled)
 }
 
 fn change_all(
@@ -615,19 +734,26 @@ fn change_all(
     let workspace = &plan.workspace;
     let refs = local_refs(change)?;
     let local = contributed_branches(&refs).branches;
-    let taken = choose_refs(change, plan, &local, &refs, known)?;
+    if let Some(heads) = &plan.heads {
+        if operation_heads(change)? != heads.local {
+            return Ok(Step::HeadsMoved);
+        }
+    }
+    let mut taken = choose_refs(change, plan, &local, &refs, known)?;
+    let mut passed_on = choose_passed_on(plan, &refs, known);
+    taken.open.append(&mut passed_on.open);
     if !taken.open.is_empty() {
         return Ok(Step::Ask(taken.open));
     }
-    let mut kept = plan.offered.kept.clone();
-    kept.retain(|name, _| plan.fate == Fate::Own && !refs.refs.contains_key(name));
-    if known.has_worktrees.is_some() && !(taken.changes.is_empty() && kept.is_empty()) {
-        return Ok(Step::Move(moves(&taken, &kept, &local)));
+    let mut listed = plan.offered.kept.clone();
+    listed.retain(|name, _| plan.fate == Fate::Own && !refs.refs.contains_key(name));
+    listed.append(&mut passed_on.changes);
+    if known.has_worktrees.is_some() && !(taken.changes.is_empty() && listed.is_empty()) {
+        return Ok(Step::Move(moves(&taken, &listed, &refs)));
     }
     let worktree = format!("{GIT_DIR}/worktrees/{workspace}");
-    if has_lock(&change.files(&worktree)?)
-        || is_locked(change, taken.changes.keys().map(RefName::as_str))?
-    {
+    let changing = taken.changes.keys().chain(listed.keys());
+    if has_lock(&change.files(&worktree)?) || is_locked(change, changing.map(RefName::as_str))? {
         return Ok(Step::Locked);
     }
     if !taken.changes.is_empty() {
@@ -645,35 +771,55 @@ fn change_all(
     }
     let artifacts = linked.artifacts.as_ref();
     let conflicts = if plan.fate == Fate::Own {
-        pack_refs(change, &kept)?;
+        write_listed(change, plan, &listed, &refs)?;
         take_rest(change, plan, bundle, artifacts)?
     } else if show_carried(change, plan, bundle, artifacts)? {
         BTreeMap::new()
     } else {
         return Ok(Step::Locked);
     };
-    let named = taken.named.iter().chain(&known.named);
-    let copies = taken.diverged.values().chain(named);
-    let copies = Copies {
-        refs: copies.map(ToString::to_string).collect(),
-        paths: conflicts.into_values().collect(),
-    };
+    let copies = copies_of(&taken, &passed_on, known, conflicts);
     Copies::add(change, store, copies)?;
     let has_linked = SnapshotRoots::from(&bundle.header).has_linked();
-    note_restored(change, plan, has_linked)?;
+    let without = still_without_room(plan, &refs, (&taken, &passed_on), known);
+    note_restored(change, plan, &without, has_linked)?;
+    if let Some(heads) = &plan.heads {
+        replace_heads(change, heads)?;
+    }
+    if !passed_on.left_out.is_empty() {
+        let left_out = &passed_on.left_out;
+        info!(%workspace, ?left_out, "Git cannot have these refs beside others of this host");
+    }
     Ok(Step::Done)
 }
 
-/// What Git has to do for `taken` in a repository on a disk, where the branches are `local`, and to
-/// add the `kept` marks of `jj`.
-fn moves(taken: &TakeOver, kept: &Branches, local: &Branches) -> Moves {
-    let kept = kept.iter().map(|(name, oid)| (name, Some(*oid)));
+/// The copies that the status names: of refs, and those that `conflicts` has of artifacts.
+fn copies_of(
+    taken: &TakeOver,
+    passed_on: &PassedOn,
+    known: &Known,
+    conflicts: BTreeMap<String, String>,
+) -> Copies {
+    let named = taken.named.iter().chain(&known.named);
+    let copies = taken.diverged.values().chain(passed_on.diverged.values());
+    Copies {
+        refs: copies.chain(named).map(ToString::to_string).collect(),
+        paths: conflicts.into_values().collect(),
+    }
+}
+
+/// What Git has to do for `taken` in a repository on a disk, where the refs are `local`, and to
+/// write the `listed` refs, which are no branches.
+fn moves(taken: &TakeOver, listed: &Branches, local: &RefFiles) -> Moves {
+    let listed = listed.iter().map(|(name, oid)| (name, Some(*oid)));
     let changes = taken.changes.iter().map(|(name, oid)| (name, *oid));
-    let edits = changes.chain(kept).map(|(name, to)| RefEdit {
+    let before = |name: &RefName| {
+        let oid = resolve(&local.refs, local.refs.get(name)?);
+        oid.map(Before::Is)
+    };
+    let edits = changes.chain(listed).map(|(name, to)| RefEdit {
         name: name.clone(),
-        before: local
-            .get(name)
-            .map_or(Before::Missing, |oid| Before::Is(*oid)),
+        before: before(name).unwrap_or(Before::Missing),
         to,
     });
     Moves {
@@ -682,9 +828,38 @@ fn moves(taken: &TakeOver, kept: &Branches, local: &Branches) -> Moves {
     }
 }
 
-/// Note that the contribution is taken over.
-fn note_restored(change: &mut SharedChange<'_>, plan: &Plan, has_linked: bool) -> Result<()> {
+/// The refs of the contribution that the disk has no room for, now that this host has the `refs`.
+fn still_without_room(
+    plan: &Plan,
+    refs: &RefFiles,
+    (taken, passed_on): (&TakeOver, &PassedOn),
+    known: &Known,
+) -> WithoutRoom {
+    if plan.fate != Fate::Own {
+        return WithoutRoom::default();
+    }
+    if !plan.offered.has_list {
+        return plan.without.clone();
+    }
+    plan.without.after(Placed {
+        refs,
+        contributed: &plan.offered.for_carrying(),
+        missing: &plan.offered.missing,
+        taken,
+        passed_on,
+        folding: known.folding,
+    })
+}
+
+/// Note that the contribution is taken over, and which of its refs are `without` room.
+fn note_restored(
+    change: &mut SharedChange<'_>,
+    plan: &Plan,
+    without: &WithoutRoom,
+    has_linked: bool,
+) -> Result<()> {
     let (workspace, offered) = (&plan.workspace, &plan.offered);
+    change.put_meta(&without_room_name(workspace), without.encode().as_bytes())?;
     change.put_meta(&applied_name(workspace), b"")?;
     change.put_meta(&Unrestored::name(workspace), b"")?;
     let carried: &[u8] = if plan.fate == Fate::Carried {
@@ -693,7 +868,7 @@ fn note_restored(change: &mut SharedChange<'_>, plan: &Plan, has_linked: bool) -
         b""
     };
     change.put_meta(&carried_name(workspace), carried)?;
-    let mut bases = offered.branches.clone();
+    let mut bases = offered.for_carrying();
     if plan.fate == Fate::Carried {
         bases.extend(offered.kept.clone());
     }
@@ -872,6 +1047,133 @@ fn take_artifacts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        contributions::tools::RepoTools,
+        local_copy::{
+            disk::{Disk, OWN_DIR},
+            names::find_folding,
+        },
+    };
+
+    const REPO: &str = "repo/.git";
+
+    /// Run Git in the repository below `dir`, and return what it prints.
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let done = std::process::Command::new("git")
+            .args(["-c", "user.name=Kleya", "-c", "user.email=k@example.com"])
+            .args(args)
+            .env("GIT_DIR", dir.join(REPO))
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&done.stderr);
+        assert!(done.status.success(), "{args:?}: {said}");
+        String::from_utf8(done.stdout).unwrap().trim().to_owned()
+    }
+
+    fn refs_in(dir: &Path) -> Branches {
+        let listed = git(dir, &["for-each-ref", "--format=%(objectname) %(refname)"]);
+        let refs = listed.lines().filter_map(|line| line.split_once(' '));
+        refs.map(|(oid, name)| (RefName::new(name).unwrap(), Oid::new(oid).unwrap()))
+            .collect()
+    }
+
+    /// What Git has to do on a disk with this `folding`, for a host with the refs `local`.
+    fn edits_on(
+        folding: Folding,
+        local: &Branches,
+        branches: &Branches,
+        others: &Branches,
+    ) -> Vec<RefEdit> {
+        let refs = local.iter();
+        let refs = refs.map(|(name, oid)| (name.clone(), RefValue::Oid(*oid)));
+        let files = RefFiles {
+            refs: refs.collect(),
+            ..RefFiles::default()
+        };
+        let taken = take_over(TakeOverInput {
+            author_short: "0a0b0c0d",
+            bases: &Branches::new(),
+            local,
+            blocked: &BTreeSet::new(),
+            contributed: branches,
+            missing: &BTreeSet::new(),
+            unnamed: None,
+            held: &HeldRefs::default(),
+            ancestry: &Ancestry::default(),
+            folding,
+        });
+        let passed_on = take_passed_on(PassedOnInput {
+            author_short: "0a0b0c0d",
+            bases: &Branches::new(),
+            local: &files,
+            contributed: others,
+            ancestry: &Ancestry::default(),
+            folding,
+        });
+        moves(&taken, &passed_on.changes, &files).edits
+    }
+
+    /// The disk is the one on which the tests run. That of a Mac takes the names for one.
+    #[tokio::test]
+    async fn refs_that_a_disk_takes_for_one_do_not_stop_a_takeover() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(REPO)).unwrap();
+        std::fs::create_dir(dir.path().join(OWN_DIR)).unwrap();
+        git(dir.path(), &["init", "-q", "--bare"]);
+        // Git for macOS would show a name in one form that it has written in the other.
+        git(dir.path(), &["config", "core.precomposeUnicode", "false"]);
+        let tree = git(dir.path(), &["mktree", "--missing"]);
+        let commit = |of: &str| Oid::new(&git(dir.path(), &["commit-tree", "-m", of, &tree]));
+        let (mine, theirs) = (commit("mine").unwrap(), commit("theirs").unwrap());
+        let refs = |names: &[&str], oid: Oid| -> Branches {
+            let names = names.iter();
+            names.map(|it| (RefName::new(*it).unwrap(), oid)).collect()
+        };
+        let local = ["refs/heads/dir/a", "refs/heads/foo", "refs/tags/v1"];
+        for name in local {
+            git(dir.path(), &["update-ref", name, &mine.to_string()]);
+        }
+        let local = refs(&local, mine);
+        assert_eq!(refs_in(dir.path()), local);
+        let branches = ["Dir/b", "Foo", "caf\u{e9}", "cafe\u{301}"];
+        let branches = branches.map(|branch| format!("refs/heads/{branch}"));
+        let branches = refs(&branches.each_ref().map(String::as_str), theirs);
+        let others = [
+            "refs/remotes/origin/A",
+            "refs/remotes/origin/a",
+            "refs/tags/V1",
+        ];
+        let others = refs(&others, theirs);
+        let edits = |folding| edits_on(folding, &local, &branches, &others);
+
+        let folding = find_folding(&Disk::open_root(dir.path()).unwrap()).unwrap();
+        let mount = dir.path().to_path_buf();
+        let tools = RepoTools::new(mount, CONTRIBUTION_TOOL_TIMEOUT, Arc::default());
+        if !folding.is_exact() {
+            // As if the disk was like others. This is why the names count.
+            let refused = tools.update_refs(&edits(Folding::default())).await;
+            assert!(refused.unwrap().is_err());
+            assert_eq!(refs_in(dir.path()), local);
+        }
+        let edits = edits(folding);
+        tools.update_refs(&edits).await.unwrap().unwrap();
+        let mut expected = local.clone();
+        expected.extend(
+            edits
+                .into_iter()
+                .filter_map(|edit| Some((edit.name, edit.to?))),
+        );
+        assert_eq!(refs_in(dir.path()), expected);
+        // Every branch and tag has its commit, under one name or another.
+        let written = expected.iter().filter(|(_, oid)| **oid == theirs);
+        let fetched = written.filter(|(name, _)| name.as_str().starts_with("refs/remotes/"));
+        let is_one = |is_one: bool| usize::from(is_one);
+        assert_eq!(fetched.count(), 2 - is_one(folding.ignores_case));
+        let written = expected.values().filter(|oid| **oid == theirs);
+        assert_eq!(written.count(), 7 - is_one(folding.ignores_case));
+    }
 
     #[test]
     fn operations_of_two_hosts_have_room_up_to_the_limit() {

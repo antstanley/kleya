@@ -9,9 +9,11 @@ pub(super) const SKILLS: &str = ".claude/skills";
 pub(super) const MCP_FILE: &str = ".claude/skills/kleya-library/.mcp.json";
 pub(super) const PROJECT_MCP_FILE: &str = ".claude/skills/kleya-project/.mcp.json";
 
+/// Write the plugin `name` with the servers into `directory`.
 pub(super) fn plugin(
     servers: &BTreeMap<LibraryServerName, Resolved>,
     (name, description): (&str, &str),
+    directory: &str,
     files: &mut BTreeMap<String, RenderedFile>,
 ) {
     let entries: Map<_, _> = servers
@@ -30,7 +32,7 @@ pub(super) fn plugin(
             source: FileSource::Generated(format!("{value:#}\n")),
             executable: false,
         };
-        let replaced = files.insert(format!("{SKILLS}/{name}/{path}"), file);
+        let replaced = files.insert(format!("{directory}/{path}"), file);
         assert!(replaced.is_none(), "no skill has the reserved name");
     }
 }

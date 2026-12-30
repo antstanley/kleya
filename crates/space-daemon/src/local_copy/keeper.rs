@@ -24,6 +24,7 @@ use space_core::{
     },
     model::{LocalCopyRecord, LocalCopyState, LocalCopyStatus, WorkspaceName},
     ports::Clock as WallClock,
+    shared::Folding,
     Result, SpaceError,
 };
 use space_nfs::{measure_volume, DiskTree, SpaceVfs};
@@ -33,7 +34,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
     },
     time::Duration,
 };
@@ -155,6 +156,8 @@ pub struct LocalCopy {
     lacks_objects: AtomicBool,
     /// Commands that run in the repository. They end before its files are deleted.
     in_use: Arc<MountUse>,
+    /// What the file system ignores in names, once it is known.
+    folding: OnceLock<Folding>,
     progress: Progress,
     shown: Mutex<Shown>,
     /// Ends what is under way.
@@ -203,6 +206,7 @@ impl LocalCopy {
             placing: Arc::default(),
             lacks_objects: AtomicBool::new(true),
             in_use,
+            folding: OnceLock::new(),
             progress: Progress::default(),
             shown: Mutex::default(),
             stop: Mutex::default(),

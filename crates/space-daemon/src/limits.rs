@@ -104,6 +104,9 @@ pub const REPO_TOOL_TIMEOUT: Duration = Duration::from_secs(600);
 /// Time for all commands together that find out what a snapshot contributes. The files of the
 /// workspace wait for them, and without an answer more objects are stored than necessary.
 pub const CONTRIBUTION_TOOL_TIMEOUT: Duration = Duration::from_secs(60);
+/// Processes of Git that answer at the same time which of two commits contains the other, when a
+/// workspace is taken over.
+pub const ANCESTRY_QUESTIONS_AT_ONCE: usize = 8;
 
 /// How often Git is asked at most to find out which refs of one contribution lead to a commit that
 /// is missing. The refs that are left then count as such.
