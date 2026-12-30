@@ -14,7 +14,7 @@ Legacy SSH launch, `KeyStore` reconciliation, TCP-22 probing, SSH cloud-init wai
 
 ## Zero-config defaults
 
-Provider-specific compute defaults (`region`, `instance_type`, `disk_gib`, `market`, `ami_alias`) belong to each `kleya-node-<provider>` plugin (`[providers.<name>]`; for `kleya-node-aws`: `eu-west-1`, backend `ec2`, `m8g.xlarge`, `spot` / `one-time`, `amazon-linux-2023-arm64`, zero-ingress `kleya-service` SG, encrypted root EBS volume of 100 GiB), while `kleya` enforces shared wait budgets:
+Provider-specific compute defaults (`region`, `instance_type`, `disk_gib`, `market`, `ami_alias`) belong to each `kleya-node-<provider>` plugin (`[providers.<name>]`; for `kleya-node-aws`: `eu-west-1`, backend `ec2`, `m8g.xlarge`, `spot` / `one-time`, the Amazon Linux 2023 image for the architecture of the instance type, zero-ingress `kleya-service` SG, encrypted root EBS volume of 100 GiB), while `kleya` enforces shared wait budgets:
 
 | Constant | Value | Purpose |
 |---|---|---|
@@ -76,12 +76,13 @@ stderr gets one line for each stage. Times count from the start of the command:
 ```text
 launched: id=i-0123456789abcdef0 name=dev provider=aws scope=<scope>
 running: 0 min 21 s; waiting for the Node to connect, for at most 15 min
+waiting: 0 min 51 s; the Node is still booting
 paired: 1 min 40 s; waiting until the Node is ready
 waiting: 1 min 41 s; cloud-init is running: stage 'modules-final'
 waiting: 2 min 41 s; cloud-init is running: stage 'modules-final'
 ```
 
-A `waiting:` line is printed when the reason changes, and otherwise every `LAUNCH_PROGRESS_SECONDS` (60). A reason that had a line within that time gets no other, so reasons that alternate do not fill the screen. If the first attempt of a stage takes that long, the reason is `it has not answered yet`. Before the Node is paired, the reason is the error of the last attempt to reach it. If a Space, `--machine`, a Library or `--remote-job` follows, a line `attaching space '<space>'`, `applying machine settings`, `attaching the Library '<name>'` or `running the job` says so.
+A `waiting:` line is printed when the reason changes, and otherwise every `LAUNCH_PROGRESS_SECONDS` (60). A reason that had a line within that time gets no other, so reasons that alternate do not fill the screen. If the first attempt of a stage takes that long, the reason is `it has not answered yet`. Before the Node is paired, the reason is the error of the last attempt to reach it. As long as nothing has connected at all, which is normal while a Node starts, the line says `the Node is still booting` instead. If the wait ends without success, the message has the error itself. If a Space, `--machine`, a Library or `--remote-job` follows, a line `attaching space '<space>'`, `applying machine settings`, `attaching the Library '<name>'` or `running the job` says so.
 
 stdout gets the result. `ready:` is printed as soon as the Node is ready, before a Space, machine settings, a Library or a job, whose failure does not make the Node less ready:
 
@@ -167,10 +168,10 @@ The name on this host is the one that was asked for, whatever name the plugin re
 If the Node has not answered after `NODE_WAIT_HINT_SECONDS` (3), the command prints `waiting for Node 'dev' to answer` on stderr. A request that carries a binary gets no such line, because the transfer itself can take minutes, and neither does a wait that says itself what it waits for. If the Node does not answer in time, the command fails with `Io` (74) and:
 
 ```text
-Node 'dev' did not answer within 30 s. It may be starting, stopped or without a network. 'kleya list' shows its state
+Node 'dev' did not answer within 30 s. It may be starting, stopped or without a network. 'kleya list --provider aws' shows its state
 ```
 
-The time is the one that the command has waited: `kleyad` dials the Node for up to 15 seconds and then waits 15 seconds for the Node to dial. The command does not wait for longer: only `kleya launch` knows that a Node is about to come up.
+The provider is that of the Node, so the command works without a `default_provider`, and it repeats the global options of the caller. For a Node that was enrolled by hand it is left out, because no provider lists that. The time is the one that the command has waited: `kleyad` dials the Node for up to 15 seconds and then waits 15 seconds for the Node to dial. The command does not wait for longer: only `kleya launch` knows that a Node is about to come up.
 
 ---
 

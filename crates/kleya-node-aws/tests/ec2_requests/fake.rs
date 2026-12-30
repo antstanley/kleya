@@ -51,6 +51,8 @@ pub enum Answer {
     Refusal(u16, &'static str),
     /// A refusal with status 400, a code and a message.
     Because(&'static str, &'static str),
+    /// The value of a parameter of SSM, which answers in JSON.
+    Parameter(&'static str),
     /// The connection ends after the request was sent.
     Lost,
 }
@@ -158,8 +160,11 @@ impl FakeEc2 {
     }
 
     /// The name of the called action, and the answer to it.
-    fn answer(&self, body: &[u8]) -> (String, Answer) {
-        let call: Call = form_urlencoded::parse(body).into_owned().collect();
+    fn answer(&self, target: Option<&str>, body: &[u8]) -> (String, Answer) {
+        let call = match target.and_then(|target| target.strip_prefix("AmazonSSM.")) {
+            Some(action) => ssm_call(action, body),
+            None => form_urlencoded::parse(body).into_owned().collect(),
+        };
         let action = call.get("Action").cloned().unwrap_or_default();
         let mut state = self.0.lock().unwrap();
         state.calls.push(call);
@@ -174,6 +179,13 @@ impl FakeEc2 {
         };
         (action, answer)
     }
+}
+
+/// A request to SSM in the form of those to EC2.
+fn ssm_call(action: &str, body: &[u8]) -> Call {
+    let mut call: Call = serde_json::from_slice(body).unwrap();
+    call.insert("Action".into(), action.into());
+    call
 }
 
 /// A profile or an environment with an endpoint for one service.
@@ -205,11 +217,16 @@ fn refusal(code: &str, message: &str) -> String {
 
 impl HttpConnector for FakeEc2 {
     fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
-        let (action, answer) = self.answer(request.body().bytes().unwrap_or_default());
+        let target = request.headers().get("x-amz-target");
+        let (action, answer) = self.answer(target, request.body().bytes().unwrap_or_default());
         let (status, body) = match answer {
             Answer::Lost => {
                 let lost = ConnectorError::io("connection reset".into());
                 return HttpConnectorFuture::ready(Err(lost));
+            }
+            Answer::Parameter(value) => {
+                let body = serde_json::json!({ "Parameter": { "Value": value } });
+                (200, body.to_string())
             }
             Answer::Reply(body) => (200, format!("<{action}Response>{body}</{action}Response>")),
             Answer::Refusal(status, code) => (status, refusal(code, "refused by the test")),

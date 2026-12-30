@@ -21,7 +21,7 @@ use space_core::{
     access::KnownAccess,
     crypto::AttachSubkeys,
     limits::{FLUSH_COMMIT_ATTEMPTS_MAX, SHARED_POLL_SECONDS},
-    model::{IrohEndpointId, SpaceConfig, SpaceGrant, StoreCopyWindow},
+    model::{IrohEndpointId, SharedPublicationState, SpaceConfig, SpaceGrant, StoreCopyWindow},
     shared::{RefName, SHOWN_REMOTE},
     slices::SpaceIgnore,
     Result, SpaceError,
@@ -80,6 +80,10 @@ pub(super) struct PublicationReport {
     pub(super) last_error: Option<String>,
     /// Why something is not applied.
     pub(super) problem: Option<String>,
+    /// Whether refs are not applied because their commits are missing.
+    pub(super) lacks_commits: bool,
+    /// `ETag` of the root of `union-cas` whose files are here.
+    objects: Option<String>,
     /// What the last pass has left on this host.
     pub(super) left_out: BTreeSet<String>,
 }
@@ -147,19 +151,24 @@ impl Publications {
     }
 
     /// Keep how a pass ended that began at `began`. A failure that is repeated is logged once.
-    fn note(&self, began: Instant, now: u64, passed: &Result<PassReport>) {
+    /// Returns whether `union-cas` has another root than after the last pass.
+    fn note(&self, began: Instant, now: u64, passed: &Result<PassReport>) -> bool {
         let mut state = self.state();
         if let Ok(PassReport { listing_upload, .. }) = passed {
             state.pace.note_listing(*listing_upload);
         }
         state.pace.note(began, passed.is_err());
         let report = &mut state.report;
+        let mut has_new_objects = false;
         let (error, problem) = match passed {
             Ok(passed) => {
                 if passed.is_published {
                     report.last_published_at = Some(now);
                 }
                 report.left_out.clone_from(&passed.left_out);
+                report.lacks_commits = passed.coord.lacks_commits;
+                has_new_objects = passed.objects != report.objects;
+                report.objects.clone_from(&passed.objects);
                 if passed.is_applied {
                     report.last_applied_at = Some(now);
                 }
@@ -177,6 +186,7 @@ impl Publications {
             }
         }
         (report.last_error, report.problem) = (error, problem);
+        has_new_objects
     }
 }
 
@@ -185,6 +195,22 @@ impl Publications {
 pub(super) struct SharedReports {
     pub(super) applied: ApplyReport,
     pub(super) published: PublicationReport,
+}
+
+impl SharedReports {
+    /// The state of a host that has nothing to store. After a pass that failed, what is missing
+    /// may be there by now.
+    pub(super) fn stored_state(&self) -> SharedPublicationState {
+        let Self { applied, published } = self;
+        // Contributions rely on shared commits, which come only with the first pass.
+        let has_shared = published.last_applied_at.is_some() || published.lacks_commits;
+        let lacks_commits = published.lacks_commits || has_shared && applied.lacks_commits();
+        if lacks_commits && self.published.last_error.is_none() {
+            SharedPublicationState::Incomplete
+        } else {
+            SharedPublicationState::Clean
+        }
+    }
 }
 
 impl AttachedSpace {
@@ -307,7 +333,9 @@ impl SpaceDaemon {
         };
         drop(keys);
         let now = self.options.clock.now_unix();
-        self.publications.note(began, now, &passed);
+        if self.publications.note(began, now, &passed) {
+            self.contributions.note_root();
+        }
         if passed.is_ok() {
             // Workspaces wait for it, and so may the heads of their operations.
             self.flushes.wanted.notify_one();

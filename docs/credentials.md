@@ -106,7 +106,7 @@ sending npm as NODE_AUTH_TOKEN (8c11d0e2a97b3f46) to node 'dev-2' (i-0123456789a
 - **Only at a terminal, and only by you.** No option answers the question. After 60 seconds without an answer nothing is approved.
 - **Only this value.** If you store the secret again or remove it, its approval ends.
 - **Only Nodes that this machine launched**, before or after the approval, and that enrolled by themselves. A Node that you enrolled with `kleya node enroll` or `--enrollment fingerprint` still asks. So does this machine, for its own Spaces.
-- **Only secrets of `kleya creds store`.** `github`, `aws` and whatever a plugin or a binding supplies still ask, also in the same command.
+- **Only secrets of `kleya creds store`.** `github`, `aws` and whatever a plugin or a binding supplies still ask, also in the same command. If a plugin or a binding has the name of your stored secret, it is used and the stored one is not. `approve` then exits `2`, names the program and where it lies, and says how to use the stored secret.
 - **Only copies of up to 24 hours.** A longer `--ttl-hours` asks.
 
 To end approvals early:

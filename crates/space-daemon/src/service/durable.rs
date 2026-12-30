@@ -366,7 +366,7 @@ fn published_status(
     let is_waiting = edits.has_unpublished_changes() || edits.operations_wait();
     let failure = published.last_error.as_deref();
     let state = match (is_waiting, published.is_running, failure) {
-        (false, ..) => SharedPublicationState::Clean,
+        (false, ..) => reports.stored_state(),
         (true, true, _) => SharedPublicationState::Publishing,
         (true, false, None) => SharedPublicationState::Pending,
         (true, false, Some(_)) => SharedPublicationState::Failing,
@@ -412,7 +412,7 @@ fn contributed_status(
     let unpublished = edits.left_out().union(&published.left_out);
     Ok(SharedPublicationStatus {
         state: match (is_waiting, failure) {
-            (false, _) => SharedPublicationState::Clean,
+            (false, _) => reports.stored_state(),
             (true, None) => SharedPublicationState::Pending,
             (true, Some(_)) => SharedPublicationState::Failing,
         },

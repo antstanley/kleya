@@ -1,6 +1,7 @@
 //! Which command helps. It has only names that this host knows itself, never one that a Node says.
 
 use crate::bindings::is_manual;
+use crate::bus::state_at;
 use crate::caller::Kleya;
 use kleya_core::{util::shell_word, PluginName};
 use space_core::model::SpaceName;
@@ -35,12 +36,12 @@ impl Place<'_> {
         match (self.node, self.is_configured) {
             (Some(node), true) => {
                 let options = match self.form {
-                    Form::Mounted => "the --ws or --shared-write that it should have",
+                    Form::Mounted => "every --ws, or the --shared-write, that it should have",
                     Form::Headless => {
-                        "the --ws or --shared-write that it should have, and with --no-mount, \
-                         because it is not mounted there"
+                        "every --ws, or the --shared-write, that it should have, and with \
+                         --no-mount, because it is not mounted there"
                     }
-                    Form::Copied => "--copy and the --ws that it should have",
+                    Form::Copied => "--copy and every --ws that it should have",
                 };
                 format!(
                     "run {Kleya} space attach {space} --node {} with {options}",
@@ -58,7 +59,9 @@ impl Place<'_> {
                 }
                 command
             }
-            (_, false) => "ask its owner to run kleya space attach for this host again".to_owned(),
+            (_, false) => "ask its owner to run kleya space attach for this host again, \
+                           with all options that it had"
+                .to_owned(),
         }
     }
 
@@ -96,11 +99,6 @@ pub(super) fn about_absent(node: &str, provider: &PluginName, is_listed: bool) -
          {provider}' with the --region and --profile of its launch removes the record if it is \
          gone, and asks before it ends one that is not"
     )
-}
-
-/// Where the state of a Node of `provider` can be seen.
-pub(super) fn state_at(provider: &PluginName) -> String {
-    format!("'{Kleya} list --provider {provider}' shows its state")
 }
 
 #[cfg(test)]
@@ -147,7 +145,7 @@ mod tests {
         };
         assert_eq!(
             place(Some("dev")).renew(&space),
-            "run kleya space attach work --node dev with --copy and the --ws that it should have"
+            "run kleya space attach work --node dev with --copy and every --ws that it should have"
         );
         assert_eq!(
             place(None).renew(&space),

@@ -101,7 +101,7 @@ kleya node configure dev machine.json
 kleya node apply dev job.json
 ```
 
-If the connection ends without a result, `kleya` exits `74` and says `the connection to Node '...' ended before the program did`. The program was ended too. Do not simply start it again: run `kleya status`, and read `journalctl -u kleyad -u kleya-noded` on the Node, because a lack of memory can be the cause. With `ended before it answered` (`node configure`, `copy`, `terminal`), the Node may have carried out the request, so check that first.
+If the connection ends without a result, `kleya` exits `74` and says `the connection to Node '...' ended before the program did`. The program was ended too. If the message says that the Node was terminated or stopped, and perhaps that its spot capacity was taken back, tell the user: a terminated Node does not come back, and a stopped one only starts again by itself if its spot request is `persistent`. Otherwise, do not simply start the program again: run `kleya status`, and read `journalctl -u kleyad -u kleya-noded` on the Node, because a lack of memory can be the cause. With `ended before it answered` (`node configure`, `copy`, `terminal`), the Node may have carried out the request, so check that first.
 
 ### Memory on a Node
 
@@ -148,7 +148,7 @@ stdout has `terminated: id=... name=...`, or `gone: id=... name=...` if the mach
 
 Exit `10` from `kleya terminate --yes` means that the Node still runs and that edits in the Spaces named on stderr may not be stored. Report those Spaces and the reasons. **Never add `--discard-unflushed` unless the user accepts the loss of those edits in this turn.**
 
-Commits made in a Space reach the other hosts by themselves, usually within a minute. A host with access to the whole Space (the user's own machine, or a Node attached with `--shared-write`) shares its branches, tags, artifacts and `shared/`: a branch moves on every host. If two hosts changed it, the second value is at `space-diverged/<branch>-<host>`; merge it into the branch (with `jj`, run `jj git import` first). If the branch is checked out here, the new value is at `space-shared/<branch>`. With `jj`, commits of deleted branches stay visible until `jj abandon`; do not set `git.abandon-unreachable-commits` to `true`, or `jj` can remove files. The work of a host limited to workspaces with `--ws` appears beside your branches: read it at `space/<ws>/<branch>` or `space/<ws>/head` (`git log space/agent-1/head`; with `jj`, first run `jj git import`), and merge them like any branch. To merge the work of several agents, use a Node of its own, attached with `--shared-write`, and do not build or test their work there. A limited host shares its commits only while it holds a workspace, never moves a branch of another host, gives its tags only to the next host that attaches the workspace, and can only read `shared/`, except for claims. Stashes and Git settings stay on every host. A file in `artifacts/` is shared once it is renamed into place: write `artifacts/.x.tmp`, then `mv` it. Before terminating a Node, run `kleya space ws flush` and check the `shared` line of `kleya space status`. `kleya terminate` names what would be lost but does not stop for it.
+Commits made in a Space reach the other hosts by themselves, usually within a minute. A host with access to the whole Space (the user's own machine, or a Node attached with `--shared-write`) shares its branches, tags, artifacts and `shared/`: a branch moves on every host. If two hosts changed it, the second value is at `space-diverged/<branch>-<host>`; merge it into the branch (with `jj`, run `jj git import` first). If the branch is checked out here, the new value is at `space-shared/<branch>`. With `jj`, commits of deleted branches stay visible until `jj abandon`; do not set `git.abandon-unreachable-commits` to `true`, or `jj` can remove files. The work of a host limited to workspaces with `--ws` appears beside your branches: read it at `space/<ws>/<branch>` or `space/<ws>/head` (`git log space/agent-1/head`; with `jj`, first run `jj git import`), and merge them like any branch. To merge the work of several agents, use a Node of its own, attached with `--shared-write`, and do not build or test their work there. A limited host shares its commits only while it holds a workspace, never moves a branch of another host, gives its tags only to the next host that attaches the workspace, and can only read `shared/`, except for claims. Stashes and Git settings stay on every host. A file in `artifacts/` is shared once it is renamed into place: write `artifacts/.x.tmp`, then `mv` it. Before terminating a Node, run `kleya space ws flush` and check the `shared` line of `kleya space status`. `state=incomplete` there means that commits of other hosts are missing in the bucket: `last_error` says what to do, and the user's own machine usually has them, so tell the user to update `kleya` and mount the Space there. Do not create the missing branches again. `kleya terminate` names what would be lost but does not stop for it.
 
 ## Space workflows
 
@@ -344,7 +344,6 @@ instance_type = "m8g.xlarge"
 disk_gib = 100
 market = "spot"
 spot_type = "one-time"
-ami_alias = "amazon-linux-2023-arm64"
 install_ghostty_terminfo = true
 ```
 
@@ -354,7 +353,7 @@ Use `kleya config show` and `kleya config path` to inspect effective settings. N
 
 ### Picking AWS instance types
 
-AL2023 ARM (`amazon-linux-2023-arm64`) is the default AMI alias, so pick Graviton types unless x86 is needed (when switching to x86, set `ami_alias = "amazon-linux-2023-x86_64"`):
+Pick Graviton types (ARM) unless x86 is needed. Leave `ami_alias` out of the config: `kleya launch` then takes the Amazon Linux 2023 image that fits the type, so `--instance-type c7i.large` is enough for x86. If `ami_alias` or `ami_id` is set for the other architecture, the launch exits `2` and starts nothing:
 - Light editing / cheap: `t4g.medium` or `t4g.large`
 - General-purpose dev: `m7g.xlarge` or `m8g.xlarge` (default)
 - CPU-heavy builds/tests: `c7g.2xlarge`, `c7g.4xlarge`, or `c7g.8xlarge`

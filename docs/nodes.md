@@ -176,6 +176,7 @@ stderr says what the launch waits for. Times count from the start of the command
 ```text
 launched: id=i-0123456789abcdef0 name=dev provider=aws scope=123456789012/us-west-1
 running: 0 min 21 s; waiting for the Node to connect, for at most 15 min
+waiting: 0 min 51 s; the Node is still booting
 paired: 1 min 40 s; waiting until the Node is ready
 waiting: 1 min 41 s; cloud-init is running: stage 'modules-final'
 waiting: 2 min 41 s; cloud-init is running: stage 'modules-final'
@@ -196,7 +197,7 @@ kleya status
 This asks your own machine and every Node that you have paired, at the same time. It works for Nodes of every provider and for those without one, needs no cloud login and changes nothing. What needs attention comes first, each with what helps:
 
 ```text
-problem	dev	space 'work': access ends in 1h 40m. Before that, run kleya space attach work --node dev with the --ws or --shared-write that it should have
+problem	dev	space 'work': access ends in 1h 40m. Before that, run kleya space attach work --node dev with every --ws, or the --shared-write, that it should have
 unknown	dev-3	did not answer within 15 s. It may be starting, stopped or gone. 'kleya list --provider aws' shows its state. 'kleya terminate dev-3 --provider aws' with the --region and --profile of its launch removes the record if it is gone, and asks before it ends one that is not
 host	this-host	ok	disk 61%	memory 48%	load 2.1/10	-
 host	dev	problem	-	-	-	-
