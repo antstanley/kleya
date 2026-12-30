@@ -47,7 +47,7 @@ pub fn abridged(text: &str, chars_max: usize) -> String {
     let head_end = head.iter().rposition(|c| c.is_whitespace());
     let head = &head[..head_end.unwrap_or(head.len())];
     let tail_start = tail.iter().position(|c| c.is_whitespace());
-    let tail = &tail[tail_start.map_or(0, |at| at + 1)..];
+    let tail = &tail[tail_start.unwrap_or(0)..];
     let text = |part: &[char]| part.iter().collect::<String>();
     let short = format!("{}{GAP}{}", text(head).trim_end(), text(tail).trim_start());
     assert!(short.chars().count() <= chars_max);

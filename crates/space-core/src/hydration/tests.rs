@@ -970,6 +970,19 @@ fn a_flight_whose_chunk_was_just_taken_along_gives_its_place_back() {
         assert!(left.is_empty());
         flight.close(ms(3), &mut at);
     }
+    // Only the question that was just decided on can be taken back, and a ride is none.
+    let mut at = selector(&[A, S3], &[]);
+    let mut flight = FlightPlan::new(&mut at, false);
+    let Step::Ask(asked) = flight.next(ms(1), &mut at, true) else {
+        panic!("a free source is asked at once");
+    };
+    let other = if asked == A { S3 } else { A };
+    assert!(!flight.ride_instead(ms(1), &mut at, other, other, ms(0)));
+    assert_eq!(report(&at, asked).inflight, 1);
+    assert!(flight.ride_instead(ms(1), &mut at, asked, asked, ms(0)));
+    assert!(!flight.ride_instead(ms(1), &mut at, asked, asked, ms(0)));
+    assert!(flight.is_riding());
+    flight.close(ms(2), &mut at);
     // A source that the flight must not ask brings it nothing.
     let mut at = selector(&[A], &[]);
     let mut flight = FlightPlan::new(&mut at, false);
