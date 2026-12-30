@@ -55,10 +55,10 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 - [See the state of all Nodes at once](changes/2026-12-26-node_health.md)
 - [Serve OMP and Kiro from a Library, and complete Antigravity](changes/2026-12-27-library_harnesses.md)
 - [Use a Library on the operator's own machine and in one project](changes/2026-12-27-library_use.md)
-- [Make `jj` safe and complete in a Space](changes/2026-12-27-jj_first_class.md)
 
 ### Merged
 
+- [Make `jj` safe and complete in a Space](changes/merged/2026-12-27-jj_first_class.md)
 - [Check with a logged-in Kiro CLI that it understands a Library](changes/merged/2026-12-28-library_kiro_checks.md)
 - [New Nodes get Node.js from mise](changes/merged/2026-12-28-node_mise.md)
 - [One name, one Node, and an end for the record of a machine that is gone](changes/merged/2026-12-27-node_names.md)

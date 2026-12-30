@@ -148,7 +148,7 @@ Three pull requests:
 
 This was tried by hand with `jj` 0.48.0 and Git 2.56.1 on a local disk: two workspaces made one after the other from such a directory had relative pointers, were listed by `jj workspace list`, and had a working `git status`, `git switch`, `git commit` and `jj st`. The `git switch` is not part of a checkout any more, as [explained above](#proposed-changes). It was repeated in the review of this spec with the same `jj` and Git 2.50.1 on Linux. A real temporary workspace made with `jj git init` was tried first. It works only after `jj workspace update-stale`, which leaves a recovery commit in the Space each time.
 
-`jj workspace add --colocate` sets the least version. The command refuses `jj` older than 0.48.0, the version that was tested. `JJ_VERSION_MIN` for contributions stays. Pull request 3 comes after J0 of [`jj_first_class`](2026-12-27-jj_first_class.md#pull-requests). Without J0's setting, a workspace with a Git worktree beside its `.jj/` can lose files whenever refs and operations of two hosts differ.
+`jj workspace add --colocate` sets the least version. The command refuses `jj` older than 0.48.0, the version that was tested. `JJ_VERSION_MIN` for contributions stays. Pull request 3 comes after J0 of [`jj_first_class`](merged/2026-12-27-jj_first_class.md#pull-requests). Without J0's setting, a workspace with a Git worktree beside its `.jj/` can lose files whenever refs and operations of two hosts differ.
 
 Tests, with real `git` and `jj` and a loopback daemon:
 
@@ -162,7 +162,7 @@ Tests, with real `git` and `jj` and a loopback daemon:
 
 ## Merge plan
 
-- **Order:** pull request 3 is useful only after 1 and 2, and needs J0 of [`jj_first_class`](2026-12-27-jj_first_class.md#pull-requests).
+- **Order:** pull request 3 is useful only after 1 and 2, and needs J0 of [`jj_first_class`](merged/2026-12-27-jj_first_class.md#pull-requests).
 - **Existing Spaces:** an existing one with `--vcs both` and no `jj` repository gets it with the next checkout.
 
 ---
