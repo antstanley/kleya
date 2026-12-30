@@ -1,8 +1,8 @@
 # Change: Choose the harnesses and tools of a Node
 
-**Status:** Proposed · **Date:** 2026-12-30 · **Owner:** kleya maintainers · **Target:** nodes, cli, configuration, bootstrap, `kleya`, `kleya-noded`, `kleya-node-aws`
+**Status:** Accepted · **Date:** 2026-12-30 · **Owner:** kleya maintainers · **Target:** nodes, cli, configuration, bootstrap, `kleya`, `kleya-noded`, `kleya-node-aws`
 
-`kleya launch --harness NAME --tool NAME` will say what a new Node gets, and `kleya node install HANDLE NAME...` will add the same to a Node that already runs. All seven harnesses that a Library supports can be chosen. If nobody says anything, a Node gets Claude Code, Node.js and `uv`. The first-boot script shrinks to what a Node needs to connect. Everything else becomes a small **block** that `kleya` runs over its own connection once the Node is ready. zsh, Oh My Zsh and tmux go.
+`kleya launch --harness NAME --tool NAME` will say what a new Node gets, and `kleya node install HANDLE NAME...` will add the same to a Node that already runs. Six of the seven harnesses that a Library supports can be chosen, all but Grok Build, whose vendor publishes no digest. If nobody says anything, a Node gets Claude Code, Node.js and `uv`. The first-boot script shrinks to what a Node needs to connect. Everything else becomes a small **block** that `kleya` runs over its own connection once the Node is ready. zsh, Oh My Zsh and tmux go.
 
 This is the first of three documents. [Languages and terminal tools for Nodes](2026-12-30-node_tools.md) lists the blocks that are not harnesses. [One login for each harness](2026-12-30-harness_logins.md) says how a harness gets its login. This one can be built and released without the third. The first two become part of the spec pages together.
 
@@ -62,12 +62,12 @@ User documentation in the same delivery: [`docs/nodes.md`](../../docs/nodes.md),
 >
 > - **Two lists.** `--harness` and `--tool` can be repeated. Each replaces its own list from the configuration, so who names a harness gets exactly the harnesses that they name, and keeps the default tools. `none` stands for an empty list and cannot be combined with another name.
 > - **Defaults.** `default_harnesses` and `default_tools` in the [configuration](../03-configuration.md) replace those of Kleya, which are `["claude-code"]` and `["nodejs", "uv"]`.
-> - **Names.** Harnesses have the names of a Library: `antigravity`, `claude-code`, `codex`, `grok`, `kiro`, `omp` and `opencode`. No tool has the name of a harness, so `kleya node install` takes both without a flag. An unknown name is refused (`2`), and the message lists the valid ones.
+> - **Names.** Harnesses have the names of a Library: `antigravity`, `claude-code`, `codex`, `kiro`, `omp` and `opencode`. `grok` is refused (`2`) in a flag and in the configuration, with the reason: `kleya does not install grok, because its vendor publishes no digest`. A Node on which somebody else has installed it can use it with a Library as before. No tool has the name of a harness, so `kleya node install` takes both without a flag. An unknown name is refused (`2`), and the message lists the valid ones.
 > - **Versions.** A language can have a version, `NAME@VERSION`. Harnesses and all other tools come in the version that this release of Kleya has pinned, and `@` after them is refused (`2`). A name that is given twice is refused, also with two versions.
 > - **What a block needs, it brings.** `rust` needs a linker, so `build-tools` is installed too, and a line says so.
 > - **No say for the Library.** Its `harnesses` list says for which harnesses it is written, and is a restriction, not a wish. If a server of the Library lacks a command that a tool has, the warning about it ends with `kleya node install dev nodejs`.
 >
-> `kleya launch --dry-run` prints what would be installed, with versions, for example `installs: claude-code 2.1.358, nodejs 24, uv 0.14.0`. So does `kleya node install --dry-run`, without contacting the Node.
+> `kleya launch --dry-run` prints what would be installed, with versions, for example `installs: claude-code 2.1.358, nodejs 26, uv 0.14.0`. So does `kleya node install --dry-run`, without contacting the Node.
 >
 > ## What every Node has
 >
@@ -84,7 +84,7 @@ User documentation in the same delivery: [`docs/nodes.md`](../../docs/nodes.md),
 >
 >    ```text
 >    claude-code	installed	2.1.358
->    nodejs	installed	24.24.0
+>    nodejs	installed	26.15.1
 >    codex	failed	the file from releases.openai.com has another digest than expected
 >    ```
 >
@@ -116,7 +116,7 @@ User documentation in the same delivery: [`docs/nodes.md`](../../docs/nodes.md),
 >
 > ## Where blocks work
 >
-> | Host | Harnesses, `uv`, `gh`, `rex`, `ghostty` | Languages from mise, without `dotnet` | Blocks with packages: `build-tools`, `dotnet`, `php`, `rust` |
+> | Host | Harnesses, `uv`, `gh`, `rex`, `ghostty` | Languages from mise | Blocks with packages: `build-tools`, `dotnet`, `php`, `rust` |
 > |---|---|---|---|
 > | Node that Kleya launched | Yes | Yes | Yes |
 > | Linux on x86_64 or arm64 with glibc 2.34 or later, enrolled by hand | Yes | With `sudo` without a password | With `sudo` without a password and `dnf`, as in Amazon Linux 2023 |
@@ -133,7 +133,6 @@ User documentation in the same delivery: [`docs/nodes.md`](../../docs/nodes.md),
 > | `claude-code` | `claude` | 2.1.358 | 326 MB, the same | In a signed manifest | `~/.local/share/claude/versions/`, link |
 > | `codex` | `codex` | 0.180.0 | 200 MB, 500 MB | Published | `~/.codex/packages/standalone/`, link |
 > | `opencode` | `opencode` | 2.7.0 | 131 MB, 275 MB | SHA-512, in the npm registry | `~/.local/bin` |
-> | `grok` | `grok` | 1.0.122 | 93 MB, 240 MB | None | `~/.local/bin` |
 > | `antigravity` | `agy` | 1.6.6 | 134 MB, 360 MB | SHA-512, published | `~/.local/bin` |
 > | `kiro` | `kiro-cli` | 3.14.0 | 183 MB, not measured | Published | `~/.local/bin` |
 > | `omp` | `omp` | 19.9.0 | 393 MB, the same | Signed, in the release on GitHub | `~/.local/bin` |
@@ -467,14 +466,13 @@ Left out are `dnf update`, five packages with their dependencies, Oh My Zsh with
 
 ### Sources for the harnesses
 
-Read on 2026-12-30. The installer scripts were read as files, and nothing was run. The addresses, versions and published digests in the table of harnesses exist for both architectures. For Codex, Kiro and Antigravity (arm64) the downloaded file had the digest that the vendor publishes. The terms of use of xAI, Google and Kiro were not read.
+Read on 2026-12-30. The installer scripts were read as files, and nothing was run. The addresses, versions and published digests in the table of harnesses exist for both architectures. For Codex, Kiro and Antigravity (arm64) the downloaded file had the digest that the vendor publishes. The terms of use of Google and Kiro were not read. Grok Build is left out: its [installer](https://x.ai/cli/install.sh) names versioned files, but no digest.
 
 | Harness | Where it comes from | Not verified |
 |---|---|---|
 | Claude Code | [Setup](https://code.claude.com/docs/en/setup): file, signed manifest and directory layout are documented | Amazon Linux 2023 is not in the vendor's list of systems. It works there today. `hasCompletedOnboarding` is not documented |
 | Codex | [Installer](https://chatgpt.com/codex/install.sh), archive and `SHA256SUMS` on `releases.openai.com`. Apache-2.0 | Asks whether to trust a directory in its first interactive start |
 | OpenCode | npm packages `@opencode/cli-linux-x64` and `-arm64` with the program in it. MIT | |
-| Grok Build | [Installer](https://x.ai/cli/install.sh) names versioned files | No digest and no switch for updates found. Whether it updates itself in this place |
 | Antigravity | [Installer](https://antigravity.google/cli/install.sh), manifests with SHA-512 | First interactive start asks for a role and for terms. No setting found that answers it |
 | Kiro | [Installation](https://kiro.dev/docs/cli/installation/), manifest with SHA-256 | The build for musl on Amazon Linux. The unpacked size: the installer asks for up to 1.81 GiB while archive and files are both there |
 | OMP | [Releases on GitHub](https://github.com/can1357/oh-my-pi/releases). MIT | Several releases each week, so the pin is old soon |
@@ -484,17 +482,17 @@ Read on 2026-12-30. The installer scripts were read as files, and nothing was ru
 Each leaves a state that can be released. What the fourth one takes out of the first boot can by then be had by name, except zsh, Oh My Zsh, tmux and `rsync`. As long as a harness or tool has no block yet, its name is refused like an unknown one.
 
 1. **Repairs of the first boot.** `jj` comes from its archive, with digests. A failure of Claude Code ends no bootstrap any more. `kleya-noded` replaces an unknown `TERM`. Code without a caller goes: `session.py` with `enable_credential_forwarding`, `install_service.sh`, `extra_pre_lines`, `extra_post_lines` and `encode_user_data_passthrough`. The times of a first boot are recorded.
-2. **Blocks and `kleya node install`**, with `claude-code`, `codex`, `nodejs` and `uv`, for Nodes that run. A launch installs what it does today, and its template writes the same files of mise as the block.
+2. **Blocks and `kleya node install`**, with `claude-code`, `codex`, `nodejs` and `uv`, for Nodes that run. A launch installs what it does today, with Node.js 26 in place of 24, and its template writes the same files of mise as the block.
 3. **Blocks for the rest of today's first boot**: `python`, `rust`, `gh`, `build-tools` and `ghostty`, from the [second document](2026-12-30-node_tools.md#implementation-notes).
 4. **The switch.** `--harness`, `--tool`, the two defaults, and the small first boot. zsh, Oh My Zsh, tmux, `rsync`, `dnf update` and the four settings go. The release notes say which name brings back what: for example `--harness codex --tool gh --tool rust`.
-5. **The other five harnesses**, and the CI job. It needs only 2, so it can come before 3 or 4.
+5. **The other four harnesses**, `antigravity`, `kiro`, `omp` and `opencode`, and the CI job. It needs only 2, so it can come before 3 or 4.
 6. **More languages, and Rex**: `go`, `java`, `dotnet`, `ruby`, `php` and `rex`. It needs only 2 too.
 
 The parts of the spec pages that describe a later pull request are merged with that one. [Logins](2026-12-30-harness_logins.md) are independent of all of these, except for the lines that a launch prints about them.
 
 ### Tests
 
-- Choice: nothing, one flag, both flags, `none`, `none` with another name, a name twice, a harness given to `--tool` and the reverse, an empty list, a configured version. 31, 32 and 33 names; a version of 32 and 33 characters, `@`, `@latest`, `@1;id`.
+- Choice: `grok` in the flag, in the configuration and for `kleya node install`; nothing, one flag, both flags, `none`, `none` with another name, a name twice, a harness given to `--tool` and the reverse, an empty list, a configured version. 31, 32 and 33 names; a version of 32 and 33 characters, `@`, `@latest`, `@1;id`.
 - The rendered script passes `bash -n`, has no address without a digest, and is below 1 MiB with all blocks.
 - The script itself, with a local web server and a home directory of its own: a wrong digest, a file cut short, a server that stops sending, a block over its time, a full disk, two installations at once, a kill in the middle and then a second run, `dnf` that fails for one package. `SIGTERM` to the script while a block and a stand-in for `dnf` run: the block ends, the stand-in ends by itself, and until then a second run says that another installation runs.
 - An environment with `CI=1`, `MISE_DATA_DIR`, `CARGO_HOME`, `XDG_DATA_HOME` and another `PATH`, and a working directory with a `mise.toml` that has `[env]`: the result is the same as without.
@@ -538,20 +536,20 @@ What this means for other proposed changes:
 - *Default harness.* **Claude Code alone.** The owner decided this. Codex is no longer installed unless it is named or in `default_harnesses`.
 - *Naming a harness.* **Exactly the named ones, and several are possible.** The owner decided this. Claude Code is installed beside another harness only if it is named too.
 - *First boot.* **Blocks that are chosen, and no terminal comfort.** The owner decided this: zsh, Oh My Zsh and tmux go, and languages and tools are options.
-- *One mechanism.* **Blocks for tools and harnesses, new Nodes and running ones.** The owner asked for a composable `bash` script, and it is one. Where it runs is the first open question.
+- *One mechanism.* **Blocks for tools and harnesses, new Nodes and running ones.** The owner asked for a composable `bash` script, and it is one.
 - *Two flags.* **`--harness` and `--tool`.** With one flag, `--tool go` would have to remove Claude Code, or `--harness codex` would have to keep it.
 - *Flag and configuration.* **The flag replaces the list.** Adding to it would need a way to take something away.
 - *No vendor's installer.* **Kleya downloads the file itself.** The installers change without notice, edit start files of the shell, and most of them fetch the newest version.
 - *A failed block stops the launch.* **One rule for named and for default blocks.** A job that starts `codex` without Codex would fail later and less clearly.
 - *No list of installed blocks in `kleya status`.* **The programs are the truth.** A list would be wrong as soon as a harness updates itself or somebody deletes a file.
+- *Where the blocks run.* **Over the connection, not in the first-boot script.** The owner agreed. The gain is one way for new and running Nodes, and a failure that can be repaired. The price is that a launch which does not wait installs nothing, and that the caller stays connected until the end. The [table above](#why-over-the-connection-and-not-in-user-data) has the reasons.
+- *Launches that do not wait.* **They install nothing.** Anything else needs a second mechanism in the user data.
+- *Default tools.* **`nodejs` and `uv`.** Servers of a Library mostly start with `npx` or `uvx`, and everything else is one name away. GitHub CLI, Rust and Python are no longer on every Node. Who opens pull requests from Nodes writes `default_tools = ["nodejs", "uv", "gh"]` once.
+- *Grok Build.* **Kleya does not install it.** The owner decided this. Its vendor publishes no digest, and one of our own would only show that the file is the one that we saw. `HarnessId` keeps the name for the Library and for logins, so a Grok Build that somebody has installed works.
+- *Updates of harnesses.* **They may update themselves, as today.** The pin holds for the first start. Vendors turn off old versions, and Nodes live for a short time.
+- *macOS.* **Not in this change.** A Mac is somebody's computer, where the harness mostly exists already.
+- *`rsync` and `tmux`.* **They leave the first boot and get no block.** `kleya node copy` copies files, a session of `rex` survives a connection, and a job can install any package with `sudo dnf install`.
 
 **Open questions**
 
-- *May the blocks run over the connection, and not in the first-boot script?* The owner asked to make "the bash script" composable. This change does so, but moves the chosen blocks out of the user data. The gain is one way for new and running Nodes, and a failure that can be repaired. The price is that a launch which does not wait installs nothing, and that the caller stays connected until the end. *Recommendation:* yes. The [table above](#why-over-the-connection-and-not-in-user-data) has the reasons.
-- *May Claude Code be the default under Anthropic's terms?* The [page on legal questions](https://code.claude.com/docs/en/legal-and-compliance) says that "preinstalling or running Claude Code in your products or services (e.g. in hosted sandboxes or other agent infrastructure) requires agreeing to our Commercial Terms of Service", and names conditions, such as that the program is not modified. It does not say whether a tool counts that downloads Claude Code to a machine of the operator. Kleya does this already today, hosts nothing and does not modify the program. *Recommendation:* keep the default, and let the owner ask Anthropic together with the question in the [third document](2026-12-30-harness_logins.md#assumptions-and-open-questions).
-- *Are `nodejs` and `uv` the right default tools?* Until now, every Node had GitHub CLI, Rust and Python 3.12 too. *Recommendation:* yes. Servers of a Library mostly start with `npx` or `uvx`, and everything else is one name away. Who opens pull requests from Nodes writes `default_tools = ["nodejs", "uv", "gh"]` once.
-- *May harnesses update themselves?* The pin then holds only for the first start. *Recommendation:* yes, as today. Vendors turn off old versions, and Nodes live for a short time.
-- *Harnesses on macOS?* All seven have a build for Apple silicon. *Recommendation:* not in this change. A Mac is somebody's computer, where the harness mostly exists already.
-- *Should a launch that does not wait install something?* That needs a second mechanism in the user data. *Recommendation:* no.
-- *Is Grok Build acceptable without a digest from its vendor?* Our own digest shows only that the file is the one that we saw. *Recommendation:* yes, because nobody gets it without naming it.
-- *What about `rsync` and `tmux`?* They leave the first boot and have no block. *Recommendation:* leave it so. `kleya node copy` copies files, a session of `rex` survives a connection, and a job can install any package with `sudo dnf install`.
+- *May Claude Code be the default under Anthropic's terms?* The [page on legal questions](https://code.claude.com/docs/en/legal-and-compliance) says that "preinstalling or running Claude Code in your products or services (e.g. in hosted sandboxes or other agent infrastructure) requires agreeing to our Commercial Terms of Service", and names conditions, such as that the program is not modified. It does not say whether a tool counts that downloads Claude Code to a machine of the operator. Kleya does this already today, hosts nothing and does not modify the program. *For now:* the default stays. The owner asks Anthropic before the first stable release, together with the question in the [third document](2026-12-30-harness_logins.md#assumptions-and-open-questions).
