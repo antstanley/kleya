@@ -2,13 +2,16 @@
 //! to Nodes without a question.
 
 use super::{
-    approved_until, can_be_stored, files::invalid, hint_at_sources_of_spaces, is_node, missing,
+    approval_in_force, can_be_stored, files::invalid, hint_at_sources_of_spaces, is_node, missing,
     other_source, table, utc_minutes, OtherSource, SecretApproval, SecretInfo, SecretStore,
-    Standing,
+    ServerDigests, Standing,
 };
 use crate::{
+    caller::Kleya,
     dispatch::{ask_within, can_ask, Answer},
-    output, session,
+    launch_rest::operand,
+    library, output,
+    session::{self, needs_of, rest_of_servers, servers_with, table_of_servers, Need},
 };
 use kleya_core::{
     limits::{APPROVAL_HOURS, APPROVAL_PROMPT_SECONDS},
@@ -16,6 +19,7 @@ use kleya_core::{
     Error, ParsedConfig, Result,
 };
 use kleya_ipc::forbid_core_dumps;
+use node_core::library::Library;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -48,9 +52,40 @@ fn approvable(store: &SecretStore, name: &SecretName, cfg: &ParsedConfig) -> Res
     store.info(name)?.ok_or_else(|| missing(name))
 }
 
-/// Ask for an approval of `names`, and store it.
+/// What is to get the secrets.
+#[derive(Clone, Copy)]
+enum Takers<'a> {
+    Programs,
+    Servers {
+        library: &'a Library,
+        /// The Library, as the operator named it.
+        argument: &'a str,
+        needs: &'a [Need<'a>],
+    },
+}
+
+impl Takers<'_> {
+    /// The servers that may get `name`, or `None` for programs.
+    fn servers_with(&self, name: &SecretName) -> Result<Option<ServerDigests>> {
+        let Self::Servers { library, needs, .. } = self else {
+            return Ok(None);
+        };
+        let servers = servers_with(needs, name);
+        if servers.is_empty() {
+            return Err(invalid(format!(
+                "no server of the Library '{}' uses {name}; nothing was approved",
+                library.index().name
+            )));
+        }
+        Ok(Some(servers))
+    }
+}
+
+/// Ask for an approval of `names`, and store it: for the servers that the Library `library` has
+/// now, or for programs.
 pub(super) async fn give(
     names: &[String],
+    library: Option<&str>,
     hours: Option<u64>,
     cfg: &ParsedConfig,
     cancel: &CancellationToken,
@@ -64,16 +99,42 @@ pub(super) async fn give(
             "this machine is a Node, which keeps no secrets; approve them on your own machine",
         ));
     }
+    // Once: the question and the approval are both about what is read here.
+    let read = library.map(library::load).transpose()?;
+    let needs = match &read {
+        Some((library, _)) => needs_of(library)?,
+        None => Vec::new(),
+    };
+    let takers = match (&read, library) {
+        (Some((library, _)), Some(argument)) => Takers::Servers {
+            library,
+            argument,
+            needs: &needs,
+        },
+        _ => Takers::Programs,
+    };
+    give_to(takers, &names, hours.unwrap_or(APPROVAL_HOURS), cfg, cancel).await
+}
+
+async fn give_to(
+    takers: Takers<'_>,
+    names: &[SecretName],
+    hours: u64,
+    cfg: &ParsedConfig,
+    cancel: &CancellationToken,
+) -> Result<i32> {
+    let servers: Result<Vec<_>> = names.iter().map(|it| takers.servers_with(it)).collect();
+    let servers = servers?;
     // The file of a secret has its value, and the question keeps this process waiting.
     forbid_core_dumps()?;
     let store = SecretStore::open_default()?;
     let infos: Result<Vec<_>> = names.iter().map(|it| approvable(&store, it, cfg)).collect();
     let infos = infos?;
-    let hours = hours.unwrap_or(APPROVAL_HOURS);
     let now = session::now_unix()?;
     let approvals = infos
         .iter()
-        .map(|info| SecretApproval::new(info, hours, now));
+        .zip(servers)
+        .map(|(info, servers)| SecretApproval::new(info, servers, hours, now));
     let approvals = approvals.collect::<Result<Vec<_>>>()?;
     if !can_ask() {
         output::hint(
@@ -83,7 +144,7 @@ pub(super) async fn give(
         return Err(Error::UserAborted);
     }
     let until = approvals[0].expires;
-    ask(&store, &infos, (hours, until), cancel).await?;
+    ask(&store, &infos, takers, (hours, until), cancel).await?;
     check_unchanged(&store, &infos, &approvals, session::now_unix()?)?;
     put_in_force(&store, &infos, &approvals)
 }
@@ -92,30 +153,51 @@ pub(super) async fn give(
 async fn ask(
     store: &SecretStore,
     infos: &[SecretInfo],
+    takers: Takers<'_>,
     (hours, until): (u64, u64),
     cancel: &CancellationToken,
 ) -> Result<()> {
     assert!(!infos.is_empty() && hours > 0);
     let now = session::now_unix()?;
     for info in infos {
-        hint_at_sources_of_spaces(&info.name);
-        if let Some(until) = approved_until(store, &info.name, now) {
-            let until = utc_minutes(until);
-            output::hint(format_args!("{} is approved until {until}", info.name));
+        // A Library is for no Space.
+        if matches!(takers, Takers::Programs) {
+            hint_at_sources_of_spaces(&info.name);
+        }
+        if let Some(approval) = approval_in_force(store, &info.name, now) {
+            let takers = approval.servers().map_or(" for programs", |_| "");
+            output::hint(format_args!(
+                "{} is approved {}{takers}, and a yes replaces that",
+                info.name,
+                approval.shown()
+            ));
         }
     }
     output::hint(
         "Programs on these Nodes can read and keep these secrets, and each works until its issuer \
          ends it, also after this approval has ended:",
     );
-    for line in table(infos.iter()) {
+    let (lines, servers) = match takers {
+        Takers::Programs => (table(infos.iter()), ""),
+        Takers::Servers { needs, .. } => (
+            table_of_servers(infos.iter(), needs),
+            " for these servers as they are now,",
+        ),
+    };
+    for line in lines {
         output::hint(line);
+    }
+    if let Takers::Servers {
+        needs, argument, ..
+    } = takers
+    {
+        say_rest(&rest_of_servers(infos, needs), argument);
     }
     let unit = if hours == 1 { "hour" } else { "hours" };
     let until = utc_minutes(until);
     let question = format!(
-        "Send them without asking to every Node that this machine has launched or launches, for \
-         {hours} {unit}, until {until}?"
+        "Send them without asking to every Node that this machine has launched or launches,\
+         {servers} for {hours} {unit}, until {until}?"
     );
     let limit = Duration::from_secs(APPROVAL_PROMPT_SECONDS);
     match ask_within(&question, limit, cancel).await? {
@@ -126,6 +208,21 @@ async fn ask(
         Answer::No | Answer::Cancelled | Answer::NotAsked => {}
     }
     Err(Error::UserAborted)
+}
+
+/// Name what else the approval fixes, because a variable or a file can send a secret elsewhere too.
+fn say_rest(rest: &[String], library: &str) {
+    if rest.is_empty() {
+        return;
+    }
+    output::hint(format_args!(
+        "The approval is for these parts of them too. Look at them first in the Library, or with \
+         {Kleya} library check {}:",
+        operand(library)
+    ));
+    for line in rest {
+        output::hint(line);
+    }
 }
 
 /// Refuse what the operator has not seen: another value, an end that has passed while the machine
@@ -170,18 +267,18 @@ fn put_in_force(
     for (info, approval) in infos.iter().zip(approvals) {
         match store.approve(&info.name, approval) {
             Ok(()) => {
-                let until = utc_minutes(approval.expires);
-                let line = output::line(format_args!("approved {} until {until}", info.name));
+                let until = approval.shown();
+                let line = output::line(format_args!("approved {} {until}", info.name));
                 shown = shown.and(line);
             }
             Err(error) => stored = stored.and(Err(error)),
         }
     }
     stored?;
-    output::hint(
-        "every program that runs as you on this machine can use that. To end it early: kleya \
-         creds approve --end",
-    );
+    output::hint(format_args!(
+        "every program that runs as you on this machine can use that. To end it early: {Kleya} \
+         creds approve --end"
+    ));
     shown.map(|()| 0)
 }
 
@@ -195,10 +292,10 @@ pub(super) fn end(names: &[String]) -> Result<i32> {
         let names: Vec<_> = names.iter().map(SecretName::as_str).collect();
         output::line(format_args!("not approved any more: {}", names.join(", ")))
     };
-    output::hint(
-        "Nodes that got a secret can still use it: kleya creds status names them, and only its \
-         issuer can end it",
-    );
+    output::hint(format_args!(
+        "Nodes that got a secret can still use it: {Kleya} creds status names them, and only its \
+         issuer can end it"
+    ));
     shown.map(|()| 0)
 }
 
@@ -217,7 +314,7 @@ mod tests {
         let infos = [put("npm").unwrap(), put("docs").unwrap()];
         let approvals = infos
             .each_ref()
-            .map(|it| SecretApproval::new(it, 1, NOW).unwrap());
+            .map(|it| SecretApproval::new(it, None, 1, NOW).unwrap());
         for (now, refusal) in [
             (NOW - 1, Some("set back")),
             (NOW, None),

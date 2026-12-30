@@ -1,6 +1,6 @@
 # 11 — Credentials and SSO
 
-**Status:** Draft · **Date:** 2026-12-26 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-30 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 Kleya separates interactive operator session grants from cloud compute provisioning credentials. Authentication, browser login, and account selection remain outside Kleya in the operator's external tooling.
 
@@ -154,7 +154,7 @@ If stdin or stderr is not a terminal and an approval does not cover every secret
 `kleya creds approve NAME...` allows Kleya to send these stored secrets without a question to the Nodes that this machine launches, for a limited time. An agent or script on the operator's machine can then replace a Node with nobody at the terminal.
 
 ```text
-kleya creds approve NAME... [--hours HOURS]
+kleya creds approve NAME... [--library LIBRARY] [--hours HOURS]
 kleya creds approve --end [NAME...]
 ```
 
@@ -167,12 +167,12 @@ Programs on these Nodes can read and keep these secrets, and each works until it
 Send them without asking to every Node that this machine has launched or launches, for 12 hours, until 2026-12-27 06:30 UTC? [y/N] (60 s, then no)
 ```
 
-stdin and stderr must both be terminals, and what was typed before the question does not count. There is no `--yes`, no variable and no configuration key that gives an approval. Each secret has at most one approval, and a new one replaces it. If one is in force, a line before the question says until when, so a no shows it and leaves it as it is. If a secret is stored again or removed while the question waits, or the clock is set back or passes the end, nothing is approved (`2`). stdout has a line for each approval, such as `approved npm until 2026-12-27 06:30 UTC`, and stderr says that every program of the user can use it. If a Space has a source of its own for a name, stderr says that the approval does not count there. `--end` ends the approvals of the names, or all without a name. It asks nothing, needs no terminal, and succeeds if there is none.
+stdin and stderr must both be terminals, and what was typed before the question does not count. There is no `--yes`, no variable and no configuration key that gives an approval. Each secret has at most one approval, and a new one replaces it. If one is in force, a line before the question says until when and for what, so a no shows it and leaves it as it is. If a secret is stored again or removed while the question waits, or the clock is set back or passes the end, nothing is approved (`2`). stdout has a line for each approval, such as `approved npm until 2026-12-27 06:30 UTC`, and stderr says that every program of the user can use it. If a Space has a source of its own for a name, stderr says that the approval does not count there. `--end` ends the approvals of the names, or all without a name. It asks nothing, needs no terminal, and succeeds if there is none.
 
 **What it covers.** A secret goes without a question if all of this is true:
 
 - It comes from the source `stored`, and the fingerprint of the value that is about to be sent is that of its approval. The variable of a single use does not matter. What a plugin, a binding or a preset with an expiry supplies is not covered, so `github` still asks.
-- It is for the programs of one command or, with `kleya space creds sync --node`, for the programs in a Space. MCP servers of a Library are never covered.
+- It is for the programs of one command or, with `kleya space creds sync --node`, for the programs in a Space. With `--library`, it is for [MCP servers](#approval-for-mcp-servers) instead, and all of them are in the approval as they are now.
 - The Node was launched by this machine and enrolled by itself: its `HostBinding` here is `paired` and has the enrollment `secret`. Only a machine that could open the secret of that launch gets such a binding. It does not matter whether the launch was before or after the approval. A name counts for nothing, so a Node that somebody else launched in the same account has no binding here and gets nothing. A machine that was enrolled with a fingerprint is not covered, also not one that took the place of a launch or of a binding that was removed. Neither is this machine itself.
 - The copy on the Node ends after at most `SECRET_COPY_HOURS`. A longer `--ttl-hours` needs a person.
 - The approval has not ended.
@@ -187,6 +187,23 @@ Nothing is sent unless a command names the secret. If a command names others too
 sending npm as NODE_AUTH_TOKEN (8c11d0e2a97b3f46) to node 'dev-2' (i-0123456789abcdef0) without asking: approved until 2026-12-27 06:30 UTC
 ```
 
+### Approval for MCP servers
+
+`kleya creds approve NAME... --library LIBRARY [--hours HOURS]` approves stored secrets for the servers that a [Library](changes/2026-12-26-node_library.md#specsnodesspecs06-librarymd-add-new-page) now has for them, instead of for programs. [`kleya library creds sync`](#credentials-for-the-servers-of-a-library) then sends them without a question. Every rule above holds here too. The question names each server with its URL or command:
+
+```text
+Programs on these Nodes can read and keep these secrets, and each works until its issuer ends it, also after this approval has ended:
+  docs  9c04e7a15d2b8f36  for docs (https://mcp.example.com/docs)
+Send them without asking to every Node that this machine has launched or launches, for these servers as they are now, for 12 hours, until 2026-12-27 06:30 UTC? [y/N] (60 s, then no)
+```
+
+- **What the question names.** If a server has more than its URL or command shows, further lines name it: each variable and header without a credential, the directory, the files of its plugin, and a program without an exact version. They have no values, and point to `kleya library check`.
+- **What it keeps.** The name of each server and the digest of its whole definition: command, arguments, environment, directory, URL, headers, credentials and harnesses, and for a server of a plugin all files of the plugin. The Library is read once, so the approval is for what the question showed. A name that no server of the Library uses, and a Library that is not valid, are refused (`2`).
+- **What it covers.** Every server that would get the secret has to be in the approval with the same digest. If one is new or has changed, the secret is not covered: on a terminal `creds sync` asks, and otherwise it sends nothing and exits `10` with the name of the server and the `approve` command. This is checked again right before the values are sent. Other changes of the Library and fewer servers do not matter, and neither does the name of the Library.
+- **Changes on the Node.** If the Node reports that an item of its Library is modified or missing, no approval covers a server there, because the harness can start or call another one. On a terminal `creds sync` asks, and otherwise it exits `10`. This finds accidents and edits, and no Node that lies.
+- **One approval for each name.** With `--library` it covers these servers and no program, and without it programs and no server. A new one replaces the earlier one. An operator who needs a value in both ways, or for two Libraries, stores it under two names.
+- **What it does not notice.** A program that is on the Node already, one that a package registry delivers, and a file of a skill that an argument names. A skill or another server of the Library runs as the same user and can read the key of an approved server. The approval keeps a changed entry from redirecting a key. It is no protection from an author whose skills or servers the operator installs.
+
 **Three different ends.** `kleya creds approve --end` says on stderr that Nodes which got a secret can still use it, that `kleya creds status` names them, and that only the issuer can end that:
 
 | What ends | When | What it means |
@@ -197,7 +214,7 @@ sending npm as NODE_AUTH_TOKEN (8c11d0e2a97b3f46) to node 'dev-2' (i-0123456789a
 
 **Time.** The end is a time of day on the operator's machine, so an approval also ends while the machine sleeps. If the clock shows a time before the approval was given, the approval is not used. A clock that is set back to a later time than that is not noticed, and the approval lasts longer by as much. The copy on a Node does not: if the clock is set back while a command runs, so that the copy would last longer than `SECRET_COPY_HOURS`, nothing is sent (`10`). A delivery that has passed step 3 is completed. If the machine falls asleep in that moment, that can be after it wakes up.
 
-**Storage.** `~/.config/kleya/creds/approvals/<name>.json` is a [`SecretApproval`](cli/specs/canonical-types.schema.json), on macOS too. It holds the fingerprint and two times, and not the value. A file whose end is not 1 to `APPROVAL_HOURS_MAX` hours after its beginning is not valid. `--end` deletes and a new approval replaces a file without reading it further.
+**Storage.** `~/.config/kleya/creds/approvals/<name>.json` is a [`SecretApproval`](cli/specs/canonical-types.schema.json), on macOS too. It holds the fingerprint, two times and, with `--library`, the servers, and not the value. If `servers` is there but empty, `null` or not valid, the file is not valid: it never counts as an approval for programs. A file whose end is not 1 to `APPROVAL_HOURS_MAX` hours after its beginning is not valid. `--end` deletes and a new approval replaces a file without reading it further.
 
 **What this protects against.** The approval sets bounds for a program that makes mistakes: one that goes on for days, or names a secret or a machine that the operator did not mean. It does not limit the number of Nodes. A Node cannot use, see or extend an approval, and neither can another user of the machine. It does not stop a program of the same user on the operator's machine that sets out to get a secret, and that includes an agent that runs there. Such a program can write the approval itself, answer the question through a terminal that it opens, or start `kleya` with another environment. On Linux it can read the secret directly. Kleya does not sign the file, because the same program could use the key. And whoever has the secret on a Node can pass it on.
 
@@ -211,10 +228,11 @@ sending npm as NODE_AUTH_TOKEN (8c11d0e2a97b3f46) to node 'dev-2' (i-0123456789a
 - If the file is of the kind that is not used (see **Storage** above) or has reached `DELIVERIES_BYTES_MAX`, no stored secret is sent (`2`). The message has the command that helps: `mv -n ~/.config/kleya/creds/deliveries.jsonl ~/.config/kleya/creds/deliveries-<time>.jsonl`, with the Unix time filled in. The next delivery begins a new file. Commands that read the list read every `deliveries*.jsonl`, so the old entries still count.
 - Ending an approval, storing or removing a secret, and revoking or terminating a Node keep the list, because it says who may still have a secret.
 
-`kleya creds status [NAME] [--json]` prints one line for each stored secret with its variable, its fingerprint and the end of its approval if one is in force, and then the Nodes that got one, the newest delivery first. Repeated deliveries of the same value in the same variable to the same host ID are one line, with the last delivery and the latest end of a copy. With a name it prints only what concerns that secret, also if it is not stored any more. It reads no value from the Keychain and never asks:
+`kleya creds status [NAME] [--json]` prints one line for each stored secret with its variable, its fingerprint and the end of its approval if one is in force, with the MCP servers if it is for some, and then the Nodes that got one, the newest delivery first. Repeated deliveries of the same value in the same variable to the same host ID are one line, with the last delivery and the latest end of a copy. With a name it prints only what concerns that secret, also if it is not stored any more. It reads no value from the Keychain and never asks:
 
 ```text
 secret  agent  CLAUDE_CODE_OAUTH_TOKEN  3f2a91c04b1d7e55  approved until 2026-12-27 06:30 UTC
+secret  docs   DOCS_TOKEN               9c04e7a15d2b8f36  approved until 2026-12-27 06:30 UTC for the server docs
 secret  npm    NPM_TOKEN                8c11d0e2a97b3f46  not approved
 sent    2026-12-26 18:31 UTC  dev  i-0123456789abcdef0  npm  NODE_AUTH_TOKEN  8c11d0e2a97b3f46  asked  copy until 2026-12-27 18:31 UTC
 sent    2026-12-26 18:20 UTC  dev  i-0123456789abcdef0  agent  CLAUDE_CODE_OAUTH_TOKEN  3f2a91c04b1d7e55  approved  one program
@@ -237,7 +255,7 @@ The last column of a delivery to one command is `one program`, also for a job or
 
 - **All or nothing.** If one credential has no source, is refused or has a value that cannot go where the Library puts it, none is sent.
 - **One version of the Library.** The questions, the values and the digest in the packet come from one reading of the Library. The Node takes the packet only if it has the same digest, so a server that has changed does not get a secret that was meant for the earlier one.
-- **A person at a terminal.** An [approval in advance](#approval-in-advance) covers programs and no server, so this command always asks.
+- **A person at a terminal**, unless every credential is a stored secret with an [approval for these servers](#approval-for-mcp-servers). Then stderr has a line for each variable, such as `sending docs as KLEYA_MCP_DOCS__AUTHORIZATION (9c04e7a15d2b8f36) to node ...`.
 - **The end.** `kleya-noded` wipes all values of a packet at the earliest of their ends, which is not the end of the secret itself. The exact rules are with the [control socket](nodes/specs/01-protocol-and-readiness.md#control-socket).
 
 `kleya library creds revoke --node HANDLE` wipes them earlier. Programs that run keep what they got. `kleya node revoke` does not wipe them, and afterwards this host cannot do it either.
@@ -309,22 +327,38 @@ AWS profile, region, STS account verification, and the checks of the enrollment 
 
 ## Browser-based login
 
-Authentication stays outside Kleya for AWS and all future providers (on 2026-05-19 the operator withdrew `kleya sso login` / `logout` / `status`). `kleya-node-aws` enables native `aws login` (`LoginCredentialsProvider`) and `aws sso login` cached sessions through `aws-config`; `kleya-auth-aws` consumes cached IAM Identity Center sessions via `aws-config`'s `sso` feature. Kleya does not initiate device authorization, open a browser, manage its own token cache, or expose a login-specific exit code. The only secrets of the operator that it keeps are the [stored ones](#stored-secrets), which the operator pastes and Kleya neither obtains nor renews.
+Authentication stays outside Kleya for AWS and all future providers (on 2026-05-19 the operator withdrew `kleya sso login` / `logout` / `status`). `kleya-node-aws` enables native `aws login` (`LoginCredentialsProvider`) and `aws sso login` cached sessions through `aws-config`; `kleya-auth-aws` consumes cached IAM Identity Center sessions via `aws-config`'s `sso` feature. Kleya does not initiate device authorization, open a browser, manage its own token cache, or expose a login-specific exit code. It only takes care that its programs do not [damage the file](#the-file-with-the-aws-login) that the AWS tools share. The only secrets of the operator that it keeps are the [stored ones](#stored-secrets), which the operator pastes and Kleya neither obtains nor renews.
+
+## The file with the AWS login
+
+`aws sso login` keeps the login in `~/.aws/sso/cache/<hash>.json`. The AWS CLI and every SDK renew it there, and they write the file in place. Two of them at the same moment can leave the end of one text behind the other. This applies to a profile with an `[sso-session]`. A login without one is never renewed, and one that is not there needs no care: without the file, a program takes no lock.
+
+**One at a time.** Before `kleya`, `kleya-node-aws` or `kleya-spaced` asks the SDK for the credentials of such a profile, it reads the file. If that is whole and the login lasts for more than `AWS_LOGIN_RENEW_SECONDS` (600), the SDK will not renew it, and the program takes no lock. Many commands at once therefore do not wait for each other. Otherwise the program takes an exclusive lock on `kleya.lock` in the same directory, reads the file again, and holds the lock until the SDK has answered, unless the login has been renewed meanwhile. The first one renews the login. The next one finds the renewed login in the file and writes nothing. A program waits at most `AWS_LOGIN_LOCK_SECONDS` (5) for the lock and then goes on without it, so that one that hangs does not stop the others. It also goes on without it if the lock file cannot be made, and never creates the directory. In `kleya-node-aws` and `kleya-spaced`, lock, repair and request together may take `AWS_CREDENTIALS_SECONDS` (30).
+
+**Repair.** The AWS CLI and other programs do not know the lock. So a program also takes the lock if the file is damaged, looks at it before it asks the SDK, and again afterwards. If the SDK has failed and the file was repaired or written anew meanwhile, the program asks once more: the SDK can have read the moment in which the file was empty. The file is damaged if it does not hold exactly one JSON object. Then the program waits `AWS_LOGIN_RECHECK_MS` (200), because another one may be writing, and reads it again. If the text is the same as before and begins with a whole object that has `accessToken` and `expiresAt`, the program writes that object to a new file beside it with mode `0600`, syncs it, looks once more that the damaged one has not changed, and renames the new file over it. The new file is `<hash>.<random>.kleya`, so two repairs at once do not meet in one file. If a program was killed before the rename, the next one that repairs this login under the lock removes what it left. One line on stderr or in the log says that this was done. It names the file and nothing of its content.
+
+**Damaged for good.** If the file is still not one JSON object, for example because it is empty or was cut off, nothing is changed. If the SDK then has no credentials, the command fails, says that the file with the AWS login is damaged, names it, and names `aws sso login --sso-session NAME`, which replaces it.
+
+**Bounds.** A file of more than `AWS_LOGIN_BYTES_MAX` (64 KiB), a link and a file of another user are neither read for this nor repaired. The SDK then does what it would have done.
 
 ## Failure surface
 
-Failed auth or provisioning provider calls surface as [Adapter or PluginFailed](07-error-model.md) (status 70), invalid selectors or mismatched identities as `ConfigInvalid` (2), consent that was refused, or that nobody could give and no [approval](#approval-in-advance) replaces, as `UserAborted` (10), and helper spawn/timeout/I/O failures, helper output over the 128 KiB limit, and an external provider's reply that is not the expected JSON record as `Io` (74).
+Failed auth or provisioning provider calls surface as [Adapter or PluginFailed](07-error-model.md) (status 70), invalid selectors, mismatched identities or a [damaged login](#the-file-with-the-aws-login) of a session as `ConfigInvalid` (2), consent that was refused, or that nobody could give and no [approval](#approval-in-advance) replaces, as `UserAborted` (10), and helper spawn/timeout/I/O failures, helper output over the 128 KiB limit, and an external provider's reply that is not the expected JSON record as `Io` (74).
 
 ## Assumptions and open questions
 
 **Assumptions**
 
 - The selected external auth tool or SDK environment supplies valid cached sessions and permissions for the requested operation.
+- The object at the start of a damaged file is a login that AWS has issued, because each program writes only what it was given. If it has ended already, the SDK renews it or asks for a new login as usual.
+- The AWS CLI and other SDKs go on writing in place. A lock that they respect does not exist, so Kleya's programs lock among themselves and repair what the others do.
 
 **Decisions**
 
 - *Credential ownership.* **Enable native session consumption only, with exceptions.** External tools and SDK chains handle login and refresh while Kleya enforces explicit consent and scoping. The exceptions are the secrets that the operator stores, because subscriptions of coding agents, registries and many other services offer no session that a tool could hand over.
 - *Approval in advance.* **By secret and value, for all Nodes that this machine launched, with an end.** Naming single Nodes would not help, because the Node that replaces a lost one has no name yet. The enrollment `secret` in the binding is what tells a launched Node from any other machine.
+- *A lock beside the file with the AWS login.* **In the directory of the AWS tools, only for a login that ends soon, and for five seconds at most.** Every program of Kleya that uses the file then finds the same lock, many launches at once do not wait for each other, and one program that hangs stops nobody.
+- *The login of `aws login`.* **It gets the same lock, check and repair, in a pull request of its own. That is not built yet.** The SDK writes its file, in `~/.aws/login/cache`, in place too. Nobody has reported a damaged one so far, and it has another form, in which `accessToken` is an object.
 - *Isolate `kleya-auth-aws` from `kleya-node-aws`.* **Link only AWS SSO + STS inside `kleya` while keeping EC2/SSM/IAM/KMS inside `kleya-node-aws`.** Prevents operator CLI installs from pulling in compute provisioning SDKs.
 
 **Open questions**

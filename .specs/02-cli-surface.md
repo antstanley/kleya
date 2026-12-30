@@ -107,6 +107,7 @@ kleya completions <shell>
   kleya creds store NAME [--variable VARIABLE]
   kleya creds remove NAME
   kleya creds approve NAME... [--hours HOURS]
+  kleya creds approve NAME... --library LIBRARY [--hours HOURS]
   kleya creds approve --end [NAME...]
   kleya creds status [NAME] [--json]
   kleya node exec HANDLE [--preset NAME[=VARIABLE]]... -- ARGV...
@@ -145,7 +146,7 @@ Any clap parse error exits 2 before `code_for` is reached. `kleya` prints clap's
 - Kleya writes result payloads to stdout. Diagnostics, consent summaries, fingerprint guidance, and confirmation prompts go to stderr. Log format affects diagnostics only.
 - `--log-format json` changes the formatter only. See [logging filters](architecture-principles.md#logging-shape).
 - Confirmation prompts (`terminate`, `update`, `space unmount --discard` and `space quarantine delete` without `--yes`) write to **stderr** and read one line from stdin. Only trimmed `y` or `yes`, ignoring ASCII case, confirms. Blank input or EOF declines (`UserAborted`, 10). The second question of `terminate` and the question of `node revoke` are asked only when stdin and stderr are both terminals, have a time limit, and discard input typed before they appeared. Declining the latter keeps the exit code of the Node's own revocation.
-- `kleya creds approve` asks like the second question of `terminate`: only when stdin and stderr are both terminals, with a time limit, and without input typed before. No option answers it. The approval that it stores replaces later questions, and only those about the secrets that it names.
+- `kleya creds approve` asks like the second question of `terminate`: only when stdin and stderr are both terminals, with a time limit, and without input typed before. No option answers it. The approval that it stores replaces later questions, and only those about the secrets that it names, for programs or for the MCP servers that a Library had then.
 - Errors are rendered via `tracing::error!(error = %e)` and the process exits with `code_for(&e)`.
 - Every result line, prompt and diagnostic is escaped as described in [Text from other hosts](design-guidelines.md#text-from-other-hosts). List columns are separated by single tabs, and a value never contains a raw tab or line feed.
 - Results, diagnostics, help and usage errors carry no color. Redirected and interactive output have the same bytes, except that help wraps at the terminal's width.

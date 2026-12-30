@@ -1,6 +1,6 @@
 # Architecture Principles
 
-**Status:** Draft · **Date:** 2026-12-27 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-30 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 `kleya` is a multi-crate hexagonal Rust workspace shipping modular core, CLI, capability, and provider binaries (`kleya`, `kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-aws`, and `kleya-enroll-aws`). Shared primitives live in `kleya-core`; the versioned local Unix-socket bus contract lives in `kleya-ipc`; transport and post-quantum peer authentication live in `kleya-net` (`kleyad`); lightweight operator AWS SSO/STS auth lives in `kleya-auth-aws` (`kleya`); Nodes domain and `node-provider/v1` types live in `node-core`; Spaces domain types live in `space-core`; and cloud compute provisioning and workload secret decryption live in out-of-process stdio JSON-RPC plugins (`kleya-node-aws`, `kleya-enroll-aws`) with one-way inward dependencies.
 
@@ -180,6 +180,7 @@ Each binary crate (`kleya-cli`, `kleya-daemon`, `node-daemon`, `space-daemon`, `
 | `error` | One `Error` enum; `Result<T, E = Error>` alias; `adapter(provider, source)` constructor |
 | `limits` | Shared bounds, wire/IPC/timing constants, and compile-time assertions |
 | `config` | `serde(deny_unknown_fields)` provider-neutral `Config` and `CapabilitiesCfg` + `Config::validate()` |
+| `aws_login` | The file in which the AWS tools keep a login of IAM Identity Center: its path, the lock, the check and the [repair](11-credentials-and-sso.md#the-file-with-the-aws-login), and which login a profile depends on. It asks nobody itself and knows no SDK |
 | `sources` | `Provider`, `SessionSource`, `SessionSources`, and duplicate-free source map validation |
 | `remote` | `RemoteMachine`, `RemoteJob`, `TerminalAdapter`, and shared wire frame/document bounds |
 | `parsed_config` | Validated config view and path expansion |

@@ -10,6 +10,7 @@ These come up most often:
 | A launch fails, or the Node is not ready | [Exit `8` and `6`](#bootstrap-readiness-timeout-exit-8-or-launch-wait-timeout-exit-6), [`secret enrollment needs`](#secret-enrollment-needs--exit-2), [no capacity or quota](#no-capacity-exit-71-or-quota-reached-exit-72) |
 | After an update, a Node has another version | [Revision mismatch](#revision-mismatch-between-kleya-and-kleya-noded-exit-74) |
 | `the AWS login has expired` for a Space | [Nothing complete from its bucket](#nothing-complete-from-its-bucket-since-) |
+| `the file with the AWS login is damaged` | [What damages it, and what helps](#the-file-with-the-aws-login-is-damaged) |
 | `not a git repository` in a workspace, or `The target repo already exists` | [The workspace has no checkout yet](#the-target-repo-already-exists-or-not-a-git-repository) |
 | A Space cannot be mounted | [Mounting a Space](#mounting-a-space-macos-and-linux) |
 | `space 'NAME' is not mounted on this host` | [Exit `74`](#space-name-is-not-mounted-on-this-host-exit-74) |
@@ -163,14 +164,16 @@ mv ~/.local/bin/kleya-spaced.new ~/.local/bin/kleya-spaced
 
 ### `... was not sent to node ...` (exit `10`)
 
-A command with `--preset` asks before it sends, and there was no terminal to ask at: stdin and stderr must both be one. No option answers the question. The message says why no [approval in advance](credentials.md#approving-secrets-in-advance) covered the secret:
+A command with `--preset`, and `kleya library creds sync`, asks before it sends, and there was no terminal to ask at: stdin and stderr must both be one. No option answers the question. The message says why no [approval in advance](credentials.md#approving-secrets-in-advance) covered the secret:
 
 | Reason | What helps |
 |---|---|
 | It is not approved, its approval has ended, or is for another value because the secret was stored again | Run the `kleya creds approve` of the message at a terminal |
 | The Node was enrolled by hand, or is this machine | Repeat the command at a terminal. An approval covers only Nodes that this machine launched and that enrolled by themselves |
 | The copy would be kept for more than 24 hours | Use a shorter `--ttl-hours`, or repeat the command at a terminal |
-| It is for the MCP servers of a Library | Repeat `kleya library creds sync` at a terminal. An approval covers only programs |
+| The approval is for programs, and the secret for the MCP servers of a Library, or the other way round | Run the `kleya creds approve` of the message at a terminal. It replaces the approval, so store the secret under two names if you need both |
+| Somebody has changed files of the Library on the Node | Look at them with `kleya library status --node dev`. Attach the Library again with `--force`, or repeat the command at a terminal |
+| An MCP server has changed since, or is not in the approval | Look at it with `kleya library check`. Then run the `kleya creds approve ... --library` of the message at a terminal |
 | It comes from another source, such as `gh` or a plugin | Repeat the command at a terminal |
 | The clock shows a time before the approval was given | Set the clock right, or approve again |
 | The clock was set back while the command ran | Repeat the command |
@@ -209,7 +212,9 @@ The value contains a control character or a bidirectional control, and `kleya` s
 
 If the text came from a Node, treat it as a warning sign. `kleyad` and `kleya-noded` remove control characters from their messages, so look at what else that Node does before you trust it.
 
-An `invalid NodeFrame`, `CoreFrame` or `SpaceIpcResponse` (exit `74`) means that the other side broke the protocol. The message names it: update the local binary with `kleya update`, or a Node with [`kleya node update`](nodes.md#updating-revoking-and-terminating-nodes). If a current Node still sends one, do not trust it.
+An `invalid SpaceIpcResponse` (exit `74`) means that `kleya` cannot read what the `kleya-spaced` of a Space has sent. If the two are of [different builds](#kleya-spaced-of-space--is-of-build--exit-74), the message says so instead.
+
+An `invalid NodeFrame` or `CoreFrame` (exit `74`) means that the other side broke the protocol. The message names it: update the local binary with `kleya update`, or a Node with [`kleya node update`](nodes.md#updating-revoking-and-terminating-nodes). If a current Node still sends one, do not trust it.
 
 An `invalid NodeProviderResponse` comes from the provider plugin on your own host, such as `kleya-node-aws`. It is probably newer than your `kleya`, which then cannot read all of its answers. Run `kleya update`, which brings both to one version. Until then `kleya list` and `kleya terminate` can fail although the Nodes run.
 
@@ -524,12 +529,22 @@ A program that had a file of the Space open may get `Stale file handle`, or hang
 
 `kleya status` says this about a Space that has not heard from its bucket for five minutes or longer. Until that is over, edits stay on this host, and nothing arrives from other hosts. `kleya space status` can show `state=clean` meanwhile, because there is nothing to store.
 
-- **On your own machine**, the usual cause is a login that has expired. The line then says `the AWS login has expired` and names the command that renews it, for example `aws sso login --sso-session corp`. `kleya-spaced` tries again by itself within a minute. `there are no AWS credentials` means that nobody has logged in, or that `kleya-spaced` was started without the `AWS_PROFILE` that you use. `the clock of this host is wrong` means that its time is too far from that of the bucket. Set the clock; no login helps. `check the credential_process of the AWS profile ...` means that the program in this profile gave no login. What it said follows. `kleya-spaced` runs it with only [some of your variables](configuration.md#what-the-daemons-get), and without the programs that a project has installed. If it is `not found`, write its whole path into the profile. If it needs another one, have it read the value from a file of yours, or name a script as `credential_process` that sets the variable and then runs the program. After a change, wait a minute.
+- **On your own machine**, the usual cause is a login that has expired. The line then says `the AWS login has expired` and names the command that renews it, for example `aws sso login --sso-session corp`. `kleya-spaced` tries again by itself within a minute. `the file with the AWS login is damaged` has a [section of its own](#the-file-with-the-aws-login-is-damaged). `there are no AWS credentials` means that nobody has logged in, or that `kleya-spaced` was started without the `AWS_PROFILE` that you use. `the clock of this host is wrong` means that its time is too far from that of the bucket. Set the clock; no login helps. `check the credential_process of the AWS profile ...` means that the program in this profile gave no login. What it said follows. `kleya-spaced` runs it with only [some of your variables](configuration.md#what-the-daemons-get), and without the programs that a project has installed. If it is `not found`, write its whole path into the profile. If it needs another one, have it read the value from a file of yours, or name a script as `credential_process` that sets the variable and then runs the program. After a change, wait a minute.
 - **Otherwise** check the network, and whether the bucket and its access keys still exist.
 - **On a Node**, its network may be gone, or its credentials have expired. Run `kleya space attach <NAME> --node <HANDLE>` again, with the `--ws` or `--shared-write` that it had.
 - **If the error is not about the network or the login**, the bucket may be reached all the same. A host whose access is limited to workspaces is also named here if it cannot apply what another host has contributed. The error says why, for example a lock file that Git has left, or `large objects are still being fetched`, which ends by itself.
 
 If the line begins with `unknown` and says that no reason is known, the machine has probably just woken up. Run `kleya status` again after a minute.
+
+### `the file with the AWS login is damaged`
+
+After `aws sso login`, the AWS CLI keeps your login in a file in `~/.aws/sso/cache`. All programs that use AWS share it and write it anew about once an hour. If two of them do that at the same moment, the file can end up damaged, and then none of them can read it.
+
+Kleya's own programs take turns. If another program has damaged the file and your login is still in it, they repair the file, and say so in one line: `repaired the file with the AWS login, which other programs had damaged`. You need to do nothing.
+
+You see the error if too little is left in the file. Run the command that it names, for example `aws sso login --sso-session corp`, which writes a new file. `kleya-spaced` then goes on by itself within a minute. Repeat any other command.
+
+The empty file `kleya.lock` in the same directory is how Kleya's programs take turns. Leave it there.
 
 ### `commits of '...' are missing here and in the shared data`
 
@@ -927,6 +942,15 @@ Your edits are not yet safely in the bucket. They are kept on this host. In a mo
 ### `the kleya-spaced that serves space '...' is older than this kleya`
 
 `kleya update` replaced `kleya` while the Space was mounted, and the mount keeps the `kleya-spaced` that it was started with. `kleya space exec` needs both of the same release. End the programs that use the mount, run `kleya space unmount <NAME>`, and mount the Space again with the same `--mountpoint`.
+
+### `kleya-spaced of space '...' is of build ...` (exit `74`)
+
+`kleya` and the `kleya-spaced` of the Space are of different versions, and one of them does not know what the other has sent. Most often you have run `kleya update` while the Space was mounted: the mount goes on with the program that it was started with. Most commands work all the same, and only this one does not. Your edits are safe.
+
+- **On your machine,** end the programs that use the mount, run `kleya space unmount <NAME>`, and mount the Space again with the options that you used before.
+- **For a Node,** run the three commands of the message on your machine. They send the new program to the Node, unmount the Space there and attach it again. The new attach replaces the last grant, so repeat each `--ws`, or `--shared-write`. The program has to be built for the Node, so the first command fails from a Mac to a Node with Linux. [Launch such a Node again](getting-started.md#6-update-kleya) instead.
+- **If the message says that what was asked may have been done,** look before you repeat the command, for example with `kleya space status <NAME>`.
+- **If it still fails after a new mount,** your `kleya` is the older one. Run `kleya update`.
 
 ### `the local store at '...' cannot be used`
 

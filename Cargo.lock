@@ -2624,6 +2624,8 @@ dependencies = [
  "aws-sdk-sts",
  "aws-types",
  "kleya-core",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -2686,9 +2688,13 @@ dependencies = [
  "minijinja",
  "once_cell",
  "regex",
+ "rustix",
  "serde",
  "serde_json",
+ "sha1 0.10.7",
+ "tempfile",
  "thiserror 2.0.21",
+ "time",
  "tokio",
  "tokio-util",
  "zeroize",
@@ -2782,6 +2788,7 @@ dependencies = [
  "async-trait",
  "aws-config",
  "aws-credential-types",
+ "aws-runtime",
  "aws-sdk-ec2",
  "aws-sdk-iam",
  "aws-sdk-kms",
@@ -4507,6 +4514,7 @@ dependencies = [
  "space-core",
  "tempfile",
  "thiserror 2.0.21",
+ "time",
  "tokio",
  "tracing",
  "zeroize",

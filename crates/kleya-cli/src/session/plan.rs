@@ -5,7 +5,7 @@ use super::{
     approval::{self, NotCovered, Use},
     fingerprint, invalid, io, now_unix,
     providers::{Choice, Git},
-    servers::Need,
+    servers::{table_of_servers, Need, ToServers},
     variables_of, verify_identity, Consent, Error, Result, SessionPacket, SESSION_PACKET_MAX,
 };
 use crate::{
@@ -132,7 +132,7 @@ pub enum Purpose<'a> {
     Command(&'a str),
     /// The MCP servers of a Library, and the harnesses that start them.
     Servers {
-        needs: &'a [Need<'a>],
+        to: ToServers<'a>,
         /// Longest life of the copy in the daemon. `None` leaves it to the source.
         ttl_hours: Option<u64>,
     },
@@ -145,7 +145,15 @@ pub struct Terms<'a> {
     pub purpose: Purpose<'a>,
 }
 
-impl Terms<'_> {
+impl<'a> Terms<'a> {
+    /// The servers that get the secrets. `None` for programs.
+    const fn servers(&self) -> Option<ToServers<'a>> {
+        match self.purpose {
+            Purpose::Servers { to, .. } => Some(to),
+            Purpose::Space { .. } | Purpose::Command(_) => None,
+        }
+    }
+
     /// Life of the copy of a stored secret in the daemon, if one keeps it.
     fn copy_hours(&self) -> Option<u64> {
         match self.purpose {
@@ -190,7 +198,7 @@ impl Authorized {
     pub(crate) fn outgoing(&self) -> Outgoing<'_> {
         Outgoing {
             stored: &self.stored,
-            for_servers: false,
+            servers: None,
             copy_hours: self.copy_hours,
             expires: self.packet.expires,
         }
@@ -201,8 +209,8 @@ impl Authorized {
 #[derive(Debug, Clone, Copy)]
 pub struct Outgoing<'a> {
     pub stored: &'a [StoredUse],
-    /// Whether MCP servers of a Library get it.
-    pub for_servers: bool,
+    /// The MCP servers that get it. `None` for programs.
+    pub servers: Option<ToServers<'a>>,
     /// Life of the copy in a daemon. `None` for the programs of one command.
     pub copy_hours: Option<u64>,
     /// Unix time.
@@ -311,7 +319,7 @@ impl<'a> Plan<'a> {
         let copy_hours = terms.copy_hours();
         let what = Use {
             enrollment: terms.receiver.enrollment(),
-            for_servers: matches!(terms.purpose, Purpose::Servers { .. }),
+            servers: terms.servers(),
             copy_hours,
             copy_until: None,
         };
@@ -380,7 +388,8 @@ impl<'a> Plan<'a> {
                 ));
             }
         }
-        explain_not_sent(open, terms.receiver, left_undone);
+        let library = terms.servers().map(|it| it.library);
+        explain_not_sent(open, terms.receiver, library, left_undone);
     }
 }
 
@@ -471,8 +480,14 @@ fn ended() -> Error {
 /// A stored secret about which a person has to be asked, and why.
 type Open<'a> = (&'a SecretInfo, &'a NotCovered);
 
-/// Say why each of `open` was not sent, and what helps.
-pub(super) fn explain_not_sent(open: &[Open<'_>], receiver: Receiver<'_>, left_undone: &str) {
+/// Say why each of `open` was not sent, to the servers of `library` if there is one, and what
+/// helps.
+pub(super) fn explain_not_sent(
+    open: &[Open<'_>],
+    receiver: Receiver<'_>,
+    library: Option<&str>,
+    left_undone: &str,
+) {
     let mut named = Vec::new();
     for (info, why) in open {
         // One secret can have two variables.
@@ -485,7 +500,7 @@ pub(super) fn explain_not_sent(open: &[Open<'_>], receiver: Receiver<'_>, left_u
             info.name,
             info.fingerprint,
             why.reason,
-            why.way_out(info)
+            why.way_out(info, library)
         ));
     }
 }
@@ -558,7 +573,7 @@ async fn ask_for_session<'p, 'a>(
     let purpose = match terms.purpose {
         Purpose::Space { name, .. } => format!("space:{name}"),
         Purpose::Command(programs) => programs.to_owned(),
-        Purpose::Servers { needs, .. } => servers_of(needs, planned.name),
+        Purpose::Servers { to, .. } => servers_of(to.needs, planned.name),
     };
     let question = format!(
         "Authorize {label} {}{} via {} for {} on {}?",
@@ -639,7 +654,7 @@ async fn ask_for_stored(
     ));
     let infos = open.iter().map(|(info, _)| *info);
     facts.extend(match terms.purpose {
-        Purpose::Servers { needs, .. } => table_of_servers(infos, needs),
+        Purpose::Servers { to, .. } => table_of_servers(infos, to.needs),
         Purpose::Space { .. } | Purpose::Command(_) => creds::table(infos),
     });
     let purpose = match terms.purpose {
@@ -656,26 +671,6 @@ async fn ask_for_stored(
     } else {
         Err(Error::UserAborted)
     }
-}
-
-/// One line for each server that gets one of `secrets`: name, fingerprint and server.
-fn table_of_servers<'s>(
-    secrets: impl Iterator<Item = &'s SecretInfo>,
-    needs: &[Need<'_>],
-) -> Vec<String> {
-    let secrets: Vec<_> = secrets.collect();
-    let width = secrets.iter().map(|it| it.name.as_str().len()).max();
-    let width = width.unwrap_or(0);
-    let rows = secrets.iter().flat_map(|info| {
-        let own = needs.iter().filter(|need| *need.secret() == info.name);
-        let (name, print) = (info.name.as_str(), &info.fingerprint);
-        own.map(move |need| format!("  {name:width$}  {print}  for {}", need.server()))
-    });
-    let mut rows: Vec<String> = rows.collect();
-    // A server can use one secret twice.
-    rows.dedup();
-    debug_assert!(rows.len() >= secrets.len());
-    rows
 }
 
 impl Agreed<'_, '_> {
