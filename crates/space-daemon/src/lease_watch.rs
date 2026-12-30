@@ -14,6 +14,7 @@
 //! A successful check or flush leads back to [`Phase::Open`] from everywhere. An `optimistic`
 //! workspace is always open.
 
+use crate::service::refused::Mount;
 use space_core::{
     limits::{LEASE_HEARTBEAT_SECONDS, LEASE_STRICT_GRACE_SECONDS},
     model::{WorkspaceDurability, WorkspaceFlushState, WorkspaceLeaseState, WorkspaceName},
@@ -333,8 +334,8 @@ impl LeaseWatch {
     }
 
     /// Let the kernel write back what programs have written, although the limit has passed and the
-    /// last check has failed. Returns where the Space is mounted.
-    pub(crate) fn begin_write_back(&self, workspace: &WorkspaceName) -> Option<PathBuf> {
+    /// last check has failed. Returns the mount of the Space.
+    pub(crate) fn begin_write_back(&self, workspace: &WorkspaceName) -> Option<Mount> {
         let mut watched = self.lock();
         if let Some(entry) = watched.entries.get_mut(workspace) {
             if entry.phase == Phase::LastCheck {
@@ -342,7 +343,9 @@ impl LeaseWatch {
             }
         }
         self.publish(&watched);
-        watched.space.as_ref()?.mountpoint.clone()
+        let space = watched.space.as_ref()?;
+        let (at, vfs) = (space.mountpoint.clone()?, space.vfs.upgrade()?);
+        Some(Mount { at, vfs })
     }
 
     /// Refuse writes from now on, unless a check or flush has succeeded since

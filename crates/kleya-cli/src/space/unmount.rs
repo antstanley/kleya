@@ -6,7 +6,7 @@ use super::{
     local_copy::left_copy,
     map_space_err, map_space_ipc_error,
     place::{explain, hint_counting, may_have_store, missing_place},
-    send_local_space_ipc,
+    refused, send_local_space_ipc,
     start::start_local_space,
     unless_interrupted,
 };
@@ -20,8 +20,8 @@ use kleya_ipc::store_place::quoted;
 use space_core::{
     limits::IPC_VERSION_V1,
     model::{
-        DurabilityStatus, LocalCopyRecord, SpaceIpcRequest, SpaceIpcResponse, SpaceName,
-        UnpublishedArea, WorkspaceDurability,
+        DurabilityStatus, LocalCopyRecord, RefusedWrites, SpaceIpcRequest, SpaceIpcResponse,
+        SpaceName, UnpublishedArea, WorkspaceDurability,
     },
 };
 use std::{fmt, io, path::Path};
@@ -131,9 +131,20 @@ fn read_answer(space: &str, answer: SpaceIpcResponse) -> Result<Option<Kept>> {
             durability,
             stuck_mount,
             lost_writes,
+            refused_writes,
+            refused_writes_left_out,
             host_files_left,
         } => {
-            hint_each([stuck_mount, lost_writes, left_note(host_files_left)]);
+            let refused = RefusedWrites {
+                writes: refused_writes,
+                left_out: refused_writes_left_out,
+            };
+            hint_each([
+                stuck_mount,
+                lost_writes,
+                refused::note(space, &refused),
+                left_note(host_files_left),
+            ]);
             Ok(Kept::new(store_retained, durability))
         }
         SpaceIpcResponse::Error { code, reason } => {
@@ -474,6 +485,8 @@ mod tests {
             grant: None,
             stuck_mount: None,
             lost_writes: None,
+            refused_writes: Vec::new(),
+            refused_writes_left_out: 0,
             copy: None,
             store_dir: None,
             quarantines: None,

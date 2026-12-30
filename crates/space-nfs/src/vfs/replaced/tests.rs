@@ -303,3 +303,20 @@ async fn the_first_free_copy_name_is_taken() {
     let settled = vfs.settle_replaced(&main_ws()).unwrap();
     assert_eq!(settled[0].moved_to, Some(copy(2)));
 }
+
+/// A program goes on writing while a restore replaces the file, and only some of it is stored.
+#[tokio::test]
+async fn a_refused_write_to_a_replaced_file_is_known_once_it_has_a_name_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (vfs, old) = with_file(dir.path());
+    assert_eq!(vfs.replaced_path(old), None);
+    replace(&vfs, "new");
+    assert_eq!(vfs.replaced_path(old), Some(format!("ws/main/{NO_NAME}")));
+    vfs.write(old, 0, b"late").await.unwrap();
+    let too_far = space_core::limits::FILE_BYTES_MAX;
+    vfs.write(old, too_far, b"1").await.unwrap_err();
+    assert!(vfs.refused_writes().is_empty(), "nobody can read it yet");
+    assert_eq!(vfs.settle_replaced(&main_ws()).unwrap().len(), 1);
+    assert_eq!(vfs.refused_writes().writes[0].path, PATH);
+    assert_eq!(content(&vfs, PATH).await, "late");
+}

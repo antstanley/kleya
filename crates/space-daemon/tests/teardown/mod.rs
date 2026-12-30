@@ -402,6 +402,8 @@ async fn an_expired_grant_unmounts_the_space_and_keeps_only_encrypted_edits() {
         }),
         stuck_mount: None,
         lost_writes: None,
+        refused_writes: Vec::new(),
+        refused_writes_left_out: 0,
         host_files_left: None,
     };
     assert_eq!(unmount(&daemon, false, true).await, kept);
@@ -1223,9 +1225,9 @@ async fn pages_that_were_refused_do_not_keep_a_workspace_from_its_fence() {
     node.mounts.refuse_pages(true);
     // Who asks for a release or an unmount is told that something was not stored.
     let reason = io_failure(release(&t, &daemon).await);
-    assert!(reason.contains("refused some"), "{reason}");
+    assert!(reason.contains("has not seen"), "{reason}");
     let reason = io_failure(unmount(&daemon, false, false).await);
-    assert!(reason.contains("refused some"), "{reason}");
+    assert!(reason.contains("has not seen"), "{reason}");
     assert_eq!(state_of(&daemon).await, WorkspaceFlushState::Pending);
 
     let epoch = t.stored_lease().await.1.epoch;

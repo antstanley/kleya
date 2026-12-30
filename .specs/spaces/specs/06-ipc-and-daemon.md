@@ -190,7 +190,19 @@ Repeating the command after any of these is safe. After an interruption the copy
 
 `kleya space attach --node` and `kleya launch --space` go by the record of the Node. If its configuration was changed and nothing was moved, they go on with the store that counts, and only `kleya space status` on the Node shows the difference. What is on an instance volume is lost when the instance is stopped, with every edit that is not in the bucket. The place is then missing, and `kleya space unmount <name> --discard` on the Node gives it up.
 
-**`ws flush`** has the kernel write back the mount within `OS_UNMOUNT_TIMEOUT_SECONDS`, as an unmount does, waits for a flush that is under way, and returns once every edit made before the command is stored and confirmed. It waits neither for the gap between flushes nor after a failure. An interrupt ends the wait of the command with exit `130`, and the flush goes on. The same holds for `mount` once the attach was sent, `ws attach`, `ws release`, `unmount` and `daemon stop`, which can wait for a flush, and on a [local copy](#local-copies) for passes: the daemon carries out what it was asked for, and stderr says so. `kleya-spaced` flushes a workspace by itself soon after each edit (see [Flush](03-sparse-storage-and-s3.md#flush)), so the command is for a caller who needs to know that everything is stored.
+**`ws flush`** has the kernel write back the mount within `OS_UNMOUNT_TIMEOUT_SECONDS`, as an unmount does, waits for a flush that is under way, and returns once every edit made before the command is stored and confirmed. It waits neither for the gap between flushes nor after a failure. If the Space has [refused writes](05-loopback-nfs-and-recovery.md#refused-writes) of this workspace that no command has reported yet, it stores everything else, names the files and exits `74`:
+
+```text
+error=io: io error: 2 files of workspace 'agent-1' lack something that programs have written: 'target.log' (no room on the disk), 'src/a.rs' (no room on the disk). Everything else is stored. Look at these files, write them again and repeat the command
+```
+
+Repeating it succeeds if nothing else was refused. The files stay in `refused_writes`.
+
+An interrupt ends the wait of the command with exit `130`, and the flush goes on. The same holds for `mount` once the attach was sent, `ws attach`, `ws release`, `unmount` and `daemon stop`, which can wait for a flush, and on a [local copy](#local-copies) for passes: the daemon carries out what it was asked for, and stderr says so. `kleya-spaced` flushes a workspace by itself soon after each edit (see [Flush](03-sparse-storage-and-s3.md#flush)), so the command is for a caller who needs to know that everything is stored.
+
+**`refused_writes`** in `status --json` and in the answer to `unmount` lists the files that [lack a refused write](05-loopback-nfs-and-recovery.md#refused-writes), the latest first, at most `REFUSED_WRITES_MAX` and `REFUSED_WRITES_BYTES_MAX`, and `refused_writes_left_out` has the number of the others. Without `--json`, both commands, and `kleya terminate` for a Node, name up to `REFUSED_WRITES_NAMED` files on stderr, with the workspace, the reason and what to do: write the file again, or delete it. A program that has synced the file was told, and may have repaired it by writing the same place again. `kleya-spaced` cannot know that, so the message says "may lack".
+
+An earlier `kleya` cannot read an answer with these fields. They are left out while there is nothing to say.
 
 **`ws release`** stores the workspace with its [contribution](02-namespace-and-vcs.md#contributions) first, and fails if it cannot. It then warns if `repo/` is still unpublished, and names what the next host will not have, such as a stash.
 

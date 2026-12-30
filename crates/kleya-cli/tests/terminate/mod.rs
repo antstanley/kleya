@@ -17,7 +17,8 @@ use kleya_ipc::{
     HostBindingState, PrivateUnixListener, KLEYAD_SOCKET_NAME,
 };
 use space_core::model::{
-    DurabilityStatus, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, UnpublishedArea,
+    DurabilityStatus, RefusedWrite, RefusedWriteReason, SpaceIpcErrorCode, SpaceIpcRequest,
+    SpaceIpcResponse, UnpublishedArea,
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -56,6 +57,8 @@ fn unmounted(store_retained: bool, durability: Option<DurabilityStatus>) -> Spac
         durability,
         stuck_mount: None,
         lost_writes: None,
+        refused_writes: Vec::new(),
+        refused_writes_left_out: 0,
         host_files_left: None,
     }
 }
@@ -772,6 +775,15 @@ async fn writes_that_were_lost_when_a_grant_ended_are_named() {
         durability: Some(DurabilityStatus::default()),
         stuck_mount: None,
         lost_writes: Some("not all was stored when the grant ended".into()),
+        refused_writes: vec![RefusedWrite {
+            path: "ws/main/a.log".into(),
+            workspace: None,
+            reason: RefusedWriteReason::ReadOnly,
+            count: 1,
+            first_at: 1,
+            last_at: 1,
+        }],
+        refused_writes_left_out: 0,
         host_files_left: None,
     };
     let lab = Lab::new(&[("docs", &[Reply::Space(Box::new(answer))])]);
@@ -779,6 +791,7 @@ async fn writes_that_were_lost_when_a_grant_ended_are_named() {
     let said = String::from_utf8(run.stderr).unwrap();
     assert_eq!(run.status.code(), Some(0), "{said}");
     assert!(said.contains("not all was stored when"), "{said}");
+    assert!(said.contains("'ws/main/a.log' (read-only here)"), "{said}");
     lab.assert_terminated(true);
 }
 
