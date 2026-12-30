@@ -1,6 +1,6 @@
 # Change: Start the servers of a Library that get a secret outside the project, on Nodes too
 
-**Status:** Proposed · **Date:** 2026-12-30 · **Owner:** kleya maintainers · **Target:** nodes, cli, `node-core`, `library-store`, `kleya-noded`, `kleya`
+**Status:** Accepted · **Date:** 2026-12-30 · **Owner:** kleya maintainers · **Target:** nodes, cli, `node-core`, `library-store`, `kleya-noded`, `kleya`
 
 An MCP server of a Library that gets a secret will start in a private directory on a Node, and no longer in the project. It will get a `PATH` and variables without what a project has put there. The operator's own machine does this with [pull request 178](https://github.com/antstanley/kleya/pull/178). Both places will follow one rule and share its code. A server that needs a certain directory names it with `cwd`, as today. Servers without a secret stay as they are.
 
@@ -334,7 +334,7 @@ What this means for other changes:
 - **[Start an agent on a Node in one step](2026-12-26-node_agents.md)** (`node_agents`) is not affected. `--preset` gives secrets to a program that the operator names, in the directory that they choose.
 - **[Harnesses, tools and logins of Nodes](https://github.com/antstanley/kleya/pull/175)** changes neither the entries nor the start of a server. mise picks versions by the working directory. A server in the private directory gets the version of the user. That change moves the decision *Untrusted configuration* from `05-bootstrap-rendering.md` to its new page. If it is merged first, the block for it here applies there.
 - **[Update all of Kleya on a Node](https://github.com/antstanley/kleya/pull/176)** renames a new `kleya-noded` over the old one, so the path in the entries stays right. After the update that brings this change, the Library has to be attached again. `status` and `creds sync` say so.
-- **[Give daemons only the variables that they need](https://github.com/antstanley/kleya/pull/173)** has a stricter rule for the `PATH` of daemons. It does not touch the `PATH` of harnesses and servers. See the second open question. It also changes `main.rs` of `kleya-noded` and the page on credentials, at other places.
+- **[Give daemons only the variables that they need](https://github.com/antstanley/kleya/pull/173)** has a stricter rule for the `PATH` of daemons. It does not touch the `PATH` of harnesses and servers. See the decision on it below. It also changes `main.rs` of `kleya-noded` and the page on credentials, at other places.
 
 ---
 
@@ -351,18 +351,10 @@ What this means for other changes:
 - *Refuse secrets for old entries.* **`creds sync` exits `2`, and does not only warn.** An approval lets it run without a person, and a warning would then reach nobody.
 - *Values stay in the environment of the harness.* **`start-server` does not fetch them from `kleya-noded`.** That would take them from the harness for stdio servers, as on the operator's own machine. But headers need them there, and any program of the user could ask `kleya-noded` too.
 - *No separate note in the question of `creds sync`.* **It already names a `cwd`.** The private directory is the safe case.
+- *Servers without a secret on a Node.* **They start in the project as before, and `check` names them.** The owner agreed. Every harness but Codex gives them its whole environment, so also all secrets of the Library, and a repository that replaces one of them through `npx` gets these. A `cwd` outside of projects closes this gap for one server. The other choices do not close it: to start them all in the private directory breaks servers that use relative paths, and to take the variables away from them does not help, because an agent runs other programs of the repository as the same user all the time, for example tests.
+- *The stricter rule for the `PATH`.* **It comes for servers with a secret, on both kinds of machines at once, in a small pull request of its own after this change.** The owner agreed. Pull request 173 leaves out every directory in a project, by marks such as `.git` and `package.json`, and those that other users can write to. That also covers `.venv/bin`. The cost: a server whose program is in a repository of the operator's own tools no longer starts, unless a link from outside leads to it, each start looks at more files, and the code has to move out of `kleya-ipc`, on which `library-store` does not depend.
+- *A server that needs a secret and the project of the moment.* **No setting until somebody has one.** Servers can ask for the roots of MCP or take the directory as an argument.
 
 **Open questions**
 
-- *Servers without a secret on a Node.* They start in the project. Every harness but Codex gives them its whole environment, so also all secrets of the Library, and a repository that replaces one of them through `npx` gets these. On the operator's own machine this is so only for the values that `kleya library run` gives to the harness. What should happen to such servers on a Node?
-
-  | Choice | What it gives | What it costs |
-  |---|---|---|
-  | Leave them, and let `check` name them | Nothing changes for servers that work on the project. A `cwd` outside of projects closes the gap for one server | The gap stays until the operator acts on the note |
-  | Start those without a `cwd` in the private directory too, if the Library has a credential | `npx` no longer takes their program from the project | Servers that use relative paths need a `cwd` or stop working. A credential for one server changes where the others start |
-  | Leave them in the project, but start them through `start-server`, which removes `KLEYA_MCP_…` | They do not inherit a secret by accident | No protection from a hostile program: it can read the environment of the harness, which has the same user. The entry of every stdio server changes |
-  | Take the values for stdio servers out of the environment of the harness, and let `start-server` ask `kleya-noded` for them | Nothing that the harness starts inherits them | A new request to `kleya-noded`, which any program of the user can send too. Values for headers have to stay |
-
-  *Recommendation:* the first, which is what this document describes. None of the others keeps a program of the repository that runs as the same user from the secrets, and an agent runs such programs all the time, for example tests.
-- *The stricter rule for the `PATH`.* Pull request 173 leaves out every directory in a project, by marks such as `.git` and `package.json`, and those that other users can write to. Should servers with a secret follow it? It would also cover `.venv/bin`. The cost: a server whose program is in a repository of the operator's own tools no longer starts, unless a link from outside leads to it, each start looks at more files, and the code has to move out of `kleya-ipc`, on which `library-store` does not depend. *Recommendation:* yes, for both places at once, in a small pull request of its own when 173 and this change are merged.
-- *A server that needs a secret and the project of the moment.* Is there one that neither asks for the roots of MCP nor takes the directory as an argument? *Recommendation:* add no setting until somebody has such a server.
+- None.
