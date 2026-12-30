@@ -173,8 +173,8 @@ impl Fields {
             Form::Console => {
                 let login: ConsoleLogin = serde_json::from_slice(object).ok()?;
                 let rest = [login.refresh_token, login.client_id, login.dpop_key];
-                let is_whole = login.access_token.as_ref();
-                let is_whole = is_whole.is_some_and(ConsoleToken::is_whole);
+                let token = login.access_token.as_ref();
+                let is_whole = token.is_some_and(ConsoleToken::is_whole);
                 let expires_at = login.access_token.and_then(|token| token.expires_at);
                 (expires_at, is_whole && rest.iter().all(Option::is_some))
             }
