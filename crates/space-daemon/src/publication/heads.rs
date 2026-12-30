@@ -205,13 +205,13 @@ impl SliceJob {
     ) -> Result<HeadsOutcome> {
         // New operations can name a commit whose mark `jj util gc` has deleted here before they
         // came. Without it, Git would delete the commit.
-        let marks = if merge.add.is_empty() {
-            Branches::new()
-        } else {
-            waiting.deleted_marks.clone()
-        };
-        let (marks, gone) = self.applier.complete(marks).await?;
-        let lacks_commits = waiting.lacks_marked_commits || !gone.is_empty();
+        let (mut marks, mut lacks_commits) = (Branches::new(), false);
+        if !merge.add.is_empty() {
+            let complete = self.applier.complete(waiting.deleted_marks.clone());
+            let (here, gone) = complete.await?;
+            lacks_commits = waiting.lacks_marked_commits || !gone.is_empty();
+            marks = here;
+        }
         let tried = self.try_heads(view, &waiting.local, &merge, (memory, lacks_commits));
         if let Some(problem) = tried.await? {
             // Nothing is removed either: the store keeps both sides, and so does this host.
