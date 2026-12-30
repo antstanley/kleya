@@ -40,6 +40,7 @@ Links in the quoted text resolve from this file and are adjusted at the merge.
 ### `.specs/spaces/specs/01-domain-model.md` → Identifiers and named limits (Add)
 
 > | `SPACE_FORMAT` | `2` | Newest format of the data that hosts of a Space store for each other which this build knows. A Space without a `SpaceFormat` record has format 1 |
+> | `PEER_REVISION_BYTES_MAX` | `64` | Longest `revision` in a `PeerPresence`, in bytes of printable ASCII without spaces |
 
 ### `.specs/spaces/specs/01-domain-model.md` → Entities (Add)
 
@@ -53,7 +54,7 @@ In the entry on `PeerPresence`. Current text:
 
 Becomes:
 
-> `mlkem768_encaps_key_b64` (the daemon's key for receiving new ones), optional `revision` and `format` (the build of its `kleya-spaced` and the `SPACE_FORMAT` of that), `updated_at`, and member `signature`. A presence without the last two is of a host from before format 2. They are for display, and no host decides anything by them.
+> `mlkem768_encaps_key_b64` (the daemon's key for receiving new ones), optional `revision` and `format` (the build of its `kleya-spaced`, at most `PEER_REVISION_BYTES_MAX` characters, and the `SPACE_FORMAT` of that), `updated_at`, and member `signature`. A presence without the last two is of a host from before format 2. They are for display, and no host decides anything by them.
 
 ### `.specs/spaces/specs/01-domain-model.md` → Lifecycle: workspace lease and partition fencing (Add)
 
@@ -162,7 +163,7 @@ After the paragraph on the states of the shared data:
 > - `outdated` wins over every other state of the shared data. `last_applied` does not move. `ws flush` and `ws release` treat it like `failing`: they store the workspace and name what is left.
 > - `ws attach` of a workspace that exists and that this host does not hold, and a `quarantine restore` of another host's, are refused with the same message and exit `2`.
 >
-> `kleya status` has `outdated` in the line of the Space.
+> `kleya status` has `shared data outdated` at the end of the line of the Space.
 
 ### `.specs/spaces/specs/06-ipc-and-daemon.md` → Revoking access and rotating keys (Modify)
 
@@ -172,7 +173,7 @@ Current text:
 
 Becomes:
 
-> expiry, whether it has the current keys, and the build and format of its `kleya-spaced`. If that format is lower than the one of the Space, the line ends with `outdated`. A host from before format 2 shows `build=- format=1`. It does not notice that it is outdated, so update it or [end its access](../spaces/specs/06-ipc-and-daemon.md#revoking-access-and-rotating-keys).
+> expiry, whether it has the current keys, and the build and format of its `kleya-spaced`. If that format is lower than the one of the Space, the line ends with `outdated`. A host from before format 2 shows `build=- format=1`, and so does one without a presence. It does not notice that it is outdated, so update it or [end its access](../spaces/specs/06-ipc-and-daemon.md#revoking-access-and-rotating-keys).
 
 ### `.specs/cli/specs/01-command-tree.md` → What is a problem (Modify)
 

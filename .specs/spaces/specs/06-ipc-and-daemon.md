@@ -254,7 +254,7 @@ this host is outdated: the Space is used with a newer Kleya, whose shared branch
 - `outdated` wins over every other state of the shared data. `last_applied` does not move. `ws flush` and `ws release` treat it like `failing`: they store the workspace and name what is left.
 - `ws attach` of a workspace that exists and that this host does not hold, and a `quarantine restore` of another host's, are refused with the same message and exit `2`.
 
-`kleya status` has `outdated` in the line of the Space.
+`kleya status` has `shared data outdated` at the end of the line of the Space.
 
 While the Space is attached under a live grant, a line shows what the grant allows (`shared-write` or its workspaces), its role and when it ends. `Status` carries that `SpaceGrant` as `grant`, and `--json` has its `role`, `workspaces`, `shared_write`, `site`, `issued_at` and `expires_at`, or `null` without one.
 
