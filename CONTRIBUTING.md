@@ -110,6 +110,10 @@ cargo deny check
 
 # Run a single test
 cargo nextest run -p kleya-core --lib error::tests::cancelled_display_contains_instance
+
+# Tests that mount Spaces sync many files. On a Mac with a slow system disk, let them use another
+# one. The path has to be short.
+KLEYA_SHORT_TEST_DIR=/Volumes/Fast/t cargo nextest run -p space-daemon
 ```
 
 ### What some tests need on a Mac

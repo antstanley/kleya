@@ -597,7 +597,7 @@ pub(crate) fn chosen(library: &Library, wanted: Option<&[HarnessId]>) -> Result<
 }
 
 /// Whether one of `harnesses` gets the server, apart from its credentials.
-fn is_for(library: &Library, name: &LibraryServerName, harnesses: &[HarnessId]) -> bool {
+pub(crate) fn is_for(library: &Library, name: &LibraryServerName, harnesses: &[HarnessId]) -> bool {
     let entry = library.index().servers.get(name);
     let own = entry.and_then(|entry| entry.server.harnesses.as_deref());
     own.unwrap_or_default()

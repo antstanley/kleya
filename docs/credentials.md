@@ -7,7 +7,7 @@ There are two ways:
 - **[Stored secrets](#stored-secrets)** for a token that works until somebody ends it, such as the one of `claude setup-token` or of npm. You paste it once on your own machine. This is what most people need.
 - **[Session credentials](#credential-presets-and-allowed-environment-variables)** for a login that expires by itself, such as one of AWS or GitHub. Kleya takes it from the tool with which you have signed in (`aws sso login`, `gh auth login`, `gcloud auth login`, `az login` or `op signin`).
 
-Name either of them with `--preset`: for [one program](#secrets-for-one-program), or for [all programs of a Space](#interactive-consent-and-syncing-into-spaces) on a machine. The program gets it as an environment variable. Before Kleya sends anything, it asks you at the terminal. For stored secrets, you can [agree in advance](#approving-secrets-in-advance).
+Name either of them with `--preset`: for [one program](#secrets-for-one-program), or for [all programs of a Space](#interactive-consent-and-syncing-into-spaces) on a machine. For the MCP servers of a Library there is [`kleya library creds sync`](library.md#send-credentials-to-a-node). The program gets it as an environment variable. Before Kleya sends anything, it asks you at the terminal. For stored secrets, you can [agree in advance](#approving-secrets-in-advance).
 
 ## Stored secrets
 
@@ -78,7 +78,7 @@ secret  npm   NPM_TOKEN            8c11d0e2a97b3f46  not approved
 sent    2026-12-26 18:31 UTC  dev  i-0123456789abcdef0  npm  NODE_AUTH_TOKEN  8c11d0e2a97b3f46  asked  copy until 2026-12-27 18:31 UTC
 ```
 
-`one program` in place of `copy until ...` means that a command with `--preset` sent it. The 16 digits are a fingerprint. It says which value was sent, and changes each time you store the secret. `not approved` means that Kleya asks you before each delivery, and `approved until ...` that you have [allowed it in advance](#approving-secrets-in-advance). In a line that begins with `sent`, `asked` and `approved` say which of the two it was. `kleya creds status npm` shows one secret, also after you have removed it. If a file cannot be used, the rest is printed, and the exit code is `2`.
+`one program` in place of `copy until ...` means that a command with `--preset` sent it. A variable that begins with `KLEYA_MCP_` belongs to an MCP server of a [Library](library.md#send-credentials-to-a-node). The 16 digits are a fingerprint. It says which value was sent, and changes each time you store the secret. `not approved` means that Kleya asks you before each delivery, and `approved until ...` that you have [allowed it in advance](#approving-secrets-in-advance). In a line that begins with `sent`, `asked` and `approved` say which of the two it was. `kleya creds status npm` shows one secret, also after you have removed it. If a file cannot be used, the rest is printed, and the exit code is `2`.
 
 The list is `~/.config/kleya/creds/deliveries.jsonl`. It contains no values, and Kleya never deletes it.
 
@@ -104,6 +104,7 @@ sending npm as NODE_AUTH_TOKEN (8c11d0e2a97b3f46) to node 'dev-2' (i-0123456789a
 
 - **Hours:** 12 without `--hours`, and 1 to 168. Approving again replaces the approval, also to make it shorter. The clock goes on while your machine sleeps.
 - **Only at a terminal, and only by you.** No option answers the question. After 60 seconds without an answer nothing is approved.
+- **Only for programs.** The MCP servers of a Library are not covered, so `kleya library creds sync` still asks.
 - **Only this value.** If you store the secret again or remove it, its approval ends.
 - **Only Nodes that this machine launched**, before or after the approval, and that enrolled by themselves. A Node that you enrolled with `kleya node enroll` or `--enrollment fingerprint` still asks. So does this machine, for its own Spaces.
 - **Only secrets of `kleya creds store`.** `github`, `aws` and whatever a plugin or a binding supplies still ask, also in the same command. If a plugin or a binding has the name of your stored secret, it is used and the stored one is not. `approve` then exits `2`, names the program and where it lies, and says how to use the stored secret.
@@ -116,7 +117,7 @@ kleya creds approve --end npm    # one of them
 kleya creds approve --end        # all of them
 ```
 
-**Three things end at different times.** An approval that has ended only means that Kleya asks again. The copy that `kleya-spaced` on a Node holds goes after at most 24 hours, or with `kleya space creds revoke work --node dev-2`. The secret itself works until its issuer ends it, and a program that had it can still use it.
+**Three things end at different times.** An approval that has ended only means that Kleya asks again. The copy that `kleya-spaced` on a Node holds goes after at most 24 hours, or with `kleya space creds revoke work --node dev-2`. For servers of a Library it is `kleya library creds revoke --node dev-2`. The secret itself works until its issuer ends it, and a program that had it can still use it.
 
 **What an approval does not protect against.** It limits a program that makes mistakes: it cannot go on for days, or send a secret that you did not name. It does not limit the number of Nodes. And it is no protection from a program that runs as you on your own machine, which includes a coding agent there. Such a program can use the approval, launch a Node and send the secret to it. If it means harm, it can also write an approval itself, and on Linux read the secret from its file. If you do not trust what runs on your machine, do not store the secret there. If somebody sets the clock of your machine back, an approval can last longer.
 

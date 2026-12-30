@@ -1,6 +1,6 @@
 //! Secrets of runs that wait in memory for the one request that names them.
 
-use crate::{failure, invalid};
+use crate::{failure, invalid, now_unix};
 use kleya_core::{
     limits::{RUN_CREDENTIALS_MAX, RUN_CREDENTIALS_SECONDS},
     secrets::SessionPacket,
@@ -10,7 +10,7 @@ use node_core::{NodeRequest, RunCredentialsId};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tokio_util::task::AbortOnDropHandle;
 
@@ -34,11 +34,6 @@ pub struct RunCredentials(Arc<Mutex<Entries>>);
 
 fn lock(entries: &Mutex<Entries>) -> MutexGuard<'_, Entries> {
     entries.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn now_unix() -> Result<u64> {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH);
-    Ok(now.map_err(|_| failure("the clock is not set"))?.as_secs())
 }
 
 impl RunCredentials {

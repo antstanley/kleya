@@ -128,7 +128,7 @@ fn cancelled_by_interrupt(held: HeldInterrupt) -> CancellationToken {
     drop(held);
     let cancel_for_signal = cancel.clone();
     tokio::spawn(async move {
-        if interrupt.recv().await.is_some() {
+        if interrupt.recv().await.is_some() && !kleya_cli::interrupt::is_left_to_program() {
             tracing::warn!("SIGINT received; cancelling outstanding work");
             cancel_for_signal.cancel();
         }

@@ -282,6 +282,10 @@ pub enum NodeRequest {
         /// Secrets that were sent for this run before, in memory only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         credentials: Option<RunCredentialsId>,
+        /// Add the credentials that the Node has for the MCP servers of its Library. A `Shell` and
+        /// a `Terminal` always have them.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        library_env: bool,
     },
     /// Open an interactive login shell in PTY mode.
     Shell {
@@ -747,6 +751,7 @@ mod tests {
                     zstd: false,
                     memory: Some("8GiB".parse().unwrap()),
                     credentials: None,
+                    library_env: false,
                 },
                 ignore_readiness: false,
             },
@@ -956,6 +961,7 @@ mod tests {
             zstd: true,
             memory: None,
             credentials: None,
+            library_env: false,
         };
         assert!(pty_with_zstd.validate().is_err());
 

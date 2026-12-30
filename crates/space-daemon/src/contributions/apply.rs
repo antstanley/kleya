@@ -13,8 +13,9 @@ use space_core::{
     merkle::SnapshotBundle,
     model::{Blake3Digest, ChunkRef, InodeEntry, InodePayload},
     shared::{
-        contributed_branches, pack_objects, read_refs, shown_refs, Branches, ContributedBranches,
-        ContributedPack, LinkedFiles, Oid, RefName, RefValue, SharedEntry, MANAGED_REMOTE,
+        contributed_branches, is_managed, pack_objects, read_refs, shown_refs, Branches,
+        ContributedBranches, ContributedPack, LinkedFiles, Oid, RefName, RefValue, SharedEntry,
+        CONTRIBUTED_REFS, EARLIER_CONTRIBUTED_REFS,
     },
     slices::CONTRIBUTED_ARTIFACTS,
     vcs::{ensure_managed_git_config, is_repository_config},
@@ -883,36 +884,39 @@ pub(crate) fn is_locked<'a>(
     Ok(false)
 }
 
+/// Where the refs of `place` can be: now, and before they are moved.
+fn places_of(place: &str) -> [String; 2] {
+    [CONTRIBUTED_REFS, EARLIER_CONTRIBUTED_REFS].map(|dir| format!("{dir}/{place}"))
+}
+
 /// Remove everything that is shown below `place`. Returns `false`, and changes nothing, if Git has
 /// locked one of the refs.
 pub(crate) fn hide(change: &mut SharedChange<'_>, place: &str) -> Result<bool> {
-    let refs = refs_at(change, &format!("{MANAGED_REMOTE}/{place}"))?;
-    if is_locked(change, refs.keys().map(String::as_str))? {
-        return Ok(false);
+    let dirs = places_of(place);
+    for dir in &dirs {
+        let refs = refs_at(change, dir)?;
+        if is_locked(change, refs.keys().map(String::as_str))? {
+            return Ok(false);
+        }
     }
-    replace_refs(
-        change,
-        &format!("{MANAGED_REMOTE}/{place}"),
-        &Branches::new(),
-    )?;
+    for dir in &dirs {
+        replace_refs(change, dir, &Branches::new())?;
+    }
     change.remove(&format!("{CONTRIBUTED_ARTIFACTS}/{place}"))?;
     Ok(true)
 }
 
 /// Whether something is shown below `place`.
 pub(crate) fn is_shown(change: &SharedChange<'_>, place: &str) -> Result<bool> {
-    let refs = format!("{MANAGED_REMOTE}/{place}");
-    let packed = change.read(&format!("{GIT_DIR}/packed-refs"))?;
-    let is_packed = String::from_utf8_lossy(&packed.unwrap_or_default())
-        .lines()
-        .filter_map(|line| line.split_once(' '))
-        .any(|(_, name)| name.starts_with(&format!("{refs}/")));
-    Ok(is_packed && !change.is_copied()?
-        || change.exists(&format!("{GIT_DIR}/{refs}"))?
-        || change.exists(&format!("{CONTRIBUTED_ARTIFACTS}/{place}"))?)
+    for dir in places_of(place) {
+        if change.exists(&format!("{GIT_DIR}/{dir}"))? || !own_refs_at(change, &dir)?.is_empty() {
+            return Ok(true);
+        }
+    }
+    change.exists(&format!("{CONTRIBUTED_ARTIFACTS}/{place}"))
 }
 
-/// Replace the refs below `refs/remotes/space/<place>/`, except the `incomplete` ones. Returns
+/// Replace the refs below `refs/space/<place>/`, except the `incomplete` ones. Returns
 /// `false` if Git has locked one of them.
 pub(super) fn show_refs(
     change: &mut SharedChange<'_>,
@@ -920,26 +924,53 @@ pub(super) fn show_refs(
     shown: &Branches,
     incomplete: &BTreeSet<RefName>,
 ) -> Result<bool> {
-    let place = format!("{MANAGED_REMOTE}/{place}");
+    let place = format!("{CONTRIBUTED_REFS}/{place}");
     let names = shown.keys().map(RefName::as_str);
     if is_locked(change, names)? {
         return Ok(false);
     }
     let mut refs = shown.clone();
-    let before = refs_at(change, &place)?;
-    for name in incomplete {
-        let content = before.get(name.as_str());
-        let content = content.and_then(|content| std::str::from_utf8(content).ok());
-        if let Some(oid) = content.and_then(|content| Oid::new(content.trim_end()).ok()) {
-            refs.insert(name.clone(), oid);
-        }
-    }
+    let before = own_refs_at(change, &place)?;
+    let kept = before.into_iter();
+    refs.extend(kept.filter(|(name, _)| incomplete.contains(name)));
     replace_refs(change, &place, &refs)?;
     Ok(true)
 }
 
+/// The refs below `place`, which only this daemon changes. Git may have put them into the list
+/// `packed-refs`, but that of a repository on a disk can have older ones than the store.
+pub(super) fn own_refs_at(change: &SharedChange<'_>, place: &str) -> Result<Branches> {
+    let is_below = |name: &str| {
+        let below = name.strip_prefix(place);
+        below.is_some_and(|below| below.starts_with('/'))
+    };
+    let mut refs = Branches::new();
+    if !change.is_copied()? {
+        let packed = change.read(&format!("{GIT_DIR}/packed-refs"))?;
+        let packed = packed.unwrap_or_default();
+        let packed = String::from_utf8_lossy(&packed);
+        let listed = packed.lines().filter_map(|line| line.split_once(' '));
+        let listed = listed.filter(|(_, name)| is_below(name));
+        refs.extend(listed.filter_map(|(oid, name)| {
+            let name = RefName::new(name).ok()?;
+            Some((name, Oid::new(oid).ok()?))
+        }));
+    }
+    for (name, content) in refs_at(change, place)? {
+        let oid = std::str::from_utf8(&content).ok();
+        let oid = oid.and_then(|oid| Oid::new(oid.trim_end()).ok());
+        refs.extend(
+            RefName::new(name)
+                .ok()
+                .filter(|name| is_below(name.as_str()))
+                .zip(oid),
+        );
+    }
+    Ok(refs)
+}
+
 /// Contents of the files of refs below `place`, by their names.
-fn refs_at(change: &SharedChange<'_>, place: &str) -> Result<BTreeMap<String, Vec<u8>>> {
+pub(super) fn refs_at(change: &SharedChange<'_>, place: &str) -> Result<BTreeMap<String, Vec<u8>>> {
     let mut found = BTreeMap::new();
     for path in change.files(&format!("{GIT_DIR}/{place}"))? {
         let name = path.strip_prefix(&format!("{GIT_DIR}/"));
@@ -961,6 +992,14 @@ pub(crate) fn replace_refs(
         .map(|(name, oid)| (name.to_string(), format!("{oid}\n").into_bytes()))
         .collect();
     unpack_own_refs(change, place)?;
+    // A program may have made a ref with the name of a directory on the way.
+    let below = format!("{GIT_DIR}/{place}/_");
+    if let Some(path) = change.obstacle(&below)? {
+        let name = path.strip_prefix(GIT_DIR).unwrap_or(path);
+        if is_managed(name.trim_start_matches('/')) {
+            change.remove(path)?;
+        }
+    }
     if before != after {
         change.remove(&format!("{GIT_DIR}/{place}"))?;
         for (name, content) in after {
@@ -973,7 +1012,8 @@ pub(crate) fn replace_refs(
     Ok(())
 }
 
-/// Remove the refs of the daemon below `place` from the list `packed-refs`.
+/// Remove the refs of the daemon below `place` from the list `packed-refs`, and those that a
+/// program has made with the name of a directory on the way there.
 ///
 /// The list of a repository that is on a disk says only what Git has packed there. Those in it do
 /// not count, and Git itself deletes them there.
@@ -981,9 +1021,12 @@ pub(super) fn unpack_own_refs(change: &mut SharedChange<'_>, place: &str) -> Res
     if change.is_copied()? {
         return Ok(());
     }
+    let is_at = |path: &str, dir: &str| {
+        let below = path.strip_prefix(dir);
+        below.is_some_and(|below| below.is_empty() || below.starts_with('/'))
+    };
     unpack_refs(change, |name| {
-        let below = name.strip_prefix(place);
-        below.is_some_and(|below| below.starts_with('/'))
+        is_at(name, place) || is_managed(name) && is_at(place, name)
     })
 }
 
@@ -1103,6 +1146,84 @@ fn with_refs(packed: &[u8], refs: &Branches, peeled: &BTreeMap<Oid, Oid>) -> Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::contributions::earlier::drop_earlier_refs;
+    use space_core::model::SpaceName;
+    use space_nfs::{ColdReadPolicy, EncryptedLocalStore, OfflineChunkHydrator};
+
+    fn open_store(dir: &std::path::Path) -> SpaceVfs {
+        let store = EncryptedLocalStore::open(&dir.join("store"), [7; 32], 1 << 20).unwrap();
+        SpaceVfs::new(
+            SpaceName::new("work").unwrap(),
+            Arc::new(store),
+            Arc::new(OfflineChunkHydrator),
+            ColdReadPolicy::default(),
+        )
+        .unwrap()
+    }
+
+    fn put(vfs: &SpaceVfs, name: &str, content: &str) {
+        let content = Staged::local(FILE_MODE, content.as_bytes().to_vec());
+        let path = format!("{GIT_DIR}/{name}");
+        let made = vfs.change_shared(|change| change.put(&path, content).map(Some));
+        made.unwrap();
+    }
+
+    fn shows(vfs: &SpaceVfs, place: &str) -> bool {
+        let mut shows = false;
+        let look = |change: &mut SharedChange<'_>| {
+            shows = is_shown(change, place)?;
+            Ok(None::<()>)
+        };
+        vfs.change_shared(look).unwrap();
+        shows
+    }
+
+    #[test]
+    fn a_place_is_shown_and_hidden_wherever_git_has_its_refs() {
+        let dir = tempfile::tempdir().unwrap();
+        let vfs = open_store(dir.path());
+        let (place, oid) = ("a@epoch-1", "1".repeat(40));
+        create_repository(&vfs).unwrap();
+        assert!(!shows(&vfs, place));
+        for refs in [CONTRIBUTED_REFS, EARLIER_CONTRIBUTED_REFS] {
+            for is_packed in [true, false] {
+                let name = format!("{refs}/{place}/topic");
+                if is_packed {
+                    let line = format!("{oid} {name}\n");
+                    put(&vfs, "packed-refs", &line);
+                } else {
+                    put(&vfs, &name, &oid);
+                }
+                assert!(shows(&vfs, place), "{name} {is_packed}");
+                assert!(!shows(&vfs, "a@epoch-2") && !shows(&vfs, "a"));
+                let hidden = vfs.change_shared(|change| hide(change, place).map(Some));
+                assert_eq!(hidden.unwrap(), Some(true));
+                assert!(!shows(&vfs, place), "{name} {is_packed}");
+            }
+        }
+    }
+
+    #[test]
+    fn earlier_refs_stay_while_git_has_locked_one() {
+        let earlier = format!("{EARLIER_CONTRIBUTED_REFS}/a/main");
+        let oid = "1".repeat(40);
+        for lock in [format!("{earlier}.lock"), "packed-refs.lock".to_owned()] {
+            let dir = tempfile::tempdir().unwrap();
+            let vfs = open_store(dir.path());
+            create_repository(&vfs).unwrap();
+            put(&vfs, &earlier, &oid);
+            put(&vfs, &lock, "");
+            assert!(!drop_earlier_refs(&vfs).unwrap(), "{lock}");
+            assert!(shows(&vfs, "a"));
+            let path = format!("{GIT_DIR}/{lock}");
+            let removed = vfs.change_shared(|change| change.remove(&path).map(Some));
+            removed.unwrap();
+            assert!(drop_earlier_refs(&vfs).unwrap());
+            assert!(!drop_earlier_refs(&vfs).unwrap());
+            // It was never copied before, so it is now.
+            assert!(shows(&vfs, "a"));
+        }
+    }
 
     #[test]
     fn refs_are_added_to_the_list_where_git_looks_for_them() {
@@ -1165,8 +1286,8 @@ mod tests {
     #[test]
     fn a_packed_ref_is_removed_with_what_it_points_to() {
         let packed = b"# pack-refs with: peeled fully-peeled sorted \n\
-            1 refs/heads/main\n2 refs/remotes/space/a/x\n^3\n4 refs/tags/v1\n^5\n";
-        let removed = |name: &str| name.starts_with("refs/remotes/space/a/");
+            1 refs/heads/main\n2 refs/space/a/x\n^3\n4 refs/tags/v1\n^5\n";
+        let removed = |name: &str| name.starts_with("refs/space/a/");
         let rest = without_refs(packed, removed).unwrap();
         let expected = b"# pack-refs with: peeled fully-peeled sorted \n\
             1 refs/heads/main\n4 refs/tags/v1\n^5\n";

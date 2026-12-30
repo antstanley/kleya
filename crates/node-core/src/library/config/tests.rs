@@ -497,3 +497,41 @@ fn only_json_that_every_parser_takes_is_strict() {
         assert!(!is_strict_json(loose.as_bytes()), "{loose:?}");
     }
 }
+
+#[test]
+fn two_servers_of_one_name_are_mixed_if_a_field_of_the_old_one_stays() {
+    let entry = json!({ "command": "ours", "args": [], "env": { "A": "1" } });
+    let entries = BTreeMap::from([(name("ours"), entry)]);
+    for (text, is_mixed) in [
+        ("", false),
+        ("x = 1\nmcp_servers = 1", false),
+        ("[mcp_servers.other]\nurl = 'x'", false),
+        ("[mcp_servers.ours]\ncommand = 'a'\nargs = ['b']", false),
+        (
+            "[mcp_servers.ours]\ncommand = 'a'\nenv = { A = '2' }",
+            false,
+        ),
+        ("[mcp_servers.ours]\nenabled = false", true),
+        ("[mcp_servers.ours.env]\nB = '2'", true),
+        ("\u{feff}mcp_servers.ours.url = 'x'", true),
+    ] {
+        let found = mixed_server(text.as_bytes(), TOML, &entries).unwrap();
+        assert_eq!(found.is_some(), is_mixed, "{text}");
+    }
+    let text = "{ /* a */ \"mcp\": { \"servers\": { \"ours\": { \"url\": \"x\" } }, } }";
+    let found = mixed_server(text.as_bytes(), JSON, &entries).unwrap();
+    assert_eq!(found, Some(name("ours")));
+    let broken = mixed_server(b"[", TOML, &entries);
+    assert_eq!(broken, Err(LibraryCause::Syntax));
+}
+
+#[test]
+fn a_value_becomes_one_line_of_toml_or_nothing() {
+    let line = to_toml_line(&Value::Object(ours())).unwrap();
+    let text = format!("[mcp_servers]\nours = {line}\n");
+    assert!(!line.contains('\n'));
+    let file = open(&text, TOML).unwrap();
+    assert_eq!(file.entry(&name("ours")), Ok(Some(Entry::Fields(ours()))));
+    assert_eq!(to_toml_line(&json!({ "a": null })), None);
+    assert_eq!(to_toml_line(&json!("a\nb")), None);
+}

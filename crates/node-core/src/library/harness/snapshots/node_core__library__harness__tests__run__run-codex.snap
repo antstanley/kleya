@@ -1,0 +1,12 @@
+---
+source: crates/node-core/src/library/harness/run_tests.rs
+expression: "text.replace(&digest, \"<digest>\")"
+---
+-c
+mcp_servers.deploy-log={ args = ["-c", 'cd "$1" && shift && exec "$@"', "sh", "/home/dev/.config/kleya/in-use/run/0/library/<digest>/plugins/deploy", "deploy-log"], command = "/bin/sh", env = { PLUGIN_DATA = "/home/dev/.config/kleya/in-use/run/0/library/data/deploy", PLUGIN_ROOT = "/home/dev/.config/kleya/in-use/run/0/library/<digest>/plugins/deploy" } }
+-c
+mcp_servers.local={ http_headers = { X-Tenant = "public" }, url = "http://localhost:8080/mcp" }
+-c
+mcp_servers.notes={ args = ["-c", 'cd "$1" && shift && exec "$@"', "sh", "/home/dev/my notes", "/opt/notes"], command = "/bin/sh" }
+-c
+mcp_servers.plain={ args = [], command = "plain-mcp" }

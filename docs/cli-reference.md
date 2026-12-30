@@ -27,7 +27,7 @@ You can give these to every command. They count more than environment variables 
   - Single-object commands (`node revoke --json`, `space status --json`, `space verify-commit --json`, `creds status --json`, `library check --json`, `update --check --json`) emit `{"version": "1", "data": {...}}`.
 - **Control characters are shown, not sent to your terminal.** Names, reasons and paths can come from a Node, a plugin or a bucket. In everything `kleya` prints, a line feed, carriage return or tab in such a value appears as `\n`, `\r` or `\t`, and other control characters and bidirectional controls as `\u001b` and the like. A list row therefore always has the same number of columns. Text in any language is printed as it is.
 - **Use `--json` for exact values.** Text output is for reading. JSON output escapes the same characters, and a parser restores them.
-- **Raw output:** `kleya connect`, `node exec`, `node harness`, the steps of `node apply`, and `space exec` pass the program's bytes through unchanged, including control sequences. If you do not trust the program, redirect its output to a file. `completions` and `config show` are not escaped either.
+- **Raw output:** `kleya connect`, `node exec`, `node harness`, the steps of `node apply`, `library run`, and `space exec` pass the program's bytes through unchanged, including control sequences. If you do not trust the program, redirect its output to a file. `completions` and `config show` are not escaped either.
 - **No color:** Results, logs, help and usage errors have none, on a terminal and in a pipe.
 - **Output that cannot be written** ends the command with exit `74`, for example `kleya config show | true`. What the command changed stays changed. The same holds for lost output of `node exec`, `node harness` and `connect`, unless the remote program itself failed: then its status is returned. A lost log line or progress hint on stderr does not.
 
@@ -1006,6 +1006,26 @@ The rows are those of `attach`, with `this machine` or the root of the project i
 | `74` | Another command is changing the Library, or a write failed and the earlier state is back |
 | `130` | Interrupted. Before the first write nothing was changed, and after it the change was completed |
 
+### `kleya library run`
+
+```text
+kleya library run <LIBRARY> [--without-skills] -- <HARNESS> [ARG]...
+```
+
+[Starts a coding harness with a Library that only this session has](library.md#use-it-for-one-session), in the current directory. Writes nothing into the project or the settings of the harness. `<HARNESS>` is `claude`, `opencode` (version 1) or `codex`, or a path that ends in one of these names.
+
+| Flag | Description |
+|---|---|
+| `--without-skills` | Leave the skills of the Library out. `codex` needs it for a Library with skills |
+
+Returns the exit code of the harness, or 128 and the number of the signal that ended it. Before the start:
+
+| Exit | Meaning |
+|---|---|
+| `2` | The Library or the harness [is refused](troubleshooting.md#kleya-library-run-is-refused-exit-2). Nothing was started |
+| `74` | Another command is changing a Library, or a file cannot be written |
+| `130` | Interrupted |
+
 ### `kleya library attach` and `kleya library detach`
 
 ```text
@@ -1034,13 +1054,32 @@ Each Node gets a row `<node>`, `planned`, `unchanged`, `changed`, `refused` or `
 
 If Nodes end differently, the first of `74`, `2` and `1` is the exit code.
 
+### `kleya library creds`
+
+```text
+kleya library creds sync <LIBRARY> --node HANDLE [--ttl-hours HOURS]
+kleya library creds revoke --node HANDLE
+```
+
+- `sync`: sends the credentials that the MCP servers of an attached Library name to one Node. It lists the servers, asks first and always needs a terminal: an approval in advance does not cover servers. All are sent or none. The Node must have the Library as it is on your machine. See [Send credentials to a Node](library.md#send-credentials-to-a-node).
+  - `--ttl-hours` (1 to 168): when the Node wipes them. Without it, that is after 24 hours if a stored secret is among them, and otherwise when the first of them ends. A credential that ends earlier ends all of them.
+- `revoke`: wipes them on the Node. Programs that run there keep what they got.
+
+| Exit | Meaning |
+|---|---|
+| `0` | Sent or wiped. Also if the Library needs no credentials, or the Node had none |
+| `2` | The Library is not valid, the Node has another one or none, a credential has no source or a value that its place does not allow, or `--ttl-hours` is out of range. Nothing was sent |
+| `10` | You declined or interrupted a question, or there is no terminal. Nothing was sent |
+| `74` | The Node did not answer, or did not take or wipe the credentials |
+| `130` | Interrupted while it waited for the Node. If `sync` was already sending, stderr says how to wipe the credentials there |
+
 ### `kleya library status`
 
 ```text
 kleya library status [<LIBRARY>] [--here] [--node HANDLE...] [--json]
 ```
 
-Shows this machine, the project of the current directory if it has a Library, and every paired Node, or with `--here` only this machine and all its projects, or with `--node` only the named Nodes, as `current`, `outdated`, `drifted`, `unknown`, `none` or `unreachable`, with the rows of `attach` for what is wrong. See the [Library Guide](library.md#status). Exits `0` if all are `current` with nothing missing, `74` if one is `unreachable`, and otherwise `1`. A Node without a Library counts only if you name it, and this machine only with `--here`. Without a paired Node, no daemon is started.
+Shows this machine, the project of the current directory if it has a Library, and every paired Node, or with `--here` only this machine and all its projects, or with `--node` only the named Nodes, as `current`, `outdated`, `drifted`, `unknown`, `none` or `unreachable`, with the rows of `attach` for what is wrong. The row `credentials-until` says when a Node wipes the credentials of its servers. See the [Library Guide](library.md#status). Exits `0` if all are `current` with nothing missing, `74` if one is `unreachable`, and otherwise `1`. A Node without a Library counts only if you name it, and this machine only with `--here`. Without a paired Node, no daemon is started.
 
 `--json` of `use`, `attach`, `detach` and `status` emits items with `place` (`machine`, `project` or `node`), `node` (null except for a Node), `path` (the home directory of this machine or the root of the project, null for a Node), `state` (null for a change that was not made), `report` (null if there is none) and `reason`. `report.loose_files` lists each `mcp.json` that a run of Kiro can ignore, below the home directory or the root of the project, or as an absolute path.
 
@@ -1111,7 +1150,7 @@ A command that runs a program, such as `kleya node exec`, returns the exit code 
 | `77` | A program on a Node failed after its session [ran out of memory](nodes.md#memory). stderr has the limit that was reached and the status of the program. Repeat it with fewer parallel jobs or on a larger Node |
 | `130` | Cancelled via `SIGINT` / Ctrl-C, also while a program ran on the Node, or while `kleya space` waited for `kleya-spaced` or for a key store. `kleya-spaced` completes a mount, an unmount, a flush, or the attach or release of a workspace that it has begun |
 
-`kleya connect`, `kleya node exec`, `kleya node harness`, `kleya node apply` and `kleya space exec` return the exit code of the program, unless `space exec` had to stop the program (`75`), or the program of `node exec`, `node harness` or `node apply` failed after its session ran out of memory (`77`).
+`kleya connect`, `kleya node exec`, `kleya node harness`, `kleya node apply`, `kleya library run` and `kleya space exec` return the exit code of the program, unless `space exec` had to stop the program (`75`), or the program of `node exec`, `node harness` or `node apply` failed after its session ran out of memory (`77`).
 
 ---
 

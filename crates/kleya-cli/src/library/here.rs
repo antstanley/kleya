@@ -10,9 +10,10 @@ use super::{
 };
 use crate::{caller::Kleya, clap_args::LibraryUseArgs, envelope, output};
 use kleya_core::{Error, Result};
-use library_store::{HomeLock, Locking, Options, Request, Surroundings, Used, UserSet};
+use library_store::{HomeLock, Locking, Options, Request, Runs, Surroundings, Used, UserSet};
 use node_core::library::{
     limits::LIBRARY_LOCK_WAIT_SECONDS, HarnessId, Library, LibraryItemState, LibraryOutcome,
+    LibraryServerName,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -37,7 +38,7 @@ pub(super) struct Machine {
 }
 
 impl Machine {
-    fn new() -> Result<Self> {
+    pub fn new() -> Result<Self> {
         // Without a slash at its end or a `.` in it.
         let home: PathBuf = home()?.components().collect();
         let names = HarnessId::ALL.map(HarnessId::directory_variables);
@@ -56,6 +57,23 @@ impl Machine {
     /// The directory for all sets.
     pub fn sets(&self) -> PathBuf {
         self.home.join(SETS)
+    }
+
+    /// The directory that the variable `name` of a harness names, if it is absolute.
+    pub fn directory_in(&self, name: &str) -> Option<PathBuf> {
+        let directory = self.variables.get(name).map(PathBuf::from);
+        directory.filter(|directory| directory.is_absolute())
+    }
+
+    /// Remove what `kleya library run` has left for a harness that has ended. The caller has the
+    /// lock. Nobody depends on it, so a failure is only told.
+    pub fn tidy_runs(&self) {
+        let tidied = self.with_surroundings(|around| {
+            Runs::open(&self.home, self.sets(), around).and_then(|runs| runs.tidy())
+        });
+        if let Err(error) = tidied {
+            tracing::warn!(%error, "what an earlier kleya library run has left is not removed");
+        }
     }
 
     /// The state of the set of the user.
@@ -83,10 +101,14 @@ impl Machine {
     /// Open the set of the user and work with it while nobody else changes a Library.
     fn with_set(
         &self,
+        is_change: bool,
         cancel: &CancellationToken,
         work: impl FnOnce(&mut UserSet<'_>, &Surroundings<'_>) -> Result<Used>,
     ) -> Result<Used> {
         let _lock = self.lock(cancel)?;
+        if is_change {
+            self.tidy_runs();
+        }
         let state = self.state();
         self.with_surroundings(|around| {
             let mut set = UserSet::open(&self.home, &state, around)?;
@@ -173,7 +195,7 @@ impl Asked {
 
     fn change_user(&self, machine: &Machine, cancel: &CancellationToken) -> Result<Used> {
         let begin = || refuse_cancelled(cancel);
-        machine.with_set(cancel, |set, around| {
+        machine.with_set(!self.options.dry_run, cancel, |set, around| {
             let Some((library, source)) = &self.library else {
                 return set.remove(self.options, &begin);
             };
@@ -266,7 +288,7 @@ pub(super) async fn status(
             return Ok(Used::none());
         }
         let look = |set: &mut UserSet<'_>, around: &Surroundings<'_>| set.status(around);
-        own.with_set(&token, look)
+        own.with_set(false, &token, look)
     });
     let mut all = vec![compared(At::Machine(&machine.home), answer.await?, named)?];
     // A set that cannot be found must not hide the one of the user.
@@ -307,12 +329,12 @@ fn compared(at: At<'_>, used: Result<Used>, named: Option<&Library>) -> Result<L
             moved.to.display()
         ));
     }
-    tell_left_out(&used);
+    tell_left_out(&used.left_out);
     Ok(LibraryNodeStatus::reported(at, used.report, here))
 }
 
-pub(super) fn tell_left_out(used: &Used) {
-    for server in &used.left_out {
+pub(super) fn tell_left_out(servers: &[LibraryServerName]) {
+    for server in servers {
         output::hint(format_args!(
             "the server '{server}' is left out, because it needs a credential, which this version \
              of kleya cannot give to a server on this machine"
@@ -353,7 +375,7 @@ fn advise(used: &Used, machine: &Machine, args: &LibraryUseArgs) {
         advise_refused(used);
         return;
     }
-    tell_left_out(used);
+    tell_left_out(&used.left_out);
     for path in &used.outdated {
         output::hint(format_args!(
             "{} was changed by another program since, so only the entries of Kleya were changed, \

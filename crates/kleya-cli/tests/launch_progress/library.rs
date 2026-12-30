@@ -228,6 +228,11 @@ async fn a_library_comes_after_the_machine_settings_and_before_the_job() {
     let connect = format!("connect with:{}\n", &desk.command("connect new")[1..]);
     assert_eq!(run.stdout, format!("{READY}{connect}"));
     assert_eq!(desk.kinds(), ["configure", "library-attach", "apply"]);
+    let sync = format!(
+        "servers of node 'new' start without 1 credential; to send them, run: {}",
+        desk.command("library creds sync team --node new")
+            .trim_start()
+    );
     let expected = [
         LAUNCHED,
         RUNNING,
@@ -235,8 +240,7 @@ async fn a_library_comes_after_the_machine_settings_and_before_the_job() {
         "applying machine settings",
         STAGE,
         "the command of the server 'local' is not on the Node, so no harness can start it",
-        "servers of node 'new' start without 1 credentials, which this version of kleya cannot \
-         deliver",
+        &sync,
         "running the job",
     ];
     assert_eq!(run.lines, expected);

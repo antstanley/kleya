@@ -1,7 +1,8 @@
-//! What `kleya-noded` answers on its control socket: its health, and the secrets of one run.
+//! What `kleya-noded` answers on its control socket: its health, the secrets of one run, and those
+//! of the servers of its Library.
 
-use crate::{config_invalid, is_lower_hex_64};
-use kleya_core::{secrets::SessionPacket, Error, Result};
+use crate::{config_invalid, is_lower_hex_64, library::LibraryPacket};
+use kleya_core::{secrets::SessionPacket, Blake3Digest, Error, Result};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -71,6 +72,15 @@ pub enum NodeControlRequest {
         /// Values of the environment variables, and when they end.
         packet: SessionPacket,
     },
+    /// Keep the credentials of the MCP servers in memory, in place of all earlier ones.
+    LibraryCredentials {
+        /// The Library that they are for. A Node that has another one refuses them.
+        library: Blake3Digest,
+        /// Values of the variables, and when they end.
+        packet: LibraryPacket,
+    },
+    /// Wipe the credentials of the MCP servers. There can be none.
+    LibraryCredentialsRevoke {},
 }
 
 /// Answer to a [`NodeControlRequest`]. None has a value of a secret.
@@ -88,7 +98,7 @@ pub enum NodeControlReply {
         /// [`HEALTH_OK`].
         status: String,
     },
-    /// The secrets wait for their request.
+    /// The request was carried out.
     Ok,
     /// Nothing was kept.
     Invalid {
@@ -134,6 +144,18 @@ mod tests {
         assert_eq!(health, r#"{"kind":"health"}"#);
         let ok = serde_json::to_string(&NodeControlReply::Ok).unwrap();
         assert_eq!(ok, r#"{"kind":"ok"}"#);
+        let revoke = NodeControlRequest::LibraryCredentialsRevoke {};
+        let revoke = serde_json::to_string(&revoke).unwrap();
+        assert_eq!(revoke, r#"{"kind":"library-credentials-revoke"}"#);
+        let digest = "1".repeat(64);
+        let credentials = format!(
+            r#"{{"kind":"library-credentials","library":"{digest}","packet":{{"expires":2,"values":{{"KLEYA_MCP_A__B":"marker-value"}}}}}}"#
+        );
+        let request: NodeControlRequest = serde_json::from_str(&credentials).unwrap();
+        assert_eq!(serde_json::to_string(&request).unwrap(), credentials);
+        assert!(!format!("{request:?}").contains("marker"));
+        let run = credentials.replace("KLEYA_MCP_A__B", "PATH");
+        assert!(serde_json::from_str::<NodeControlRequest>(&run).is_err());
         for bad in [
             r#"{"ping":true}"#,
             r#"{"kind":"health","more":1}"#,

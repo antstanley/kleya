@@ -1,5 +1,7 @@
 //! Bounds of a Library. Counts of characters are Unicode scalar values, as in JSON Schema.
 
+use kleya_core::limits::IPC_FRAME_BYTES_MAX;
+
 /// Bundle, which is held in memory (16 MiB).
 pub const LIBRARY_BUNDLE_BYTES_MAX: usize = 16_777_216;
 /// Index in the bundle (1 MiB).
@@ -20,8 +22,18 @@ pub const LIBRARY_SKILLS_MAX: usize = 128;
 pub const LIBRARY_SERVERS_MAX: usize = 32;
 /// Plugins.
 pub const LIBRARY_PLUGINS_MAX: usize = 32;
-/// Credentials in one Library.
+/// Credentials in one Library, and variables in one packet for its servers.
 pub const LIBRARY_CREDENTIAL_VALUES_MAX: usize = 32;
+/// Serialized [`NodeControlRequest`](crate::NodeControlRequest) with the credentials of a Library, in
+/// bytes (32 KiB). It has to fit a frame after base64.
+pub const LIBRARY_CONTROL_BYTES_MAX: usize = 32_768;
+/// Room in a frame for what is around such a request, in bytes.
+const LIBRARY_CONTROL_ROOM_BYTES: usize = 16_384;
+/// Longest wait for the lock of the Library before its credentials are refused, in seconds.
+pub const LIBRARY_CONTROL_LOCK_SECONDS: u64 = 5;
+/// Time between two looks at the clock whether the credentials of a Library have ended, in
+/// seconds. A machine that slept has no timer that knows.
+pub const LIBRARY_CREDENTIALS_LOOK_SECONDS: u64 = 60;
 /// Configuration file of a harness that is edited, before and after, and each file that an adapter
 /// writes, in bytes (1 MiB).
 pub const LIBRARY_CONFIG_BYTES_MAX: usize = 1_048_576;
@@ -45,6 +57,10 @@ pub const LIBRARY_HISTORY_ANSWER_BYTES_MAX: usize = 67_108_864;
 pub const LIBRARY_GITIGNORE_BYTES_MAX: usize = 65_536;
 /// Projects with a Library on one machine.
 pub const LIBRARY_PROJECTS_MAX: usize = 256;
+/// Longest wait for a harness that says its version, in seconds.
+pub const LIBRARY_HARNESS_VERSION_SECONDS: u64 = 10;
+/// What is read of the answer of a harness that says its version, in bytes.
+pub const LIBRARY_HARNESS_VERSION_BYTES_MAX: usize = 4_096;
 /// Longest wait for a Node to install or remove a Library, in seconds.
 pub const LIBRARY_CHANGE_TIMEOUT_SECONDS: u64 = 300;
 /// Items named in one report.
@@ -80,6 +96,10 @@ pub const LIBRARY_HEADERS_MAX: usize = 32;
 /// URL of a server, in characters.
 pub const LIBRARY_URL_CHARS_MAX: usize = 2_048;
 
+const _: () = assert!(
+    LIBRARY_CONTROL_BYTES_MAX.div_ceil(3) * 4 + LIBRARY_CONTROL_ROOM_BYTES < IPC_FRAME_BYTES_MAX
+);
+const _: () = assert!(LIBRARY_CONTROL_LOCK_SECONDS > 0 && LIBRARY_CREDENTIALS_LOOK_SECONDS > 0);
 const _: () = assert!(LIBRARY_INDEX_BYTES_MAX < LIBRARY_BUNDLE_BYTES_MAX);
 const _: () = assert!(LIBRARY_MANIFEST_BYTES_MAX < LIBRARY_BUNDLE_BYTES_MAX);
 const _: () = assert!(LIBRARY_BUNDLE_BYTES_MAX <= u32::MAX as usize);

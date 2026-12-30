@@ -24,6 +24,8 @@ Each accepted `BusResponse::SessionOpened` on `kleya/node/1` comes from a peer t
 
 A `library-*` request is answered with `NodeFrame::Library`, which carries a `LibraryReport`, or with `Invalid` or `Failed`. `Invalid` means that the bundle breaks a rule or does not match its size or digest. A request that is refused because of conflicts or changed items gets a `Library` frame with the outcome `refused`, which names them in the state `conflict`, `modified` or `missing`. After a `Library` frame of any outcome, the session can take another request.
 
+`library_env` in `run` adds the [credentials of the attached Library](03-process-io-and-terminals.md#environment-of-programs) to the environment of the program. `kleya node harness` sets it, and so does `kleya launch --connect --space` for its shell. `kleya node exec` does not. `shell` and `terminal` always add them, and a job never does. The field is left out if it is false.
+
 **Order of the revision check.** `kleya` sends only the length of its revision, reads that of the Node, and then sends the rest. A Node of any release sends its own before it needs more than that first byte, so `kleya` always learns it. If the two differ, `kleya` fails with `RevisionMismatch` (74), names both and `kleya node update HANDLE`, and closes the session. `kleya-noded` that refuses a revision first waits until the controller has closed the session, for at most `NODE_REVISION_REFUSAL_SECONDS` (3), so that an older `kleya` receives its revision too.
 
 Both ends validate every `NodeFrame` they receive and end the session if one is invalid. A `reason` in `Invalid`, `Failed` or `Ready` is 1 to `REMOTE_REASON_CHARS_MAX` (200) characters with no control characters; `kleya-noded` cleans and shortens its reasons to fit. A `reference` in `Created` is not blank and has no control characters. Validation protects the protocol. It does not make text safe to print: `kleya` also escapes what it shows (see [Text from other hosts](../../design-guidelines.md#text-from-other-hosts)).
@@ -71,7 +73,17 @@ A record can hold an error of any length and content, so `<why>`, `<stage>` and 
 
 A request takes its packet when `Start` arrives, after the checks for replay and readiness, so a repeated operation ID takes nothing. The packet is then gone, whatever becomes of the program. If there is none under the identifier, the request fails with `credentials of this run are gone` once its streams are open, and starts nothing. A packet that no request has named after `RUN_CREDENTIALS_SECONDS` is wiped.
 
-Processes of the same user on the Node can reach the control socket too. They can add a packet, and so fill all places until those are wiped, but no request reads or replaces one. This is no boundary between programs of that user: one that ends `kleya-noded` and takes over its socket gets the packets that are sent from then on, as it could also read them from the program that they are for. `kleya-noded` never learns the name under which the operator keeps a secret, and logs neither an identifier nor a value.
+`library-credentials` stores the values for the MCP servers of the attached [Library](../../changes/2026-12-26-node_library.md#specsnodesspecs06-librarymd-add-new-page) and replaces all earlier ones. `kleya-noded` refuses:
+
+- a request with another digest than that of the attached Library, also while a change of the Library is not completed
+- a variable that is not one of this Library's credentials, or a packet without a value
+- a value that is blank or has a control character, and for a header also one with `"`, `\`, `$` or `{`
+- a packet that has ended, and a request that is larger than `LIBRARY_CONTROL_BYTES_MAX` (32,768 bytes)
+- a request that waited longer than `LIBRARY_CONTROL_LOCK_SECONDS` (5) for a change of the Library
+
+`library-credentials-revoke` wipes them, and is `ok` if there are none. It also applies to a `library-credentials` that came before it and still waits. The values are only in memory. `kleya-noded` wipes them when the packet ends, when the Library is detached, replaced by one with another digest or found with a change that is not completed, and when it stops. The end counts by the clock and by the time that has passed, whichever is earlier, so setting the clock back does not make the values last longer.
+
+Processes of the same user on the Node can reach the control socket too. They can replace or wipe the credentials of the Library. They can add a packet for a run, and so fill all places until those are wiped, but no request reads or replaces one. This is no boundary between programs of that user: one that ends `kleya-noded` and takes over its socket gets the packets that are sent from then on, as it could also read them from the program that they are for. `kleya-noded` never learns the name under which the operator keeps a secret, and logs neither an identifier nor a value. In the variables for a Library it sees the names of the server and of its variable or header.
 
 ---
 

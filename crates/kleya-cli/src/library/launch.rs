@@ -92,6 +92,11 @@ impl LaunchLibrary {
         )))
     }
 
+    /// How the operator names the Library.
+    fn argument<'a>(&'a self, args: &'a LaunchArgs) -> &'a str {
+        args.library.as_deref().unwrap_or(self.name.as_str())
+    }
+
     /// Note that the Node `handle` was started, which does not have the Library yet.
     pub(crate) fn node_started(&self, handle: &str) {
         self.awaited_by.set(Some(handle.to_owned()));
@@ -122,7 +127,8 @@ impl LaunchLibrary {
         let error = match answer {
             Ok(report) => {
                 let is_refused = report.outcome == LibraryOutcome::Refused;
-                LibraryNodeStatus::changed(At::Node(handle), report).tell_at_launch();
+                LibraryNodeStatus::changed(At::Node(handle), report)
+                    .tell_at_launch(self.argument(args));
                 if !is_refused {
                     return Ok(());
                 }
