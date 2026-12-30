@@ -186,7 +186,7 @@ Bootstrap rendering snapshots in `crates/kleya-node-aws/` cover AL2023 Node boot
 
 ## Coverage
 
-`cargo llvm-cov nextest --workspace --fail-under-lines 50` runs in CI. The 50 % line floor is a guardrail, not a target — contributors add focused unit and integration tests for every change.
+`cargo llvm-cov nextest --workspace --fail-under-lines 50 --failure-mode all` runs in CI. `--failure-mode all` leaves out a file with counts that is cut short, because some tests kill a daemon while it writes one. A failed test still fails the job. The 50 % line floor is a guardrail, not a target — contributors add focused unit and integration tests for every change.
 
 ---
 
