@@ -231,6 +231,11 @@ async fn a_damaged_file_is_repaired_or_named(aws: &Aws, home: &Path, url: &str) 
 async fn a_console_login_is_repaired_or_named(home: &Path, url: &str) {
     std::env::set_var("AWS_PROFILE", "console");
     let help = "run `aws login --profile console`";
+    let missing = StoreBarrier::NoCredentials;
+    assert_eq!(
+        said(&store(url, false).await).await,
+        format!("storage adapter s3: {missing}; {help}")
+    );
     let dir = home.join(".aws/login/cache");
     let file = LoginFile::console_in(&dir, "console", "arn:aws:iam::111122223333:user/Dev");
     std::fs::create_dir_all(&dir).unwrap();

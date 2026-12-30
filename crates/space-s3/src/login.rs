@@ -210,7 +210,8 @@ impl Login {
             return self.asks_for(StoreBarrier::LoginExpired);
         }
         let is_missing = matches!(credentials, CredentialsError::CredentialsNotLoaded(_))
-            || said.contains("failed to load the cached SSO token");
+            || said.contains("failed to load the cached SSO token")
+            || (matches!(self, Self::Console { .. }) && is_file_missing(error));
         if is_missing {
             return self.asks_for(StoreBarrier::NoCredentials);
         }
@@ -261,6 +262,12 @@ fn causes<'a>(
     std::iter::successors(Some(error), |error: &&'a (dyn Error + 'static)| {
         (*error).source()
     })
+}
+
+/// Whether a file is not there. For `aws login`, the SDK says no more than that.
+fn is_file_missing(error: &(dyn Error + 'static)) -> bool {
+    let mut files = causes(error).filter_map(|it| it.downcast_ref::<std::io::Error>());
+    files.any(|it| it.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Whether nobody has answered in time, or at all.
