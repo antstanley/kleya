@@ -4,14 +4,18 @@
 //! harness and what it starts inherit, and whoever comes later removes a run whose lock is free.
 
 use crate::{
+    change::write_new_record,
     commands,
     contents::{mode, Contents},
     failure, invalid,
     lock::{HomeLock, Locking, SharedLock},
+    permissions::{needed, Allowed, Grants, NeededSecret},
+    places::Places,
     plan,
+    record::{Record, VERSION},
     state::State,
     tree::{Found, Tree},
-    user::{is_for, refuse_state_in_space, servers_left_out},
+    user::refuse_state_in_space,
     Surroundings,
 };
 use kleya_core::Result;
@@ -20,6 +24,7 @@ use node_core::library::{
     HarnessId, Library, LibraryServerName,
 };
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -38,6 +43,9 @@ pub struct PlannedRun<'a> {
     library: &'a Library,
     harness: HarnessId,
     state: PathBuf,
+    allowed: Allowed,
+    /// Servers for which the harness itself has the credentials.
+    in_environment: BTreeSet<LibraryServerName>,
     /// What the harness needs.
     pub rendered: RenderedRun,
 }
@@ -103,6 +111,9 @@ impl<'a> Runs<'a> {
 
     /// Plan a run with the random name `id`. Writes nothing.
     ///
+    /// `grants` names the servers that `kleya` starts with a secret, and `in_environment` those
+    /// with a URL for which the harness gets the credentials in its environment.
+    ///
     /// # Errors
     ///
     /// Returns [`kleya_core::Error::ConfigInvalid`] if `harness` cannot get this Library.
@@ -110,8 +121,9 @@ impl<'a> Runs<'a> {
         &self,
         id: &str,
         library: &'l Library,
-        harness: HarnessId,
-        with_skills: bool,
+        (harness, with_skills): (HarnessId, bool),
+        grants: Option<&Grants>,
+        in_environment: BTreeSet<LibraryServerName>,
     ) -> Result<PlannedRun<'l>> {
         debug_assert!(!id.is_empty() && id.bytes().all(|byte| byte.is_ascii_hexdigit()));
         let state = self.directory().join(id);
@@ -119,11 +131,16 @@ impl<'a> Runs<'a> {
             return Err(invalid("a path is not UTF-8"));
         };
         let paths = NodePaths::new(home, own)?;
+        let allowed = Allowed::new(grants, (library, &[harness]), None, false)?;
+        let mut receivers = allowed.receivers(&state);
+        receivers.in_environment.clone_from(&in_environment);
         Ok(PlannedRun {
-            rendered: render_run(library, &paths, harness, with_skills)?,
+            rendered: render_run(library, &paths, harness, with_skills, &receivers)?,
             library,
             harness,
             state,
+            allowed,
+            in_environment,
         })
     }
 
@@ -151,9 +168,14 @@ impl<'a> Runs<'a> {
         let lock = SharedLock::take(state)?;
         let tree = Tree::open(state)?;
         let contents = Contents { tree: &tree, state };
-        if !library.index().plugins.is_empty() {
-            // Servers of a plugin start in its directory.
+        let has_secrets = !planned.allowed.permissions.is_empty();
+        if has_secrets || !library.index().plugins.is_empty() {
+            // Servers of a plugin start in its directory, and what gets a secret is read there.
             contents.install(library)?;
+        }
+        if has_secrets {
+            contents.create_start_directory()?;
+            write_new_record(&tree, &planned.record())?;
         }
         for (path, file) in &planned.rendered.files {
             let (bytes, _) = plan::contents_of(library, path, file)?;
@@ -165,9 +187,8 @@ impl<'a> Runs<'a> {
             }
         }
         let harnesses = [planned.harness];
-        let left_out = servers_left_out(library, &harnesses);
-        let mut missing = commands::missing(library, &contents.path(library.digest()), search_path);
-        missing.retain(|name| is_for(library, name, &harnesses) && !left_out.contains(name));
+        let missing = commands::missing(library, &contents.path(library.digest()), search_path);
+        let missing = commands::missing_here(&missing, library, &harnesses, &planned.allowed);
         Ok(Run {
             lock,
             missing_commands: missing,
@@ -176,10 +197,32 @@ impl<'a> Runs<'a> {
 }
 
 impl PlannedRun<'_> {
-    /// Servers that the harness does not get, because they need a credential.
+    /// Credentials of the servers that the harness does not get.
     #[must_use]
-    pub fn left_out(&self) -> Vec<LibraryServerName> {
-        servers_left_out(self.library, &[self.harness])
+    pub fn left_out(&self) -> Vec<NeededSecret> {
+        let is_missing = |name: &LibraryServerName| {
+            !self.allowed.has(name) && !self.in_environment.contains(name)
+        };
+        needed(self.library, &[self.harness], is_missing)
+    }
+
+    /// What `kleya library start-server` reads. The run has no item in a file of a harness.
+    fn record(&self) -> Record {
+        let index = self.library.index();
+        Record {
+            version: VERSION,
+            name: index.name.clone(),
+            digest: self.library.digest().clone(),
+            previous: None,
+            plugins: index.plugins.clone(),
+            files: BTreeMap::new(),
+            configs: BTreeMap::new(),
+            directories: BTreeSet::new(),
+            set: Some(
+                self.allowed
+                    .set(String::new(), &[self.harness], Places::default()),
+            ),
+        }
     }
 }
 

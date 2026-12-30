@@ -22,7 +22,9 @@ fn with<T>(machine: &Machine, work: impl FnOnce(&Runs<'_>) -> T) -> T {
 
 fn begin(machine: &Machine, id: &str, library: &Library, harness: HarnessId) -> Run {
     with(machine, |runs| {
-        let planned = runs.plan(id, library, harness, true).unwrap();
+        let planned = runs
+            .plan(id, library, (harness, true), None, BTreeSet::new())
+            .unwrap();
         runs.create(&planned, PATH).unwrap()
     })
 }
@@ -52,7 +54,13 @@ fn a_run_has_everything_and_goes_with_its_last_process() {
     let before = machine.snapshot();
     let library = with_plugin(false);
     let planned = with(&machine, |runs| {
-        let planned = runs.plan("a1", &library, HarnessId::ClaudeCode, true);
+        let planned = runs.plan(
+            "a1",
+            &library,
+            (HarnessId::ClaudeCode, true),
+            None,
+            BTreeSet::new(),
+        );
         planned.unwrap().rendered
     });
     assert_eq!(machine.snapshot(), before);
@@ -130,7 +138,13 @@ fn a_run_that_fails_or_only_began_leaves_nothing() {
     let library = first();
     with(&machine, |runs| {
         let planned = runs
-            .plan("d4", &library, HarnessId::ClaudeCode, true)
+            .plan(
+                "d4",
+                &library,
+                (HarnessId::ClaudeCode, true),
+                None,
+                BTreeSet::new(),
+            )
             .unwrap();
         // Something is in the way of a file.
         let state = sets(&machine).join("run/d4");
@@ -164,15 +178,21 @@ fn a_run_says_what_its_servers_lack() {
     });
     let library = library("team", &[], servers);
     let left_out = with(&machine, |runs| {
-        let planned = runs.plan("f6", &library, HarnessId::ClaudeCode, true);
+        let planned = runs.plan(
+            "f6",
+            &library,
+            (HarnessId::ClaudeCode, true),
+            None,
+            BTreeSet::new(),
+        );
         planned.unwrap().left_out()
     });
-    assert_eq!(left_out[0].as_str(), "secret");
+    assert_eq!(left_out[0].server.as_str(), "secret");
     let run = begin(&machine, "f6", &library, HarnessId::ClaudeCode);
     let missing: Vec<_> = run
         .missing_commands
         .iter()
-        .map(LibraryServerName::as_str)
+        .map(node_core::library::LibraryServerName::as_str)
         .collect();
     assert_eq!((left_out.len(), missing), (1, vec!["absent"]));
 }

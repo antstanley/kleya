@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     caller,
-    clap_args::{Cli, Cmd, ConfigCmd, SpaceCommand},
+    clap_args::{Cli, Cmd, ConfigCmd, LibraryCommand, SpaceCommand},
     config_loader, lost_node, output,
 };
 
@@ -47,6 +47,14 @@ pub async fn run(cli: Cli, cancel: CancellationToken) -> Result<i32> {
                 .unwrap_or_else(|| "<defaults; no file loaded>".into()),
         )?;
         return Ok(0);
+    }
+
+    if let Cmd::Library {
+        action: LibraryCommand::StartServer { set, server },
+    } = &cli.command
+    {
+        // A harness starts this in any directory, and no setting has a say in it.
+        return Err(crate::library::start_server(set, server));
     }
 
     let cfg = config_for(&cli)?;

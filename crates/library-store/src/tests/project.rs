@@ -143,6 +143,7 @@ impl Project {
             source: Path::new("/libraries/team"),
             harnesses,
             follow_links: false,
+            grants: None,
             options,
         };
         self.with(|set, around| set.install(request, ever_tracked, around, &|| Ok(())))

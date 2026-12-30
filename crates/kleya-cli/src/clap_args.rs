@@ -263,6 +263,14 @@ pub enum LibraryCommand {
         #[arg(last = true, required = true, value_name = "HARNESS")]
         command: Vec<String>,
     },
+    /// Become an MCP server that gets a stored secret. For the entries that `use` and `run` write
+    #[command(hide = true)]
+    StartServer {
+        /// `user`, or the name of the set of a project or of a run
+        set: String,
+        /// Name of the server
+        server: String,
+    },
     /// Install or update a Library on paired Nodes
     #[command(
         override_usage = "kleya library attach [OPTIONS] <LIBRARY>\n       --node <HANDLE>..."

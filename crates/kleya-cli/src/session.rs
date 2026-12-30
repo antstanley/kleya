@@ -22,7 +22,8 @@ pub use plan::{
     Authorized, Consented, Outgoing, Plan, Purpose, Receiver, Sources, StoredUse, Terms,
 };
 pub(crate) use servers::{
-    needs_of, rest_of_servers, servers_with, table_of_servers, withhold_from, ForServers, Taken,
+    is_for_a_server, needs_of, needs_of_some, rest_of_servers, servers_with, table_of_servers,
+    withhold_from, ForServers, Taken,
 };
 pub use servers::{Need, ToServers};
 

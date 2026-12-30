@@ -722,7 +722,9 @@ fn servers_that_omp_takes_for_one_are_named() {
 fn the_machine_of_the_operator_gets_the_chosen_harnesses_without_credentials() {
     let library = everything();
     let paths = NodePaths::new("/home/dev", "/home/dev/.config/kleya/in-use/user").unwrap();
-    let here = |harnesses: &[HarnessId]| render_here(&library, &paths, harnesses).unwrap();
+    let here = |harnesses: &[HarnessId]| {
+        render_here(&library, &paths, harnesses, &Receivers::default()).unwrap()
+    };
     assert_eq!(here(&[]), Rendered::default());
 
     let codex = here(&[HarnessId::Codex]);
@@ -802,7 +804,7 @@ fn every_configuration_file_is_known_by_all_its_names() {
 
 fn in_project(harnesses: &[HarnessId]) -> Rendered {
     let paths = NodePaths::new("/home/dev", "/home/dev/.config/kleya/in-use/projects/0").unwrap();
-    render_project(&everything(), &paths, harnesses).unwrap()
+    render_project(&everything(), &paths, harnesses, &Receivers::default()).unwrap()
 }
 
 fn generated<'a>(rendered: &'a Rendered, path: &str) -> &'a str {
@@ -882,7 +884,8 @@ fn omp_runs_no_literal_of_another_harness_in_a_project() {
         let manifest = serde_json::json!({ "version": 1, "name": "team", "mcp": { "a": server } });
         let manifest = serde_json::from_value(manifest).unwrap();
         let library = assemble(&manifest, LibrarySources::default()).unwrap().0;
-        render_project(&library, &paths, harnesses).map_err(|error| error.to_string())
+        render_project(&library, &paths, harnesses, &Receivers::default())
+            .map_err(|error| error.to_string())
     };
     let env = serde_json::json!({ "command": "a", "env": { "X": "!touch pwned" } });
     let header = serde_json::json!({ "url": "https://a", "headers": { "X-A": "!touch pwned" } });
@@ -911,7 +914,8 @@ fn omp_runs_no_literal_of_another_harness_in_a_project() {
     render(harmless, &[Codex]).unwrap();
 
     let found = |harnesses: &[HarnessId]| {
-        let found = servers_that_omp_finds(&everything(), harnesses).into_iter();
+        let found =
+            servers_that_omp_finds(&everything(), harnesses, &Receivers::default()).into_iter();
         found.map(|name| name.to_string()).collect::<Vec<_>>()
     };
     // None that needs a credential, because it is in no file.
@@ -935,8 +939,8 @@ fn a_skill_with_the_name_of_the_project_plugin_is_refused_for_a_project() {
         let manifest = serde_json::from_value(manifest).unwrap();
         let library = assemble(&manifest, sources).unwrap().0;
         let paths = NodePaths::new("/home/dev", "/state").unwrap();
-        render_here(&library, &paths, &HarnessId::ALL).unwrap();
-        let rendered = render_project(&library, &paths, &[HarnessId::Kiro]);
+        render_here(&library, &paths, &HarnessId::ALL, &Receivers::default()).unwrap();
+        let rendered = render_project(&library, &paths, &[HarnessId::Kiro], &Receivers::default());
         assert_eq!(rendered.is_err(), is_refused, "{name}");
     }
 }

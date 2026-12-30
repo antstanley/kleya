@@ -23,6 +23,7 @@ mod items;
 mod lock;
 mod merge;
 mod originals;
+mod permissions;
 mod places;
 mod plan;
 mod private_dir;
@@ -45,7 +46,7 @@ use node_core::library::{
     harness::{render, NodePaths, Rendered},
     limits::LIBRARY_REPORT_ITEM_BYTES_MAX,
     machine::Managed,
-    HarnessId, Library, LibraryOutcome, LibraryReport, LibraryServerName, LibraryVariable,
+    HarnessId, Library, LibraryOutcome, LibraryReport, LibraryVariable,
 };
 use originals::Originals;
 use plan::Plan;
@@ -54,6 +55,10 @@ use std::{collections::BTreeSet, path::Path};
 use tree::{Found, Tree};
 
 pub use lock::{HomeLock, Locking};
+pub use permissions::{
+    allowed_start, permissions_in, AllowedStart, Grants, NeededSecret, Permission, Permissions,
+    SET_ID_DIGITS, USER_SET,
+};
 pub use private_dir::private_dir;
 pub use project::{ProjectSet, Repository};
 pub use projects::{KnownProject, Projects};
@@ -193,6 +198,9 @@ impl<'a> LibraryStore<'a> {
         let disk = self.disk();
         let change = || {
             self.contents().install(library)?;
+            if !next.allowed().permissions.is_empty() {
+                self.contents().create_start_directory()?;
+            }
             if next.set.is_some() {
                 let read = |path: &str| match self.home.read_config(path)? {
                     Found::File { bytes, .. } => Ok(Some(bytes)),
@@ -323,8 +331,12 @@ impl<'a> LibraryStore<'a> {
         let mut plan = Plan::new(&self.home, old, next, force)?;
         if let (Some(old), Some(next)) = (old, next) {
             if old.digest == next.digest {
+                let needs_start = !old.allowed().permissions.is_empty();
+                let lacks_start = needs_start && !self.contents().has_start_directory()?;
                 let finding = match self.contents().load(&old.digest)? {
-                    Stored::Whole(_) => Finding::Same,
+                    Stored::Whole(_) if !lacks_start => Finding::Same,
+                    Stored::Whole(_) if !force => Finding::Missing,
+                    Stored::Whole(_) => Finding::Update,
                     Stored::Damaged | Stored::Missing if force => Finding::Update,
                     Stored::Damaged => Finding::Modified,
                     Stored::Missing => Finding::Missing,
@@ -373,7 +385,11 @@ impl<'a> LibraryStore<'a> {
                 !file.is_some_and(|file| file.executable)
             });
         }
-        report.credentials_needed = needed_variables(library, |_| true).into_iter().collect();
+        let servers = library.index().servers.iter();
+        let credentials = servers.filter_map(|(name, entry)| entry.server.credentials(name).ok());
+        let variables = credentials.flatten().map(|credential| credential.variable);
+        let variables: BTreeSet<LibraryVariable> = variables.collect();
+        report.credentials_needed = variables.into_iter().collect();
     }
 }
 
@@ -432,21 +448,6 @@ impl Attached<'_> {
             Stored::Damaged | Stored::Missing => HarnessId::ALL.to_vec(),
         })
     }
-}
-
-/// The variables of the credentials of some servers. The files say nothing about values, which a
-/// Node has in memory only.
-fn needed_variables(
-    library: &Library,
-    is_wanted: impl Fn(&LibraryServerName) -> bool,
-) -> BTreeSet<LibraryVariable> {
-    let servers = library.index().servers.iter();
-    let servers = servers.filter(|(name, _)| is_wanted(name));
-    let credentials = servers.filter_map(|(name, entry)| entry.server.credentials(name).ok());
-    credentials
-        .flatten()
-        .map(|credential| credential.variable)
-        .collect()
 }
 
 /// Whether the adapters still write what the record says.

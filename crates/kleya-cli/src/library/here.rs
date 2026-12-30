@@ -6,14 +6,17 @@ use super::{
     advice, home, load_from, locate, mounts,
     nodes::INTERRUPTED,
     project::{self, Done, Seen, Wanted},
+    secrets::{Secrets, Startable},
     status::{At, Here, LibraryNodeStatus, State},
 };
 use crate::{caller::Kleya, clap_args::LibraryUseArgs, envelope, output};
-use kleya_core::{Error, Result};
-use library_store::{HomeLock, Locking, Options, Request, Runs, Surroundings, Used, UserSet};
+use kleya_core::{Error, ParsedConfig, Result};
+use library_store::{
+    permissions_in, Grants, HomeLock, Locking, Options, Permissions, Request, Runs, Surroundings,
+    Used, UserSet, USER_SET,
+};
 use node_core::library::{
     limits::LIBRARY_LOCK_WAIT_SECONDS, HarnessId, Library, LibraryItemState, LibraryOutcome,
-    LibraryServerName,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -27,7 +30,7 @@ use tokio_util::sync::CancellationToken;
 
 const LOCK_WAIT: Duration = Duration::from_secs(LIBRARY_LOCK_WAIT_SECONDS);
 /// State of all sets, below the home directory.
-const SETS: &str = ".config/kleya/in-use";
+pub(super) const SETS: &str = ".config/kleya/in-use";
 
 /// This machine as the store needs to know it.
 pub(super) struct Machine {
@@ -78,7 +81,7 @@ impl Machine {
 
     /// The state of the set of the user.
     fn state(&self) -> PathBuf {
-        self.sets().join("user")
+        self.sets().join(USER_SET)
     }
 
     /// Wait until nobody else changes a Library in this home directory.
@@ -178,33 +181,73 @@ impl Asked {
         Some(self.harnesses.as_slice()).filter(|names| !names.is_empty())
     }
 
-    fn change(&self, machine: &Machine, cancel: &CancellationToken) -> Result<Done> {
+    /// What the set in this place allows now.
+    fn permissions(&self, machine: &Machine) -> Result<Permissions> {
+        match &self.project {
+            Some(directory) => project::permissions(machine, directory),
+            None => permissions_in(&machine.state()),
+        }
+    }
+
+    /// The end of the question about secrets, which says for what and how long the answer counts.
+    fn question(&self, library: &Library, machine: &Machine) -> Result<String> {
+        let name = &library.index().name;
+        Ok(match &self.project {
+            Some(directory) => format!(
+                "Allow this for library '{name}' in the project {} until it is changed or removed?",
+                project::name_of(directory, machine)?.display()
+            ),
+            None => format!("Allow this for user library '{name}' until it is changed or removed?"),
+        })
+    }
+
+    /// Change the set, or with `dry_run` only say what would change.
+    fn change(
+        &self,
+        machine: &Machine,
+        grants: Option<&Grants>,
+        dry_run: bool,
+        cancel: &CancellationToken,
+    ) -> Result<Done> {
+        let options = Options {
+            dry_run,
+            ..self.options
+        };
         let Some(directory) = &self.project else {
-            return self.change_user(machine, cancel).map(Done::for_user);
+            let used = self.change_user(machine, grants, options, cancel);
+            return used.map(Done::for_user);
         };
         let Some((library, source)) = &self.library else {
-            return project::remove(machine, directory, self.options, cancel);
+            return project::remove(machine, directory, options, cancel);
         };
         let wanted = Wanted {
             library,
             source,
             harnesses: self.harnesses(),
+            grants,
         };
-        project::install(machine, directory, &wanted, self.options, cancel)
+        project::install(machine, directory, &wanted, options, cancel)
     }
 
-    fn change_user(&self, machine: &Machine, cancel: &CancellationToken) -> Result<Used> {
+    fn change_user(
+        &self,
+        machine: &Machine,
+        grants: Option<&Grants>,
+        options: Options,
+        cancel: &CancellationToken,
+    ) -> Result<Used> {
         let begin = || refuse_cancelled(cancel);
-        machine.with_set(!self.options.dry_run, cancel, |set, around| {
+        machine.with_set(!options.dry_run, cancel, |set, around| {
             let Some((library, source)) = &self.library else {
-                return set.remove(self.options, &begin);
+                return set.remove(options, &begin);
             };
             let request = Request {
                 library,
                 source,
                 harnesses: self.harnesses(),
                 follow_links: self.follow_links,
-                options: self.options,
+                grants,
+                options,
             };
             set.install(request, around, &begin)
         })
@@ -219,16 +262,58 @@ pub(super) async fn beside<T: Send + 'static>(
     done.map_err(|error| Error::Io(io::Error::other(error)))
 }
 
+/// Ask which servers may get secrets, unless the set allows them already, and change the set.
+async fn carry_out(
+    asked: &Arc<Asked>,
+    machine: &Arc<Machine>,
+    startable: Option<&Startable<'_>>,
+    (secrets, cancel): (&Secrets<'_>, &CancellationToken),
+) -> Result<Done> {
+    let work = |grants: Option<Grants>, dry_run: bool| {
+        let (asked, machine, token) = (Arc::clone(asked), Arc::clone(machine), cancel.clone());
+        beside(move || asked.change(&machine, grants.as_ref(), dry_run, &token))
+    };
+    let dry_run = asked.options.dry_run;
+    let (Some(startable), Some((library, _))) = (startable, &asked.library) else {
+        return work(None, dry_run).await?;
+    };
+    let mut grants = startable.grants(machine)?;
+    let known = {
+        let (asked, machine) = (Arc::clone(asked), Arc::clone(machine));
+        beside(move || asked.permissions(&machine)).await??
+    };
+    let open = startable.not_in(&known);
+    if !open.is_empty() && !dry_run {
+        // Nobody is asked about a change that is refused anyway.
+        let planned = work(Some(grants.clone()), true).await??;
+        if planned.used.report.outcome == LibraryOutcome::Refused {
+            return Ok(planned);
+        }
+        refuse_cancelled(cancel)?;
+        let question = asked.question(library, machine)?;
+        let undone = "Nothing was changed";
+        startable
+            .ask(&open, (&question, undone), secrets, cancel)
+            .await?;
+        grants.agreed = open;
+    }
+    work(Some(grants), dry_run).await?
+}
+
 /// Run `kleya library use`.
-pub(super) async fn change(args: &LibraryUseArgs, cancel: &CancellationToken) -> Result<i32> {
-    let asked = Asked::new(args)?;
-    let machine = Machine::new()?;
-    let token = cancel.clone();
-    let done = beside(move || {
-        let done = asked.change(&machine, &token);
-        (done, machine)
-    });
-    let (done, machine) = done.await?;
+pub(super) async fn change(
+    args: &LibraryUseArgs,
+    cfg: &ParsedConfig,
+    cancel: &CancellationToken,
+) -> Result<i32> {
+    let asked = Arc::new(Asked::new(args)?);
+    let machine = Arc::new(Machine::new()?);
+    let secrets = Secrets::open(cfg)?;
+    let startable = match &asked.library {
+        Some((library, _)) => Startable::find(library, asked.harnesses(), &secrets)?,
+        None => None,
+    };
+    let done = carry_out(&asked, &machine, startable.as_ref(), (&secrets, cancel)).await;
     let (result, done) = match done {
         Ok(done) => {
             let report = done.used.report.clone();
@@ -253,9 +338,13 @@ pub(super) async fn change(args: &LibraryUseArgs, cancel: &CancellationToken) ->
         result.print_change()?;
     }
     match &done {
-        Some(done) if done.path.is_some() => advice::on_project(done, args.none),
-        Some(done) => advise(&done.used, &machine, args),
+        Some(done) if done.path.is_some() => advice::on_project(done, args.none, &secrets),
+        Some(done) => advise(&done.used, &machine, args, &secrets),
         None => {}
+    }
+    let has_changed = |done: &Done| done.used.report.outcome == LibraryOutcome::Changed;
+    if let Some(startable) = startable.filter(|_| done.as_ref().is_some_and(has_changed)) {
+        startable.tell_directories();
     }
     if cancel.is_cancelled() {
         return Ok(INTERRUPTED);
@@ -277,8 +366,10 @@ fn at(is_project: bool, path: &Path) -> At<'_> {
 pub(super) async fn status(
     named: Option<&Library>,
     is_every: bool,
+    cfg: &ParsedConfig,
     cancel: &CancellationToken,
 ) -> Result<Vec<LibraryNodeStatus>> {
+    let secrets = Secrets::open(cfg)?;
     let machine = Arc::new(Machine::new()?);
     let (own, token) = (Arc::clone(&machine), cancel.clone());
     let answer = beside(move || {
@@ -289,23 +380,33 @@ pub(super) async fn status(
         let look = |set: &mut UserSet<'_>, around: &Surroundings<'_>| set.status(around);
         own.with_set(false, &token, look)
     });
-    let mut all = vec![compared(At::Machine(&machine.home), answer.await?, named)?];
+    let mut all = vec![compared(
+        At::Machine(&machine.home),
+        answer.await?,
+        named,
+        &secrets,
+    )?];
     // A set that cannot be found must not hide the one of the user.
     let sets = machine.sets();
     match project::status(&machine, is_every, cancel).await {
         Ok(seen) => {
             for Seen { path, used } in seen {
-                all.push(compared(At::Project(&path), used, named)?);
+                all.push(compared(At::Project(&path), used, named, &secrets)?);
             }
         }
-        Err(error) => all.push(compared(At::Project(&sets), Err(error), named)?),
+        Err(error) => all.push(compared(At::Project(&sets), Err(error), named, &secrets)?),
     }
     Ok(all)
 }
 
 /// What `used` means for the operator.
-fn compared(at: At<'_>, used: Result<Used>, named: Option<&Library>) -> Result<LibraryNodeStatus> {
-    let used = match used {
+fn compared(
+    at: At<'_>,
+    used: Result<Used>,
+    named: Option<&Library>,
+    secrets: &Secrets<'_>,
+) -> Result<LibraryNodeStatus> {
+    let mut used = match used {
         Ok(used) => used,
         Err(Error::UserAborted) => return Err(Error::UserAborted),
         Err(error) => {
@@ -328,17 +429,9 @@ fn compared(at: At<'_>, used: Result<Used>, named: Option<&Library>) -> Result<L
             moved.to.display()
         ));
     }
-    tell_left_out(&used.left_out);
+    secrets.check_allowed(&mut used);
+    secrets.tell_left_out(&used.left_out);
     Ok(LibraryNodeStatus::reported(at, used.report, here))
-}
-
-pub(super) fn tell_left_out(servers: &[LibraryServerName]) {
-    for server in servers {
-        output::hint(format_args!(
-            "the server '{server}' is left out, because it needs a credential, which this version \
-             of kleya cannot give to a server on this machine"
-        ));
-    }
 }
 
 /// The directory at or above `path` that is a repository.
@@ -359,7 +452,7 @@ fn repositories_of<'a>(files: &'a [PathBuf], home: &Path) -> BTreeSet<&'a Path> 
 }
 
 /// Say on stderr what the operator should know or do about the change.
-fn advise(used: &Used, machine: &Machine, args: &LibraryUseArgs) {
+fn advise(used: &Used, machine: &Machine, args: &LibraryUseArgs, secrets: &Secrets<'_>) {
     let outcome = used.report.outcome;
     let is_refused = outcome == LibraryOutcome::Refused;
     for (path, variable) in &used.led {
@@ -374,7 +467,7 @@ fn advise(used: &Used, machine: &Machine, args: &LibraryUseArgs) {
         advise_refused(used);
         return;
     }
-    tell_left_out(&used.left_out);
+    secrets.tell_left_out(&used.left_out);
     for path in &used.outdated {
         output::hint(format_args!(
             "{} was changed by another program since, so only the entries of Kleya were changed, \
