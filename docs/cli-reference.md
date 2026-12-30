@@ -1034,7 +1034,7 @@ kleya library creds revoke --node HANDLE
 ```
 
 - `sync`: sends the credentials that the MCP servers of an attached Library name to one Node. It lists the servers, asks first and always needs a terminal: an approval in advance does not cover servers. All are sent or none. The Node must have the Library as it is on your machine. See [Send credentials to a Node](library.md#send-credentials-to-a-node).
-  - `--ttl-hours` (1 to 168, default 24): when the Node wipes them. A credential that ends earlier ends all of them.
+  - `--ttl-hours` (1 to 168): when the Node wipes them. Without it, that is after 24 hours if a stored secret is among them, and otherwise when the first of them ends. A credential that ends earlier ends all of them.
 - `revoke`: wipes them on the Node. Programs that run there keep what they got.
 
 | Exit | Meaning |

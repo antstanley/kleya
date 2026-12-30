@@ -276,10 +276,10 @@ Send them to node 'dev' (i-0123456789abcdef0) for these servers, until 2026-12-2
 
 - **You have to be at a terminal.** Without one, nothing is sent and the exit code is `10`. An [approval in advance](credentials.md#approving-secrets-in-advance) does not count here, because it is for programs and not for servers.
 - **Who gets the values:** what you start with `kleya node harness`, `kleya node terminal` or `kleya connect`. `kleya node exec` and jobs do not. Each value has a variable of its own, such as `KLEYA_MCP_DOCS__AUTHORIZATION`, so no other program takes it for its own login.
-- **For how long:** 24 hours, or 1 to 168 with `--ttl-hours`. If a credential such as `github` ends earlier, all of them go then. `kleya library status` shows the time in the row `credentials-until`. The Node keeps them only in memory, so they are also gone after its daemon or the Node restarts.
+- **For how long:** 24 hours, or 1 to 168 with `--ttl-hours`. If a credential such as `github` ends earlier, all of them go then. If a Library needs no stored secret, only credentials such as `github`, they stay until the first of them ends, unless you set `--ttl-hours`. `kleya library status` shows the time in the row `credentials-until`. The Node keeps them only in memory, so they are also gone after its daemon or the Node restarts.
 - **After another version of the Library is attached,** or after `detach`, they are gone too. Send them again. A server whose URL or command has changed never gets a secret that you allowed for the old one.
 - **What runs already does not change.** Start a harness again after `creds sync`. If a terminal multiplexer such as `tmux` runs, end it too. The background service of OpenCode 2 ends with `opencode service stop`, and for OMP see [below](#omp).
-- **To take them back:** `kleya library creds revoke --node dev`. Programs that run keep what they got. To be sure, end the secret where you got it.
+- **To take them back:** `kleya library creds revoke --node dev`. Do this before `kleya node revoke`, which does not wipe them. Programs that run keep what they got. To be sure, end the secret where you got it.
 
 **Every program of your user on the Node can read these values**, also a skill or another MCP server. Use a token that can do only what the server needs.
 

@@ -2,6 +2,7 @@
 //! start. The daemons are real and run in this process, one for each program that `kleya` starts.
 
 use crate::{
+    bench::finish,
     place::{has, has_store, quoted, Site},
     store_move::{read, write},
     Signal,
@@ -167,4 +168,33 @@ async fn a_daemon_that_cannot_start_says_why() {
     );
     has(&out, &["kleya-spaced for 'alpha' cannot start: ", &reason]);
     assert_eq!((programs.count(), out.stdout.as_str()), (1, ""));
+}
+
+/// The daemon outlives the harness or shell on a Node in which somebody runs `kleya`, and the end
+/// of the credentials that Kleya has put into the environment there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_daemon_does_not_inherit_the_credentials_of_mcp_servers() {
+    let (site, ending) = just_unmounted().await;
+    ending.wait().await.unwrap();
+    let config = fs::read_to_string(site.config()).unwrap();
+    let bin = config.split("bin_dir = \"").nth(1).unwrap();
+    let program = format!("{}/kleya-spaced", bin.split('"').next().unwrap());
+    let seen = site.bench.machine.path("environment");
+    let worker = fs::read_to_string(&program).unwrap();
+    let (shell, worker) = worker.split_once('\n').unwrap();
+    let text = format!(
+        "{shell}\nif [ \"$1\" = serve ]; then\n  env >'{}'\n  exit 2\nfi\n{worker}",
+        seen.display()
+    );
+    fs::write(&program, text).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut mount = site.bench.machine.command(&["mount", "alpha"]);
+    mount
+        .env("KLEYA_MCP_DOCS__AUTHORIZATION", "Bearer marker-value-0815")
+        .env("KEPT_VARIABLE", "kept");
+    finish(mount.spawn().unwrap()).await.exits(2);
+    let seen = fs::read_to_string(seen).unwrap();
+    assert!(seen.contains("KEPT_VARIABLE=kept"));
+    assert!(!seen.contains("KLEYA_MCP_") && !seen.contains("marker"));
 }

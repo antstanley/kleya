@@ -240,7 +240,9 @@ The last column of a delivery to one command is `one program`, also for a job or
 - **A person at a terminal.** An [approval in advance](#approval-in-advance) covers programs and no server, so this command always asks.
 - **The end.** `kleya-noded` wipes all values of a packet at the earliest of their ends, which is not the end of the secret itself. The exact rules are with the [control socket](nodes/specs/01-protocol-and-readiness.md#control-socket).
 
-`kleya library creds revoke --node HANDLE` wipes them earlier. Programs that run keep what they got.
+`kleya library creds revoke --node HANDLE` wipes them earlier. Programs that run keep what they got. `kleya node revoke` does not wipe them, and afterwards this host cannot do it either.
+
+A daemon outlives the harness or shell in which somebody runs `kleya`. If `kleya` starts `kleyad` or `kleya-spaced`, it therefore leaves every `KLEYA_MCP_` variable out of their environment.
 
 ## Limits and exit codes of stored secrets
 

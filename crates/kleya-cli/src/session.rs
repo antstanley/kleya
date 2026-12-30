@@ -22,7 +22,7 @@ pub use plan::{
     Authorized, Consented, Outgoing, Plan, Purpose, Receiver, Sources, StoredUse, Terms,
 };
 pub use servers::Need;
-pub(crate) use servers::{needs_of, ForServers, Taken};
+pub(crate) use servers::{needs_of, withhold_from, ForServers, Taken};
 
 use kleya_core::{
     limits::SECRET_COPY_HOURS_MAX,

@@ -193,6 +193,15 @@ async fn a_harness_and_a_shell_have_the_credentials_and_others_have_not() {
     let opened = noded.host.terminal(&[SHOW]).await;
     assert_eq!(opened, NodeFrame::Created { reference });
 
+    // The program and the daemon that starts it have it in no argument.
+    let arguments = "ps -ww -o args= -p $$ -p $PPID";
+    let listed = noded.host.begin(harness(&["/bin/sh", "-c", arguments]));
+    let listed = listed.await.ended().await.stdout;
+    assert!(
+        listed.contains("noded") && !listed.contains(MARKER),
+        "{listed}"
+    );
+
     // Neither a command nor a job.
     let command = noded.host.run(&["/bin/sh", "-c", SHOW]).await;
     assert_eq!(command.stdout, "<>\n");

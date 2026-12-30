@@ -37,12 +37,21 @@ fn unique_values<'de, D: Deserializer<'de>>(
 ) -> std::result::Result<BTreeMap<LibraryVariable, String>, D::Error> {
     // As text first, because the error for a name repeats it.
     let values: BTreeMap<String, Zeroizing<String>> = unique_map(from)?;
-    let known = |(name, mut value): (String, Zeroizing<String>)| {
+    let known = |(name, value): (String, Zeroizing<String>)| {
         let name = LibraryVariable::new(name)
             .map_err(|_| serde::de::Error::custom("not a variable of a Library"))?;
-        Ok((name, std::mem::take(&mut *value)))
+        Ok((name, value))
     };
-    values.into_iter().map(known).collect()
+    // All names first: a value that is not in the packet yet is wiped if one is refused.
+    let values: Vec<(LibraryVariable, Zeroizing<String>)> = values
+        .into_iter()
+        .map(known)
+        .collect::<std::result::Result<_, D::Error>>(
+    )?;
+    let taken = values.into_iter();
+    Ok(taken
+        .map(|(name, mut value)| (name, std::mem::take(&mut *value)))
+        .collect())
 }
 
 impl fmt::Debug for LibraryPacket {

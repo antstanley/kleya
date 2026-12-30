@@ -2,6 +2,7 @@
 //! be nowhere else.
 
 use super::{super::on_terminal::OnTerminal, run, Kleya};
+use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
 use kleya_cli::bindings::BindingStore;
 use std::{
     fs::{self, Permissions},
@@ -31,9 +32,20 @@ fn write(home: &Path, path: &str) {
     fs::set_permissions(root.join("library.toml"), private).unwrap();
 }
 
+/// The value as it is and in base64, in which `kleyad` passes it on, wherever it begins there.
+fn forms() -> Vec<String> {
+    let encoded = (0..3).map(|before| {
+        let bytes = [&vec![0; before][..], MARKER.as_bytes()].concat();
+        let text = STANDARD_NO_PAD.encode(&bytes);
+        // Without the characters that also depend on what is around the value.
+        text[(before * 8).div_ceil(6)..bytes.len() * 8 / 6].to_owned()
+    });
+    encoded.chain([MARKER.to_owned()]).collect()
+}
+
 /// Files below `dir` that have the value.
 fn files_with_marker(dir: &Path) -> Vec<PathBuf> {
-    let mut found = Vec::new();
+    let (mut found, forms) = (Vec::new(), forms());
     for entry in fs::read_dir(dir).unwrap() {
         let entry = entry.unwrap();
         let (path, kind) = (entry.path(), entry.file_type().unwrap());
@@ -41,7 +53,8 @@ fn files_with_marker(dir: &Path) -> Vec<PathBuf> {
             found.extend(files_with_marker(&path));
         } else if kind.is_file() {
             let bytes = fs::read(&path).unwrap();
-            if String::from_utf8_lossy(&bytes).contains(MARKER) {
+            let text = String::from_utf8_lossy(&bytes);
+            if forms.iter().any(|form| text.contains(form)) {
                 found.push(path);
             }
         }
@@ -152,7 +165,7 @@ async fn the_values_reach_a_harness_only(kleya: Kleya<'_>, home: &Path) {
     assert_eq!(code, 0, "{screen}");
     let sent = "sent 2 credentials for the Library 'team' to node 'studio'\n";
     assert_eq!(out, sent);
-    assert!(!screen.contains(MARKER), "{screen}");
+    assert!(forms().iter().all(|it| !screen.contains(it)), "{screen}");
     let values = format!("<Bearer {MARKER}><{MARKER}>");
     assert_eq!(shown(kleya, "harness"), values);
     assert_eq!(shown(kleya, "exec"), "<><>");
