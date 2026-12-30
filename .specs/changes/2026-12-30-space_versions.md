@@ -318,6 +318,8 @@ Becomes:
 - *The format is never lowered.* **A Space that was used with a newer Kleya stays with it.** Going back would need a translation too.
 - *No comparison before each request.* **Only after a failure.** Most requests work between neighbouring builds, and a mounted Space must stay usable after `kleya update`.
 
+- *`kleya node update` is to update all of Kleya on a Node.* **It will also bring `kleya` and `kleya-spaced` to the new build, in a change of its own.** Today it updates `kleyad` and `kleya-noded` only, and from a Mac the binaries for a Linux Node have to be named by hand. Until then the messages here name the commands that exist.
+
 **Open questions**
 
-- *Should `kleya node update` also bring `kleya` and `kleya-spaced` of a Node to the new build?* It updates `kleyad` and `kleya-noded` only, and from a Mac the binaries for a Linux Node have to be named by hand. **Recommendation:** yes, in a change of its own. Until then the messages here name the commands that exist.
+- None.
