@@ -151,6 +151,9 @@ async fn operations_wait_for_refs_also_when_those_of_this_host_have_waited() {
 
     b.sh("mkdir -p repo/.git/refs/heads; : > repo/.git/refs/heads/topic.lock")
         .await;
+    // This pass finds the lock and the heads of the other host, and those here wait for the flush.
+    b.pass().await;
+    b.prints(HEADS, &mine).await;
     b.flush("agent-2").await;
     for _ in 0..2 {
         b.pass().await;
