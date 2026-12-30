@@ -133,7 +133,7 @@ The literals in `env` include `PLUGIN_ROOT` and `PLUGIN_DATA` of a plugin's serv
 
 **Kiro** has two engines, V3 and V2, and a run without a terminal uses V2 unless it says `--v3`. Kiro gets its own copy of the skills, because V2 does not read `~/.agents/skills/`, and V3 only since Kiro CLI 3.7.1. Where V3 finds a skill in both places, it loads the one in `~/.kiro/skills/`. A running session of Kiro picks up a changed `mcp.json` by itself. It then starts a new server with the environment that the session already has, so without a credential that is delivered later.
 
-V2 and `kiro-cli mcp` ignore all of `mcp.json` for a comment, a trailing comma or a byte order mark, and a run with V2 does not say so. V3 reads such a file, so an attach does not refuse it, and `docs/library.md` names the difference.
+V2 and `kiro-cli mcp` ignore all of `mcp.json` for a comment, a trailing comma or a byte order mark, and a run with V2 does not say so. V3 reads such a file, so an attach does not refuse it. The report names the file in `loose_files`, and [`kleya` warns](../../cli/specs/01-command-tree.md#library).
 
 `kleya library check` names each server that OMP may leave out by itself. It applies the rules to what the adapter writes, because OMP also looks at the arguments of the launcher. Such a server is not refused, since the settings of OMP decide:
 

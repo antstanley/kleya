@@ -4,7 +4,7 @@ use super::map_space_err;
 use crate::session;
 use kleya_core::{Error, Result};
 use space_core::model::{AuthorIdentity, SpaceName, WorkspaceName};
-use std::{collections::BTreeMap, path::Path};
+use std::path::Path;
 
 /// What `kleya-spaced` replaces with the name of the workspace.
 const WORKSPACE_PLACEHOLDER: &str = "{workspace}";
@@ -57,20 +57,26 @@ pub(super) fn of_commits(author: Option<&AuthorIdentity>, config: &Path) -> Stri
     )
 }
 
-/// What to tell somebody who starts a program with `env`, if commits there have an author that
-/// nobody has chosen, or a part of one.
+/// What to tell somebody who starts a program, if commits there have an author or a committer that
+/// nobody has chosen, or a part of one. `variable` is what the program finds in its environment.
 pub(super) fn invented_hint(
-    env: &BTreeMap<String, String>,
+    variable: impl Fn(&str) -> Option<String>,
     space: &SpaceName,
     workspace: &WorkspaceName,
 ) -> Option<String> {
     let invented = AuthorIdentity::invented(space, workspace).ok()?;
-    let (name, email) = (env.get("GIT_AUTHOR_NAME")?, env.get("GIT_AUTHOR_EMAIL")?);
-    if *name != invented.author_name && *email != invented.author_email {
-        return None;
-    }
+    let named = |role: &str| {
+        let name = variable(&format!("GIT_{role}_NAME"))?;
+        Some((name, variable(&format!("GIT_{role}_EMAIL"))?))
+    };
+    let is_invented = |(name, email): &(String, String)| {
+        *name == invented.author_name || *email == invented.author_email
+    };
+    let mut roles = [("author", "AUTHOR"), ("committer", "COMMITTER")].into_iter();
+    let (role, (name, email)) =
+        roles.find_map(|(role, of)| Some((role, named(of).filter(is_invented)?)))?;
     Some(format!(
-        "commits get the invented author '{name} <{email}>'; to change that, set author_template \
+        "commits get the invented {role} '{name} <{email}>'; to change that, set author_template \
          in ~/.config/kleya/spaces/{space}.json where the Space was made and mount or attach it \
          again, or sync the preset git"
     ))
@@ -106,21 +112,38 @@ mod tests {
     }
 
     #[test]
-    fn the_hint_is_for_an_author_of_which_a_part_is_invented() {
+    fn the_hint_is_for_an_author_or_committer_of_which_a_part_is_invented() {
         let space = SpaceName::new("demo").unwrap();
         let workspace = WorkspaceName::new("main").unwrap();
         let hint = |name: &str, email: &str| {
-            let env = [("GIT_AUTHOR_NAME", name), ("GIT_AUTHOR_EMAIL", email)];
-            let env = env.map(|(key, value)| (key.to_owned(), value.to_owned()));
-            invented_hint(&env.into(), &space, &workspace)
+            let variable = |key: &str| match key {
+                "GIT_AUTHOR_NAME" => Some(name.to_owned()),
+                "GIT_AUTHOR_EMAIL" => Some(email.to_owned()),
+                _ => None,
+            };
+            invented_hint(variable, &space, &workspace)
         };
         let (name, email) = ("kleya-space-main", "main@demo.kleya.invalid");
         for (name, email) in [(name, email), ("A", email), (name, "a@b.c")] {
             let told = hint(name, email).unwrap();
-            assert!(told.contains(&format!("'{name} <{email}>'")), "{told}");
+            assert!(
+                told.contains(&format!("author '{name} <{email}>'")),
+                "{told}"
+            );
             assert!(told.contains("spaces/demo.json"), "{told}");
         }
         assert_eq!(hint("A", "a@b.c"), None);
-        assert_eq!(invented_hint(&BTreeMap::new(), &space, &workspace), None);
+        assert_eq!(invented_hint(|_| None, &space, &workspace), None);
+        // Only the author was chosen.
+        let half = |key: &str| {
+            let is_author = key.starts_with("GIT_AUTHOR_");
+            let chosen = if is_author { "A" } else { email };
+            Some(chosen.to_owned())
+        };
+        let told = invented_hint(half, &space, &workspace).unwrap();
+        assert!(
+            told.contains(&format!("committer '{email} <{email}>'")),
+            "{told}"
+        );
     }
 }

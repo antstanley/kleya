@@ -91,12 +91,25 @@ fn what_cannot_be_looked_at_is_an_error_and_not_missing() {
     assert!(entry_on_disk(dir.path(), &name).is_err());
 }
 
+#[test]
+fn the_repository_of_the_space_counts_also_if_no_workspace_uses_it() {
+    let (none, shared) = (BTreeSet::new(), BTreeSet::from([SHARED.to_owned()]));
+    let own = BTreeSet::from(["ws/a/.jj/repo".to_owned()]);
+    assert!(!is_unknown(&none, None) && !is_unknown(&own, None));
+    let store = Entry::File(b"git".to_vec());
+    assert!(is_unknown(&none, Some(&store)));
+    assert!(is_unknown(&own, Some(&store)));
+    assert!(!is_unknown(&shared, Some(&store)));
+    assert!(!is_unknown(&none, Some(&Entry::Dir)));
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_repository_is_looked_at_again_when_it_is_another_or_after_a_while() {
     let now = Instant::now();
     let known = |id: Option<&str>, again_at| Known {
         id: id.map(|id| id.as_bytes().to_vec()),
         problem: None,
+        hides_commits: false,
         again_at,
     };
     let repository = |path: &str, id: Option<&str>| JjRepository {
@@ -105,9 +118,9 @@ async fn a_repository_is_looked_at_again_when_it_is_another_or_after_a_while() {
         old_settings: None,
     };
     let mut settings = JjSettings::default();
-    settings.0.insert("done".into(), known(Some("1"), None));
+    settings.known.insert("done".into(), known(Some("1"), None));
     let failed = known(None, Some(now + JJ_SETTING_RETRY));
-    settings.0.insert("failed".into(), failed);
+    settings.known.insert("failed".into(), failed);
     assert!(settings.is_done(&repository("done", Some("1"))));
     for other in [("done", Some("2")), ("done", None), ("new", Some("1"))] {
         assert!(!settings.is_done(&repository(other.0, other.1)));

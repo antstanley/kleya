@@ -469,7 +469,8 @@ pub struct LaunchArgs {
     /// Open an interactive shell after bootstrap completes
     #[arg(long)]
     pub connect: bool,
-    /// Wait for authenticated Node readiness even without --connect
+    /// Wait until the Node is ready. Changes nothing: a launch with --enrollment secret waits
+    /// anyway, and one with fingerprint never does
     #[arg(long)]
     pub wait_bootstrap: bool,
     /// Skip readiness wait when launching without --connect or work

@@ -428,7 +428,7 @@ OMP (`omp`) gets its servers in `~/.omp/agent/mcp.json` and reads the skills in 
 
 Kiro CLI (`kiro`) gets its servers in `~/.kiro/settings/mcp.json`, and its own copy of the skills in `~/.kiro/skills/`. Kiro has two engines, and they differ in what follows. Without `--v3` or `--v2`, a session in a terminal uses V3, and a run with `--no-interactive` uses V2, if you have not set `chat.agentEngine`.
 
-- **Keep `mcp.json` free of comments and trailing commas.** V3 reads such a file. V2 and the command `kiro-cli mcp` ignore all of it, and your own servers with it. A run with V2 does not say so. The same goes for a byte order mark. Kleya writes none of these and leaves yours in place.
+- **Keep `mcp.json` free of comments and trailing commas.** V3 reads such a file. V2 and the command `kiro-cli mcp` ignore all of it, and your own servers with it. A run with V2 does not say so. The same goes for a byte order mark. Kleya writes none of these and leaves yours in place. `use`, `attach` and `status` warn on stderr of such a file, and their exit code stays the same. In [one project](#use-it-in-one-project), the whole file is that of Kleya, so `status` also calls it `modified`.
 - **See what Kiro has** with `kiro-cli mcp list`, without a scope. `kiro-cli mcp list global` shows only the servers of your custom agents.
 - **V2 offers only one of several tools with the same name.** If two servers have a tool `search`, you cannot tell which one it takes. V3 offers both.
 - **A running session picks up a change** of `mcp.json` by itself. It then starts a new server with the environment that the session already has. A credential that is delivered later needs a new session.

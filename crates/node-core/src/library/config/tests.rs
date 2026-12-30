@@ -475,6 +475,8 @@ fn only_json_that_every_parser_takes_is_strict() {
         " \n\t\r",
         "{}",
         "{\"a\": [1, 1e999, \"// \u{e4}\"]}\r\n",
+        // Only what is outside of a string counts.
+        "{\"url\": \"https://a/*\", \"b\": \"*/ ,} ,]\", \"c\": \"\u{feff}\"}",
         "[]",
     ] {
         assert!(is_strict_json(strict.as_bytes()), "{strict:?}");

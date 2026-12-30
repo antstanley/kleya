@@ -28,7 +28,7 @@ use space_core::{
     limits::SHARED_POLL_SECONDS,
     model::{Blake3Digest, SpaceConfig, SpaceGrant, StoreCopyWindow, WorkspaceName},
     ports::ObjectStore,
-    shared::{LinkedFiles, RefName, MANAGED_REMOTE},
+    shared::{LinkedFiles, RefName, CONTRIBUTED_REFS},
     Result, SpaceError,
 };
 use space_nfs::{beside_tasks, crash_point, SpaceVfs};
@@ -366,6 +366,10 @@ impl SpaceDaemon {
                 return Ok(());
             };
             job.applier.correct_config().await;
+            let keeps_commits = self.contributions.settings.lock().await.keeps_commits();
+            if keeps_commits && job.applier.drop_earlier_refs().await {
+                seen.clear();
+            }
             self.restore_all(&job).await?;
             self.apply_all(&job, &mut seen).await
         };
@@ -425,7 +429,7 @@ impl SpaceDaemon {
             return Ok(false);
         }
         let vfs = Arc::clone(&self.lock_attached().await?.vfs);
-        let below = format!("{MANAGED_REMOTE}/");
+        let below = format!("{CONTRIBUTED_REFS}/");
         let places = lost.iter().filter_map(|name| {
             let place = name.as_str().strip_prefix(&below)?;
             WorkspaceName::new(place.split('/').next()?).ok()

@@ -302,14 +302,32 @@ jj git export
 This is how the work of a host appears that is limited to workspaces, such as a Node attached with `--ws`. What you commit in a workspace on one host appears in the repository of every other host that has the Space mounted, without a push or fetch. Look for it below the name of the workspace:
 
 ```bash
-git branch -r --list 'space/*'
-#   space/agent-1/feature    the branch `feature` of the host that holds `agent-1`
-#   space/agent-1/head       the commit that `agent-1` is at, with or without a branch
+git for-each-ref refs/space
+#   refs/space/agent-1/feature    the branch `feature` of the host that holds `agent-1`
+#   refs/space/agent-1/head       the commit that `agent-1` is at, with or without a branch
 git log space/agent-1/head
 git merge space/agent-1/feature
 ```
 
-With `jj`, run `jj git import` first. The bookmarks are then `agent-1/feature@space` and `agent-1/head@space`.
+Git takes `space/agent-1/feature` for short. `git branch -r` does not list these names, because they are no branches of a remote. `git log` shows them beside the commits with `--clear-decorations`.
+
+`jj` does not see the work of other hosts by itself. Make a branch of what you need, and it is a bookmark:
+
+```bash
+git branch feature-1 space/agent-1/feature
+jj git import                          # only in a workspace without a Git worktree
+jj new main feature-1 -m "merge"
+```
+
+To go on with their work in a workspace of its own, begin there. `jj` has the commit after that:
+
+```bash
+kleya space ws attach work agent-2 --from space/agent-1/feature
+```
+
+A branch that you make does not follow the other host. For its newer commits, run `git branch -f feature-1 space/agent-1/feature`, and `jj git import` again where you need it.
+
+Up to `v0.1.0-rc.9`, these commits were at `refs/remotes/space/`, and `jj` had them as `agent-1/feature@space`. Kleya copies them when you mount the Space with a newer version, and deletes the old ones after you have attached a workspace that uses `jj`. Update all your hosts. A host with access to the whole Space must not go back to an older version, because that would share `refs/space/` as if it were your own work.
 
 - **It usually takes less than a minute.** The commit is stored with the next [flush of the workspace](#when-edits-are-stored), at the latest after about 30 seconds. Other hosts hear of it at once if they are connected, and otherwise look every 30 seconds. Large objects take as long as they need to download. If a Git command is changing branches on the other host at that moment, the commit appears there only after the next look, which can take more than a minute and a half in all.
 - **Such a host needs a workspace to share its commits.** One that has the Space mounted without a workspace sees the commits of others. Its own go out with the next workspace that it attaches.
@@ -396,15 +414,16 @@ It fetches nothing. The commits of the others appear in its repository by themse
 ```bash
 cd ~/space/work/ws/merge
 git switch main                    # in a Space that you use with Git only
-git branch -r --list 'space/*'
+git for-each-ref refs/space
 git merge space/agent-1/feature    # `main` then moves on every host
 ```
 
 With `jj`, also if you use Git beside it, do not switch to `main`:
 
 ```bash
+git branch feature-1 space/agent-1/feature   # a bookmark for `jj`
 jj git import
-jj new main agent-1/feature@space -m "merge"
+jj new main feature-1 -m "merge"
 jj bookmark set main
 jj git export
 ```
@@ -724,7 +743,7 @@ jj git push --bookmark search   # signs the commit, and then pushes it
 
 1. The `git` preset, if you have synced it (`kleya space creds sync work --preset git`).
 2. `author_template` in `~/.config/kleya/spaces/<name>.json`, which `space init` writes. `{workspace}` in it becomes the name of the workspace.
-3. An invented one, `kleya-space-<ws> <<ws>@<space>.kleya.invalid>`. `space exec` then says so on stderr.
+3. An invented one, `kleya-space-<ws> <<ws>@<space>.kleya.invalid>`. `space exec` then says so on stderr, for each program that it starts.
 
 To give a Space that you made earlier an author, add `author_template` to that file and mount or attach the Space again. `space init` cannot do this, because it refuses a Space that exists.
 
@@ -741,7 +760,7 @@ kleya space verify-commit work HEAD
 kleya space verify-commit work HEAD --json
 ```
 
-Exits `0` if verified, `1` if verification fails.
+Exits `0` if verified. If not, it exits `1` and prints `verified=false` with the reason, also for a commit that is not signed. Any other code means that the commit [could not be checked](cli-reference.md#kleya-space-verify-commit).
 
 Commits can be signed while the store is unreachable. Their attestations wait on the host and must reach the store within five minutes of the signing certificate's expiry, which is at most that of the grant. They are uploaded before the next flush. If the daemon stops first, they stay in the [local store](#what-stays-on-a-host) until the Space is mounted again, which can be too late for them to count. A commit without a stored attestation is not verified; sign it again under the current lease.
 

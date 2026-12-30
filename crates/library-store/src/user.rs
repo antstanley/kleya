@@ -295,6 +295,7 @@ impl<'a> UserSet<'a> {
         let files: BTreeSet<String> = next.paths().map(str::to_owned).collect();
         plan.items.extend(conflicts);
         let outcome = outcome_of(old.as_ref(), &next, &plan, request.options.dry_run);
+        let loose_files = plan::loose_files(&store.home, &next)?;
         let (mut attached, mut told) = (old.clone(), Told::default());
         if has_moved && outcome == LibraryOutcome::Unchanged {
             self.store.disk().save(old.as_ref())?;
@@ -315,6 +316,7 @@ impl<'a> UserSet<'a> {
             (attached, told) = installed?;
         }
         let mut report = report(outcome, attached.as_ref(), &plan.items);
+        report.loose_files = loose_files;
         self.store
             .add_needs_here(&mut report, for_library, &allowed, around.search_path);
         let mut used = self.used(report, &harnesses, &resolved);
@@ -386,6 +388,7 @@ impl<'a> UserSet<'a> {
             }
         }
         let mut report = report(LibraryOutcome::Status, Some(&record), &plan.items);
+        report.loose_files = plan::loose_files(&store.home, &record)?;
         let allowed = record.allowed();
         let mut library = None;
         if let Stored::Whole(stored) = store.contents().load(&record.digest)? {

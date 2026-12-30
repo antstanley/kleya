@@ -337,6 +337,7 @@ pub(super) async fn change(
     } else {
         result.print_change()?;
     }
+    result.warn_of_loose_files();
     match &done {
         Some(done) if done.path.is_some() => advice::on_project(done, args.none, &secrets),
         Some(done) => advise(&done.used, &machine, args, &secrets),

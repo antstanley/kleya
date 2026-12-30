@@ -586,7 +586,7 @@ kleya space status <NAME> [--json]
 
 Shows Space name, `space_id`, mount state, mountpoint, online peer count, leased workspaces, what the grant of this host allows (`grant=shared-write` or the names of workspaces) and when it ends, and [what is stored on this host only](spaces.md#what-stays-on-a-host). It needs no running daemon if a local store is kept. In `--json`, `copy` is `null` on a host that mounts the Space. A line of its own says if the Space [has no manifest](troubleshooting.md#there-is-nothing-of-the-space-or-the-space-has-no-manifest).
 
-`store_dir=` is the directory that has the local store. If the [configuration](spaces.md#put-the-local-store-on-another-disk) names another one, `configured_store_dir=` shows it. `--json` always has both as `store_dir` and `configured_store_dir`. If the directory is not there, the command exits `2`.
+`store_dir=` is the directory that has the local store. If the [configuration](spaces.md#put-the-local-store-on-another-disk) names another one, `configured_store_dir=` shows it. `--json` always has both as `store_dir` and `configured_store_dir`. If the directory is not there, the command exits `2`. If the Space is not mounted and nothing of it is kept on this host, it exits `74` and [names the command that mounts it](troubleshooting.md#space-name-is-not-mounted-on-this-host-exit-74).
 
 A line on stderr names each workspace that [has a repository of its own](troubleshooting.md#a-workspace-has-a-repository-of-its-own), whose commits no other host sees. `--json` has `checkouts` in place of that: the branch to begin at (`branch`) and the `workspaces` that are `empty` or have an `own-repository`. It is `null` if the Space is not mounted or `kleya-spaced` is older.
 
@@ -767,7 +767,15 @@ kleya space creds revoke <NAME> [--node <NODE>]
 kleya space verify-commit <NAME> <REV> [--json]
 ```
 
-Checks who signed a commit of Git or `jj`. The Space need not be mounted. Exits `0` if verified, `1` if not verified. `--json` emits `JsonData` (`verified`, `cert_id`, `author`).
+Checks who signed a commit of Git or `jj`. The Space need not be mounted. `--json` emits `JsonData` (`verified`, `cert_id`, `author`, `reason`).
+
+| Exit | Meaning |
+|---|---|
+| `0` | Verified: the commit was signed in this Space, under a grant that counted. `reason` is `null` |
+| `1` | Not verified. stdout has `verified=false reason=<why>`: the commit is not signed, was not signed in this Space, or its signature does not count, for example because its attestation reached the bucket too late. `cert_id` and `author` are `null` |
+| `2` | It could not be checked: `<REV>` or the settings of the Space are not valid, or this machine has no access any more |
+| `3` | There is no such commit in the repository of the mounted Space, or, if it is not mounted, in that of the current directory |
+| `74` | It could not be checked, for example because the bucket does not answer or does not exist |
 
 ### `kleya space sign-commit`
 
@@ -1036,7 +1044,7 @@ Install, update or remove the Library of paired Nodes, one after another. Repeat
 | `--force` | Also overwrite or remove what was changed on the Node since Kleya wrote it. Never anything that Kleya did not write |
 | `--json` | Print `JsonList` |
 
-Each Node gets a row `<node>`, `planned`, `unchanged`, `changed`, `refused` or `failed`, and the name and digest of the Library that it has now, or the reason of a failure. Rows with `create`, `update`, `remove`, `modified`, `missing`, `conflict` (with a reason), `missing-command` and `missing-credential` follow.
+Each Node gets a row `<node>`, `planned`, `unchanged`, `changed`, `refused` or `failed`, and the name and digest of the Library that it has now, or the reason of a failure. Rows with `create`, `update`, `remove`, `modified`, `missing`, `conflict` (with a reason), `missing-command` and `missing-credential` follow. A warning on stderr names an `mcp.json` that [a run of Kiro can ignore](library.md#kiro).
 
 | Exit | Meaning |
 |---|---|
@@ -1075,7 +1083,7 @@ kleya library status [<LIBRARY>] [--here] [--node HANDLE...] [--json]
 
 Shows this machine, the project of the current directory if it has a Library, and every paired Node, or with `--here` only this machine and all its projects, or with `--node` only the named Nodes, as `current`, `outdated`, `drifted`, `unknown`, `none` or `unreachable`, with the rows of `attach` for what is wrong. The row `credentials-until` says when a Node wipes the credentials of its servers. See the [Library Guide](library.md#status). Exits `0` if all are `current` with nothing missing, `74` if one is `unreachable`, and otherwise `1`. A Node without a Library counts only if you name it, and this machine only with `--here`. Without a paired Node, no daemon is started.
 
-`--json` of `use`, `attach`, `detach` and `status` emits items with `place` (`machine`, `project` or `node`), `node` (null except for a Node), `path` (the home directory of this machine or the root of the project, null for a Node), `state` (null for a change that was not made), `report` (null if there is none) and `reason`.
+`--json` of `use`, `attach`, `detach` and `status` emits items with `place` (`machine`, `project` or `node`), `node` (null except for a Node), `path` (the home directory of this machine or the root of the project, null for a Node), `state` (null for a change that was not made), `report` (null if there is none) and `reason`. `report.loose_files` lists each `mcp.json` that a run of Kiro can ignore, below the home directory or the root of the project, or as an absolute path.
 
 ---
 

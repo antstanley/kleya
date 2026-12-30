@@ -51,6 +51,14 @@ const BOOKMARKS: &str = "if(!remote, name.escape_json() ++ \" \" ++ \
 
 /// The setting without which `jj` hides the commits of a ref that is gone.
 const ABANDON_UNREACHABLE: &str = "git.abandon-unreachable-commits";
+/// What `jj` does with the commits of a ref that is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Unreachable {
+    Kept,
+    /// The user has set it so.
+    Hidden,
+}
+
 /// How often it is made if it is not there afterwards. When the user changes settings at the same
 /// moment, one of the two changes can be lost.
 const SETTING_ATTEMPTS: usize = 2;
@@ -834,7 +842,8 @@ impl RepoTools {
     }
 
     /// Have `jj` keep the commits of refs that are gone, in the repository that `workspace` uses.
-    /// A value that the user has set there stays. The inner error says why that is not done.
+    /// A value that the user has set there stays, and is what this returns. The inner error says why
+    /// that is not done.
     ///
     /// This is the one command that finds the settings of the user. It reads only those of the
     /// repository, and commands about settings run no program that these name.
@@ -842,7 +851,7 @@ impl RepoTools {
         &self,
         workspace: &WorkspaceName,
         user: &UserConfig,
-    ) -> Result<std::result::Result<(), String>> {
+    ) -> Result<std::result::Result<Unreachable, String>> {
         let Some(home) = &user.home else {
             return Ok(Err("the home directory of the user is not known".to_owned()));
         };
@@ -852,14 +861,21 @@ impl RepoTools {
             command
         };
         // The user can have changed how values are printed, or have another one on top of it.
-        let shown = ["--include-overridden", "-T", "name ++ \"\\n\""];
+        let shown = [
+            "--include-overridden",
+            "-T",
+            "name ++ \"=\" ++ value ++ \"\\n\"",
+        ];
         for attempt in 0..=SETTING_ATTEMPTS {
             let asked = match self.run_setting(config("list", &shown)).await? {
                 Ok(printed) => printed,
                 Err(reason) => return Ok(Err(reason)),
             };
-            if !asked.trim_ascii().is_empty() {
-                return Ok(Ok(()));
+            let value = asked.trim_ascii().rsplit(|byte| *byte == b'=').next();
+            match value {
+                None | Some(b"") => {}
+                Some(b"false") => return Ok(Ok(Unreachable::Kept)),
+                Some(_) => return Ok(Ok(Unreachable::Hidden)),
             }
             if attempt < SETTING_ATTEMPTS {
                 let mut set = config("set", &[]);

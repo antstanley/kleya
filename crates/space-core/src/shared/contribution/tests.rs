@@ -431,7 +431,12 @@ fn bookmarks_are_added_and_no_commit_is_hidden_by_another() {
 #[test]
 fn a_contribution_is_shown_below_the_name_of_its_workspace() {
     let name = |text: &str| RefName::new(text).unwrap();
-    let long = format!("refs/heads/{}", vec!["d".repeat(200); 5].join("/"));
+    // It has room below `refs/heads/`, but not below the longer name of the place.
+    let long = format!(
+        "refs/heads/{}/{}",
+        vec!["d".repeat(200); 4].join("/"),
+        "d".repeat(206)
+    );
     let branches = BTreeMap::from([
         (name("refs/heads/feat/x"), oid(1)),
         (name("refs/heads/head"), oid(2)),
@@ -444,7 +449,7 @@ fn a_contribution_is_shown_below_the_name_of_its_workspace() {
         .iter()
         .map(|(name, oid)| (name.as_str(), *oid))
         .collect();
-    let dir = "refs/remotes/space/agent-1";
+    let dir = "refs/space/agent-1";
     let expected = [
         (format!("{dir}/feat/x"), oid(1)),
         (format!("{dir}/head"), oid(9)),
