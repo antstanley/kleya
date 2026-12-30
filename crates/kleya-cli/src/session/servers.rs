@@ -1,7 +1,7 @@
 //! Secrets for the MCP servers of a Library: which server gets which, and the packet for a Node.
 
 use super::{
-    delivery::{ask_noded, prepare_to_send},
+    delivery::{ask_noded, prepare_to_send, unreadable, NOT_KNOWN},
     invalid, io, now_unix,
     plan::{Consented, Outgoing, Values},
     variables_of, Result, StoredUse,
@@ -254,10 +254,10 @@ impl Ready {
     /// Send the values. An error means that the Node can have them nevertheless, unless it is the
     /// answer of the Node itself.
     pub(crate) async fn send(self, bus: &mut KleyadBus, binding: &HostBinding) -> Result<Taken> {
-        match ask_noded(bus, binding, &self.request).await? {
+        match ask_noded(bus, binding, &self.request, NOT_KNOWN).await? {
             NodeControlReply::Ok => Ok(Taken::Yes),
             NodeControlReply::Invalid { reason } => Ok(Taken::No(reason)),
-            NodeControlReply::Health { .. } => Err(io("kleya-noded gave another answer")),
+            NodeControlReply::Health { .. } => Err(unreadable(NOT_KNOWN)),
         }
     }
 }

@@ -15,11 +15,11 @@ use crate::{
     node_session::paired,
     output,
     session::{
-        ask_noded, check_takes_secrets, check_ttl, needs_of, AtTerminal, ForServers, Named, Need,
-        Purpose, Receiver, Taken, Terms,
+        ask_noded, check_takes_secrets, check_ttl, needs_of, unreadable, AtTerminal, ForServers,
+        Named, Need, Purpose, Receiver, Taken, Terms, NOT_KNOWN,
     },
 };
-use kleya_core::{util::shell_word, Error, ParsedConfig, Result, SecretName};
+use kleya_core::{util::shell_word, ParsedConfig, Result, SecretName};
 use kleya_ipc::HostBinding;
 use node_core::{
     library::{Library, LibraryReport},
@@ -204,7 +204,7 @@ async fn revoke(
     let binding = paired_node(handle, cli, cfg, cancel).await?;
     let mut bus = Box::pin(open_bus(handle, &binding, cfg, cancel)).await?;
     let request = NodeControlRequest::LibraryCredentialsRevoke {};
-    let asking = Box::pin(ask_noded(&mut bus, &binding, &request));
+    let asking = Box::pin(ask_noded(&mut bus, &binding, &request, NOT_KNOWN));
     match wait_or_cancel(handle, cancel, asking).await? {
         NodeControlReply::Ok => {}
         NodeControlReply::Invalid { reason } => {
@@ -212,11 +212,7 @@ async fn revoke(
                 "the Node did not wipe the credentials: {reason}"
             )))
         }
-        NodeControlReply::Health { .. } => {
-            return Err(Error::Io(std::io::Error::other(
-                "kleya-noded gave another answer",
-            )))
-        }
+        NodeControlReply::Health { .. } => return Err(unreadable(NOT_KNOWN)),
     }
     output::line(format_args!(
         "node '{handle}' has no credentials for its Library any more"

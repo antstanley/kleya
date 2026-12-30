@@ -283,7 +283,9 @@ pub enum LibraryCredsCommand {
     ///
     /// The Node keeps them in memory only, and gives them to programs of `kleya node harness`,
     /// `kleya node terminal` and `kleya connect`.
-    #[command(override_usage = "kleya library creds sync [OPTIONS] <LIBRARY> --node <HANDLE>")]
+    #[command(
+        override_usage = "kleya library creds sync [OPTIONS] <LIBRARY>\n       --node <HANDLE>"
+    )]
     Sync(LibraryCredsSyncArgs),
     /// Wipe the credentials on a Node. Programs that run keep what they got
     Revoke {

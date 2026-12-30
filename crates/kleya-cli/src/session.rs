@@ -14,7 +14,8 @@ mod tool;
 
 pub use consent::{AtTerminal, Consent};
 pub(crate) use delivery::{
-    ask_noded, check_fits, check_takes_secrets, prepare_to_send, say_how_to_go_on, ForRun, Named,
+    ask_noded, check_fits, check_takes_secrets, prepare_to_send, say_how_to_go_on, unreadable,
+    ForRun, Named, NOT_KNOWN,
 };
 pub use kleya_core::secrets::SessionPacket;
 pub use plan::{

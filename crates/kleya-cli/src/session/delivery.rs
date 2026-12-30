@@ -305,12 +305,12 @@ impl<'a> ForRun<'a> {
             id: id.clone(),
             packet: self.authorized.packet,
         };
-        match ask_noded(bus, &self.binding, &request).await? {
+        match ask_noded(bus, &self.binding, &request, NOT_STARTED).await? {
             NodeControlReply::Ok => Ok(id),
             NodeControlReply::Invalid { reason } => Err(io(&format!(
                 "the Node did not take the secrets, and no program was started: {reason}"
             ))),
-            NodeControlReply::Health { .. } => Err(unreadable()),
+            NodeControlReply::Health { .. } => Err(unreadable(NOT_STARTED)),
         }
     }
 }
@@ -322,7 +322,8 @@ pub(crate) async fn check_takes_secrets(bus: &mut KleyadBus, binding: &HostBindi
         return Ok(());
     }
     // An older one says that all is well, whatever it is sent.
-    let answer = ask_noded(bus, binding, &NodeControlRequest::Health {}).await;
+    let request = NodeControlRequest::Health {};
+    let answer = ask_noded(bus, binding, &request, "nothing was sent").await;
     if matches!(answer, Ok(NodeControlReply::Health { .. })) {
         return Ok(());
     }
@@ -332,15 +333,24 @@ pub(crate) async fn check_takes_secrets(bus: &mut KleyadBus, binding: &HostBindi
     )))
 }
 
-fn unreadable() -> Error {
-    io("kleya-noded gave an answer that this kleya cannot read, and what it did is not known")
+/// What follows for a command that starts a program.
+const NOT_STARTED: &str = "no program was started";
+/// What follows if a change was asked for.
+pub(crate) const NOT_KNOWN: &str = "what it did is not known";
+
+pub(crate) fn unreadable(what_follows: &str) -> Error {
+    io(&format!(
+        "kleya-noded gave an answer that this kleya cannot read; {what_follows}"
+    ))
 }
 
-/// Ask the `kleya-noded` of a Node on its control socket.
+/// Ask the `kleya-noded` of a Node on its control socket. `what_follows` is for the error about an
+/// answer that nobody can read.
 pub(crate) async fn ask_noded(
     bus: &mut KleyadBus,
     binding: &HostBinding,
     request: &NodeControlRequest,
+    what_follows: &str,
 ) -> Result<NodeControlReply> {
     // With all its room at the start, because growing leaves copies behind.
     let mut payload = Zeroizing::new(Vec::with_capacity(IPC_FRAME_BYTES_MAX));
@@ -353,11 +363,13 @@ pub(crate) async fn ask_noded(
     };
     match bus.remote_core(binding.clone(), frame).await? {
         CoreFrame::CapabilityControlReply { payload_b64 } => {
-            let reply = B64.decode(payload_b64).map_err(|_| unreadable())?;
-            serde_json::from_slice(&reply).map_err(|_| unreadable())
+            let reply = B64
+                .decode(payload_b64)
+                .map_err(|_| unreadable(what_follows))?;
+            serde_json::from_slice(&reply).map_err(|_| unreadable(what_follows))
         }
         CoreFrame::Error { code, reason } => Err(map_core_error(code, &reason)),
-        _ => Err(unreadable()),
+        _ => Err(unreadable(what_follows)),
     }
 }
 
