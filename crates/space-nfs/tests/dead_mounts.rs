@@ -35,7 +35,7 @@ use std::{
     time::{Duration, Instant},
 };
 #[cfg(target_os = "linux")]
-use support::kernel::{run_ok, text, unmount, Tap};
+use support::kernel::{mount_table, run_ok, text, unmount, Tap};
 use support::{
     kernel::{blocking, can_mount, MountGuard},
     private_dir, space,
@@ -427,6 +427,56 @@ async fn an_error_of_a_dead_mount_does_not_reach_the_next_one_on_its_port() {
 
 /// Where the test below says which mount it has made.
 const KILLED_AT: &str = "KLEYA_TEST_KILLED_AT";
+/// Set if that is no mount of a Space.
+const IS_FOREIGN: &str = "KLEYA_TEST_IS_FOREIGN";
+
+/// A test in a process group of its own, as nextest starts it, that has mounted something.
+struct Doomed {
+    test: Child,
+    group: Pid,
+    mountpoint: PathBuf,
+    /// Its directories for temporary files are in there.
+    _dir: tempfile::TempDir,
+}
+
+impl Doomed {
+    async fn start(is_foreign: bool) -> Self {
+        let dir = private_dir();
+        let said = dir.path().join("mountpoint");
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "is_killed_while_mounted", "--ignored"]);
+        command.env(KILLED_AT, &said).env("TMPDIR", dir.path());
+        if is_foreign {
+            command.env(IS_FOREIGN, "1");
+        }
+        let mut test = command.process_group(0).spawn().unwrap();
+        let group = Pid::from_raw(i32::try_from(test.id()).unwrap());
+        let started = Instant::now();
+        let mountpoint = loop {
+            assert!(started.elapsed() < PATIENCE, "nothing was mounted");
+            assert!(test.try_wait().unwrap().is_none(), "it has ended");
+            match fs::read_to_string(&said) {
+                Ok(at) if at.ends_with('\n') => break PathBuf::from(at.trim_end()),
+                _ => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        };
+        Self {
+            test,
+            group,
+            mountpoint,
+            _dir: dir,
+        }
+    }
+
+    fn kill_the_test(&mut self) {
+        self.test.kill().unwrap();
+        self.test.wait().unwrap();
+    }
+
+    fn kill_the_rest(&self) {
+        killpg(self.group, Signal::SIGKILL).unwrap();
+    }
+}
 
 /// Nextest kills a test that takes too long, and every process that this has started.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -434,37 +484,48 @@ async fn the_mount_of_a_killed_test_is_ended_once_all_its_processes_are_gone() {
     if !can_run() {
         return;
     }
-    let dir = private_dir();
-    let said = dir.path().join("mountpoint");
-    let mut command = Command::new(std::env::current_exe().unwrap());
-    command.args(["--exact", "is_killed_while_mounted", "--ignored"]);
-    command.env(KILLED_AT, &said).env("TMPDIR", dir.path());
-    let mut test = command.process_group(0).spawn().unwrap();
-    let group = Pid::from_raw(i32::try_from(test.id()).unwrap());
-    let started = Instant::now();
-    let mountpoint = loop {
-        assert!(started.elapsed() < PATIENCE, "nothing was mounted");
-        assert!(test.try_wait().unwrap().is_none(), "it has ended");
-        match fs::read_to_string(&said) {
-            Ok(at) if at.ends_with('\n') => break PathBuf::from(at.trim_end()),
-            _ => tokio::time::sleep(Duration::from_millis(50)).await,
-        }
-    };
-    let _guard = MountGuard::new(&mountpoint);
+    let mut doomed = Doomed::start(false).await;
+    let _guard = MountGuard::new(&doomed.mountpoint);
     let name = SpaceName::new(NAME).unwrap();
 
     // Another process of the test may still need the mount.
-    test.kill().unwrap();
-    test.wait().unwrap();
+    doomed.kill_the_test();
     tokio::time::sleep(Duration::from_secs(3)).await;
-    assert!(is_space_left_mounted(&name, &mountpoint).await);
+    assert!(is_space_left_mounted(&name, &doomed.mountpoint).await);
 
-    killpg(group, Signal::SIGKILL).unwrap();
+    doomed.kill_the_rest();
     let started = Instant::now();
-    while is_space_left_mounted(&name, &mountpoint).await {
+    while is_space_left_mounted(&name, &doomed.mountpoint).await {
         assert!(started.elapsed() < PATIENCE, "the mount is left behind");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mount_that_is_none_of_a_space_outlives_a_killed_test() {
+    if !can_run() {
+        return;
+    }
+    let mut doomed = Doomed::start(true).await;
+    doomed.kill_the_test();
+    doomed.kill_the_rest();
+    // The watcher looks once a second.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let is_there = mount_table()
+        .await
+        .contains(doomed.mountpoint.to_str().unwrap());
+    if is_there {
+        run_ok(
+            "sudo",
+            &["-n", "umount", doomed.mountpoint.to_str().unwrap()],
+        )
+        .await;
+    }
+    assert!(
+        is_there,
+        "the watcher has ended a mount that is not of a Space"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -473,10 +534,24 @@ async fn is_killed_while_mounted() {
     let Some(said) = std::env::var_os(KILLED_AT) else {
         return;
     };
-    let served = Served::start().await;
-    served.mount(served.server.address()).await;
+    let is_foreign = std::env::var_os(IS_FOREIGN).is_some();
+    let own = (!is_foreign).then(Served::start);
+    let own = match own {
+        Some(served) => Some(served.await),
+        None => None,
+    };
+    let foreign = private_dir();
+    let _guard = MountGuard::new(foreign.path());
+    let mountpoint = if let Some(served) = &own {
+        served.mount(served.server.address()).await;
+        served.mountpoint.clone()
+    } else {
+        let at = foreign.path().to_str().unwrap();
+        run_ok("sudo", &["-n", "mount", "-t", "tmpfs", "tmpfs", at]).await;
+        foreign.path().to_path_buf()
+    };
     let patience = PATIENCE.as_secs().to_string();
     let mut other = Command::new("sleep").arg(patience).spawn().unwrap();
-    fs::write(said, format!("{}\n", served.mountpoint.display())).unwrap();
+    fs::write(said, format!("{}\n", mountpoint.display())).unwrap();
     blocking(move || other.wait().unwrap()).await;
 }

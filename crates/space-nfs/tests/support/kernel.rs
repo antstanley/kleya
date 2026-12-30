@@ -43,19 +43,25 @@ const FAILED_TEST_LIMIT: Duration = Duration::from_secs(10);
 ///
 /// The test says `done` when it needs nobody. Otherwise its end closes the pipe. Other processes of
 /// the test may go on with the mount or make another one there, so this waits until none of its
-/// group is left. The mountpoint is in a folder that the test has made, so nobody else has one there.
+/// group is left. If it cannot find that out, it leaves the mount alone. The mountpoint is in a
+/// folder that the test has made, so nobody else has one there, and only an NFS mount is ended.
 const WATCH: &str = r#"
 group=$(ps -o pgid= -p "$PPID" | tr -d ' ')
 read -r _ && exit 0
 [ "${group:-0}" -gt 1 ] || exit 0
 seconds=3600
-while kill -0 -- "-$group" 2> /dev/null; do
+while :; do
+    groups=$(ps -A -o pgid=) || exit 0
+    if echo "$groups" | awk -v group="$group" '$1 == group { left = 1 } END { exit left }'; then
+        break
+    fi
     [ "$seconds" -gt 0 ] || exit 0
     seconds=$((seconds - 1))
     sleep 1
 done
 [ -e /proc/self/mountinfo ] || exec /sbin/umount -f "$1"
-device=$(awk -v at="$1" '$5 == at { print $3 }' /proc/self/mountinfo | tail -n 1)
+rows=$(awk -v at="$1" '$5 == at && / - nfs / { print $3 }' /proc/self/mountinfo)
+device=$(echo "$rows" | tail -n 1)
 [ -n "$device" ] || exit 0
 sudo -n sh -c 'echo 1 > "$1"' sh "/sys/fs/nfs/$device/shutdown"
 exec sudo -n umount -f -l "$1"
