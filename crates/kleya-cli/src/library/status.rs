@@ -327,11 +327,15 @@ impl LibraryNodeStatus {
     pub fn warn_of_loose_files(&self) {
         let files = self.report.iter().flat_map(|report| &report.loose_files);
         for file in files {
-            let home = if file.starts_with('/') { "" } else { "~/" };
+            let file = match (self.place, &self.path) {
+                (Place::Project, Some(root)) => format!("{root}/{file}"),
+                _ if file.starts_with('/') => file.clone(),
+                _ => format!("~/{file}"),
+            };
             let place = self.node.as_ref();
             let place = place.map_or_default(|node| format!(" on node '{node}'"));
             output::hint(format_args!(
-                "warning: {home}{file}{place} has a comment, a trailing comma or a byte order \
+                "warning: {file}{place} has a comment, a trailing comma or a byte order \
                  mark, so Kiro CLI ignores all of it with its engine V2, which it uses for \
                  --no-interactive, and starts none of the servers in it. Remove them from the \
                  file, or run Kiro with --v3"

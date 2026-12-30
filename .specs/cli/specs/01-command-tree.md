@@ -263,7 +263,7 @@ kleya library status [<LIBRARY>] [--here] [--node HANDLE...] [--json]
 | A Node did not answer, or a write failed there | `74` |
 | `use`: another command changes the set, or a write failed and the earlier state is back | `74` |
 
-If the `mcp.json` of Kiro is not strict JSON, because of a comment, a trailing comma or a byte order mark, one engine of Kiro ignores all of it and starts none of its servers. The harness has another engine that reads it, so this is neither a conflict nor a part of the state or the exit code. The report names the file in `loose_files`, and `attach`, `use`, `status` and a launch with a Library warn on stderr, with the file and what to do.
+If the `mcp.json` of Kiro is not strict JSON, because of a comment, a trailing comma or a byte order mark, one engine of Kiro ignores all of it and starts none of its servers. The harness has another engine that reads it, so this is neither a conflict nor a part of the state or the exit code. The report names the file in `loose_files`. In a project, where the whole file is that of Kleya, it is `modified` as well, and only `status` warns. Otherwise `attach`, `use`, `status` and a launch with a Library warn on stderr, with the file and what to do.
 
 If Nodes end differently, the first of `74`, `2` and `1` that occurred is the exit code. SIGINT starts no further Node and exits with `130`. With `--json`, stdout then has the Nodes that were done before, if there are any. A Node that has the whole bundle completes the change on its own, and `status` shows the result.
 

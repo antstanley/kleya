@@ -1,7 +1,7 @@
 //! The set of a project, which no program finds in the repository.
 
 use super::{
-    user::{for_all, Machine},
+    user::{for_all, Machine, KIRO},
     *,
 };
 use std::{cell::RefCell, collections::BTreeSet, process::Command, rc::Rc};
@@ -342,6 +342,30 @@ fn a_file_of_the_project_is_never_changed() {
     let refused = project.refused(&one());
     let path = (".codex/config.toml".to_owned(), Some(LibraryCause::Path));
     assert!(refused.contains(&path), "{refused:?}");
+}
+
+#[test]
+fn a_file_that_kiro_can_ignore_is_named_after_an_edit() {
+    let project = Project::new();
+    project.install(&one());
+    let status = || project.status().report;
+    assert_eq!(status().loose_files, [""; 0]);
+    let strict = project.read(KIRO);
+    project.write(KIRO, &format!("// mine\n{strict}"));
+    // OpenCode reads its own with a comment.
+    let opencode = ".opencode/opencode.json";
+    project.write(opencode, &format!("// mine\n{}", project.read(opencode)));
+    let told = status();
+    assert_eq!(told.loose_files, [KIRO]);
+    let modified = [(KIRO, State::Modified), (opencode, State::Modified)];
+    assert_eq!(states(&told), modified);
+    // What no engine reads is not named, nor what belongs to the repository now.
+    project.write(KIRO, "{");
+    assert_eq!(status().loose_files, [""; 0]);
+    project.write(KIRO, "// ours\n{}\n");
+    assert_eq!(status().loose_files, [KIRO]);
+    Git::run(&project.root, &["add", "-f", KIRO]);
+    assert_eq!(status().loose_files, [""; 0]);
 }
 
 #[test]

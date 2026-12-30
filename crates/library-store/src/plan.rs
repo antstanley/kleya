@@ -19,12 +19,12 @@ use kleya_core::{Error, Result};
 use node_core::library::{
     config::{is_strict_json, ConfigFile, Edited, Entry, Fields},
     harness::{
-        may_ignore_loose_json, rival_keys, second_file, ConfigTable, FileSource, Rendered,
-        IGNORE_FILE,
+        may_ignore_loose_json, rival_keys, second_file, ConfigFormat, ConfigTable, FileSource,
+        Rendered, Scope, IGNORE_FILE,
     },
     limits::{LIBRARY_BUNDLE_BYTES_MAX, LIBRARY_CONFIG_BYTES_MAX},
     machine::{directories_to, managed, moved, Managed},
-    Library, LibraryCause, LibraryServerName,
+    HarnessId, Library, LibraryCause, LibraryServerName,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -222,20 +222,41 @@ pub fn loose_files(home: &Home, record: &Record) -> Result<Vec<String>> {
     let mut loose = Vec::new();
     for (path, config) in &record.configs {
         let names = places.names(path).unwrap_or_default();
-        if !names.iter().any(|name| may_ignore_loose_json(name)) {
-            continue;
-        }
-        let Ok(Some(bytes)) = read_config(home, path)? else {
-            continue;
-        };
         let keys: Vec<&str> = config.keys.iter().map(String::as_str).collect();
-        let is_read = ConfigFile::open(Some(&bytes), config.format, &keys).is_ok();
-        if is_read && !is_strict_json(&bytes) {
+        if names.iter().any(|name| may_ignore_loose_json(name))
+            && is_loose(home, path, config.format, &keys)?
+        {
             loose.push(places.shown(path, ""));
         }
     }
     debug_assert!(loose.len() <= record.configs.len());
     Ok(loose)
+}
+
+/// Like [`loose_files`], for a project, whose configuration files are whole files of Kleya.
+/// Somebody can have added a comment since.
+pub fn loose_project_files(home: &Home, record: &Record) -> Result<Vec<String>> {
+    let mut loose = Vec::new();
+    for harness in HarnessId::ALL {
+        let path = harness.servers_file(Scope::Project);
+        if record.files.contains_key(path)
+            && may_ignore_loose_json(path)
+            && is_loose(home, path, ConfigFormat::Jsonc, &["mcpServers"])?
+        {
+            loose.push(path.to_owned());
+        }
+    }
+    debug_assert!(loose.len() <= record.files.len());
+    Ok(loose)
+}
+
+/// Whether Kleya reads the configuration file at `path`, although it is not strict JSON.
+fn is_loose(home: &Home, path: &str, format: ConfigFormat, keys: &[&str]) -> Result<bool> {
+    let Ok(Some(bytes)) = read_config(home, path)? else {
+        return Ok(false);
+    };
+    let is_read = ConfigFile::open(Some(&bytes), format, keys).is_ok();
+    Ok(is_read && !is_strict_json(&bytes))
 }
 
 /// Read a configuration file within its limit.
