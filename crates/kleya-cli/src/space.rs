@@ -39,7 +39,7 @@ use space_core::{
     model::{
         worker::{WorkerLockAuthority, WorkerRequest, WorkerResponse},
         AuthorIdentity, Blake3Digest, GrantRole, IrohEndpointId as SpaceEndpointId, KeyEnvelope,
-        KeyStoreKind, LeaseMode, MountSupport, SiteLabel, SpaceConfig, SpaceGrant,
+        KeyStoreKind, LeaseMode, MountSupport, RefusedWrites, SiteLabel, SpaceConfig, SpaceGrant,
         SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, SpaceName, WorkspaceName,
     },
 };
@@ -80,6 +80,7 @@ mod owner;
 mod place;
 mod quarantine;
 mod recover;
+mod refused;
 mod sign_commit;
 mod silence;
 mod start;
@@ -579,27 +580,35 @@ async fn run_space_ws(
             flush_workspace(&parse_space_name(&name)?, &parse_ws_name(&ws)?, cancel).await
         }
         SpaceWsCommand::Release { name, ws } => {
-            let space_name = parse_space_name(&name)?;
-            let ws_name = parse_ws_name(&ws)?;
-            let request = SpaceIpcRequest::WsRelease {
-                ipc_version: IPC_VERSION_V1,
-                workspace: ws_name.clone(),
-            };
-            let answer = send_local_space_ipc(space_name.as_str(), &request);
-            let goes_on =
-                format!("workspace '{ws_name}' of space '{space_name}' is still being released");
-            let resp = unless_interrupted(answer, goes_on, cancel).await?;
-            expect_space_ok(space_name.as_str(), Some(ws_name.as_str()), resp)?;
-            output::line(format_args!(
-                "released workspace '{ws_name}' in space '{space_name}'"
-            ))?;
-            status::warn_of_local_commits(&space_name, &ws_name, cancel).await;
-            Ok(0)
+            release_workspace(&parse_space_name(&name)?, &parse_ws_name(&ws)?, cancel).await
         }
         SpaceWsCommand::List { name, json } => {
             list_workspaces(&parse_space_name(&name)?, json, cancel).await
         }
     }
+}
+
+async fn release_workspace(
+    space_name: &SpaceName,
+    ws_name: &WorkspaceName,
+    cancel: &CancellationToken,
+) -> Result<i32> {
+    let request = SpaceIpcRequest::WsRelease {
+        ipc_version: IPC_VERSION_V1,
+        workspace: ws_name.clone(),
+    };
+    let answer = send_local_space_ipc(space_name.as_str(), &request);
+    let goes_on = format!("workspace '{ws_name}' of space '{space_name}' is still being released");
+    let resp = unless_interrupted(answer, goes_on, cancel).await?;
+    expect_space_ok(space_name.as_str(), Some(ws_name.as_str()), resp)?;
+    output::line(format_args!(
+        "released workspace '{ws_name}' in space '{space_name}'"
+    ))?;
+    if let Some(status) = status::after_command(space_name, cancel).await {
+        status::warn_of_local_commits(space_name, ws_name, &status);
+        refused::hint_others(space_name, ws_name, &status);
+    }
+    Ok(0)
 }
 
 async fn list_workspaces(
@@ -1138,7 +1147,7 @@ pub(crate) async fn unmount_remote_space(
     };
     let unconfirmed = |reason: String, reachable| RemoteUnmount::Unconfirmed { reason, reachable };
     Some(match answer {
-        Ok(Ok(answer)) => read_unmount_answer(answer),
+        Ok(Ok(answer)) => read_unmount_answer(space, answer),
         // An answer that breaks the protocol is one. The next request may be understood.
         Ok(Err(err)) => unconfirmed(err.to_string(), is_invalid_reply(&err)),
         Err(_) => unconfirmed(format!("no answer within {} s", limit.as_secs()), true),
@@ -1212,7 +1221,7 @@ fn read_node_answer(frame: CoreFrame) -> NodeAnswer {
 }
 
 /// Only `unmounted` from the Space, without unflushed edits, confirms anything.
-fn read_unmount_answer(answer: NodeAnswer) -> RemoteUnmount {
+fn read_unmount_answer(space: &SpaceName, answer: NodeAnswer) -> RemoteUnmount {
     let reason = match answer {
         NodeAnswer::Space(answer) => match *answer {
             SpaceIpcResponse::Unmounted {
@@ -1220,9 +1229,19 @@ fn read_unmount_answer(answer: NodeAnswer) -> RemoteUnmount {
                 durability,
                 stuck_mount: _,
                 lost_writes,
+                refused_writes,
+                refused_writes_left_out,
                 host_files_left,
             } => {
-                unmount::hint_each([lost_writes, host_files::left_note(host_files_left)]);
+                let refused = RefusedWrites {
+                    writes: refused_writes,
+                    left_out: refused_writes_left_out,
+                };
+                unmount::hint_each([
+                    lost_writes,
+                    refused::note(space.as_str(), &refused),
+                    host_files::left_note(host_files_left),
+                ]);
                 match unmount::Kept::new(store_retained, durability) {
                     None => return RemoteUnmount::Confirmed { left: None },
                     Some(kept) if kept.has_every_edit_stored() => {
@@ -1392,7 +1411,10 @@ async fn flush_workspace(
         }
     };
     expect_space_ok(space.as_str(), Some(workspace.as_str()), answer)?;
-    local_copy::warn_of_left_out(space, workspace).await;
+    if let Some(status) = status::after_command(space, cancel).await {
+        local_copy::warn_of_left_out(workspace, &status);
+        refused::hint_others(space, workspace, &status);
+    }
     output::line(format_args!(
         "flushed workspace '{workspace}' in space '{space}'"
     ))?;
@@ -1830,6 +1852,10 @@ mod tests {
         DurabilityStatus, UnpublishedArea, WorkspaceDurability, WorkspaceFlushState,
     };
 
+    fn demo() -> SpaceName {
+        SpaceName::new("demo").unwrap()
+    }
+
     #[tokio::test]
     async fn a_worker_that_a_signal_ends_is_reported_with_the_signal() {
         let dir = tempfile::tempdir().unwrap();
@@ -1897,6 +1923,8 @@ mod tests {
             durability: status,
             stuck_mount: None,
             lost_writes: None,
+            refused_writes: Vec::new(),
+            refused_writes_left_out: 0,
             host_files_left: None,
         }
     }
@@ -1919,7 +1947,7 @@ mod tests {
 
     #[test]
     fn an_unmount_is_confirmed_only_if_every_edit_is_stored() {
-        let read = |answer| read_unmount_answer(NodeAnswer::Space(Box::new(answer)));
+        let read = |answer| read_unmount_answer(&demo(), NodeAnswer::Space(Box::new(answer)));
         let all = read(unmounted(false, Some(DurabilityStatus::default())));
         assert_eq!(all, RemoteUnmount::Confirmed { left: None });
 
@@ -1980,7 +2008,7 @@ mod tests {
             reason: reason.into(),
             reachable: true,
         };
-        let read_unmount_reply = |frame| read_unmount_answer(read_node_answer(frame));
+        let read_unmount_reply = |frame| read_unmount_answer(&demo(), read_node_answer(frame));
         let missing = read_unmount_reply(refused(CoreErrorCode::NotFound));
         assert_eq!(missing, RemoteUnmount::NotAttached);
         // An object that the flush did not find is no sign that the Space is not attached.

@@ -119,9 +119,6 @@ pub const JJ_HEADS_MAX: usize = 16;
 /// for them.
 pub const JJ_SETTING_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Most symbolic links between the name `jj` and its program. Package managers make one or two.
-pub const JJ_LINKS_MAX: usize = 8;
-
 /// Largest `.jj/repo` or `config-id` that is read for that setting (1 KiB). So small a file comes
 /// with its entry, and reading it never waits for the bucket.
 pub const JJ_POINTER_BYTES_MAX: u64 = 1_024;

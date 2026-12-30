@@ -1,10 +1,12 @@
 //! The set of the operator: what `kleya library use` installs for the whole user of this machine.
 
 use crate::{
-    failure, invalid, is_rendered,
+    commands, failure, invalid, is_rendered,
     items::{Finding, Items},
-    needed_variables, outcome_of, outcome_of_removal, plan, private_dir,
-    record::{Record, SetRecord},
+    outcome_of, outcome_of_removal,
+    permissions::{needed, Allowed, Grants, NeededSecret},
+    plan, private_dir,
+    record::Record,
     report,
     resolve::{leads_elsewhere, path_of, resolve, HomeDirectory, Resolved},
     state::State,
@@ -17,7 +19,7 @@ use node_core::library::{
     LibraryServerName,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     path::{Path, PathBuf},
 };
 
@@ -40,6 +42,8 @@ pub struct Request<'a> {
     pub harnesses: Option<&'a [HarnessId]>,
     /// Whether links of the operator are followed.
     pub follow_links: bool,
+    /// The servers that may get secrets. Every other one that needs a credential is left out.
+    pub grants: Option<&'a Grants>,
     /// How the change is made.
     pub options: Options,
 }
@@ -74,8 +78,10 @@ pub struct Used {
     pub outdated: Vec<PathBuf>,
     /// What has moved since the set was installed.
     pub moved: Vec<Moved>,
-    /// Servers that are left out, because they need a credential.
-    pub left_out: Vec<LibraryServerName>,
+    /// Credentials of the servers that are left out for lack of one.
+    pub left_out: Vec<NeededSecret>,
+    /// Credentials that servers of the set may get at each start.
+    pub allowed: Vec<NeededSecret>,
     /// Directories in which an ignore file of Kleya stays, because it hides something.
     pub kept_ignores: Vec<PathBuf>,
     /// Files that Kleya leaves to the repository of the project, which has them now.
@@ -124,10 +130,19 @@ impl Used {
             outdated: Vec::new(),
             moved: Vec::new(),
             left_out: Vec::new(),
+            allowed: Vec::new(),
             kept_ignores: Vec::new(),
             given_up: Vec::new(),
             removed_from_commit: Vec::new(),
         }
+    }
+}
+
+impl Used {
+    /// Say which servers may get secrets, and which are left out for lack of one.
+    pub(crate) fn tell_secrets(&mut self, library: &Library, allowed: &Allowed) {
+        self.left_out = needed(library, &self.harnesses, |name| !allowed.has(name));
+        self.allowed = needed(library, &self.harnesses, |name| allowed.has(name));
     }
 }
 
@@ -249,27 +264,26 @@ impl<'a> UserSet<'a> {
     ) -> Result<Used> {
         let library = request.library;
         let harnesses = chosen(library, request.harnesses)?;
-        let rendered = render_here(library, &self.store.node_paths()?, &harnesses)?;
-        let old = self.settled()?;
+        let mut old = self.settled()?;
+        let for_library = (library, harnesses.as_slice());
+        let dry_run = request.options.dry_run;
+        let allowed = Allowed::new(request.grants, for_library, old.as_ref(), dry_run)?;
+        let receivers = allowed.receivers(self.store.state_path);
+        let paths = self.store.node_paths()?;
+        let rendered = render_here(library, &paths, &harnesses, &receivers)?;
         let resolved = resolve(&self.home(), &harnesses, around)?;
-        let mut old = old;
         let has_moved = request.follow_links
             && self.follow_directories(old.as_mut(), &resolved, around.is_in_space);
         let refused = Self::refused_places(old.as_ref(), &resolved, request.follow_links);
         if let Some((items, blocked_links)) = refused {
             let report = report(LibraryOutcome::Refused, old.as_ref(), &items);
-            let mut used = self.used(report, library, &harnesses, &resolved);
+            let mut used = self.used(report, &harnesses, &resolved);
+            used.tell_secrets(library, &allowed);
             used.blocked_links = blocked_links;
             return Ok(used);
         }
-        let set = SetRecord {
-            source: text(request.source)?,
-            harnesses: harnesses.clone(),
-            places: resolved.to_places(),
-            originals: BTreeMap::new(),
-            ignores: BTreeMap::new(),
-            given_up: BTreeSet::new(),
-        };
+        let source = text(request.source)?;
+        let set = allowed.set(source, &harnesses, resolved.to_places());
         for (_, real) in set.places.iter() {
             let created = old.as_ref().map(|old| old.directories.clone());
             self.store.home.add(real, &created.unwrap_or_default())?;
@@ -304,8 +318,9 @@ impl<'a> UserSet<'a> {
         let mut report = report(outcome, attached.as_ref(), &plan.items);
         report.loose_files = loose_files;
         self.store
-            .add_needs_here(&mut report, library, &harnesses, around.search_path);
-        let mut used = self.used(report, library, &harnesses, &resolved);
+            .add_needs_here(&mut report, for_library, &allowed, around.search_path);
+        let mut used = self.used(report, &harnesses, &resolved);
+        used.tell_secrets(library, &allowed);
         used.outdated = self.paths(&told.outdated);
         used.files = self.paths(&files);
         Ok(used)
@@ -374,20 +389,26 @@ impl<'a> UserSet<'a> {
         }
         let mut report = report(LibraryOutcome::Status, Some(&record), &plan.items);
         report.loose_files = plan::loose_files(&store.home, &record)?;
-        let mut left_out = Vec::new();
-        if let Stored::Whole(library) = store.contents().load(&record.digest)? {
+        let allowed = record.allowed();
+        let mut library = None;
+        if let Stored::Whole(stored) = store.contents().load(&record.digest)? {
+            let receivers = allowed.receivers(store.state_path);
             // A Library that this version refuses is one that it would write differently.
             report.stale = store
                 .node_paths()
-                .and_then(|paths| render_here(&library, &paths, &set.harnesses))
-                .and_then(|rendered| is_rendered(&library, &rendered, &record))
+                .and_then(|paths| render_here(&stored, &paths, &set.harnesses, &receivers))
+                .and_then(|rendered| is_rendered(&stored, &rendered, &record))
                 .map_or(true, |is_rendered| !is_rendered);
-            store.add_needs_here(&mut report, &library, &set.harnesses, around.search_path);
-            left_out = servers_left_out(&library, &set.harnesses);
+            let for_library = (&*stored, set.harnesses.as_slice());
+            store.add_needs_here(&mut report, for_library, &allowed, around.search_path);
+            library = Some(stored);
         }
         let mut used = Used::new(report);
         used.source = Some(PathBuf::from(set.source));
-        (used.harnesses, used.moved, used.left_out) = (set.harnesses, moved, left_out);
+        (used.harnesses, used.moved) = (set.harnesses, moved);
+        if let Some(library) = &library {
+            used.tell_secrets(library, &allowed);
+        }
         Ok(used)
     }
 
@@ -467,13 +488,7 @@ impl<'a> UserSet<'a> {
             .collect()
     }
 
-    fn used(
-        &self,
-        report: LibraryReport,
-        library: &Library,
-        harnesses: &[HarnessId],
-        resolved: &Resolved,
-    ) -> Used {
+    fn used(&self, report: LibraryReport, harnesses: &[HarnessId], resolved: &Resolved) -> Used {
         let mut used = Used::new(report);
         let led = resolved.places.values();
         let led = led.filter(|found| found.link.is_some() || found.variable.is_some());
@@ -481,7 +496,6 @@ impl<'a> UserSet<'a> {
         let led: BTreeSet<_> = led.collect();
         used.led = led.into_iter().collect();
         used.harnesses = harnesses.to_vec();
-        used.left_out = servers_left_out(library, harnesses);
         used
     }
 }
@@ -535,17 +549,16 @@ impl LibraryStore<'_> {
     pub(crate) fn add_needs_here(
         &self,
         report: &mut LibraryReport,
-        library: &Library,
-        harnesses: &[HarnessId],
+        (library, harnesses): (&Library, &[HarnessId]),
+        allowed: &Allowed,
         search_path: &str,
     ) {
         self.add_needs(report, library, search_path);
-        let left_out = servers_left_out(library, harnesses);
-        report
-            .missing_commands
-            .retain(|name| is_for(library, name, harnesses) && !left_out.contains(name));
-        let needed = needed_variables(library, |name| left_out.contains(name));
-        report.credentials_needed = needed.into_iter().collect();
+        report.missing_commands =
+            commands::missing_here(&report.missing_commands, library, harnesses, allowed);
+        let left_out = needed(library, harnesses, |name| !allowed.has(name)).into_iter();
+        let variables: BTreeSet<_> = left_out.map(|one| one.variable).collect();
+        report.credentials_needed = variables.into_iter().collect();
     }
 }
 
@@ -603,16 +616,4 @@ pub(crate) fn is_for(library: &Library, name: &LibraryServerName, harnesses: &[H
     own.unwrap_or_default()
         .iter()
         .any(|harness| harnesses.contains(harness))
-}
-
-/// Servers that these harnesses would get if they did not need a credential.
-pub(crate) fn servers_left_out(
-    library: &Library,
-    harnesses: &[HarnessId],
-) -> Vec<LibraryServerName> {
-    let servers = library.index().servers.iter().filter(|(name, entry)| {
-        let credentials = entry.server.credentials(name);
-        is_for(library, name, harnesses) && credentials.is_ok_and(|all| !all.is_empty())
-    });
-    servers.map(|(name, _)| name.clone()).collect()
 }

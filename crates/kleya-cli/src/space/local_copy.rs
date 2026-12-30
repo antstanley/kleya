@@ -254,12 +254,10 @@ pub(super) fn lines(copy: &LocalCopyStatus) -> Vec<String> {
 }
 
 /// Name what a flush has left out because it is no content of the workspace, for example a socket.
-/// That the daemon does not answer any more is no reason to fail, because the flush is done.
-pub(super) async fn warn_of_left_out(space: &SpaceName, workspace: &WorkspaceName) {
-    let answer = send_local_space_ipc(space.as_str(), &STATUS).await;
-    let Ok(SpaceIpcResponse::Status {
+pub(super) fn warn_of_left_out(workspace: &WorkspaceName, status: &SpaceIpcResponse) {
+    let SpaceIpcResponse::Status {
         copy: Some(copy), ..
-    }) = answer
+    } = status
     else {
         return;
     };

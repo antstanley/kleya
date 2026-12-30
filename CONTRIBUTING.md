@@ -105,7 +105,7 @@ cargo nextest run --workspace
 cargo metadata --locked --format-version 1 > /dev/null
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo llvm-cov nextest --workspace --fail-under-lines 50
+cargo llvm-cov nextest --workspace --fail-under-lines 50 --failure-mode all
 cargo deny check
 
 # Run a single test
@@ -261,7 +261,7 @@ A commit of `main` can therefore show `ci` as cancelled. That is no failure: loo
 | `cargo fmt --check` | Yes |
 | `cargo clippy --workspace --all-targets --all-features -- -D warnings` | Yes |
 | `dist manifest` (lists what a release would publish; fails on a broken `[workspace.metadata.dist]`) | Yes |
-| `cargo llvm-cov nextest --workspace --fail-under-lines 50` (the tests, run once, with coverage) | Yes |
+| `cargo llvm-cov nextest --workspace --fail-under-lines 50 --failure-mode all` (the tests, run once, with coverage) | Yes |
 | `cargo deny check` | Yes |
 | Mount, terminal, Library and `kleyad` tests on macOS 26 (`macos` job; a push to `main` also runs them on macOS 15 and 27) | Yes |
 | Floci integration test (`floci` job) | **No** (continue-on-error; see above) |

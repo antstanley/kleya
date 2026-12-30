@@ -23,7 +23,7 @@ use std::{
     collections::BTreeMap,
     path::Path,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::Duration,
@@ -41,6 +41,8 @@ struct Together {
     chunks: BTreeMap<Blake3Digest, Vec<u8>>,
     needed: usize,
     running: watch::Sender<usize>,
+    /// Whether that many were. A request that wakes up late has to be answered too.
+    reached: AtomicBool,
     running_max: AtomicUsize,
     asked: Mutex<Vec<Blake3Digest>>,
     ended: Notify,
@@ -62,6 +64,7 @@ impl Together {
             chunks: chunks.map(|c| (Blake3Digest::hash(c), c.clone())).collect(),
             needed,
             running: watch::channel(0).0,
+            reached: AtomicBool::new(false),
             running_max: AtomicUsize::new(0),
             asked: Mutex::default(),
             ended: Notify::new(),
@@ -78,10 +81,14 @@ impl ChunkHydrator for Together {
     async fn fetch_chunk(&self, digest: &Blake3Digest, _: &FetchIntent) -> Result<Option<Vec<u8>>> {
         self.asked.lock().unwrap().push(*digest);
         let mut running = self.running.subscribe();
-        self.running.send_modify(|now| *now += 1);
+        self.running.send_modify(|now| {
+            *now += 1;
+            self.running_max.fetch_max(*now, Ordering::SeqCst);
+            self.reached.fetch_or(*now >= self.needed, Ordering::SeqCst);
+        });
         let _running = Running(self);
-        let now = *running.wait_for(|now| *now >= self.needed).await.unwrap();
-        self.running_max.fetch_max(now, Ordering::SeqCst);
+        let is_reached = |_: &usize| self.reached.load(Ordering::SeqCst);
+        drop(running.wait_for(is_reached).await.unwrap());
         tokio::time::sleep(Duration::from_millis(5)).await;
         Ok(self.chunks.get(digest).cloned())
     }

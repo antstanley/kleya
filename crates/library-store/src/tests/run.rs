@@ -1,6 +1,7 @@
 //! A Library for one process, which stays for as long as somebody uses it.
 
 use super::{user::Machine, *};
+use crate::lock::SharedLock;
 use std::process::{Child, Command, Stdio};
 
 const PATH: &str = "/bin:/usr/bin";
@@ -22,7 +23,9 @@ fn with<T>(machine: &Machine, work: impl FnOnce(&Runs<'_>) -> T) -> T {
 
 fn begin(machine: &Machine, id: &str, library: &Library, harness: HarnessId) -> Run {
     with(machine, |runs| {
-        let planned = runs.plan(id, library, harness, true).unwrap();
+        let planned = runs
+            .plan(id, library, (harness, true), None, BTreeSet::new())
+            .unwrap();
         runs.create(&planned, PATH).unwrap()
     })
 }
@@ -52,7 +55,13 @@ fn a_run_has_everything_and_goes_with_its_last_process() {
     let before = machine.snapshot();
     let library = with_plugin(false);
     let planned = with(&machine, |runs| {
-        let planned = runs.plan("a1", &library, HarnessId::ClaudeCode, true);
+        let planned = runs.plan(
+            "a1",
+            &library,
+            (HarnessId::ClaudeCode, true),
+            None,
+            BTreeSet::new(),
+        );
         planned.unwrap().rendered
     });
     assert_eq!(machine.snapshot(), before);
@@ -80,14 +89,20 @@ fn a_run_has_everything_and_goes_with_its_last_process() {
 
     // Before the harness is there, `kleya` alone keeps it.
     assert_eq!(tidy(&machine), ["a1"]);
+    assert!(SharedLock::is_held(&state).unwrap());
     let stranger = program();
     run.share().unwrap();
     let harness = program();
     drop(run);
     assert_eq!(tidy(&machine), ["a1"]);
     for (mut child, left) in [(stranger, vec!["a1"]), (harness, vec![])] {
+        assert!(SharedLock::is_held(&state).unwrap());
         drop(child.stdin.take());
         child.wait().unwrap();
+        // To ask does not take it.
+        for _ in 0..2 {
+            assert_eq!(SharedLock::is_held(&state).unwrap(), !left.is_empty());
+        }
         assert_eq!(tidy(&machine), left);
     }
     assert_eq!(machine.snapshot(), before);
@@ -130,7 +145,13 @@ fn a_run_that_fails_or_only_began_leaves_nothing() {
     let library = first();
     with(&machine, |runs| {
         let planned = runs
-            .plan("d4", &library, HarnessId::ClaudeCode, true)
+            .plan(
+                "d4",
+                &library,
+                (HarnessId::ClaudeCode, true),
+                None,
+                BTreeSet::new(),
+            )
             .unwrap();
         // Something is in the way of a file.
         let state = sets(&machine).join("run/d4");
@@ -164,15 +185,21 @@ fn a_run_says_what_its_servers_lack() {
     });
     let library = library("team", &[], servers);
     let left_out = with(&machine, |runs| {
-        let planned = runs.plan("f6", &library, HarnessId::ClaudeCode, true);
+        let planned = runs.plan(
+            "f6",
+            &library,
+            (HarnessId::ClaudeCode, true),
+            None,
+            BTreeSet::new(),
+        );
         planned.unwrap().left_out()
     });
-    assert_eq!(left_out[0].as_str(), "secret");
+    assert_eq!(left_out[0].server.as_str(), "secret");
     let run = begin(&machine, "f6", &library, HarnessId::ClaudeCode);
     let missing: Vec<_> = run
         .missing_commands
         .iter()
-        .map(LibraryServerName::as_str)
+        .map(node_core::library::LibraryServerName::as_str)
         .collect();
     assert_eq!((left_out.len(), missing), (1, vec!["absent"]));
 }

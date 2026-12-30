@@ -4,7 +4,7 @@ use super::{
     access::INTERRUPTED,
     confirm_on_terminal, map_space_ipc_error, parse_space_name, parse_ws_name,
     place::{self, OLDER_REASON},
-    send_local_space_ipc, utc,
+    refused, send_local_space_ipc, status, utc,
 };
 use crate::{
     caller::Kleya,
@@ -507,7 +507,13 @@ impl Restore {
             }
         };
         match answer {
-            SpaceIpcResponse::QuarantineRestored { report } => self.show(&one.id, &report),
+            SpaceIpcResponse::QuarantineRestored { report } => {
+                let shown = self.show(&one.id, &report);
+                if let Some(status) = status::after_command(&self.space, cancel).await {
+                    refused::hint_others(&self.space, &self.workspace, &status);
+                }
+                shown
+            }
             SpaceIpcResponse::Error { code, reason } => {
                 let workspace = Some(self.workspace.as_str());
                 Err(map_space_ipc_error(

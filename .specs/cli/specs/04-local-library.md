@@ -1,10 +1,10 @@
 # 04 — Library on This Machine
 
-**Status:** Draft · **Date:** 2026-12-29 · **Owner:** Ant Stanley · **Scope:** cli
+**Status:** Draft · **Date:** 2026-12-30 · **Owner:** Ant Stanley · **Scope:** cli
 
-**Read first:** the [Library block](../../changes/2026-12-26-node_library.md#specsnodesspecs06-librarymd-add-new-page) for the manifest, the adapters, ownership, conflicts and interrupted changes. They hold here too, except where this page says otherwise.
+**Read first:** [Library of Skills, MCP Servers and Plugins](../../nodes/specs/06-library.md) for the manifest, the adapters, ownership, conflicts and interrupted changes. They hold here too, except where this page says otherwise.
 
-`kleya library use` installs a Library for the harnesses on the machine where it runs, for the whole user or for one project. It needs only `kleya` and the Library, and `git` for a project in a repository. It reads no cloud setting, asks for no login and starts no daemon. `kleya library run` starts a harness with a Library that only this one process has. Credentials for servers on this machine are [accepted](../../changes/2026-12-27-library_use.md) and not built yet.
+`kleya library use` installs a Library for the harnesses on the machine where it runs, for the whole user or for one project. It needs only `kleya` and the Library, and `git` for a project in a repository. It reads no cloud setting, asks for no login and starts no daemon. `kleya library run` starts a harness with a Library that only this one process has. A server that needs a secret gets it [when it starts](#credentials-for-mcp-servers), and no file has it.
 
 ---
 
@@ -40,11 +40,11 @@ A **set** is what one `use` installed. The user has at most one, and each projec
 |---|---|
 | `~/.config/kleya/in-use/user/` | Set of the user |
 | `~/.config/kleya/in-use/projects/<id>/` | Set of a project. `<id>` is 16 random bytes as hex, made at the first `use` and kept until `use --none` |
-| `~/.config/kleya/in-use/run/<id>/` | What `kleya library run` gives to a harness. It goes when no process uses it any more |
+| `~/.config/kleya/in-use/run/<id>/` | What `kleya library run` gives to a harness, with a record of its own if a server there gets a secret. It goes when no process uses it any more |
 
-Each set of a user or a project has the ownership record, the journal and the stored contents, and that of the user `originals/`. The record also has the path from which the Library was read, the harnesses, and the real path of each directory and file of a harness that a link or variable leads to. For a project, `project.json` beside it has the real path, device, inode and time of creation. It is there before the first file is in the project, and goes last, so that a set which was stopped is found. `in-use/` has a `.gitignore` with `*`, because `~/.config` is a repository for some operators and `originals/` can hold secrets. Directories have mode `0700` and files `0600`, or `0700` for programs. The places are the same on Linux and macOS. `use --none` removes the state, and every directory that `use` created and that is empty then. `in-use/created.json` lists those above the state, so that the last set removes what the first one created.
+Each set of a user or a project has the ownership record, the journal and the stored contents, that of the user `originals/`, and one with a secret also `library/start/`, the empty directory in which its [server starts](#credentials-for-mcp-servers). The record also has the path from which the Library was read, the harnesses, and the real path of each directory and file of a harness that a link or variable leads to. For a project, `project.json` beside it has the real path, device, inode and time of creation. It is there before the first file is in the project, and goes last, so that a set which was stopped is found. `in-use/` has a `.gitignore` with `*`, because `~/.config` is a repository for some operators and `originals/` can hold secrets. Directories have mode `0700` and files `0600`, or `0700` for programs. The places are the same on Linux and macOS. `use --none` removes the state, and every directory that `use` created and that is empty then. `in-use/created.json` lists those above the state, so that the last set removes what the first one created.
 
-**Lock.** A command that changes a set or reads one holds an exclusive `flock` on the home directory itself, and for a project also on its root, in this order. The search of a history comes before the locks, because it can take long. The lock leaves no file and ends with the process. A command waits up to `LIBRARY_LOCK_WAIT_SECONDS` and then exits `74` without a change. So does one on a file system without such locks. `status` takes no lock if there is no state, and creates nothing.
+**Lock.** A command that changes a set or reads one holds an exclusive `flock` on the home directory itself, and for a project also on its root, in this order. The search of a history comes before the locks, because it can take long. The lock leaves no file and ends with the process. A command waits up to `LIBRARY_LOCK_WAIT_SECONDS` and then exits `74` without a change. So does one on a file system without such locks. `status` takes no lock if there is no state, and creates nothing. `use` asks its question about secrets before it takes the lock, so nobody has to wait for the answer. `start-server` takes none, because the record is replaced in one step. For a run, it only looks whether somebody still has the lock of that run.
 
 For a request about a Library, `kleya-noded` takes the lock of its home directory too, so a Node and an operator who share an account exclude each other.
 
@@ -82,7 +82,7 @@ If a variable or a link leads elsewhere at a later command, `status` reports `dr
 
 `kleya-noded` can serve another operator, or the same one, under the same account. Its Library and the set of the user then meet in the same directories. Neither overwrites the other: an item with the same name is the conflict `exists` for the second one, and different names stand side by side. `use --none` never removes what a controller attached, and `detach` never removes what `use` installed.
 
-For `claude-code`, both need the plugin directory `kleya-library`. If both Libraries have servers for it, the second one is refused, and `--harness` can leave `claude-code` out. If the machine settings of the Node manage the configuration file of a harness, that file has changed for `kleya-noded`, and `kleya node configure` is refused until `use --none`.
+For `claude-code`, both need the plugin directory `kleya-library`. If both Libraries have servers for it, the second one is refused, and `--harness` can leave `claude-code` out. If the machine settings of the Node manage the configuration file of a harness, that file has changed for `kleya-noded`, and `kleya node configure` is refused until `use --none`. Secrets [cannot be stored](../../11-credentials-and-sso.md) on a Node, so `use` leaves out the servers that need one there.
 
 ## Projects
 
@@ -151,7 +151,7 @@ A skill that is added to the user later can hide one of a project. `status` in t
 
 **Which harness.** `<HARNESS>` is the name of a program on the `PATH` or its path, and its file name says which harness it is. A relative directory on the `PATH` is skipped, because what it has depends on the project. A harness that is not found, that the Library does not name, or that would get nothing from it, is refused (`2`). `opencode --version` says which version it is. It runs in the current directory, for at most `LIBRARY_HARNESS_VERSION_SECONDS`. Any answer but a version 1 is refused (`2`). OpenCode 2 runs the servers in one background service for all projects, so a set for one process is not possible there. Each other program is added when a check has shown that it reads servers and skills from outside the project.
 
-**What it gets.** The arguments of Kleya stand before those of the operator. For `codex`, the definitions of the servers are arguments, which other users of the machine can see in the process list. They hold no secret. A Library with skills is refused for `codex`, unless `--without-skills` says that this is intended. The option leaves the skills out for the others too. A server that needs a credential is left out, and stderr names it, as it does a server whose program is missing. The harness starts all the same.
+**What it gets.** The arguments of Kleya stand before those of the operator. For `codex`, the definitions of the servers are arguments, which other users of the machine can see in the process list. They hold no secret. A Library with skills is refused for `codex`, unless `--without-skills` says that this is intended. The option leaves the skills out for the others too. A server whose [secret](#credentials-for-mcp-servers) has no source or cannot go to this harness is left out, and stderr names it with the reason, as it does a server whose program is missing. The harness starts all the same.
 
 **The same name twice.** Codex and OpenCode merge two servers of one name field by field. The variables of the other one would then reach the server of the Library, or Codex would not start. `run` therefore reads the configuration files of the user, those of the project from the current directory up to `/`, `~/.opencode/`, `/etc/codex/config.toml`, the file in `OPENCODE_CONFIG`, and that of a profile in the arguments for Codex (`-p`, `--profile`). If a server there has the name of one in the Library and a field that this one does not replace, `run` is refused (`2`). So it is if such a file cannot be read. A server without such a field gives way to that of the Library. The settings in `OPENCODE_CONFIG_CONTENT` count more than those of the Library, so a server of the same name there is always refused. Settings that an organisation manages are not looked at. Claude Code keeps both, because each belongs to its plugin.
 
@@ -159,9 +159,53 @@ A skill that is added to the user later can hide one of a project. `status` in t
 
 **What is left.** The directory of a run has a lock of its own, which `kleya`, the harness and all that the harness starts inherit. So it stays as long as one of these processes runs, also if `kleya` was killed. When the harness has ended, `kleya` removes the directory if nobody uses it any more. Otherwise the next `run`, or the next `use` that is no dry run, does. A failure to remove it is only a warning. The home directory is locked while the files are written or removed, and not while the harness runs. On a file system without locks, `run` is refused (`74`).
 
-## Credentials
+## Credentials for MCP servers
 
-A server that needs a credential is left out, because `kleya` cannot give it one here yet. `use` installs the rest, names the server on stderr and its variables in the rows `missing-credential`, and exits `1`.
+A server of the Library can name a [stored secret](../../11-credentials-and-sso.md). Files hold no secret here either.
+
+**A program that the harness starts.** Its entry starts `kleya library start-server <SET> <SERVER>` in place of the command, and has no variables. `<SET>` is `user`, or the `<id>` of a project or of a run: 32 hexadecimal digits in lower case. `start-server` takes the command, arguments, variables and directory from the stored contents of the set, not from the entry. It checks every byte of these contents against the record, and the server and the names of its secrets against the permission there. Then it reads the secret, as at every start, sets it as the variable that the server's `env` names, for this process only, and replaces itself with the command. Neither the harness nor its other servers get a stored secret into their environment.
+
+`start-server` writes nothing to stdout, which belongs to the server, never asks, and needs neither the configuration of Kleya nor a login. It forbids core dumps before it reads a secret, and removes every variable `KLEYA_MCP_…` that it was given. If something is missing or does not agree, or the Keychain would have to ask, it ends with a message on stderr, and the harness shows a server that did not start.
+
+The entry names `kleya` by the absolute path under which the `PATH` has it, without resolving links, so that an update keeps it valid and a harness that a desktop starts finds it. Entries of the `PATH` that are relative or end in `node_modules/.bin` are skipped, because whoever has the project could replace the program there later. If the `kleya` on the `PATH` is another file than the one that runs, or none is there, it is the path of the one that runs. The record keeps it. If nothing is there any more, `status` lists the server under `missing_commands`.
+
+**Its directory.** A server that gets a secret and has no `cwd` starts in the empty private directory of its set, not in that of the harness. In a project, the files of the repository would otherwise decide what gets the secret: `npx` runs a package from `node_modules` there if name and version match, and an `.npmrc` there can name another registry. This also holds in a folder that the operator has not trusted, because a server of the user starts there too. A server learns the project from the harness, through the roots of MCP. stderr names each server to which this applies. A server of a plugin starts in the root of the plugin, as always. That is a part of the stored contents, which are checked.
+
+**Its `PATH` and the variables of npm.** An empty directory is not enough if `npx` or a script of `npm` has started the harness itself. The environment then has the registry and the directories of that project. `start-server` therefore
+
+- leaves out every entry of the `PATH` that is relative or ends in `node_modules/.bin`, both to find the program and in what the program gets,
+- removes `INIT_CWD`, `NODE_OPTIONS`, `NODE_PATH`, `EDITOR` and every variable that begins with `npm_`, if `npm_command` or `npm_lifecycle_event` shows that npm has set them. A line `node-options` in the `.npmrc` of a project becomes `NODE_OPTIONS`, which can run code in the server,
+- starts the program by its absolute path, and sets `PWD` to its directory.
+
+A registry or `NODE_OPTIONS` that the operator has set in the environment of the shell still counts, except behind `npx`. `~/.npmrc` always counts.
+
+**The question.** `use` asks once for all secrets, before it changes anything:
+
+```text
+These programs on this machine can read and keep these secrets whenever a harness starts them, and each works until its issuer ends it:
+  docs    9c04e7a15d2b8f36  for docs (npx -y @example/docs-mcp@2.1.0)
+  deploy  51be07d3c9a8f264  for deployment-api (./bin/deployment-api)
+Allow this for user library 'team' until it is changed or removed? [y/N]
+```
+
+A refusal, or a missing terminal, changes nothing and exits `10`. A dry run asks nothing, and neither does a `use` that is refused for another reason. After a yes, `kleya` reads each value once, so that macOS can ask for the Keychain here and not at the start of a server.
+
+The permission belongs to one set. It has the names of the secrets and the same digest of the server's whole definition as [an approval](../../nodes/specs/06-library.md#credentials-for-mcp-servers), so `use` asks again only for a server that is new or was changed. If another command changes the set while the question waits, so that a server would get a secret nobody was asked about, `use` changes nothing (`74`). A new value under the same name needs no question. `kleya creds remove` ends the use of the secret at the next start. A server that runs keeps the value.
+
+**What gets no secret from `use`.** A header of an HTTP server, because the harness itself would have to hold the value, and a value that is issued anew, because it needs a person at each start: a preset such as `github` or `aws`, and any other name for which [another source comes before the stored secret](../../11-credentials-and-sso.md). `start-server` never asks such a source. `use` leaves these servers out, and also one whose secret is not stored. It names each with the reason, lists their variables in `credentials_needed`, and exits `1`. Everything else is installed.
+
+**What `run` gives.** `run` asks each time, because its permission ends with the harness:
+
+| Harness | Stored secret for a program | Value that is issued anew, for a program | Header |
+|---|---|---|---|
+| `claude`, `opencode` 1 | Through `start-server`, as above | The harness gets it in the variable that a [Node](../../nodes/specs/06-library.md#credentials-for-mcp-servers) uses. `start-server` gives it to the server under its own name | The harness gets it in such a variable |
+| `codex` | Through `start-server`, as above | The server is left out | The server is left out |
+
+The permission of a run ends with [its last process](#starting-a-harness-without-files). `start-server` looks at the lock of the run, so it refuses also if `kleya` was killed and the files are still there.
+
+What the harness holds, its other servers and tools can read too, and the question says that it is sent to the harness. Before the questions about such values, stderr names what the line of a server does not show, such as its other variables and headers. A run that would be refused anyway asks nothing. If a question is declined, or there is no terminal for it, no program is started (`10`).
+
+**What this protects against.** A secret does not get into a file of a harness, an argument, a log or a repository, and a changed entry does not get it without a question. It is no protection from other programs of the same user. They can start the server, change the ownership record, or on Linux read the stored secret itself. So can every program that a repository makes a harness start. A server without a secret starts in the directory of the harness, and what is said above about `npx` holds for it as for every server that an operator enters by hand.
 
 ## Changing the set while a harness runs
 
@@ -183,11 +227,49 @@ The table follows the documentation of the harnesses. Restart stands where it sa
 
 `kleya library status` prints this machine first, then the project of the current directory if it has a set, then the paired Nodes. `--here` leaves the Nodes out and lists the sets of all projects, by their paths. With `--node`, only the named Nodes are shown. `--here` together with `--node` is refused (`2`). If no Node is paired, or with `--here`, `kleyad` is not started.
 
-The states are those of a Node. The digest is compared with the Library that is named, or else with the one at the recorded path. If that cannot be read, the state is `unknown`. If the set cannot be read, for example because another command has the lock, it is `unreachable`, with the reason. A path that is `tracked` or `hidden` makes a project `drifted`. A project without its directory is `unreachable`, and so is one in a Space that was mounted there later. `none` for this machine counts as a problem for the exit code only with `--here`.
+The [states](../../nodes/specs/06-library.md#status-and-drift) are those of a Node. The digest is compared with the Library that is named, or else with the one at the recorded path. If that cannot be read, the state is `unknown`. If the set cannot be read, for example because another command has the lock, it is `unreachable`, with the reason. A path that is `tracked` or `hidden` makes a project `drifted`. A project without its directory is `unreachable`, and so is one in a Space that was mounted there later. `none` for this machine counts as a problem for the exit code only with `--here`.
+
+For each server with a permission, `status` tries whether its secret can still be read. If not, the variable is in `credentials_needed`, and stderr says that the server cannot start, and why. After an update of `kleya`, macOS can ask for the Keychain again. On a terminal, `status` lets it ask, and otherwise reports it.
+
+## Compared with a Node
+
+| | Node | This machine |
+|---|---|---|
+| Digest, adapters, ownership, journal | Same | Same |
+| `--dry-run`, `--json`, exit codes | Same | Same, and `10` for a refused question |
+| `--force` | Only for what Kleya wrote | Same |
+| Links, moved directories | Refused | Followed with `--follow-links`, or as the variables say |
+| Bytes of a configuration file after removal | Layout can differ | As before, if nobody else changed the file |
+| A write of a harness between the last look and the rename | Lost | Kept, where the file system can exchange two files |
+| Credentials | In memory of `kleya-noded`, until an end | Read at each start, as long as the set is in use |
+| Projects | No | Yes |
+| `default_library` | At a launch | No effect |
+
+## Outside the scope
+
+- Hooks, commands, subagents, rules and every other setting of a harness.
+- Fetching a Library from Git or a registry.
+- Installing or updating harnesses, runtimes and servers.
+- Configuration of `root`, of a managed device or of an organisation, which can overrule a Library.
+- Answers to questions of a harness about trust and tools.
+- Project sets on Nodes, more than one set in one place, and Windows outside WSL.
+- Choosing a set by a file in the project, or on entering a directory.
+
+## Check with real harnesses
+
+[`tools/library-harness-check/credentials.py`](../../../tools/library-harness-check/README.md) checks the secrets on this machine with real harnesses, in a home directory of its own and without a login. Results of 2026-12-30, on Linux arm64:
+
+| Harness | User set | Project set | `run`, program | `run`, header |
+|---|---|---|---|---|
+| Claude Code 2.1.358 | The server gets the secret | The server gets the secret | The server gets the secret | The server gets the secret |
+| Codex 0.180.0 | The server gets the secret | The server gets the secret | The server gets the secret | Left out, as intended |
+| OpenCode 1.19.6 | The server gets the secret | The server gets the secret | The server gets the secret | The server gets the secret |
+
+Each program ran in the empty directory, and the one of the same name in the project was not started. The secret was in no argument of a process, and in no file but the store of secrets and what the test server wrote itself. Nothing of this was run on macOS.
 
 ## Limits
 
-The limits of a Library hold, and these in addition:
+The [limits of a Library](../../nodes/specs/06-library.md#limits) hold, and these in addition:
 
 | Constant | Value | Purpose |
 |---|---|---|
@@ -199,6 +281,8 @@ The limits of a Library hold, and these in addition:
 | `LIBRARY_HARNESS_VERSION_SECONDS` | `10` | Longest wait for `opencode --version` |
 | `LIBRARY_HARNESS_VERSION_BYTES_MAX` | `4_096` | What is read of its answer |
 | `LIBRARY_PROJECTS_MAX` | `256` | Projects with a set. One more is refused (`2`), and the message names `status --here` |
+
+Compile-time assertions: `LIBRARY_LOCK_WAIT_SECONDS < LIBRARY_STATUS_TIMEOUT_SECONDS`, `LIBRARY_LOCK_RETRY_MILLISECONDS < LIBRARY_LOCK_WAIT_SECONDS * 1_000` and `LIBRARY_GITIGNORE_BYTES_MAX < LIBRARY_CONFIG_BYTES_MAX`.
 
 ---
 
@@ -220,6 +304,9 @@ The limits of a Library hold, and these in addition:
 - *An ignore file beside each file.* **Not `.git/info/exclude`.** That file belongs to the user, is shared by all worktrees of a repository, and lies in different places for a worktree and for a workspace of `jj`.
 - *No merge into a project file.* **Conflict instead.** A change in a tracked file is what the operator must never commit by accident.
 - *Never follow a link of a project.* **`--follow-links` is for the user only.** A repository could otherwise choose which file of the operator Kleya writes.
+- *A server with a secret starts outside the project.* **An empty directory, unless `cwd` names one.** A repository that was only cloned could otherwise put its own program in the place of a pinned package and get the secret.
+- *A secret at each start.* **Not in the environment of the harness.** The harness is started without `kleya`, and this way only the one server gets the value.
+- *A permission without an end in time.* **It holds until the set or the server changes.** The programs run on the machine that has the secret anyway, and a question on every day would be answered without reading.
 - *A random name for the set of a project.* **Not a digest of its path.** A moved project keeps it, and a new project at the old path must not meet it.
 - *Refuse a server that a harness would mix.* **Not rename it.** The name is part of what the model sees, and the operator knows which of the two they want.
 - *A lock that the harness inherits.* **Not the process ID of `kleya`.** `kleya` can be killed while the harness goes on, and an ID can be used again.

@@ -3,7 +3,8 @@
 use super::{
     claude_code, codex, copy_skills, opencode,
     project::{opencode as opencode_file, whole_file},
-    servers_of, ConfigFormat, FileSource, NodePaths, Reader, Rendered, RenderedFile, RivalFile,
+    servers_of, ConfigFormat, FileSource, NodePaths, Reader, Receivers, Rendered, RenderedFile,
+    RivalFile,
 };
 use crate::{
     config_invalid,
@@ -91,7 +92,7 @@ pub const fn merged_files(harness: HarnessId) -> MergedFiles {
 }
 
 /// Render a Library for one process of `harness`. `paths` has the state directory of the run. A
-/// server that needs a credential is left out.
+/// server that needs a credential is there only if `receivers` names it.
 ///
 /// # Errors
 ///
@@ -102,6 +103,7 @@ pub fn render_run(
     paths: &NodePaths,
     harness: HarnessId,
     with_skills: bool,
+    receivers: &Receivers,
 ) -> Result<RenderedRun> {
     // First, because no change of the Library or of the options would help.
     if !matches!(
@@ -110,7 +112,7 @@ pub fn render_run(
     ) {
         return Err(not_possible(harness));
     }
-    let servers = servers_of(library, harness, paths, Reader::Here(&[harness]))?;
+    let servers = servers_of(library, harness, paths, Reader::Here(&[harness], receivers))?;
     let has_skills = with_skills && !library.index().skills.is_empty();
     refuse(library, harness, (has_skills, !servers.is_empty()))?;
     let skills_in = |directory: &str| {
@@ -191,7 +193,7 @@ fn refuse(
     if !has_servers && !has_skills {
         return Err(config_invalid(format!(
             "the Library '{}' has nothing for {harness} here: neither a skill nor a server that \
-             needs no credential",
+             can start",
             index.name
         )));
     }

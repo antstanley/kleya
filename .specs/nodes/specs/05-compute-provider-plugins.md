@@ -27,6 +27,8 @@ Compute provisioning for Nodes is implemented by out-of-process Tier 2 plugin bi
 | `enrollment-seal` | Seals a 32-byte base64 secret for `(delivery_key, host_id, nonce, controller, node_endpoint)` | `sealed` |
 | `cancel` | Requests immediate abort of an in-flight `wait-running`, `setup-step` or API poll before EOF teardown | `ok` |
 
+`kleya` runs a plugin with its own environment, except for `enrollment-seal`: that one comes from `kleyad`, whose environment has only [some variables](../../11-credentials-and-sso.md#environment-of-a-daemon), of those for a cloud provider only the ones for AWS. A plugin for another provider has to find its login for this method in files below `HOME` or in a key store, or name what is missing in its error.
+
 On SIGINT, `kleya` writes `cancel`, waits up to 2 seconds for graceful exit, then closes stdin and terminates the child. If that interrupts a launch that is not a dry run, or a termination, stderr says that it may have happened all the same and how to look for it.
 
 The `name` of a `list` request selects the Nodes with exactly that name and is no pattern. `kleya` leaves out every other Node of the answer. `describe` answers `not-found` or `config-invalid` for what is not the ID of a Node, and `kleya` then [looks for a name](../../06-launch-and-connect.md#handle-resolution-connect-node-terminate). After any other error it does not. An answer about another Node to `wait-running` is `Io` (74).

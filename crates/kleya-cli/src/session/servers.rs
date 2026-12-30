@@ -19,24 +19,10 @@ use node_core::{
     },
     NodeControlReply, NodeControlRequest,
 };
-use std::{collections::BTreeMap, ffi::OsString, io::Write};
-use tokio::process::Command;
+use std::{collections::BTreeMap, io::Write};
 
-/// Keep the credentials for MCP servers, which a harness or shell on a Node has in its
-/// environment, from `daemon`. It outlives both, and also the end of the credentials.
-pub(crate) fn withhold_from(daemon: &mut Command) {
-    withhold(daemon, std::env::vars_os().map(|(name, _)| name));
-}
-
-fn withhold(daemon: &mut Command, inherited: impl Iterator<Item = OsString>) {
-    for name in inherited {
-        if name.to_str().is_some_and(is_for_a_server) {
-            daemon.env_remove(name);
-        }
-    }
-}
-
-fn is_for_a_server(name: &str) -> bool {
+/// Whether the variable `name` has a credential for an MCP server.
+pub(crate) fn is_for_a_server(name: &str) -> bool {
     LibraryVariable::new(name).is_ok()
 }
 
@@ -63,8 +49,19 @@ pub struct Need<'a> {
 /// Returns [`Error::ConfigInvalid`] for a variable that its preset never has, so that nobody is
 /// asked in vain.
 pub(crate) fn needs_of(library: &Library) -> Result<Vec<Need<'_>>> {
+    needs_of_some(library, |_, _| true)
+}
+
+/// [`needs_of`] for the servers that `is_wanted` names.
+pub(crate) fn needs_of_some(
+    library: &Library,
+    is_wanted: impl Fn(&LibraryServerName, &LibraryServer) -> bool,
+) -> Result<Vec<Need<'_>>> {
     let mut needs = Vec::new();
     for (name, entry) in &library.index().servers {
+        if !is_wanted(name, &entry.server) {
+            continue;
+        }
         let credentials = entry.server.credentials(name)?;
         if credentials.is_empty() {
             continue;
@@ -158,6 +155,14 @@ impl Need<'_> {
         &self.credential.source.credential
     }
 
+    pub(crate) const fn server_name(&self) -> &LibraryServerName {
+        self.name
+    }
+
+    pub(crate) const fn digest(&self) -> &Blake3Digest {
+        &self.digest
+    }
+
     /// The server, as in `docs (https://mcp.example.com/docs)`.
     pub(crate) fn server(&self) -> String {
         format!("{} ({})", self.name, self.shown)
@@ -223,8 +228,12 @@ pub(crate) fn table_of_servers<'s>(
 /// shows.
 pub(crate) fn rest_of_servers(secrets: &[SecretInfo], needs: &[Need<'_>]) -> Vec<String> {
     let is_named = |need: &&Need<'_>| secrets.iter().any(|it| it.name == *need.secret());
-    let own = needs.iter().filter(is_named);
-    let own = own.filter(|need| !need.rest.is_empty());
+    rest_of_needs(needs.iter().filter(is_named))
+}
+
+/// One line for each server of `needs` that has more than its command line or URL.
+pub(crate) fn rest_of_needs<'n>(needs: impl Iterator<Item = &'n Need<'n>>) -> Vec<String> {
+    let own = needs.filter(|need| !need.rest.is_empty());
     let mut rows: Vec<String> = own
         .map(|need| format!("  {} has {}", need.name, need.rest.join(", ")))
         .collect();
@@ -300,6 +309,18 @@ impl<'a> ForServers<'a> {
             copy_hours: consented.copy_hours(),
             to,
         })
+    }
+
+    /// The values for a harness that this command starts right after that.
+    pub(crate) fn for_harness(self) -> Result<LibraryPacket> {
+        let outgoing = Outgoing {
+            stored: &self.stored,
+            servers: Some(self.to),
+            copy_hours: self.copy_hours,
+            expires: self.packet.expires,
+        };
+        prepare_to_send(self.store, None, &outgoing, None)?;
+        Ok(self.packet)
     }
 
     /// Take the last steps before the values leave this machine: their size, the trust in the
@@ -419,15 +440,6 @@ pub(super) mod tests {
             "command": "sh", "args": [argument],
             "env": {"ISSUES_TOKEN": {"credential": "github"}},
         }}))
-    }
-
-    #[test]
-    fn a_daemon_gets_every_variable_but_those_of_servers() {
-        let mut daemon = Command::new("kleyad");
-        let names = ["PATH", "KLEYA_MCP_DOCS__TOKEN", "KLEYA_RUNTIME_DIR"];
-        withhold(&mut daemon, names.into_iter().map(OsString::from));
-        let removed: Vec<_> = daemon.as_std().get_envs().collect();
-        assert_eq!(removed, [("KLEYA_MCP_DOCS__TOKEN".as_ref(), None)]);
     }
 
     #[test]

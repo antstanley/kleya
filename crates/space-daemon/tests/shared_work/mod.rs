@@ -23,6 +23,7 @@ mod parts;
 mod passed_on;
 mod publication;
 mod quarantines;
+mod refused_git;
 mod replaced;
 mod tapped;
 mod unmounts;
