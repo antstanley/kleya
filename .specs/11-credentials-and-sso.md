@@ -1,6 +1,6 @@
 # 11 — Credentials and SSO
 
-**Status:** Draft · **Date:** 2026-12-26 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-30 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 Kleya separates interactive operator session grants from cloud compute provisioning credentials. Authentication, browser login, and account selection remain outside Kleya in the operator's external tooling.
 
@@ -285,24 +285,39 @@ AWS profile, region, STS account verification, and the checks of the enrollment 
 
 ## Browser-based login
 
-Authentication stays outside Kleya for AWS and all future providers (on 2026-05-19 the operator withdrew `kleya sso login` / `logout` / `status`). `kleya-node-aws` enables native `aws login` (`LoginCredentialsProvider`) and `aws sso login` cached sessions through `aws-config`; `kleya-auth-aws` consumes cached IAM Identity Center sessions via `aws-config`'s `sso` feature. Kleya does not initiate device authorization, open a browser, manage its own token cache, or expose a login-specific exit code. The only secrets of the operator that it keeps are the [stored ones](#stored-secrets), which the operator pastes and Kleya neither obtains nor renews.
+Authentication stays outside Kleya for AWS and all future providers (on 2026-05-19 the operator withdrew `kleya sso login` / `logout` / `status`). `kleya-node-aws` enables native `aws login` (`LoginCredentialsProvider`) and `aws sso login` cached sessions through `aws-config`; `kleya-auth-aws` consumes cached IAM Identity Center sessions via `aws-config`'s `sso` feature. Kleya does not initiate device authorization, open a browser, manage its own token cache, or expose a login-specific exit code. It only takes care that its programs do not [damage the file](#the-file-with-the-aws-login) that the AWS tools share. The only secrets of the operator that it keeps are the [stored ones](#stored-secrets), which the operator pastes and Kleya neither obtains nor renews.
+
+## The file with the AWS login
+
+`aws sso login` keeps the login in `~/.aws/sso/cache/<hash>.json`. The AWS CLI and every SDK renew it there, and they write the file in place. Two of them at the same moment can leave the end of one text behind the other. This applies to a profile with an `[sso-session]`. A login without one is never renewed, and one that is not there needs no care: without the file, a program takes no lock.
+
+**One at a time.** Before `kleya`, `kleya-node-aws` or `kleya-spaced` asks the SDK for the credentials of such a profile, it reads the file. If that is whole and the login lasts for more than `AWS_LOGIN_RENEW_SECONDS` (600), the SDK will not renew it, and the program takes no lock. Many commands at once therefore do not wait for each other. Otherwise the program takes an exclusive lock on `kleya.lock` in the same directory, reads the file again, and holds the lock until the SDK has answered, unless the login has been renewed meanwhile. The first one renews the login. The next one finds the renewed login in the file and writes nothing. A program waits at most `AWS_LOGIN_LOCK_SECONDS` (5) for the lock and then goes on without it, so that one that hangs does not stop the others. It also goes on without it if the lock file cannot be made, and never creates the directory. In `kleya-node-aws` and `kleya-spaced`, lock, repair and request together may take `AWS_CREDENTIALS_SECONDS` (30).
+
+**Repair.** The AWS CLI and other programs do not know the lock. So a program also takes the lock if the file is damaged, looks at it before it asks the SDK, and again afterwards. If the SDK has failed and the file was repaired or written anew meanwhile, the program asks once more: the SDK can have read the moment in which the file was empty. The file is damaged if it does not hold exactly one JSON object. Then the program waits `AWS_LOGIN_RECHECK_MS` (200), because another one may be writing, and reads it again. If the text is the same as before and begins with a whole object that has `accessToken` and `expiresAt`, the program writes that object to a new file beside it with mode `0600`, syncs it, looks once more that the damaged one has not changed, and renames the new file over it. One line on stderr or in the log says that this was done. It names the file and nothing of its content.
+
+**Damaged for good.** If the file is still not one JSON object, for example because it is empty or was cut off, nothing is changed. The command fails, says that the file with the AWS login is damaged, names it, and names `aws sso login --sso-session NAME`, which replaces it.
+
+**Bounds.** A file of more than `AWS_LOGIN_BYTES_MAX` (64 KiB), a link and a file of another user are neither read for this nor repaired. The SDK then does what it would have done.
 
 ## Failure surface
 
-Failed auth or provisioning provider calls surface as [Adapter or PluginFailed](07-error-model.md) (status 70), invalid selectors or mismatched identities as `ConfigInvalid` (2), consent that was refused, or that nobody could give and no [approval](#approval-in-advance) replaces, as `UserAborted` (10), and helper spawn/timeout/I/O failures, helper output over the 128 KiB limit, and an external provider's reply that is not the expected JSON record as `Io` (74).
+Failed auth or provisioning provider calls surface as [Adapter or PluginFailed](07-error-model.md) (status 70), invalid selectors, mismatched identities or a [damaged login](#the-file-with-the-aws-login) of a session as `ConfigInvalid` (2), consent that was refused, or that nobody could give and no [approval](#approval-in-advance) replaces, as `UserAborted` (10), and helper spawn/timeout/I/O failures, helper output over the 128 KiB limit, and an external provider's reply that is not the expected JSON record as `Io` (74).
 
 ## Assumptions and open questions
 
 **Assumptions**
 
 - The selected external auth tool or SDK environment supplies valid cached sessions and permissions for the requested operation.
+- The object at the start of a damaged file is a login that AWS has issued, because each program writes only what it was given. If it has ended already, the SDK renews it or asks for a new login as usual.
+- The AWS CLI and other SDKs go on writing in place. A lock that they respect does not exist, so Kleya's programs lock among themselves and repair what the others do.
 
 **Decisions**
 
 - *Credential ownership.* **Enable native session consumption only, with exceptions.** External tools and SDK chains handle login and refresh while Kleya enforces explicit consent and scoping. The exceptions are the secrets that the operator stores, because subscriptions of coding agents, registries and many other services offer no session that a tool could hand over.
 - *Approval in advance.* **By secret and value, for all Nodes that this machine launched, with an end.** Naming single Nodes would not help, because the Node that replaces a lost one has no name yet. The enrollment `secret` in the binding is what tells a launched Node from any other machine.
+- *A lock beside the file with the AWS login.* **In the directory of the AWS tools, only for a login that ends soon, and for five seconds at most.** Every program of Kleya that uses the file then finds the same lock, many launches at once do not wait for each other, and one program that hangs stops nobody.
 - *Isolate `kleya-auth-aws` from `kleya-node-aws`.* **Link only AWS SSO + STS inside `kleya` while keeping EC2/SSM/IAM/KMS inside `kleya-node-aws`.** Prevents operator CLI installs from pulling in compute provisioning SDKs.
 
 **Open questions**
 
-- (None at this stage.)
+- *Should the login of `aws login` be handled like that of `aws sso login`?* The SDK writes its file, in `~/.aws/login/cache`, in place too. It has another form, in which `accessToken` is an object, and nobody has reported a damaged one. **Recommendation:** yes, in a change of its own.

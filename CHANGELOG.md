@@ -32,6 +32,8 @@
 
 ### Credentials
 
+- **Kleya's programs no longer damage your AWS login.** The AWS CLI and every AWS SDK renew the login of `aws sso login` in one shared file, and two at the same moment could leave it unreadable. `kleya`, `kleya-node-aws` and `kleya-spaced` now take turns, and repair the file if another program has damaged it and the login is still in it. Update them together.
+- **A damaged AWS login is named as such.** If the file cannot be repaired, the message is `the file with the AWS login is damaged`, with the command that helps. Before, `kleya-spaced` said `there are no AWS credentials`. See [Troubleshooting](docs/troubleshooting.md#the-file-with-the-aws-login-is-damaged).
 - **`kleya creds approve` says what hides a stored secret.** If a plugin `kleya-auth-<name>` or a binding in `[credentials]` supplies the credential, the message names it and where it is, and says what to do to use the stored secret. `kleya creds store` and `status` say the same. Which of them is used has not changed.
 
 ### Library

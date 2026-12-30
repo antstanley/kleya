@@ -1,6 +1,6 @@
 # Change: Keep the file with the AWS login whole
 
-**Status:** Proposed · **Date:** 2026-12-30 · **Owner:** kleya maintainers · **Target:** [`11-credentials-and-sso.md`](../11-credentials-and-sso.md), [`spaces/specs/06-ipc-and-daemon.md`](../spaces/specs/06-ipc-and-daemon.md), `kleya-core`, `kleya-auth-aws`, `kleya-node-aws`, `space-s3`
+**Status:** Merged · **Merged:** 2026-12-30 · **Date:** 2026-12-30 · **Owner:** kleya maintainers · **Target:** [`11-credentials-and-sso.md`](../../11-credentials-and-sso.md), [`spaces/specs/06-ipc-and-daemon.md`](../../spaces/specs/06-ipc-and-daemon.md), `kleya-core`, `kleya-auth-aws`, `kleya-node-aws`, `space-s3`
 
 `kleya`, `kleya-node-aws` and `kleya-spaced` will renew an AWS IAM Identity Center login one at a time, so that they no longer damage the file in which it is kept. If another program has damaged the file in the usual way, they repair it. If that is not possible, the message says that the file is damaged, and no longer that there are no credentials.
 
@@ -28,11 +28,11 @@ Real programs write once an hour and not all the time, so this is rare. But a ma
 
 | Page | Change |
 |---|---|
-| [`11-credentials-and-sso.md`](../11-credentials-and-sso.md) | New section "The file with the AWS login". "Browser-based login" refers to it |
-| [`spaces/specs/06-ipc-and-daemon.md`](../spaces/specs/06-ipc-and-daemon.md) | A sixth reason why the bucket cannot be used |
-| [`08-testing.md`](../08-testing.md) | A test with several processes |
+| [`11-credentials-and-sso.md`](../../11-credentials-and-sso.md) | New section "The file with the AWS login". "Browser-based login" refers to it |
+| [`spaces/specs/06-ipc-and-daemon.md`](../../spaces/specs/06-ipc-and-daemon.md) | A sixth reason why the bucket cannot be used |
+| [`08-testing.md`](../../08-testing.md) | A test with several processes |
 
-User documentation in the same delivery: [`docs/troubleshooting.md`](../../docs/troubleshooting.md) and [`skills/using-kleya/SKILL.md`](../../skills/using-kleya/SKILL.md).
+User documentation in the same delivery: [`docs/troubleshooting.md`](../../../docs/troubleshooting.md) and [`skills/using-kleya/SKILL.md`](../../../skills/using-kleya/SKILL.md).
 
 ---
 
@@ -48,7 +48,7 @@ User documentation in the same delivery: [`docs/troubleshooting.md`](../../docs/
 >
 > **Repair.** The AWS CLI and other programs do not know the lock. So a program also takes the lock if the file is damaged, looks at it before it asks the SDK, and again afterwards. If the SDK has failed and the file was repaired or written anew meanwhile, the program asks once more: the SDK can have read the moment in which the file was empty. The file is damaged if it does not hold exactly one JSON object. Then the program waits `AWS_LOGIN_RECHECK_MS` (200), because another one may be writing, and reads it again. If the text is the same as before and begins with a whole object that has `accessToken` and `expiresAt`, the program writes that object to a new file beside it with mode `0600`, syncs it, looks once more that the damaged one has not changed, and renames the new file over it. One line on stderr or in the log says that this was done. It names the file and nothing of its content.
 >
-> **Damaged for good.** If the file is still not one JSON object, for example because it is empty or was cut off, nothing is changed. The command fails, says that the file with the AWS login is damaged, names it, and names `aws sso login --sso-session NAME`.
+> **Damaged for good.** If the file is still not one JSON object, for example because it is empty or was cut off, nothing is changed. The command fails, says that the file with the AWS login is damaged, names it, and names `aws sso login --sso-session NAME`, which replaces it.
 >
 > **Bounds.** A file of more than `AWS_LOGIN_BYTES_MAX` (64 KiB), a link and a file of another user are neither read for this nor repaired. The SDK then does what it would have done.
 
@@ -60,7 +60,7 @@ Current text:
 
 Becomes:
 
-> Kleya does not initiate device authorization, open a browser, manage its own token cache, or expose a login-specific exit code. It only takes care that its programs do not [damage the file](../11-credentials-and-sso.md#the-file-with-the-aws-login) that the AWS tools share.
+> Kleya does not initiate device authorization, open a browser, manage its own token cache, or expose a login-specific exit code. It only takes care that its programs do not [damage the file](../../11-credentials-and-sso.md#the-file-with-the-aws-login) that the AWS tools share.
 
 ### `.specs/spaces/specs/06-ipc-and-daemon.md` → kleya space command mapping (Modify)
 
@@ -70,7 +70,7 @@ Current text:
 
 Becomes:
 
-> An error of the store names one of six reasons (`StoreBarrier`): `the AWS login has expired`, `the file with the AWS login is damaged`, `there are no AWS credentials`, `the clock of this host is wrong`, `the store refuses access`, or `the store cannot be reached`, which also stands for the service that gives the credentials. The first three are followed by what helps. The second names the file, and `kleya-spaced` has already tried to [repair it](../11-credentials-and-sso.md#the-file-with-the-aws-login).
+> An error of the store names one of six reasons (`StoreBarrier`): `the AWS login has expired`, `the file with the AWS login is damaged`, `there are no AWS credentials`, `the clock of this host is wrong`, `the store refuses access`, or `the store cannot be reached`, which also stands for the service that gives the credentials. The first three are followed by what helps. The second names the file, and `kleya-spaced` has already tried to [repair it](../../11-credentials-and-sso.md#the-file-with-the-aws-login).
 
 The same paragraph then says `fails for one of the six` in place of `fails for one of the five`. `needs_login` is true for the new reason, so `kleya status` prints what helps, as for the other two.
 
@@ -93,7 +93,7 @@ None. `StoreBarrier` is a text in an error and not a wire type.
 - `save_cached_token` in `src/sso/cache.rs` of `aws-config` ends in `write_with_permissions` of `aws-types`, which opens with `truncate(true)` and calls `write_all`. `JSONFileCache.__setitem__` of the AWS CLI opens without truncation, then calls `truncate()` and `write()`. The version of `aws-config` in `Cargo.lock` has to be checked again when this is built. If it replaces the file by then, the lock is still useful for one request instead of many, and the repair because of the AWS CLI.
 - `resolve_token` of the SDK reads the file each time its own copy is about to end. A program that waited for the lock therefore sees the login that another one has renewed.
 - `aws-config` cannot be given another way to write: `Fs` has only the real file system and fakes for tests.
-- `space-s3` takes the credentials from `aws_config::defaults` in [`store.rs`](../../crates/space-s3/src/store.rs), `kleya-node-aws` in [`client.rs`](../../crates/kleya-node-aws/src/client.rs), and `kleya-auth-aws` from `SsoCredentialsProvider` in [`lib.rs`](../../crates/kleya-auth-aws/src/lib.rs). Each can put a provider around that, which locks, looks, asks and looks again.
+- `space-s3` takes the credentials from `aws_config::defaults` in [`store.rs`](../../../crates/space-s3/src/store.rs), `kleya-node-aws` in [`client.rs`](../../../crates/kleya-node-aws/src/client.rs), and `kleya-auth-aws` from `SsoCredentialsProvider` in [`lib.rs`](../../../crates/kleya-auth-aws/src/lib.rs). Each can put a provider around that, which locks, looks, asks and looks again.
 - `space-s3` enables the `sso` feature only for its tests. The released `kleya-spaced` has it because the programs are built together.
 
 ### Shape
@@ -101,7 +101,7 @@ None. `StoreBarrier` is a text in an error and not a wire type.
 - The part without an SDK is in `kleya-core`, which all three use already: the path of the file, the lock, the check and the repair. It has no dependency on AWS. The name of the file is the SHA-1 of the name of the session, as AWS has chosen it. That is a file name and protects nothing.
 - `kleya-core` needs a crate for SHA-1. Several versions are in `Cargo.lock` already.
 - The home directory is the one that the SDK takes, from the environment first.
-- `space-s3` already finds the `[sso-session]` that a profile depends on, also through `source_profile`, in [`login.rs`](../../crates/space-s3/src/login.rs). `kleya-node-aws` needs the same and must not depend on `space-s3`. So this walk moves to `kleya-core`, as a function that is given a way to look up a key of a profile.
+- `space-s3` already finds the `[sso-session]` that a profile depends on, also through `source_profile`, in [`login.rs`](../../../crates/space-s3/src/login.rs). `kleya-node-aws` needs the same and must not depend on `space-s3`. So this walk moves to `kleya-core`, as a function that is given a way to look up a key of a profile.
 - The limits are in `limits.rs` of `kleya-core`, with the pause between two attempts to take the lock (`AWS_LOGIN_LOCK_POLL_MS`). Assertions: `AWS_LOGIN_RENEW_SECONDS` is more than the 5 minutes before the end at which the SDK renews a login, and `AWS_CREDENTIALS_SECONDS` is more than the time for the lock, the pause before a repair and what the SDK takes for its own attempts (`AWS_SDK_CREDENTIALS_SECONDS`).
 - The SDK gives a provider as long as all its attempts can take at worst (`pessimistic_load_timeout` in the lazy identity cache of `aws-smithy-runtime` 1.17.1): 21.6 s with three attempts, and 6.2 s if `AWS_MAX_ATTEMPTS` is 1. Earlier versions gave it 5 s. A program that waited for the lock could be cut off and say `the store cannot be reached`. `space-s3` and `kleya-node-aws` therefore set the time of that cache to `AWS_CREDENTIALS_SECONDS`, for a profile with an `[sso-session]` only. `kleya-auth-aws` asks its provider directly and has no such limit; `kleya` ends it after 32 s.
 - `kleya` discards the log of the thread in which it asks for a session login, because the SDK could write secrets there. So `kleya-core` does not log a repair itself, but calls a function of the program that asks.
