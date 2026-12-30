@@ -56,7 +56,8 @@ Nothing can be created in the mount root and in `ws/` either (`NFS3ERR_ROFS`). T
 
 - The server makes it in the transaction of the `MKDIR3` that creates `repo/.git/worktrees/<ws>/`, so it is there before `git worktree add` goes on. A pass that runs later would come after the first `jj` command of a script.
 - A takeover of a workspace makes it with the worktree, and a mount makes it in every worktree that lacks it. Whatever else is at that path stays as it is.
-- It is no edit, and no snapshot has it. A [local copy](08-local-copy.md) has it on the disk like the rest of the worktree. A file of the user there moves with the workspace, like the other state of a worktree.
+- It is no edit, and no snapshot has it. A file of the user there moves with the workspace, like the other state of a worktree. A program that writes through the link changes the file of the repository, and so the ignored names of all worktrees on this host.
+- A [local copy](08-local-copy.md) has it on the disk in a worktree that came from the store, and after a crash the daemon takes it for the one of the store if its target is the same. A worktree that Git makes in the copy has none until the next takeover or mount, because the daemon does not serve these files. [`jj` is not for copies](08-local-copy.md#jj).
 - `kleya-spaced` does not set `snapshot.auto-track` of `jj` for this. That setting belongs to the user, a program would come too late with it, and Git does not read it.
 
 **Without a mount.** A host with a [local copy](08-local-copy.md) has `repo/.git/` and its leased workspaces as ordinary files, and nothing else of the Space. So programs there can neither take nor see claims. Commits of other hosts reach its disk by [rules of their own](08-local-copy.md#git), and so do the branches that [come with a workspace](08-local-copy.md#copying-in).
