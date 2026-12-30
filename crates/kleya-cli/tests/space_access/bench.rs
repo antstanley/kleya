@@ -21,8 +21,9 @@ use space_core::{
     merkle::empty_workspace_digest,
     model::{
         worker::{WorkerRequest, WorkerResponse},
-        GrantRole, IrohEndpointId, KeyEnvelope, KeyId, LeaseMode, MountSupport, SiteLabel,
-        SpaceConfig, SpaceGrant, SpaceIpcResponse, VcsMode, WorkspaceLease, WorkspaceName,
+        GrantRole, HostBuild, IrohEndpointId, KeyEnvelope, KeyId, LeaseMode, MountSupport,
+        SiteLabel, SpaceConfig, SpaceGrant, SpaceIpcResponse, VcsMode, WorkspaceLease,
+        WorkspaceName,
     },
     ports::{
         Clock as _, Conditional, ObjectData, ObjectMeta, ObjectStore, PutCondition, StoredRecord,
@@ -800,6 +801,11 @@ impl Bench {
     }
 
     pub async fn announce(&self, member: &Member, key_id: KeyId) {
+        // An earlier host says neither.
+        let build = member.format.map(|format| HostBuild {
+            revision: format!("build-of-{format}"),
+            format,
+        });
         let presence = sign_peer_presence(
             &member.signer,
             self.config.space_id,
@@ -810,6 +816,7 @@ impl Bench {
             member.workspaces.clone(),
             key_id,
             member.kem.encapsulation_key_b64(),
+            build,
             self.clock.now_unix(),
         );
         let keys = self.keys(key_id);

@@ -16,9 +16,10 @@ use crate::{
     model::{
         records::validate_store_copies, AuthorIdentity, Blake3Digest, ClaimName, ClaimRecord,
         ClaimState, CommitAttestation, CommitSigningCert, CommitVcs, GitRefLock, GrantRole,
-        HybridSigningPublicKey, IrohEndpointId, KeyId, LeaseMode, OpHeadRecord, OpId, PeerPresence,
-        QuarantineRecord, SiteLabel, SliceKind, SliceRoot, SnapshotHeader, SpaceGrant, SpaceId,
-        SpaceManifest, SpaceName, StoreCopyWindow, VcsMode, WorkspaceLease, WorkspaceName,
+        HostBuild, HybridSigningPublicKey, IrohEndpointId, KeyId, LeaseMode, OpHeadRecord, OpId,
+        PeerPresence, QuarantineRecord, SiteLabel, SliceKind, SliceRoot, SnapshotHeader,
+        SpaceGrant, SpaceId, SpaceManifest, SpaceName, StoreCopyWindow, VcsMode, WorkspaceLease,
+        WorkspaceName,
     },
     record_time::RecordTime,
     shared::RootPosition,
@@ -458,6 +459,11 @@ struct PeerPresenceBody<'a> {
     leased_workspaces: &'a [WorkspaceName],
     key_id: &'a KeyId,
     mlkem768_encaps_key_b64: &'a str,
+    // Left out if absent, so that the signature of a host that does not know them still verifies.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revision: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    format: Option<u32>,
     updated_at: u64,
 }
 
@@ -473,8 +479,10 @@ pub fn sign_peer_presence(
     leased_workspaces: Vec<WorkspaceName>,
     key_id: KeyId,
     mlkem768_encaps_key_b64: String,
+    build: Option<HostBuild>,
     updated_at: u64,
 ) -> Result<PeerPresence> {
+    let (revision, format) = build.map(|it| (it.revision, it.format)).unzip();
     let member_public_key = signer.public_key().clone();
     let payload = canonical_cbor(&PeerPresenceBody {
         space_id: &space_id,
@@ -486,10 +494,12 @@ pub fn sign_peer_presence(
         leased_workspaces: &leased_workspaces,
         key_id: &key_id,
         mlkem768_encaps_key_b64: &mlkem768_encaps_key_b64,
+        revision: revision.as_deref(),
+        format,
         updated_at,
     })?;
     let signature = signer.sign_record("peer-presence", &payload)?;
-    Ok(PeerPresence {
+    let record = PeerPresence {
         space_id,
         endpoint_id,
         member_public_key,
@@ -499,9 +509,13 @@ pub fn sign_peer_presence(
         leased_workspaces,
         key_id,
         mlkem768_encaps_key_b64,
+        revision,
+        format,
         updated_at,
         signature,
-    })
+    };
+    record.validate_build()?;
+    Ok(record)
 }
 
 /// Verify a [`PeerPresence`] signature and authority (readers and writers allowed).
@@ -517,6 +531,7 @@ pub fn verify_peer_presence(
             reason: "PeerPresence space_id mismatch".into(),
         });
     }
+    record.validate_build()?;
     time.check_record(record.updated_at)?;
     verify_member_authority(
         expected_space_id,
@@ -541,6 +556,8 @@ pub fn verify_peer_presence(
         leased_workspaces: &record.leased_workspaces,
         key_id: &record.key_id,
         mlkem768_encaps_key_b64: &record.mlkem768_encaps_key_b64,
+        revision: record.revision.as_deref(),
+        format: record.format,
         updated_at: record.updated_at,
     })?;
     verify_hybrid_signature(

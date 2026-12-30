@@ -19,7 +19,7 @@ use space_core::{
 };
 
 /// Digest of [`stored_shape`] for the current `SPACE_FORMAT`.
-const SHAPE: &str = "41b9b9fe25aa14758006dbd770f5a714411aec4f278e763500c98172fe34d81f";
+const SHAPE: &str = "0b17739161017a9f598c50aed139d9762852ed17be7d8756efdeab1f90854990";
 
 /// Fails every deserialization with the names that a derived type asks for.
 struct Names;

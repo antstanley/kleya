@@ -766,7 +766,7 @@
       "type": "object",
       "description": "One live member, as listed by kleya space members --json. node is the host ID of this host's binding for the endpoint, or null.",
       "additionalProperties": false,
-      "required": ["endpoint_id", "node", "role", "workspaces", "shared_write", "expires_at", "current_keys"],
+      "required": ["endpoint_id", "node", "role", "workspaces", "shared_write", "expires_at", "current_keys", "revision", "format", "outdated"],
       "properties": {
         "endpoint_id": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" },
         "node": { "type": ["string", "null"], "minLength": 1 },
@@ -774,7 +774,10 @@
         "workspaces": { "type": "array", "items": { "$ref": "#/$defs/WorkspaceName" } },
         "shared_write": { "type": "boolean", "description": "Whether the grant is a writer grant that is not limited to workspaces." },
         "expires_at": { "type": "integer", "minimum": 0 },
-        "current_keys": { "type": "boolean" }
+        "current_keys": { "type": "boolean" },
+        "revision": { "type": ["string", "null"], "minLength": 1, "maxLength": 64, "pattern": "^[!-~]+$", "description": "Null for a host that does not say it." },
+        "format": { "description": "1 for a host that does not say it, which is one from before format 2 or one without a presence.", "type": "integer", "minimum": 1, "maximum": 4294967295 },
+        "outdated": { "type": "boolean", "description": "Whether format is lower than that of the Space." }
       }
     },
     "PeerPresence": {
@@ -802,7 +805,20 @@
         "updated_at": { "type": "integer", "minimum": 0 },
         "signature": { "$ref": "#/$defs/HybridSignature" },
         "key_id": { "$ref": "#/$defs/KeyId" },
-        "mlkem768_encaps_key_b64": { "type": "string", "minLength": 1580, "maxLength": 1580 }
+        "mlkem768_encaps_key_b64": { "type": "string", "minLength": 1580, "maxLength": 1580 },
+        "revision": {
+          "description": "Build of its kleya-spaced, for display. A host from before format 2 sends neither this nor format.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[!-~]+$"
+        },
+        "format": {
+          "description": "SPACE_FORMAT of its kleya-spaced, for display.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        }
       }
     },
     "WorkspaceLease": {
@@ -2642,7 +2658,7 @@
               "items": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["endpoint_id", "member_keys_digest", "mlkem768_encaps_key_b64", "role", "workspaces", "expires_at", "key_id"],
+                "required": ["endpoint_id", "member_keys_digest", "mlkem768_encaps_key_b64", "role", "workspaces", "expires_at", "key_id", "revision", "format"],
                 "properties": {
                   "endpoint_id": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" },
                   "member_keys_digest": {
@@ -2661,7 +2677,9 @@
                   "role": { "enum": ["writer", "reader"] },
                   "workspaces": { "type": "array", "items": { "$ref": "#/$defs/WorkspaceName" } },
                   "expires_at": { "type": "integer", "minimum": 0 },
-                  "key_id": { "$ref": "#/$defs/KeyId" }
+                  "key_id": { "$ref": "#/$defs/KeyId" },
+                  "revision": { "type": ["string", "null"], "minLength": 1, "maxLength": 64, "pattern": "^[!-~]+$", "description": "Null for a host that does not say it." },
+                  "format": { "description": "1 for a host that does not say it, which is one from before format 2 or one without a presence.", "type": "integer", "minimum": 1, "maximum": 4294967295 }
                 }
               }
             },

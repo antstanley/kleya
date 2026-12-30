@@ -38,6 +38,8 @@ impl Member {
             workspaces: vec![],
             expires_at: u64::MAX,
             key_id: KeyId::FIRST,
+            revision: None,
+            format: 1,
         }
     }
 }

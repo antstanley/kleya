@@ -5,7 +5,7 @@ use crate::{
     authority::{open_record, Accepted, RecordAuthority, LEASE_AAD, PEER_PRESENCE_AAD},
     crypto::{access::member_keys_digest, records::verify_grant_identity, s3_keys},
     error::{Result, SpaceError},
-    limits::ACCESS_MEMBERS_MAX,
+    limits::{ACCESS_MEMBERS_MAX, SPACE_FORMAT_FIRST},
     model::{
         AccessMember, Blake3Digest, EndpointToken, IrohEndpointId, PeerPresence, SpaceGrant,
         UndeliveredMember, UndeliveredReason, WorkspaceLease,
@@ -87,6 +87,8 @@ fn granted(grant: &SpaceGrant) -> AccessMember {
         workspaces: grant.workspaces.clone(),
         expires_at: grant.expires_at,
         key_id: grant.key_id,
+        revision: None,
+        format: SPACE_FORMAT_FIRST,
     }
 }
 
@@ -141,6 +143,8 @@ pub fn read_presence(
     member.member_keys_digest = Some(digest);
     member.key_id = presence.key_id;
     member.mlkem768_encaps_key_b64 = Some(presence.mlkem768_encaps_key_b64);
+    member.revision = presence.revision;
+    member.format = presence.format.unwrap_or(SPACE_FORMAT_FIRST);
     Some(MemberFinding::Presence {
         key: key.to_owned(),
         member,

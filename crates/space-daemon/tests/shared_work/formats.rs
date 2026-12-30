@@ -38,14 +38,18 @@ impl Host {
 
     /// End the daemon without storing anything, and go on with one of the format of `lab`.
     async fn update(self, lab: &Lab) -> Self {
-        let ended = self
-            .ipc(SpaceIpcRequest::Unmount {
-                ipc_version: IPC_VERSION_V1,
-                force: false,
-                offline: true,
-                discard: false,
-            })
-            .await;
+        let unmount = |offline| SpaceIpcRequest::Unmount {
+            ipc_version: IPC_VERSION_V1,
+            force: false,
+            offline,
+            discard: false,
+        };
+        // What this host cannot store for all is not given up.
+        let SpaceIpcResponse::Error { reason, .. } = self.ipc(unmount(false)).await else {
+            panic!("the branches were given up");
+        };
+        assert!(reason.contains("--offline"), "{reason}");
+        let ended = self.ipc(unmount(true)).await;
         assert!(
             matches!(
                 ended,
@@ -114,17 +118,6 @@ async fn an_outdated_host_contributes_its_commits_and_publishes_them_after_an_up
     let contributed = "git -C repo/.git rev-parse refs/space/agent-1/main";
     newer.prints(contributed, &of_older).await;
     newer.prints(MAIN, &of_newer).await;
-    // What this host cannot store for all is still there after an unmount.
-    let left = older.ipc(SpaceIpcRequest::Unmount {
-        ipc_version: IPC_VERSION_V1,
-        force: false,
-        offline: false,
-        discard: false,
-    });
-    let SpaceIpcResponse::Error { reason, .. } = left.await else {
-        panic!("the branches were given up");
-    };
-    assert!(reason.contains("--offline"), "{reason}");
 
     let updated = older.update(&lab).await;
     updated.exchange().await;

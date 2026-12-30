@@ -654,7 +654,7 @@ kleya space members work
 kleya space members work --json
 ```
 
-This lists each host whose grant is still good, with its Node name if you have paired it, its role and workspaces, when its grant expires, and whether it has the current keys. A host that has unmounted the Space is not listed, even if its grant has not expired. If a record cannot be read that may belong to such a host, the command names it and exits `1`.
+This lists each host whose grant is still good, with its Node name if you have paired it, its role and workspaces, when its grant expires, whether it has the current keys, and which build of `kleya-spaced` it runs. `outdated` stands behind a host that [has to be updated](#update-the-hosts-of-a-space). A host that has unmounted the Space is not listed, even if its grant has not expired. If a record cannot be read that may belong to such a host, the command names it and exits `1`.
 
 ### Changing the keys
 
@@ -1018,7 +1018,7 @@ The first newer host that you mount or attach raises the format. You do not have
 - Shared branches, artifacts and `shared/` stay as they were. The host takes nothing new from others and stores nothing for them. What you change there waits on the host, and is shared once it is updated. A branch that another host has moved meanwhile is [kept twice](#branches-that-all-hosts-share), as after working offline.
 - It cannot take over a workspace, restore a quarantine of another host, or take a new [claim](#claiming-tasks-in-sharedclaims).
 
-`kleya space status` shows `state=outdated` for the shared data, with the commands that help. [`kleya status`](cli-reference.md#kleya-status) shows it as a problem, for all hosts at once.
+`kleya space members work` on the machine with the root key shows the build and format of every host, and `outdated` behind those that are too old. `kleya space status` on such a host shows `state=outdated` for the shared data, with the commands that help. [`kleya status`](cli-reference.md#kleya-status) shows it as a problem, for all hosts at once.
 
 **A host with `v0.1.0-rc.9` or older does not notice** that it is outdated, and can damage shared branches of newer hosts. `kleya` gives it no new access once the format was raised, but a host that is mounted at that time goes on until its grant expires. So update all hosts together, or [end the access](#removing-a-member) of one that you cannot update.
 

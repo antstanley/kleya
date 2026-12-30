@@ -362,6 +362,8 @@ impl Tags {
             workspaces: vec![],
             expires_at: grant.expires_at,
             key_id: self.id(presence.generation),
+            revision: None,
+            format: 1,
         }
     }
 

@@ -8,6 +8,7 @@ use super::{publish::SharedReports, state::AttachedSpace, ActiveLease};
 use crate::{contributions::Copies, limits::FLUSH_ERROR_CHARS_MAX, publication::scope};
 use serde::{Deserialize, Serialize};
 use space_core::{
+    format::Outdated,
     leases::HeldLease,
     model::{
         Blake3Digest, DurabilityStatus, LeaseMode, SharedPublicationScope, SharedPublicationState,
@@ -345,11 +346,7 @@ impl Durability {
             },
         };
         if let Some(outdated) = &reports.outdated {
-            // This wins, because nothing else helps.
-            let mut outdated = outdated.clone();
-            outdated.changes_wait = edits.has_held_back();
-            status.shared.state = SharedPublicationState::Outdated;
-            status.shared.last_error = Some(bounded_text(&outdated.to_string()));
+            show_outdated(&mut status.shared, outdated, edits.has_held_back());
         }
         let must_retain = !leases.is_empty()
             || edits.unflushed().next().is_some()
@@ -361,6 +358,17 @@ impl Durability {
             must_retain,
         })
     }
+}
+
+/// Say in `shared` that this host is outdated. This wins, because nothing else helps.
+fn show_outdated(shared: &mut SharedPublicationStatus, outdated: &Outdated, changes_wait: bool) {
+    let outdated = Outdated {
+        changes_wait,
+        ..outdated.clone()
+    };
+    shared.state = SharedPublicationState::Outdated;
+    shared.last_error = Some(bounded_text(&outdated.to_string()));
+    assert_eq!(shared.is_pending(), changes_wait);
 }
 
 /// What has become of changes in the shared areas that this host publishes itself.

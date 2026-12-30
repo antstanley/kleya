@@ -867,12 +867,14 @@ The check reads two small ranges of every packlet and no file content: about 262
 kleya space members <NAME> [--json]
 ```
 
-Lists the hosts that have access to a Space: endpoint ID, Node name if this machine has paired the host, role, workspaces that it may change (`shared-write` for the whole Space), expiry of the grant, and whether the host has the current keys. Needs the root key; the Space need not be mounted. At most 256 hosts are listed, then the total. `--json` emits `JsonList`.
+Lists the hosts that have access to a Space: endpoint ID, Node name if this machine has paired the host, role, workspaces that it may change (`shared-write` for the whole Space), expiry of the grant, whether the host has the current keys, and the build and format of its `kleya-spaced`. Needs the root key; the Space need not be mounted. At most 256 hosts are listed, then the total. `--json` emits `JsonList`.
 
 ```text
-member=3f9c0a…e1 node=dev role=writer workspaces=agent-1 expires=2026-12-23T14:02:11Z current_keys=true
+member=3f9c0a…e1 node=dev role=writer workspaces=agent-1 expires=2026-12-23T14:02:11Z current_keys=true build=0a1b2c3d4e5f format=2
 members=1 listed=1
 ```
+
+`outdated` at the end of a line means that the Space has a newer format than that host, so [update Kleya there](spaces.md#update-the-hosts-of-a-space). `build=- format=1` is a host with `v0.1.0-rc.9` or older, which does not notice that it is outdated, or one that has not said it. Each host says this about itself, so do not take it as proof.
 
 | Exit code | Meaning |
 |---|---|

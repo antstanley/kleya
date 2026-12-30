@@ -509,6 +509,8 @@ pub const ARTIFACT_STAGED_AGE_MAX_SECONDS: u64 = 86_400;
 ///   remote-tracking refs of a workspace behind. Delete refs that keep commits which `jj` on
 ///   another host still needs. Not read a presence with `revision` and `format`.
 pub const SPACE_FORMAT: u32 = 2;
+/// Longest `revision` in a presence, in bytes of printable ASCII.
+pub const PEER_REVISION_BYTES_MAX: usize = 64;
 /// Format of a Space without a `SpaceFormat` record.
 pub const SPACE_FORMAT_FIRST: u32 = 1;
 /// Largest `format.signed` that is read, in bytes (16 KiB).

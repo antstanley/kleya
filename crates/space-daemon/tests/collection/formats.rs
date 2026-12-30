@@ -9,10 +9,11 @@ use super::{
     *,
 };
 use space_core::{
+    authority::PEER_PRESENCE_AAD,
     crypto::sign_space_format,
-    model::{SharedPublicationState, SharedPublicationStatus, SpaceFormat},
+    model::{PeerPresence, SharedPublicationState, SharedPublicationStatus, SpaceFormat},
 };
-use space_daemon::service::error_code;
+use space_daemon::{limits::DAEMON_REVISION, service::error_code};
 use space_nfs::proto::NfsStat3;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -354,12 +355,7 @@ async fn an_outdated_host_goes_on_with_its_own_workspaces() {
     older.exchange().await;
     newer.exchange().await;
     let mine = claim(&older, "mine").await.unwrap();
-    let theirs = WorkspaceName::new("agent-2").unwrap();
-    assert_eq!(newer.attach(&theirs, false).await, SpaceIpcResponse::Ok);
-    newer.write("agent-2/file", b"theirs").await;
-    let daemon = newer.daemon().daemon();
-    Box::pin(daemon.flush_workspace(&theirs)).await.unwrap();
-    assert_eq!(newer.ipc(ws_release(&theirs)).await, SpaceIpcResponse::Ok);
+    let theirs = released_by(&newer).await;
 
     raise(&lab, Some(NEWER)).await.unwrap();
     newer.put("shared/plan", b"of the newer").await;
@@ -415,22 +411,37 @@ async fn an_outdated_host_goes_on_with_its_own_workspaces() {
     assert!(store_retained);
     older.daemon.take().unwrap().shutdown().await.unwrap();
 
-    // After an update it goes on as after a break: both edits of the file are kept.
     older.start_as(NEWER).await;
-    older.exchange().await;
-    newer.exchange().await;
-    let files = newer.shared_files().await;
-    assert_eq!(files, older.shared_files().await);
-    assert_eq!(files["later"], Some(b"later".into()));
-    let plans = files.iter().filter(|(path, _)| path.starts_with("plan"));
-    let mut plans: Vec<_> = plans.filter_map(|(_, content)| content.clone()).collect();
-    plans.sort_unstable();
-    assert_eq!(plans, [&b"of the newer"[..], b"of the older"]);
+    has_both_plans(&older, &newer).await;
     assert_eq!(older.shared().await.state, SharedPublicationState::Clean);
     older.hold(false).await;
     assert_eq!(older.read("agent-1/file").await, Some(b"two".into()));
     assert_eq!(older.attach(&theirs, false).await, SpaceIpcResponse::Ok);
     stop_all([older, newer]).await;
+}
+
+/// A workspace that `host` has stored something in, and holds no more.
+async fn released_by(host: &Host) -> WorkspaceName {
+    let workspace = WorkspaceName::new("agent-2").unwrap();
+    assert_eq!(host.attach(&workspace, false).await, SpaceIpcResponse::Ok);
+    host.write("agent-2/file", b"theirs").await;
+    let flushed = host.daemon().daemon();
+    Box::pin(flushed.flush_workspace(&workspace)).await.unwrap();
+    assert_eq!(host.ipc(ws_release(&workspace)).await, SpaceIpcResponse::Ok);
+    workspace
+}
+
+/// After an update the host goes on as after a break: both edits of the file are kept.
+async fn has_both_plans(updated: &Host, newer: &Host) {
+    updated.exchange().await;
+    newer.exchange().await;
+    let files = newer.shared_files().await;
+    assert_eq!(files, updated.shared_files().await);
+    assert_eq!(files["later"], Some(b"later".into()));
+    let plans = files.iter().filter(|(path, _)| path.starts_with("plan"));
+    let mut plans: Vec<_> = plans.filter_map(|(_, content)| content.clone()).collect();
+    plans.sort_unstable();
+    assert_eq!(plans, [&b"of the newer"[..], b"of the older"]);
 }
 
 fn ws_release(workspace: &WorkspaceName) -> SpaceIpcRequest {
@@ -771,4 +782,20 @@ async fn a_pass_costs_one_more_request() {
     host.exchange().await;
     assert_eq!(asked.load(Ordering::SeqCst), 1);
     host.stop().await;
+}
+
+/// A machine with the root key shows it, and other hosts still take the presence.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_stores_its_build_and_format_in_its_presence() {
+    let lab = Lab::new(0xD8).await;
+    let (host, newer) = (lab.host().await, newer_host(&lab).await);
+    for (host, format) in [(&host, SPACE_FORMAT), (&newer, NEWER)] {
+        let key = s3_keys::peer_presence(&lab.auth.keys, &host.endpoint());
+        let bytes = lab.disk.get(&key).await.unwrap().unwrap().bytes;
+        let presence: PeerPresence =
+            open_record(&lab.auth.keys, &key, PEER_PRESENCE_AAD, &bytes).unwrap();
+        assert_eq!(presence.revision.as_deref(), Some(DAEMON_REVISION));
+        assert_eq!(presence.format, Some(format));
+    }
+    stop_all([host, newer]).await;
 }

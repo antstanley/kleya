@@ -177,6 +177,7 @@ impl Fixture {
             vec![],
             key_id,
             self.encaps_key.clone(),
+            None,
             updated_at,
         )
         .unwrap();

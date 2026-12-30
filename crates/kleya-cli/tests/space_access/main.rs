@@ -154,9 +154,9 @@ async fn members_lists_who_has_access_and_saves_the_newest_record() {
     };
     let of_alice = line(&alice.endpoint.to_hex());
     assert!(of_alice.contains("node=box-1 role=writer workspaces=shared-write expires="));
-    assert!(of_alice.ends_with("current_keys=true"));
+    assert!(of_alice.ends_with("current_keys=true build=build-of-2 format=2"));
     let of_bob = line(&bob.endpoint.to_hex());
-    assert!(of_bob.contains("node=- ") && of_bob.ends_with("current_keys=false"));
+    assert!(of_bob.contains("node=- ") && of_bob.contains("current_keys=false"));
     assert!(out.stdout.ends_with("members=2 listed=2\n"));
 
     let out = other.run(&["members", "alpha", "--json"]).await.exits(0);

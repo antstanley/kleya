@@ -261,6 +261,7 @@ impl Fixture {
             vec![],
             KeyId::FIRST,
             encaps_key,
+            None,
             updated_at,
         );
         let key = s3_keys::peer_presence(&self.keys, &ep);

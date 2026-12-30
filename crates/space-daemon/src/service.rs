@@ -14,7 +14,7 @@ use crate::{
     hydrate::PackletIndex,
     lease_watch::LeaseWatch,
     limits::{
-        COMMIT_CERT_TTL_SECONDS, COMMIT_OBJECT_BYTES_MAX, HOST_INFO_TIMEOUT,
+        COMMIT_CERT_TTL_SECONDS, COMMIT_OBJECT_BYTES_MAX, DAEMON_REVISION, HOST_INFO_TIMEOUT,
         LAST_WRITE_BACK_PATIENCE, PEER_ADDRS_MAX, SIGNING_STORE_TIMEOUT,
     },
     local_store::{Setting, StoreDir, Wish},
@@ -46,7 +46,7 @@ use space_core::{
     limits::SPACE_FORMAT_FIRST,
     model::{
         worker::validate_rev, Blake3Digest, CommitAttestation, CommitSigningCert, CommitVcs,
-        ControlFrame, HydrationStatus, IrohEndpointId, KeyId, LeaseMode, MountSupport,
+        ControlFrame, HostBuild, HydrationStatus, IrohEndpointId, KeyId, LeaseMode, MountSupport,
         SealedCredentials, SpaceConfig, SpaceGrant, SpaceIpcErrorCode, SpaceIpcRequest,
         SpaceIpcResponse, SpaceName, WorkspaceName,
     },
@@ -892,6 +892,10 @@ impl SpaceDaemon {
             presence.leased_workspaces,
             keys.key_id,
             self.with_encapsulation_key(MlKem768KeyPair::encapsulation_key_b64)?,
+            Some(HostBuild {
+                revision: DAEMON_REVISION.to_owned(),
+                format: self.options.space_format,
+            }),
             updated_at,
         )?;
         let any = PutCondition::Unconditional;

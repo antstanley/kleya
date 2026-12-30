@@ -15,23 +15,24 @@ use space_core::{
         QUARANTINE_AAD, SLICE_ROOT_AAD,
     },
     crypto::{
-        open_credentials, s3_keys, seal_credentials, sign_claim_record, sign_commit_attestation,
-        sign_commit_signing_cert, sign_git_ref_lock, sign_op_head_record, sign_peer_presence,
-        sign_quarantine_record, sign_slice_root, sign_snapshot_header, sign_space_grant,
-        sign_workspace_lease, verify_snapshot_header, HybridSigningKeyPair, MlKem768KeyPair,
-        SnapshotContent, SnapshotRoots, SpaceDomainKeys,
+        canonical_cbor, open_credentials, s3_keys, seal_credentials, sign_claim_record,
+        sign_commit_attestation, sign_commit_signing_cert, sign_git_ref_lock, sign_op_head_record,
+        sign_peer_presence, sign_quarantine_record, sign_slice_root, sign_snapshot_header,
+        sign_space_grant, sign_workspace_lease, verify_snapshot_header, HybridSigningKeyPair,
+        MlKem768KeyPair, SnapshotContent, SnapshotRoots, SpaceDomainKeys,
     },
     fakes::{first_access, FakeClock, InMemoryLeaseMarks, InMemoryObjectStore},
     leases::{
         CurrentLease, FlushOutcome, FlushStart, GitRefLockManager, HeldLease, WorkspaceLeaseManager,
     },
-    limits::LISTING_PARTS_MAX,
+    limits::{LISTING_PARTS_MAX, PEER_REVISION_BYTES_MAX},
     merkle::hash_directory,
     model::{
         AuthorIdentity, Blake3Digest, ClaimName, ClaimState, CommitSigningCert, CommitVcs,
-        GrantRole, IrohEndpointId, KeyId, LeaseMark, LeaseMode, OpId, PeerPresence,
-        SealedCredentials, SharedSlice, SliceKind, SnapshotHeader, SpaceGrant, SpaceName,
-        StoreCopyWindow, UndeliveredReason, VcsMode, WorkspaceLease, WorkspaceName,
+        GrantRole, HostBuild, HybridSigningPublicKey, IrohEndpointId, KeyId, LeaseMark, LeaseMode,
+        OpId, PeerPresence, SealedCredentials, SharedSlice, SliceKind, SnapshotHeader, SpaceGrant,
+        SpaceId, SpaceName, StoreCopyWindow, UndeliveredReason, VcsMode, WorkspaceLease,
+        WorkspaceName,
     },
     ports::{
         Clock, Conditional, LeaseMarkStore, ObjectData, ObjectMeta, ObjectStore, PutCondition,
@@ -448,6 +449,7 @@ fn presence(f: &Fixture, at: u64, grant: Option<SpaceGrant>) -> PeerPresence {
         vec![],
         KeyId::FIRST,
         kem,
+        None,
         at,
     )
     .unwrap()
@@ -776,6 +778,7 @@ fn a_change_to_the_new_fields_of_presences_and_credentials_breaks_their_signatur
         vec![],
         KeyId::FIRST,
         kem(),
+        None,
         MID,
     );
     let presence = presence.unwrap();
@@ -1529,5 +1532,114 @@ async fn only_a_lease_that_took_the_same_tree_back_is_this_hosts_own_later_one()
         let current = mgr.current(&held).await.unwrap();
         let expected = matches!(current, CurrentLease::Own(own) if own == found);
         assert_eq!(expected, is_own, "{context}");
+    }
+}
+
+/// The body that hosts from before format 2 sign.
+#[derive(serde::Serialize)]
+struct EarlierPresence<'a> {
+    space_id: &'a SpaceId,
+    endpoint_id: &'a IrohEndpointId,
+    member_public_key: &'a HybridSigningPublicKey,
+    grant: &'a Option<SpaceGrant>,
+    relay_url: Option<String>,
+    direct_addrs: &'a [String],
+    leased_workspaces: &'a [WorkspaceName],
+    key_id: &'a KeyId,
+    mlkem768_encaps_key_b64: &'a str,
+    updated_at: u64,
+}
+
+#[test]
+fn a_presence_of_an_earlier_host_still_verifies() {
+    let f = Fixture::new();
+    let mut presence = presence(&f, MID, Some(f.grant(GrantRole::Writer, &[])));
+    let body = EarlierPresence {
+        space_id: &presence.space_id,
+        endpoint_id: &presence.endpoint_id,
+        member_public_key: &presence.member_public_key,
+        grant: &presence.grant,
+        relay_url: None,
+        direct_addrs: &[],
+        leased_workspaces: &[],
+        key_id: &presence.key_id,
+        mlkem768_encaps_key_b64: &presence.mlkem768_encaps_key_b64,
+        updated_at: presence.updated_at,
+    };
+    let body = canonical_cbor(&body).unwrap();
+    presence.signature = f.member.sign_record("peer-presence", &body).unwrap();
+    assert!(accepts_presence(&f, &presence).is_ok());
+    // An earlier host refuses fields that it does not know, so they are not there without a value.
+    let stored = serde_json::to_value(&presence).unwrap();
+    assert!(stored.get("revision").is_none() && stored.get("format").is_none());
+}
+
+fn accepts_presence(f: &Fixture, presence: &PeerPresence) -> Result<()> {
+    let key = s3_keys::peer_presence(&f.keys, &f.endpoint);
+    let bytes = seal_record(&f.keys, PEER_PRESENCE_AAD, presence).unwrap();
+    let judged = f.authority(&[]).peer_presence(&key, &stored(bytes, MID));
+    judged.map(|_| ())
+}
+
+fn presence_of(f: &Fixture, revision: &str, format: u32) -> Result<PeerPresence> {
+    sign_peer_presence(
+        &f.member,
+        f.root.space_id(),
+        f.endpoint,
+        Some(f.grant(GrantRole::Writer, &[])),
+        None,
+        vec![],
+        vec![],
+        KeyId::FIRST,
+        MlKem768KeyPair::generate().unwrap().encapsulation_key_b64(),
+        Some(HostBuild {
+            revision: revision.to_owned(),
+            format,
+        }),
+        MID,
+    )
+}
+
+#[test]
+fn the_build_in_a_presence_is_signed_and_has_limits() {
+    let f = Fixture::new();
+    for length in [1, PEER_REVISION_BYTES_MAX - 1, PEER_REVISION_BYTES_MAX] {
+        let presence = presence_of(&f, &"r".repeat(length), 1).unwrap();
+        assert!(accepts_presence(&f, &presence).is_ok(), "{length}");
+    }
+    let good = presence_of(&f, "0a1b2c3d4e5f", u32::MAX).unwrap();
+    assert_eq!(good.revision.as_deref(), Some("0a1b2c3d4e5f"));
+    assert_eq!(good.format, Some(u32::MAX));
+
+    let too_long = "r".repeat(PEER_REVISION_BYTES_MAX + 1);
+    for (revision, format) in [
+        ("", 2),
+        (&*too_long, 2),
+        ("a b", 2),
+        ("a\nb", 2),
+        ("\u{1b}[2J", 2),
+        ("r\u{e9}v", 2),
+        ("a", 0),
+    ] {
+        let refused = presence_of(&f, revision, format);
+        assert!(matches!(refused, Err(SpaceError::Validation { .. })));
+        // Another program could store it, whatever this one refuses to sign.
+        let mut stored = good.clone();
+        stored.revision = Some(revision.to_owned());
+        stored.format = Some(format);
+        let refused = accepts_presence(&f, &stored);
+        assert!(matches!(refused, Err(SpaceError::Validation { .. })));
+    }
+
+    for (revision, format) in [
+        (Some("other"), good.format),
+        (None, good.format),
+        (good.revision.as_deref(), Some(2)),
+        (good.revision.as_deref(), None),
+    ] {
+        let mut changed = good.clone();
+        changed.revision = revision.map(str::to_owned);
+        changed.format = format;
+        assert!(accepts_presence(&f, &changed).is_err(), "{changed:?}");
     }
 }

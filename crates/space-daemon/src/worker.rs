@@ -227,16 +227,9 @@ async fn run_opened(
 ) -> Result<WorkerResponse> {
     match req {
         WorkerRequest::Gc { dry_run, lock, .. } => {
-            let marks = opened.marks(state_dir)?;
-            let authority = opened.authority();
-            run_gc(
-                opened.store.as_ref(),
-                authority,
-                &marks,
-                *dry_run,
-                lock.as_deref(),
-            )
-            .await
+            let (marks, authority) = (opened.marks(state_dir)?, opened.authority());
+            let (store, lock) = (opened.store.as_ref(), lock.as_deref());
+            run_gc(store, authority, &marks, *dry_run, lock).await
         }
         WorkerRequest::VerifyCommit { repo_path, rev, .. } => {
             run_verify_commit(opened, Path::new(repo_path), rev).await

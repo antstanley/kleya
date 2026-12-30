@@ -203,6 +203,7 @@ fn grants_credentials_kem_and_ipc_roundtrip() {
         vec![ws_a.clone()],
         keys.key_id,
         MlKem768KeyPair::generate().unwrap().encapsulation_key_b64(),
+        None,
         1_500,
     )
     .unwrap();

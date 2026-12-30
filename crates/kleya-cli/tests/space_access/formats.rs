@@ -11,8 +11,8 @@ use space_core::{
     format::{Outdated, VerifiedFormat},
     limits::SPACE_FORMAT,
     model::{
-        SharedPublicationState, SharedPublicationStatus, SpaceIpcErrorCode, SpaceIpcResponse,
-        SpaceName,
+        KeyId, SharedPublicationState, SharedPublicationStatus, SpaceIpcErrorCode,
+        SpaceIpcResponse, SpaceName,
     },
     ports::ObjectStore as _,
 };
@@ -231,4 +231,54 @@ async fn the_status_on_this_host_names_the_commands_for_it() {
     assert!(out.stdout.contains("shared state=outdated"), "{out:#?}");
     let ends = "kleya space unmount alpha --offline, and mount it again\n";
     assert!(out.stdout.contains(ends), "{out:#?}");
+}
+
+/// What each host says about its `kleya-spaced`. One from before format 2 says nothing, and gets
+/// new keys all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn members_shows_which_hosts_are_outdated() {
+    let bench = Bench::new().await;
+    let current = bench.member().await;
+    let mut earlier = bench.member().await;
+    earlier.format = None;
+    bench.announce(&earlier, KeyId::FIRST).await;
+    let line = |out: &Out, member: &Member| {
+        let hex = member.endpoint.to_hex();
+        let mut lines = out.stdout.lines();
+        lines.find(|line| line.contains(&hex)).unwrap().to_owned()
+    };
+    let show = || async { bench.machine.run(&["members", "alpha"]).await.exits(0) };
+
+    // Without a record the Space has format 1, which every host knows.
+    let out = show().await;
+    assert!(line(&out, &earlier).ends_with("current_keys=true build=- format=1"));
+    assert!(line(&out, &current).ends_with(" build=build-of-2 format=2"));
+
+    bench.put_format(SPACE_FORMAT).await;
+    let rotated = bench.machine.run(&["rotate-keys", "alpha", "--yes"]).await;
+    rotated.exits(0);
+    let state = bench.state().await;
+    let record = state.record().unwrap();
+    assert_eq!(
+        record.record().deliveries.len(),
+        2,
+        "each host gets the new keys"
+    );
+    let out = show().await;
+    assert!(line(&out, &earlier).ends_with(" build=- format=1 outdated"));
+    assert!(line(&out, &current).ends_with(" build=build-of-2 format=2"));
+
+    let out = bench.machine.run(&["members", "alpha", "--json"]).await;
+    let json: serde_json::Value = serde_json::from_str(&out.exits(0).stdout).unwrap();
+    for (member, revision, format, outdated) in [
+        (&earlier, serde_json::Value::Null, 1, true),
+        (&current, "build-of-2".into(), 2, false),
+    ] {
+        let mut items = json["items"].as_array().unwrap().iter();
+        let hex = member.endpoint.to_hex();
+        let item = items.find(|item| item["endpoint_id"] == hex).unwrap();
+        assert_eq!(item["revision"], revision);
+        assert_eq!(item["format"], format);
+        assert_eq!(item["outdated"], outdated);
+    }
 }

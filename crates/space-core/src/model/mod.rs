@@ -61,8 +61,8 @@ pub use quarantine::{
 };
 pub use records::{
     ChunkRef, ClaimRecord, ClaimState, CommitAttestation, CommitSigningCert, ControlFrame,
-    GitRefLock, HybridSignature, HybridSigningPublicKey, InodeEntry, InodePayload, KeyEnvelope,
-    OpHeadRecord, PackletHeader, PackletIndexEntry, PeerPresence, QuarantineRecord,
+    GitRefLock, HostBuild, HybridSignature, HybridSigningPublicKey, InodeEntry, InodePayload,
+    KeyEnvelope, OpHeadRecord, PackletHeader, PackletIndexEntry, PeerPresence, QuarantineRecord,
     SealedCredentials, SealedEnvelope, SliceRoot, SnapshotHeader, SpaceConfig, SpaceGrant,
     SpaceManifest, StoreCopyWindow, WorkspaceLease, HYBRID_ALG_MLDSA65_ED25519,
 };
