@@ -23,7 +23,7 @@ You can give these to every command. They count more than environment variables 
 - **Stdout:** Result payloads only (tables, lines, child stdout, or versioned JSON envelopes).
 - **Stderr:** Diagnostics (`tracing`), confirmation prompts (`[y/N]`), session consent prompts, and progress hints.
 - **`--json` envelopes:** Every `--json` subcommand prints a single versioned JSON document on stdout (`"version": "1"`):
-  - List commands (`list --json`, `status --json`, `cap list --json`, `node provider list --json`, `space ws list --json`, `space artifact list --json`, `space quarantine list --json`, `space members --json`, `library attach --json`, `library detach --json`, `library status --json`) emit `{"version": "1", "items": [...]}` (including when empty).
+  - List commands (`list --json`, `status --json`, `cap list --json`, `node provider list --json`, `space ws list --json`, `space artifact list --json`, `space quarantine list --json`, `space members --json`, `library use --json`, `library attach --json`, `library detach --json`, `library status --json`) emit `{"version": "1", "items": [...]}` (including when empty).
   - Single-object commands (`node revoke --json`, `space status --json`, `space verify-commit --json`, `creds status --json`, `library check --json`, `update --check --json`) emit `{"version": "1", "data": {...}}`.
 - **Control characters are shown, not sent to your terminal.** Names, reasons and paths can come from a Node, a plugin or a bucket. In everything `kleya` prints, a line feed, carriage return or tab in such a value appears as `\n`, `\r` or `\t`, and other control characters and bidirectional controls as `\u001b` and the like. A list row therefore always has the same number of columns. Text in any language is printed as it is.
 - **Use `--json` for exact values.** Text output is for reading. JSON output escapes the same characters, and a parser restores them.
@@ -964,6 +964,33 @@ Validates a Library and prints its digest, skills, servers with their commands, 
 
 An invalid Library exits `2` and names the first rule that it breaks. A file that cannot be read exits `74`.
 
+### `kleya library use`
+
+```text
+kleya library use <LIBRARY> [--harness NAME]... [--follow-links] [--dry-run] [--force] [--json]
+kleya library use --none [--dry-run] [--force] [--json]
+```
+
+[Gives a Library to the coding harnesses on this machine](library.md#use-it-on-this-machine), in place of the one in use. `--none` removes it and brings back what was there before. Needs no Node, starts no daemon and ignores `default_library`.
+
+| Option | Effect |
+|---|---|
+| `--none` | Remove the Library in use. Without one, this is a success |
+| `--harness <NAME>` | Only for this harness of the Library: `antigravity`, `claude-code`, `codex`, `grok`, `kiro`, `omp` or `opencode`. Repeat it for more. Default: all |
+| `--follow-links` | Write through your own symlinks, for example from `~/.codex` into a repository. Needed once for each link |
+| `--dry-run` | Print what would change, and change nothing |
+| `--force` | Also overwrite or remove what was changed since Kleya wrote it. Never replaces what Kleya did not write |
+
+The rows are those of `attach`, with `this machine` in place of the Node.
+
+| Exit | Meaning |
+|---|---|
+| `0` | Done, or a `--dry-run` without a conflict |
+| `1` | The Library is in use, but a program is missing, or a server that needs a credential was left out |
+| `2` | The Library is not valid, or something is [in the way](troubleshooting.md#kleya-library-use-is-refused-exit-2). Nothing was changed |
+| `74` | Another command is changing the Library, or a write failed and the earlier state is back |
+| `130` | Interrupted. Before the first write nothing was changed, and after it the change was completed |
+
 ### `kleya library attach` and `kleya library detach`
 
 ```text
@@ -995,12 +1022,12 @@ If Nodes end differently, the first of `74`, `2` and `1` is the exit code.
 ### `kleya library status`
 
 ```text
-kleya library status [<LIBRARY>] [--node HANDLE...] [--json]
+kleya library status [<LIBRARY>] [--here] [--node HANDLE...] [--json]
 ```
 
-Shows each named Node, or every paired one, as `current`, `outdated`, `drifted`, `unknown`, `none` or `unreachable`, with the rows of `attach` for what is wrong. See the [Library Guide](library.md#status). Exits `0` if every Node is `current` with nothing missing, `74` if one is `unreachable`, and otherwise `1`. A Node without a Library counts only if you name it.
+Shows this machine and every paired Node, or with `--here` only this machine, or with `--node` only the named Nodes, as `current`, `outdated`, `drifted`, `unknown`, `none` or `unreachable`, with the rows of `attach` for what is wrong. See the [Library Guide](library.md#status). Exits `0` if all are `current` with nothing missing, `74` if one is `unreachable`, and otherwise `1`. A Node without a Library counts only if you name it, and this machine only with `--here`. Without a paired Node, no daemon is started.
 
-`--json` of all three emits items with `node`, `state` (null for a change that was not made), `report` (null if the Node gave none) and `reason`.
+`--json` of `use`, `attach`, `detach` and `status` emits items with `place` (`machine` or `node`), `node` (null for this machine), `path` (the home directory of this machine, null for a Node), `state` (null for a change that was not made), `report` (null if there is none) and `reason`.
 
 ---
 
@@ -1052,7 +1079,7 @@ A command that runs a program, such as `kleya node exec`, returns the exit code 
 | Code | Meaning |
 |---|---|
 | `0` | Success |
-| `1` | The command ran, and something needs attention or is not done. stderr or the output names it. For example `kleya status` found a problem, `space verify-commit` found no valid signature, `space recover` found records that fail, `space members` could not read a record, `space revoke`, `space rotate-keys` or `node revoke` have a step left, or a Library was attached whose program is missing. Rarely: the start script of a Node is larger than the 16 KiB that AWS allows |
+| `1` | The command ran, and something needs attention or is not done. stderr or the output names it. For example `kleya status` found a problem, `space verify-commit` found no valid signature, `space recover` found records that fail, `space members` could not read a record, `space revoke`, `space rotate-keys` or `node revoke` have a step left, or a Library is attached or in use and a program or credential is missing. Rarely: the start script of a Node is larger than the 16 KiB that AWS allows |
 | `2` | Invalid config, flags, document, destination exists without `--force`, a memory limit that the Node cannot keep, missing/disabled capability or provider, a binary Kleya does not publish named for install or update, `cap update --node` or `node update` without a suitable local binary, a Space grant that has expired or was revoked, a Space whose access records are in conflict, or non-TTY `update` without `--yes` |
 | `3` | Target Node, binding, default VPC, or subnet not found |
 | `4` | Multiple Nodes matched the handle |

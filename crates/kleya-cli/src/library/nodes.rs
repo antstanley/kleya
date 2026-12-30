@@ -1,6 +1,6 @@
 //! `kleya library attach`, `detach` and `status`: requests to paired Nodes.
 
-use super::status::{code_of_error, combined, Asked, Here, LibraryNodeStatus, State, REFUSED};
+use super::status::{code_of_error, combined, Asked, At, Here, LibraryNodeStatus, State};
 use crate::{
     bindings::{refuse_revoked, BindingStore},
     bus::{resolve_runtime_paths, KleyadBus},
@@ -71,8 +71,13 @@ impl Nodes {
 
     /// Every Node that is paired with this machine.
     pub fn paired() -> Result<Self> {
-        let store = BindingStore::open_default()?;
         let mut nodes = Vec::new();
+        let Some(store) = BindingStore::open_existing()? else {
+            return Ok(Self {
+                nodes,
+                is_named: false,
+            });
+        };
         for binding in store.list()? {
             if binding.state == HostBindingState::Paired && refuse_revoked(&binding).is_ok() {
                 let alias = store.name_of(&binding.host_id)?;
@@ -248,12 +253,12 @@ async fn change(
         }
         let (result, code) = match answer {
             Ok(report) => {
-                let result = LibraryNodeStatus::changed(node, report);
+                let result = LibraryNodeStatus::changed(At::Node(node), report);
                 let code = result.code_of_change();
                 (result, code)
             }
             Err(error) => {
-                let result = LibraryNodeStatus::failed(node, None, &error);
+                let result = LibraryNodeStatus::failed(At::Node(node), None, &error);
                 (result, code_of_error(&error))
             }
         };
@@ -296,26 +301,27 @@ impl Shelf {
     }
 }
 
-/// Compare the Library of each Node with its files and with the one here.
+/// Compare the Library of each Node with its files and with the one here. Returns each Node with
+/// its exit code, or none after an interrupt. Without a Node, no daemon is started.
 pub(super) async fn status(
     cfg: &ParsedConfig,
     nodes: &Nodes,
     named: Option<Library>,
-    json: bool,
     cancel: &CancellationToken,
-) -> Result<i32> {
-    if !nodes.nodes.is_empty() {
-        // Once, or each request would start a daemon of its own.
-        let paths = resolve_runtime_paths()?;
-        tokio::select! {
-            biased;
-            bus = KleyadBus::connect_or_start(cfg, &paths) => drop(bus?),
-            () = cancel.cancelled() => return Ok(INTERRUPTED),
-        }
+) -> Result<Option<Vec<(LibraryNodeStatus, i32)>>> {
+    if nodes.nodes.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    // Once, or each request would start a daemon of its own.
+    let paths = resolve_runtime_paths()?;
+    tokio::select! {
+        biased;
+        bus = KleyadBus::connect_or_start(cfg, &paths) => drop(bus?),
+        () = cancel.cancelled() => return Ok(None),
     }
     let answers = ask_all(cfg, nodes, cancel).await?;
     if cancel.is_cancelled() {
-        return Ok(INTERRUPTED);
+        return Ok(None);
     }
     let mut shelf = Shelf {
         named,
@@ -323,31 +329,18 @@ pub(super) async fn status(
     };
     let mut results = Vec::new();
     for ((node, _), answer) in nodes.nodes.iter().zip(answers) {
-        results.push(match answer {
+        let at = At::Node(node);
+        let result = match answer {
             Ok(report) => {
                 let name = report.name.clone();
-                LibraryNodeStatus::reported(node, report, shelf.compare(name.as_ref()))
+                LibraryNodeStatus::reported(at, report, shelf.compare(name.as_ref()))
             }
-            Err(error) => LibraryNodeStatus::failed(node, Some(State::Unreachable), &error),
-        });
+            Err(error) => LibraryNodeStatus::failed(at, Some(State::Unreachable), &error),
+        };
+        let code = result.code_of_status(nodes.is_named);
+        results.push((result, code));
     }
-    if json {
-        envelope::print_json_list(&results)?;
-    } else {
-        for result in &results {
-            result.print_status()?;
-        }
-        if results.is_empty() {
-            output::hint("no Node is paired with this machine");
-        }
-    }
-    let codes = results.iter();
-    let codes: Vec<_> = codes
-        .map(|result| result.code_of_status(nodes.is_named))
-        .collect();
-    let code = combined(&codes);
-    debug_assert_ne!(code, REFUSED);
-    Ok(code)
+    Ok(Some(results))
 }
 
 /// Ask all Nodes, a few at a time. The answers are in the order of the Nodes.

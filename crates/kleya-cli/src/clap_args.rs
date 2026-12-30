@@ -6,7 +6,7 @@ use clap::{
     ArgMatches, Args, CommandFactory as _, FromArgMatches as _, Parser, Subcommand, ValueEnum,
 };
 use kleya_core::{remote::MemorySize, Error};
-use node_core::{BackendName, NODE_DISK_GIB_MAX};
+use node_core::{library::HarnessId, BackendName, NODE_DISK_GIB_MAX};
 use space_core::model::{
     IrohEndpointId, LeaseMark, NamedRootMark, QuarantineName, RemovedMember, SiteLabel,
 };
@@ -236,6 +236,11 @@ pub enum LibraryCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Give a Library to the coding harnesses on this machine, or remove it
+    #[command(
+        override_usage = "kleya library use [OPTIONS] <LIBRARY>\n       kleya library use --none [OPTIONS]"
+    )]
+    Use(LibraryUseArgs),
     /// Install or update a Library on paired Nodes
     #[command(
         override_usage = "kleya library attach [OPTIONS] <LIBRARY>\n       --node <HANDLE>..."
@@ -252,17 +257,55 @@ pub enum LibraryCommand {
         #[command(flatten)]
         change: LibraryChangeArgs,
     },
-    /// Compare the Library of each Node with its files and with the one on this machine
+    /// Compare the Library in use here and on each Node with its files and with its source
     Status {
-        /// Library to compare with. Default: the one here that has the name the Node reports
+        /// Library to compare with. Default: the one that was used here, and for a Node the one
+        /// here that has the name the Node reports
         library: Option<String>,
-        /// Node to ask, repeatable. Default: every paired Node
+        /// Only this machine. Asks no Node and starts no daemon
+        #[arg(long, conflicts_with = "nodes")]
+        here: bool,
+        /// Only this Node, repeatable. Default: this machine and every paired Node
         #[arg(long = "node", value_name = "HANDLE")]
         nodes: Vec<String>,
         /// Print a versioned JSON envelope instead of text
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Args, Debug)]
+#[allow(clippy::struct_excessive_bools)] // Each is a flag of its own.
+pub struct LibraryUseArgs {
+    /// Name below ~/.config/kleya/libraries, or a path that contains a '/'
+    #[arg(required_unless_present = "none", conflicts_with = "none")]
+    pub library: Option<String>,
+    /// Remove the Library in use and bring back what was there before
+    #[arg(long)]
+    pub none: bool,
+    /// Only for this harness of the Library, repeatable. Default: all of them
+    #[arg(long = "harness", value_name = "NAME", conflicts_with = "none", value_parser = harness)]
+    pub harnesses: Vec<HarnessId>,
+    /// Follow your own symlinks, for example from ~/.codex into a repository
+    #[arg(long, conflicts_with = "none")]
+    pub follow_links: bool,
+    /// Print what would change, and change nothing
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Also overwrite or remove what was changed since Kleya wrote it
+    #[arg(long)]
+    pub force: bool,
+    /// Print a versioned JSON envelope instead of text
+    #[arg(long)]
+    pub json: bool,
+}
+
+fn harness(name: &str) -> Result<HarnessId, String> {
+    let known = HarnessId::ALL.into_iter().find(|id| id.as_str() == name);
+    known.ok_or_else(|| {
+        let names = HarnessId::ALL.map(HarnessId::as_str).join(", ");
+        format!("not one of {names}")
+    })
 }
 
 #[derive(Args, Debug)]

@@ -147,9 +147,13 @@ fn stop_quietly(run: impl FnOnce()) {
 }
 
 /// Run each change with a step that ends early, for `share` of all steps.
-fn at_every_step(end: End, change: &Change, check: impl Fn(&mut Node, &Snapshot, &Snapshot, &str)) {
+fn at_every_step(
+    end: End,
+    change: &Change,
+    check: impl Fn(&mut Node, &Snapshot, &Snapshot, &str) + Sync,
+) {
     let (before, after) = change.ends();
-    for at in 0.. {
+    for_every_step(|at| {
         let mut node = (change.prepare)();
         let reached = end_at(&mut node, at, end);
         stop_quietly(|| {
@@ -163,10 +167,11 @@ fn at_every_step(end: End, change: &Change, check: impl Fn(&mut Node, &Snapshot,
         node.hook = None;
         if !reached.get() {
             assert!(at > 20, "a change has more steps");
-            return;
+            return false;
         }
         check(&mut node, &before, &after, &format!("{end:?} at {at}"));
-    }
+        true
+    });
 }
 
 fn stop_every_step(change: &Change) {
@@ -251,7 +256,7 @@ fn a_recovery_can_stop_anywhere_too() {
     let change = &CHANGES[1];
     let (before, after) = change.ends();
     for (at, end) in [(15, End::Stopped), (40, End::Stopped), (60, End::FullDisk)] {
-        for second_stop in 0.. {
+        for_every_step(|second_stop| {
             let mut node = (change.prepare)();
             let reached = end_at(&mut node, at, end);
             stop_quietly(|| drop((change.run)(&node)));
@@ -264,10 +269,8 @@ fn a_recovery_can_stop_anywhere_too() {
                 [&before, &after],
                 &format!("{at}, then {second_stop}"),
             );
-            if !reached.get() {
-                break;
-            }
-        }
+            reached.get()
+        });
     }
 }
 
@@ -393,7 +396,7 @@ fn rename(node: &Node) {
 /// Stop `change` at every step of a Node with a Library, whose user gives a configuration file its
 /// other name before the change or after the stop.
 fn stop_with_another_name(change: fn(&Node) -> Result<LibraryReport>, is_before: bool) {
-    for at in 0.. {
+    for_every_step(|at| {
         let mut node = edited();
         node.replace(OPENCODE, "example.com/1", "example.com/mine");
         if is_before {
@@ -404,7 +407,7 @@ fn stop_with_another_name(change: fn(&Node) -> Result<LibraryReport>, is_before:
         node.hook = None;
         if !reached.get() {
             assert!(at > 20, "a change has more steps");
-            return;
+            return false;
         }
         if !is_before {
             rename(&node);
@@ -420,7 +423,8 @@ fn stop_with_another_name(change: fn(&Node) -> Result<LibraryReport>, is_before:
         node.detach(FORCE);
         assert_eq!(node.read(RENAMED), OPENCODE_TEXT, "{at}");
         assert!(!node.home(OPENCODE).exists(), "{at}");
-    }
+        true
+    });
 }
 
 #[test]
