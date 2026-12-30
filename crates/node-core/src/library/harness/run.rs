@@ -24,15 +24,25 @@ const OPENCODE_VARIABLE: &str = "OPENCODE_CONFIG_DIR";
 const PLUGIN_DIRECTORY: &str = "plugin";
 const OPENCODE_DIRECTORY: &str = "opencode";
 
-const CODEX_FILES: &[RivalFile] = &[RivalFile {
-    path: codex::FILES[0],
-    format: ConfigFormat::Toml,
-    tables: &[&["mcp_servers"]],
-}];
+const fn codex_file(path: &'static str) -> RivalFile {
+    RivalFile {
+        path,
+        format: ConfigFormat::Toml,
+        tables: &[&["mcp_servers"]],
+    }
+}
+
+const CODEX_USER_FILES: &[RivalFile] = &[
+    codex_file(codex::FILES[0]),
+    codex_file("/etc/codex/config.toml"),
+];
+const CODEX_PROJECT_FILES: &[RivalFile] = &[codex_file(codex::FILES[0])];
 const OPENCODE_USER_FILES: &[RivalFile] = &[
     opencode_file(opencode::FILES[0]),
     opencode_file(opencode::FILES[1]),
     opencode_file(".config/opencode/config.json"),
+    opencode_file(".opencode/opencode.json"),
+    opencode_file(".opencode/opencode.jsonc"),
 ];
 const OPENCODE_PROJECT_FILES: &[RivalFile] = &[
     opencode_file("opencode.json"),
@@ -58,7 +68,8 @@ pub struct RenderedRun {
 /// Files whose servers a harness merges with those that it gets for one process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MergedFiles {
-    /// Below the home directory, or where [`super::moving_variable`] says.
+    /// Below the home directory, or where [`super::moving_variable`] says. An absolute path is that
+    /// of the whole machine.
     pub user: &'static [RivalFile],
     /// Below the current directory and each one above it.
     pub project: &'static [RivalFile],
@@ -68,7 +79,7 @@ pub struct MergedFiles {
 #[must_use]
 pub const fn merged_files(harness: HarnessId) -> MergedFiles {
     let (user, project) = match harness {
-        HarnessId::Codex => (CODEX_FILES, CODEX_FILES),
+        HarnessId::Codex => (CODEX_USER_FILES, CODEX_PROJECT_FILES),
         HarnessId::Opencode => (OPENCODE_USER_FILES, OPENCODE_PROJECT_FILES),
         HarnessId::Antigravity
         | HarnessId::ClaudeCode
@@ -92,6 +103,13 @@ pub fn render_run(
     harness: HarnessId,
     with_skills: bool,
 ) -> Result<RenderedRun> {
+    // First, because no change of the Library or of the options would help.
+    if !matches!(
+        harness,
+        HarnessId::ClaudeCode | HarnessId::Codex | HarnessId::Opencode
+    ) {
+        return Err(not_possible(harness));
+    }
     let servers = servers_of(library, harness, paths, Reader::Here(&[harness]))?;
     let has_skills = with_skills && !library.index().skills.is_empty();
     refuse(library, harness, (has_skills, !servers.is_empty()))?;

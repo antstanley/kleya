@@ -15,6 +15,12 @@ use std::{
 };
 use tempfile::TempDir;
 
+#[cfg(target_os = "linux")]
+#[allow(dead_code)] // It has more than one test file needs.
+mod on_terminal;
+#[cfg(target_os = "linux")]
+mod own_config;
+
 const SERVERS: &str = "[mcp.local]\ncommand = \"sh\"\nargs = [\"-c\", \"a 'b'\"]\n\
                        [mcp.absent]\ncommand = \"kleya-test-absent\"\n\
                        [mcp.closed]\nurl = \"https://example.com/mcp\"\n\
@@ -335,12 +341,133 @@ fn a_server_that_the_harness_would_mix_is_refused() {
     command.env("CODEX_HOME", machine.path("moved"));
     assert_eq!(answer(command.output().unwrap()).0, 2);
 
+    // A profile is one more file, which counts only if it is named.
+    machine.put("home/.codex/config.toml", "");
+    machine.put("home/.codex/work.config.toml", user);
+    assert_eq!(machine.run(&codex).0, 0);
+    let profile = ["--without-skills", "--", "codex", "exec", "-p", "work"];
+    machine.refused(&profile, "work.config.toml");
+
     fs::remove_dir_all(machine.path("home/.config")).unwrap_or_default();
     let project = r#"{"mcp": {"local": {"type": "local", "environment": {"A": "b"}}}}"#;
     machine.put("project/opencode.json", project);
     machine.refused(&["--", "opencode"], "project/opencode.json");
     // Claude Code keeps the two apart.
     assert_eq!(machine.run(&["--", "claude"]).0, 0);
+}
+
+/// `OpenCode` merges what each of these has with the server of the Library.
+#[test]
+fn every_other_place_for_a_server_of_opencode_is_looked_at() {
+    let machine = Machine::new("echo started");
+    let run = ["--", "opencode"];
+    let own = r#"{"mcp": {"local": {"type": "local", "environment": {"A": "b"}}}}"#;
+    let other = r#"{"mcp": {"other": {"type": "local", "environment": {"A": "b"}}}}"#;
+    // Also from a project outside of the home directory.
+    machine.put("home/.opencode/opencode.json", own);
+    machine.refused(&run, "home/.opencode/opencode.json");
+    machine.put("home/.opencode/opencode.json", other);
+    machine.put("project/mine.json", own);
+    machine.put("project/fine.json", other);
+    // A value that is replaced as a whole is another server all the same.
+    let same = r#"{"mcp": {"servers": {"local": {"type": "local"}}}}"#;
+    for (name, value, why) in [
+        ("OPENCODE_CONFIG", "mine.json", "project/mine.json"),
+        ("OPENCODE_CONFIG", "fine.json", ""),
+        ("OPENCODE_CONFIG", "absent.json", ""),
+        ("OPENCODE_CONFIG_CONTENT", own, "has a server 'local' too"),
+        ("OPENCODE_CONFIG_CONTENT", same, "has a server 'local' too"),
+        ("OPENCODE_CONFIG_CONTENT", "{", "cannot be parsed"),
+        ("OPENCODE_CONFIG_CONTENT", other, ""),
+        ("OPENCODE_CONFIG_CONTENT", "", ""),
+    ] {
+        let mut command = machine.command(&run);
+        let (code, _, err) = answer(command.env(name, value).output().unwrap());
+        assert_eq!(
+            code,
+            if why.is_empty() { 0 } else { 2 },
+            "{name}={value}: {err}"
+        );
+        assert!(err.contains(why), "{name}={value}: {err}");
+    }
+}
+
+#[test]
+fn an_interrupt_of_the_harness_is_not_called_one_of_kleya() {
+    let trap = format!("trap 'touch \"$HOME/end\"' INT\n{WAIT}exit 5\n");
+    let machine = Machine::new(&trap);
+    let (child, _) = machine.begin();
+    kill(
+        Pid::from_raw(i32::try_from(child.id()).unwrap()),
+        Signal::SIGINT,
+    )
+    .unwrap();
+    let (code, _, err) = answer(child.wait_with_output().unwrap());
+    assert_eq!(code, 5);
+    assert!(!err.contains("SIGINT"), "{err}");
+}
+
+/// `nohup` starts a program that ignores SIGHUP, and what that one starts has to ignore it too.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_signal_that_is_ignored_stays_so_for_the_harness() {
+    let machine = Machine::new("kill -HUP $$ $PPID\necho goes on\n");
+    let run = machine.command(&["--", "claude"]);
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", "trap '' HUP; exec \"$0\" \"$@\""]);
+    command.arg(run.get_program()).args(run.get_args());
+    command.env_clear().current_dir(machine.path("project"));
+    command.envs(
+        run.get_envs()
+            .filter_map(|(key, value)| Some((key, value?))),
+    );
+    let (code, out, err) = answer(command.output().unwrap());
+    assert_eq!((code, out.as_str()), (0, "goes on\n"), "{err}");
+}
+
+/// Run `script` in a shell with job control on a terminal of its own, with `kleya library run` as
+/// its arguments, and return what it printed. `keys` are pressed when the harness says `ready`.
+#[cfg(target_os = "linux")]
+async fn in_shell(machine: &Machine, script: &str, keys: &str) -> String {
+    let run = machine.command(&["--", "claude"]);
+    let mut command = Command::new("setsid");
+    command.args(["--ctty", "--wait", "bash", "-c", script]);
+    command.arg(run.get_program()).args(run.get_args());
+    command.env_clear().current_dir(machine.path("project"));
+    command.envs(
+        run.get_envs()
+            .filter_map(|(key, value)| Some((key, value?))),
+    );
+    command.stdout(Stdio::piped());
+    let mut terminal = on_terminal::OnTerminal::start(command, "");
+    if !keys.is_empty() {
+        terminal.wait_for("ready").await;
+        terminal.enter(keys);
+    }
+    let (_, stdout, _) = terminal.end().await;
+    stdout
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_harness_that_stops_itself_gives_the_terminal_back() {
+    let machine = Machine::new("kill -STOP $$\necho resumed\nexit 6\n");
+    let script = "set -m; \"$0\" \"$@\"; echo stopped $?; fg > /dev/null; echo ended $?";
+    let out = in_shell(&machine, script, "").await;
+    assert_eq!(out, "stopped 147\nresumed\nended 6\n");
+    assert_eq!(machine.runs(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_key_reaches_the_harness_once_and_stops_or_interrupts_it() {
+    let count = "i=0; while [ $i -lt 10 ]; do sleep 0.1; i=$((i+1)); done; exit 4\n";
+    let machine = Machine::new(&format!("trap 'echo got' INT; echo ready >&2\n{count}"));
+    let script = "\"$0\" \"$@\"; echo ended $?";
+    assert_eq!(in_shell(&machine, script, "\x03").await, "got\nended 4\n");
+    let script = "set -m; \"$0\" \"$@\"; echo stopped $?; fg > /dev/null; echo ended $?";
+    let out = in_shell(&machine, script, "\x1a").await;
+    assert_eq!(out, "stopped 148\nended 4\n");
 }
 
 #[test]

@@ -90,6 +90,9 @@ fn a_harness_that_would_get_less_than_expected_is_refused() {
         let error = answer(harness, false).unwrap_err();
         assert!(error.contains("has nothing for"), "{error}");
     }
+    // Naming it in the Library would not help.
+    let error = answer(Grok, true).unwrap_err();
+    assert!(error.contains("for one process"), "{error}");
     let error = answer(Opencode, true).unwrap_err();
     assert!(
         error.contains("is not for the harness 'opencode'"),

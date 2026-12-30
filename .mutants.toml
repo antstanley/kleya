@@ -31,6 +31,7 @@ examine_globs = [
     "crates/kleya-cli/src/memory.rs",
     "crates/kleya-cli/src/node_names.rs",
     "crates/kleya-cli/src/library/run.rs",
+    "crates/kleya-cli/src/library/run/mixed.rs",
     "crates/kleya-cli/src/library/run/program.rs",
     "crates/kleya-cli/src/library/status.rs",
     "crates/kleya-cli/src/session/approval.rs",
