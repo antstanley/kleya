@@ -60,15 +60,11 @@ impl SpaceDaemon {
     /// says so.
     pub(super) async fn store_left_out(&self, grant: &SpaceGrant) -> Result<()> {
         let now = self.options.clock.now_unix();
-        let (left_out, loses_shared, mounted_at) = match &mut self.state.lock().await.space {
+        let (left_out, loses_shared, mount) = match &mut self.state.lock().await.space {
             SpaceState::Attached(attached) if attached.grant_end(now).is_none() => {
                 attached.next_grant = Some(grant.clone());
                 let loses_shared = attached.writes_shared() && !grant.allows_shared_write();
-                (
-                    attached.left_out(grant),
-                    loses_shared,
-                    attached.mounted_at(),
-                )
+                (attached.left_out(grant), loses_shared, attached.mount())
             }
             _ => return Ok(()),
         };
@@ -76,8 +72,8 @@ impl SpaceDaemon {
             return Ok(());
         }
         // Later the kernel would have it refused, and drop it.
-        if let Some(mountpoint) = mounted_at {
-            self.try_write_back(&mountpoint).await?;
+        if let Some(mount) = mount {
+            self.try_write_back(&mount).await?;
         }
         if let Ok(attached) = self.lock_attached().await {
             for workspace in &left_out {

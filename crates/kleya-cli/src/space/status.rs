@@ -510,20 +510,29 @@ pub(super) async fn after_attach(space: &SpaceName, cancel: &CancellationToken) 
     }
 }
 
-/// Say which parts of the repository do not travel with a released workspace. That the daemon does
-/// not answer any more is no reason to fail, because the release is done.
-pub(super) async fn warn_of_local_commits(
+/// Status after a command that has done its work. That the daemon does not answer any more is no
+/// reason to fail.
+pub(super) async fn after_command(
     space: &SpaceName,
-    workspace: &WorkspaceName,
     cancel: &CancellationToken,
-) {
+) -> Option<SpaceIpcResponse> {
     let request = SpaceIpcRequest::Status {
         ipc_version: IPC_VERSION_V1,
     };
-    let Ok(SpaceIpcResponse::Status {
+    ask_local_space(space, &request, cancel).await.ok()
+}
+
+/// Say which parts of the repository do not travel with a released workspace. That the daemon does
+/// not answer any more is no reason to fail, because the release is done.
+pub(super) fn warn_of_local_commits(
+    space: &SpaceName,
+    workspace: &WorkspaceName,
+    status: &SpaceIpcResponse,
+) {
+    let SpaceIpcResponse::Status {
         durability: Some(durability),
         ..
-    }) = ask_local_space(space, &request, cancel).await
+    } = status
     else {
         return;
     };

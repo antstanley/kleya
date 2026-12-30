@@ -87,7 +87,7 @@ async fn an_entry_says_which_file_and_why() {
     let file = bench.create("ws/dev/a.txt").await;
     bench.write(file, 0, b"fine").await.unwrap();
     assert!(bench.vfs.refused_writes().is_empty());
-    assert!(bench.vfs.refused_files().take_answered().is_nothing());
+    assert!(!bench.vfs.refused_files().take_refused());
 
     assert_eq!(
         bench.write(file, FILE_BYTES_MAX, b"1").await,
@@ -218,8 +218,7 @@ async fn nobody_misses_what_a_deleted_file_lacks() {
         .unwrap();
     bench.write(open, FILE_BYTES_MAX, b"1").await.unwrap_err();
     assert!(bench.vfs.refused_writes().is_empty());
-    let answered = bench.vfs.refused_files().take_answered();
-    assert_eq!((answered.noted, answered.harmless), (false, true));
+    assert!(bench.vfs.refused_files().take_refused());
 
     // The same after the refusal.
     let late = bench.refused("ws/dev/late").await;

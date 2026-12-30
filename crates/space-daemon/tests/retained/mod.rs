@@ -238,7 +238,7 @@ async fn no_unmount_without_discard_loses_an_edit() {
 }
 
 /// Lose what has been written to the disk but not synced yet, so that the next sync fails.
-async fn fail_the_disk(t: &Timed, daemon: &RunningDaemon, lost: &Path) {
+pub(super) async fn fail_the_disk(t: &Timed, daemon: &RunningDaemon, lost: &Path) {
     let store = std::sync::Arc::clone(daemon.daemon().vfs().await.unwrap().store());
     let extents = || -> Vec<_> {
         let files = std::fs::read_dir(store.upper_dir()).unwrap();

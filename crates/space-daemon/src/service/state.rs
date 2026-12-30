@@ -4,6 +4,7 @@ use super::{
     durable::{Durability, Fence},
     flush::OwnAttestations,
     heartbeat::Watching,
+    refused::Mount,
     ActiveLease, OwnRecord,
 };
 use crate::{
@@ -218,6 +219,13 @@ impl SuspendedSpace {
         self.vfs.is_some()
     }
 
+    /// The mount, if programs can still write to it.
+    pub(super) fn mount(&self) -> Option<Mount> {
+        let at = self.mountpoint.clone().filter(|_| self.nfs.is_some())?;
+        let vfs = self.vfs.clone()?;
+        Some(Mount { at, vfs })
+    }
+
     /// Why nothing can be done with the Space until it is attached again.
     pub(super) const fn refusal(&self, now: u64) -> SpaceError {
         self.ended.refusal(now)
@@ -362,6 +370,12 @@ impl AttachedSpace {
     /// Where the kernel serves the Space now.
     pub(super) fn mounted_at(&self) -> Option<PathBuf> {
         self.mountpoint.clone().filter(|_| self.nfs.is_some())
+    }
+
+    /// The mount, if the system has one.
+    pub(super) fn mount(&self) -> Option<Mount> {
+        let vfs = Arc::clone(&self.vfs);
+        self.mounted_at().map(|at| Mount { at, vfs })
     }
 
     /// Whether the Space is where it was asked to be. One without a mountpoint always is, also one

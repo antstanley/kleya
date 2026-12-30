@@ -3,11 +3,11 @@
 
 use super::durable::Durability;
 use super::narrow::is_stored;
+use super::refused::{Asked, Mount, Sent};
 use super::state::{AttachedSpace, DaemonState, GrantEnd, SpaceState, SuspendedSpace};
 use super::{SpaceDaemon, StoreDir};
 use crate::{
     limits::EARLY_WRITE_BACK_LEAD_SECONDS, local_copy::keeper::LocalCopy, local_store::LocalStore,
-    os_mount::WrittenBack,
 };
 use space_core::{
     crypto::s3_keys,
@@ -21,7 +21,7 @@ use space_nfs::{
     limits::{
         NFS_REVOKE_DRAIN_SECONDS, OS_LEFT_UNMOUNT_TIMEOUT_SECONDS, OS_UNMOUNT_TIMEOUT_SECONDS,
     },
-    NfsServerHandle, OwnMount, StuckMount,
+    NfsServerHandle, OwnMount, SpaceVfs, StuckMount,
 };
 use std::{
     collections::BTreeSet,
@@ -33,7 +33,7 @@ use std::{
 use tokio::time::{timeout, Instant};
 use tracing::{info, warn};
 
-const UNMOUNT_LIMIT: Duration = Duration::from_secs(OS_UNMOUNT_TIMEOUT_SECONDS);
+pub(super) const UNMOUNT_LIMIT: Duration = Duration::from_secs(OS_UNMOUNT_TIMEOUT_SECONDS);
 const LEFT_UNMOUNT_LIMIT: Duration = Duration::from_secs(OS_LEFT_UNMOUNT_TIMEOUT_SECONDS);
 const REVOKE_DRAIN: Duration = Duration::from_secs(NFS_REVOKE_DRAIN_SECONDS);
 
@@ -147,7 +147,7 @@ impl SpaceDaemon {
     /// `None` if there is nothing to finish. The grant can end just after this has looked, and
     /// whoever finds that out then has to begin with this step.
     async fn take_last_writes(&self) -> Option<LastWrites> {
-        let (mountpoint, until) = match &self.state.lock().await.space {
+        let (mount, until) = match &self.state.lock().await.space {
             SpaceState::Suspended(suspended) if suspended.is_ending() => {
                 if let Some(copy) = suspended.copy.clone() {
                     return Some(LastWrites {
@@ -155,11 +155,11 @@ impl SpaceDaemon {
                         ..LastWrites::default()
                     });
                 }
-                let mountpoint = suspended.mountpoint.clone();
-                let Some(mountpoint) = mountpoint.filter(|_| suspended.nfs.is_some()) else {
+                let mount = suspended.mount();
+                let Some(mount) = mount else {
                     return Some(LastWrites::default());
                 };
-                (mountpoint, suspended.writes_until)
+                (mount, suspended.writes_until)
             }
             _ => return None,
         };
@@ -169,7 +169,7 @@ impl SpaceDaemon {
         let mut last = LastWrites::default();
         // macOS says so once it has begun to send. Its unmount then waits for the rest.
         let mut is_sent = cfg!(target_os = "linux");
-        match timeout(in_time(), self.write_back_and_note(&mountpoint)).await {
+        match timeout(in_time(), self.write_back_and_note(&mount)).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => (is_sent, last.lost) = (false, Some(error.to_string())),
             Err(_) => (is_sent, last.lost) = (false, too_late()),
@@ -179,7 +179,7 @@ impl SpaceDaemon {
             last.lost = last.lost.or_else(|| too_late().filter(|_| !is_sent));
             return Some(last);
         }
-        match self.options.os_mounts.unmount(&mountpoint, left).await {
+        match self.options.os_mounts.unmount(&mount.at, left).await {
             Ok(()) => last.is_unmounted = true,
             // All that was written before has been sent.
             Err(SpaceError::Io(err)) if err.kind() == io::ErrorKind::ResourceBusy => {}
@@ -189,16 +189,17 @@ impl SpaceDaemon {
         Some(last)
     }
 
-    /// Write back shortly before or after the end of a grant, and remember if the server has
-    /// refused something. Linux says so only once, so this goes on if the caller gives up.
-    async fn write_back_and_note(&self, mountpoint: &Path) -> Result<()> {
+    /// Write back shortly before or after the end of a grant, and remember if something was refused
+    /// of which the server knows nothing. Linux says so only once, so this goes on if the caller
+    /// gives up.
+    async fn write_back_and_note(&self, mount: &Mount) -> Result<()> {
         let os_mounts = Arc::clone(&self.options.os_mounts);
-        let has_refused_writes = Arc::clone(&self.has_refused_writes);
-        let mountpoint = mountpoint.to_path_buf();
+        let has_unseen_refusal = Arc::clone(&self.has_unseen_refusal);
+        let mount = mount.clone();
         let writing_back = tokio::spawn(async move {
-            if os_mounts.write_back(&mountpoint).await? == WrittenBack::PartlyRefused {
-                warn!("some of what programs have written to the Space was refused");
-                has_refused_writes.store(true, Ordering::SeqCst);
+            let written = os_mounts.write_back(&mount.at).await?;
+            if Sent::of(written, &mount.vfs) == Sent::Unseen {
+                has_unseen_refusal.store(true, Ordering::SeqCst);
             }
             Ok(())
         });
@@ -211,21 +212,18 @@ impl SpaceDaemon {
     pub async fn write_back_before_expiry(&self) {
         let now = self.options.clock.now_unix();
         let ends_later = |end: u64| now.saturating_add(EARLY_WRITE_BACK_LEAD_SECONDS) < end;
-        let mountpoint = match &self.state.lock().await.space {
+        let mount = match &self.state.lock().await.space {
             SpaceState::Attached(space) if ends_later(space.grant.expires_at) => {
                 // Refused under a grant that was replaced in time.
-                self.has_refused_writes.store(false, Ordering::SeqCst);
+                self.has_unseen_refusal.store(false, Ordering::SeqCst);
                 None
             }
-            SpaceState::Attached(space) if space.nfs.is_some() => {
-                let mountpoint = space.mountpoint.clone();
-                mountpoint.filter(|_| now < space.grant.expires_at)
-            }
+            SpaceState::Attached(space) if now < space.grant.expires_at => space.mount(),
             _ => None,
         };
-        let Some(mountpoint) = mountpoint else { return };
+        let Some(mount) = mount else { return };
         let limit = Duration::from_secs(EARLY_WRITE_BACK_LEAD_SECONDS);
-        match timeout(limit, self.write_back_and_note(&mountpoint)).await {
+        match timeout(limit, self.write_back_and_note(&mount)).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => warn!(%error, "the mount was not written back before the grant ends"),
             Err(_) => warn!("the mount was not written back before the grant ends"),
@@ -314,8 +312,7 @@ impl SpaceDaemon {
                 // It goes on answering, so that open files fail and do not hang.
                 suspended.nfs = Some(server);
             }
-            let is_refused = self.has_refused_writes.swap(false, Ordering::SeqCst);
-            let refused = is_refused.then(|| "the Space has refused some of it".to_owned());
+            let refused = self.refused_at_end(suspended.vfs.as_deref());
             if let Some(why) = refused.or(last.lost.clone()) {
                 self.note_lost_writes(mountpoint, &why);
             }
@@ -354,7 +351,22 @@ impl SpaceDaemon {
         );
     }
 
-    /// Tell the user that something is missing. The kernel does not say what.
+    /// Why something that programs had written was refused, unless a command has said so already.
+    fn refused_at_end(&self, vfs: Option<&SpaceVfs>) -> Option<String> {
+        let is_unseen = self.has_unseen_refusal.swap(false, Ordering::SeqCst);
+        let refused = "the Space has refused some of it";
+        let unreported = vfs.map(|vfs| vfs.unreported_writes(None).files);
+        if let Some(files) = unreported.filter(|files| !files.is_empty()) {
+            let named = files.named(|write| write.path.as_str());
+            return Some(format!("{refused}: {named}"));
+        }
+        if let Some(Err(error)) = vfs.map(|vfs| vfs.store().check()) {
+            return Some(error.to_string());
+        }
+        is_unseen.then(|| refused.to_owned())
+    }
+
+    /// Tell the user that something is missing. `why` names the files that are known.
     fn note_lost_writes(&self, mountpoint: &Path, why: &str) {
         let lost = format!(
             "not all that programs had written to '{}' was stored when the grant ended: {why}; \
@@ -408,9 +420,7 @@ impl SpaceDaemon {
         let revoked = {
             let mut state = self.state.lock().await;
             let revoked = match &mut state.space {
-                SpaceState::Attached(attached) => {
-                    self.stop_serving(attached, teardown.force).await?
-                }
+                SpaceState::Attached(attached) => self.stop_serving(attached, teardown).await?,
                 SpaceState::Suspended(_) | SpaceState::Detached => None,
             };
             state.closing = true;
@@ -578,22 +588,23 @@ impl SpaceDaemon {
         warn!(store = %path, "the local store is kept; mount the Space again to go on with it");
     }
 
-    /// Steps 1 and 2: unmount, and close the server. Without `force`, a failure changes nothing.
+    /// Steps 1 and 2: unmount, and close the server. Without `--force`, a failure changes nothing.
     async fn stop_serving(
         &self,
         attached: &mut AttachedSpace,
-        force: bool,
+        teardown: Teardown,
     ) -> Result<Option<RevokedServer>> {
-        let (Some(server), Some(mountpoint)) = (attached.nfs.take(), &attached.mountpoint) else {
+        let mount = attached.mount();
+        let (Some(server), Some(mount)) = (attached.nfs.take(), mount) else {
             return Ok(None);
         };
         self.contributions.in_use.close().await;
-        let Err(err) = self.write_back_and_unmount(mountpoint).await else {
+        let Err(err) = self.write_back_and_unmount(&mount, teardown).await else {
             server.shutdown().await;
             attached.sync_watch();
             return Ok(None);
         };
-        if !force {
+        if !teardown.force {
             attached.nfs = Some(server);
             self.contributions.begin_mount();
             self.publications.ask();
@@ -602,58 +613,26 @@ impl SpaceDaemon {
         warn!(error = %err, "forcing the unmount");
         server.revoke().await;
         let since = Instant::now();
-        let _ = self.force_unmount(mountpoint, Some(&server)).await;
+        let _ = self.force_unmount(&mount.at, Some(&server)).await;
         attached.sync_watch();
         Ok(Some(RevokedServer { server, since }))
     }
 
-    /// Step 1. Both parts share one limit.
-    async fn write_back_and_unmount(&self, mountpoint: &Path) -> Result<()> {
+    /// Step 1. Both parts share one limit. What was refused ends a plain teardown only. The answer
+    /// to another one names it.
+    async fn write_back_and_unmount(&self, mount: &Mount, teardown: Teardown) -> Result<()> {
         let deadline = Instant::now() + UNMOUNT_LIMIT;
-        self.write_back(mountpoint).await?;
+        let sent = self.try_write_back(mount).await?;
+        if !teardown.accepts_unflushed() {
+            Self::check_sent(mount, sent)?;
+            self.report_refused(Some(mount), Asked::Unmount)?;
+        }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(unmount_timed_out());
         }
         let os_mounts = &self.options.os_mounts;
-        os_mounts.unmount(mountpoint, left).await
-    }
-
-    /// Have the kernel send what programs have written to `mountpoint`.
-    async fn write_back(&self, mountpoint: &Path) -> Result<()> {
-        match self.try_write_back(mountpoint).await? {
-            WrittenBack::Stored => Ok(()),
-            WrittenBack::PartlyRefused => Err(SpaceError::Io(io::Error::other(
-                "the Space has refused some of what programs have written to it, which is not \
-                 stored",
-            ))),
-        }
-    }
-
-    /// The same, for a workspace that becomes read-only whatever is refused.
-    ///
-    /// That may be of another workspace, and the kernel does not send it a second time. So only
-    /// what may not have been sent yet is a failure.
-    pub(super) async fn try_write_back(&self, mountpoint: &Path) -> Result<WrittenBack> {
-        let written = timeout(UNMOUNT_LIMIT, self.options.os_mounts.write_back(mountpoint)).await;
-        let written = written.map_err(|_| {
-            SpaceError::Io(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("the mount was not written back within {OS_UNMOUNT_TIMEOUT_SECONDS} s"),
-            ))
-        })??;
-        if written == WrittenBack::PartlyRefused {
-            warn!("some of what programs have written to the Space was refused, and is not stored");
-        }
-        Ok(written)
-    }
-
-    /// Have the kernel send what it has cached for the mount, if there is one.
-    pub(super) async fn write_back_mounted(&self, mounted_at: Option<&Path>) -> Result<()> {
-        match mounted_at {
-            Some(mountpoint) => self.write_back(mountpoint).await,
-            None => Ok(()),
-        }
+        os_mounts.unmount(&mount.at, left).await
     }
 
     /// Remove the mount of `server` by force, or one that an earlier daemon has left if there is

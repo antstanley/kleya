@@ -584,7 +584,10 @@ async fn run_space_ws(
             output::line(format_args!(
                 "released workspace '{ws_name}' in space '{space_name}'"
             ))?;
-            status::warn_of_local_commits(&space_name, &ws_name, cancel).await;
+            if let Some(status) = status::after_command(&space_name, cancel).await {
+                status::warn_of_local_commits(&space_name, &ws_name, &status);
+                refused::hint_others(&space_name, &ws_name, &status);
+            }
             Ok(0)
         }
         SpaceWsCommand::List { name, json } => {
@@ -1360,7 +1363,10 @@ async fn flush_workspace(
         }
     };
     expect_space_ok(space.as_str(), Some(workspace.as_str()), answer)?;
-    local_copy::warn_of_left_out(space, workspace).await;
+    if let Some(status) = status::after_command(space, cancel).await {
+        local_copy::warn_of_left_out(workspace, &status);
+        refused::hint_others(space, workspace, &status);
+    }
     output::line(format_args!(
         "flushed workspace '{workspace}' in space '{space}'"
     ))?;

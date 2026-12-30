@@ -8,6 +8,7 @@
 //! need, or to look at a newer access record.
 
 use super::{
+    refused::{Asked, Mount},
     state::AttachedSpace,
     turns::{FlushTurn, HasKeys},
     SpaceDaemon,
@@ -38,12 +39,7 @@ use space_core::{
     Result, SpaceError,
 };
 use space_nfs::{beside_tasks, crash_point, DiskTree, SharedChange, SpaceVfs, QUARANTINE_PATH};
-use std::{
-    collections::BTreeSet,
-    ops::Bound,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{collections::BTreeSet, ops::Bound, sync::Arc};
 use tracing::{info, warn};
 
 mod commits;
@@ -402,20 +398,21 @@ impl SpaceDaemon {
         self.check_not_copied("restoring a quarantine").await?;
         let workspace = &request.workspace;
         let running = self.restores.begin(&request.id, workspace);
-        let mounted_at = {
+        let mount = {
             let mut attached = self.lock_attached().await?;
             self.prepare_write(&mut attached).await?;
             attached.check_held(workspace)?;
-            attached.mounted_at()
+            attached.mount()
         };
-        self.write_back_mounted(mounted_at.as_deref()).await?;
+        let asked = Asked::Restore(workspace);
+        self.write_back_for(mount.as_ref(), asked).await?;
         self.flush_workspace(workspace).await?;
 
         let (keys, stop) = self.flushes.keys().await;
         let restored = tokio::select! {
             biased;
             () = stop.cancelled() => Err(super::stopped("the restore")),
-            restored = self.restore_files(request, mounted_at, &keys, &running) => restored,
+            restored = self.restore_files(request, mount, &keys, &running) => restored,
         };
         drop(keys);
         let (job, tree, mut report, turn) = restored?;
@@ -450,7 +447,7 @@ impl SpaceDaemon {
     async fn restore_files(
         &self,
         request: &RestoreRequest,
-        mounted_at: Option<PathBuf>,
+        mount: Option<Mount>,
         keys: &HasKeys,
         running: &Running<'_>,
     ) -> Result<(Job, QuarantinedTree, RestoreReport, Option<FlushTurn>)> {
@@ -478,7 +475,7 @@ impl SpaceDaemon {
             return Ok((job, tree, report, None));
         }
         let mut contents = Contents::default();
-        let done = self.write_files(&restore, &mut contents, mounted_at.as_deref());
+        let done = self.write_files(&restore, &mut contents, mount.as_ref());
         let done = done.await;
         // What is left has no name, so nobody sees it. It goes at the latest with the next start.
         if let Err(error) = beside_tasks(|| restore.discard(contents)) {
@@ -515,13 +512,14 @@ impl SpaceDaemon {
         &self,
         restore: &Restore<'_>,
         contents: &mut Contents,
-        mounted_at: Option<&Path>,
+        mount: Option<&Mount>,
     ) -> Result<(RestoreReport, FlushTurn)> {
         for _ in 0..RESTORE_ATTEMPTS_MAX {
             restore.fetch_missing(contents).await?;
             crash_point();
             let turn = self.flushes.turn(restore.workspace).await;
-            self.write_back_mounted(mounted_at).await?;
+            let asked = Asked::Restore(restore.workspace);
+            self.write_back_for(mount, asked).await?;
             self.lock_attached().await?.check_held(restore.workspace)?;
             let Some(mut report) = beside_tasks(|| restore.apply(contents))? else {
                 continue;
@@ -529,7 +527,7 @@ impl SpaceDaemon {
             crash_point();
             // A program can have written to a file just before that was replaced. If the kernel
             // does not send it now, a later flush finds it.
-            if let Err(error) = self.write_back_mounted(mounted_at).await {
+            if let Err(error) = self.write_back(mount).await {
                 warn!(%error, "the last writes to replaced files may still have to come");
             }
             beside_tasks(|| restore.settle(contents, &mut report))?;

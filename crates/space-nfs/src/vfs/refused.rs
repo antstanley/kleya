@@ -96,7 +96,8 @@ impl SpaceVfs {
         if let Some(count) = self.refused.note(ino, reason, now) {
             let workspace = workspace_of(&path);
             let workspace = workspace.as_ref().map_or("-", WorkspaceName::as_str);
-            warn!(%path, workspace, %reason, count, "refused what a program has written to a file");
+            // As a string literal, so that the name of a file cannot make up a line of the log.
+            warn!(?path, workspace, %reason, count, "refused what a program has written to a file");
         }
     }
 

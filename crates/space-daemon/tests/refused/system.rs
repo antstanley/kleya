@@ -218,3 +218,27 @@ async fn a_program_that_repairs_a_file_ends_its_entry() {
     assert_eq!(found, one("moved", RefusedWriteReason::NoSpace));
     host.end(End::Offline).await;
 }
+
+/// The whole story, with a program that ends without having asked whether its data is stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flush_after_a_program_has_ended_names_its_file_once() {
+    if !can_mount() {
+        return;
+    }
+    let volume = Volume::mounted().await;
+    let host = Host::start(Timed::plain(0x9E), Some(&volume.path())).await;
+    host.write("target.log", 0, Vec::new()).await;
+    fill(&volume.path().join("other"));
+    host.write("target.log", 0, vec![7; 4 << 20]).await;
+    let reason = super::complaint(super::flush(&host.daemon, "agent-1").await);
+    assert!(
+        reason.contains("'target.log' (no room on the disk)"),
+        "{reason}"
+    );
+    let again = super::flush(&host.daemon, "agent-1").await;
+    assert_eq!(again, SpaceIpcResponse::Ok);
+    let found = shown(&host.daemon).await;
+    assert_eq!(found, one("target.log", RefusedWriteReason::NoSpace));
+    fs::remove_file(volume.path().join("other")).unwrap();
+    host.end(End::Offline).await;
+}

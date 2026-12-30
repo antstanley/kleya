@@ -51,29 +51,13 @@ pub(crate) struct Entry {
     logged_ns: u64,
 }
 
-/// What the server has refused since the system last said that something was.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Answered {
-    /// Writes to files of which an entry was made. It may be gone since.
-    pub noted: bool,
-    /// Writes after which nothing is missing that anybody could read.
-    pub harmless: bool,
-}
-
-impl Answered {
-    /// Whether the server has refused nothing that could have made the system say so.
-    #[must_use]
-    pub const fn is_nothing(self) -> bool {
-        !self.noted && !self.harmless
-    }
-}
-
 #[derive(Debug, Default)]
 struct Files {
     entries: BTreeMap<u64, Entry>,
     /// Files for which there was no place. Only their number is said.
     counted: BTreeMap<u64, Refusals>,
-    answered: Answered,
+    /// Whether a write was refused since the system last said that one was.
+    has_refused: bool,
 }
 
 /// The files with an entry, and those that are only counted.
@@ -94,7 +78,7 @@ impl RefusedFiles {
     /// logged.
     pub(crate) fn note(&self, ino: u64, reason: RefusedWriteReason, now_ns: u64) -> Option<u64> {
         let mut files = self.lock();
-        files.answered.noted = true;
+        files.has_refused = true;
         let earlier = files.counted.remove(&ino).unwrap_or_default();
         let has_place = files.entries.len() < REFUSED_WRITES_MAX;
         if !has_place && !files.entries.contains_key(&ino) {
@@ -128,7 +112,7 @@ impl RefusedFiles {
 
     /// Note a write that failed although nothing is missing in a file that anybody can read.
     pub(crate) fn note_harmless(&self) {
-        self.lock().answered.harmless = true;
+        self.lock().has_refused = true;
     }
 
     /// Forget these files: they are gone, or were emptied, so nothing is missing in them any more.
@@ -140,9 +124,11 @@ impl RefusedFiles {
         }
     }
 
-    /// The system has said that something was refused. Returns what that can have been.
-    pub fn take_answered(&self) -> Answered {
-        std::mem::take(&mut self.lock().answered)
+    /// The system has said that something was refused. Returns whether the server has refused a write
+    /// since it last said so.
+    #[must_use]
+    pub fn take_refused(&self) -> bool {
+        std::mem::take(&mut self.lock().has_refused)
     }
 
     /// Note that a command has reported so many refused writes of each of these files.
@@ -263,13 +249,12 @@ mod tests {
     #[test]
     fn what_was_refused_explains_one_answer_of_the_system() {
         let files = RefusedFiles::default();
-        assert!(files.take_answered().is_nothing());
+        assert!(!files.take_refused());
         files.note_harmless();
-        let answered = files.take_answered();
-        assert_eq!((answered.noted, answered.harmless), (false, true));
+        assert!(files.take_refused());
         files.note(7, REASON, 1);
         files.forget([7]);
-        assert!(files.take_answered().noted);
-        assert!(files.take_answered().is_nothing());
+        assert!(files.take_refused());
+        assert!(!files.take_refused());
     }
 }

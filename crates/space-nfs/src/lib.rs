@@ -53,7 +53,7 @@ pub use mount::{
     unmount_space, MountRequest, OwnMount, StuckMount,
 };
 pub use names::{CheckedCall, Decided, NameAt, NameCall, NamePaths, NameReply, NameStore};
-pub use refused::{Answered, RefusedFiles};
+pub use refused::RefusedFiles;
 pub use server::{NfsServer, NfsServerHandle};
 pub use storage::{DiskTree, EncryptedLocalStore, OnDisk, Room, StoreTx, SyncStats};
 pub use tasks::beside_tasks;

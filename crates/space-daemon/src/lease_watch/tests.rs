@@ -1,10 +1,16 @@
 use super::*;
-use space_core::fakes::{FakeClock, InMemoryObjectStore};
+use space_core::{
+    fakes::{FakeClock, InMemoryObjectStore},
+    model::SpaceName,
+};
+use space_nfs::{ColdReadPolicy, EncryptedLocalStore, OfflineChunkHydrator};
 
 const T0: u64 = 1_700_000_000;
 
 /// A watch over leases that were all checked when it began.
 struct Bench {
+    _dir: tempfile::TempDir,
+    vfs: Arc<SpaceVfs>,
     clock: Arc<FakeClock>,
     watch: LeaseWatch,
 }
@@ -18,7 +24,17 @@ impl Bench {
     fn new() -> Self {
         let clock = Arc::new(FakeClock::new(T0));
         let watch = LeaseWatch::new(Arc::clone(&clock) as Arc<dyn Clock>);
-        let bench = Self { clock, watch };
+        let dir = tempfile::tempdir().unwrap();
+        let store = EncryptedLocalStore::open(dir.path(), [7; 32], 1 << 20).unwrap();
+        let (store, policy) = (Arc::new(store), ColdReadPolicy::default());
+        let space = SpaceName::new("work").unwrap();
+        let vfs = SpaceVfs::new(space, store, Arc::new(OfflineChunkHydrator), policy);
+        let bench = Self {
+            _dir: dir,
+            vfs: Arc::new(vfs.unwrap()),
+            clock,
+            watch,
+        };
         bench.sync(bench.clock.moment(), &[]);
         bench
     }
@@ -28,7 +44,7 @@ impl Bench {
         let clock = Arc::clone(&self.clock) as Arc<dyn Clock>;
         let space = WatchedSpace {
             store: Arc::new(InMemoryObjectStore::new(clock)),
-            vfs: Weak::new(),
+            vfs: Arc::downgrade(&self.vfs),
             mountpoint: Some("/mnt/space".into()),
         };
         let lease = |workspace: &str| WatchedLease {
@@ -69,8 +85,8 @@ impl Bench {
     fn pause(&self) {
         self.clock.advance(LEASE_STRICT_GRACE_SECONDS);
         assert_eq!(self.beat_of("strict"), Some(Beat::LastCheck));
-        let mountpoint = self.watch.begin_write_back(&name("strict"));
-        assert_eq!(mountpoint, Some("/mnt/space".into()));
+        let mount = self.watch.begin_write_back(&name("strict"));
+        assert_eq!(mount.unwrap().at, PathBuf::from("/mnt/space"));
         assert!(self.watch.end_write_back(&name("strict")));
     }
 }

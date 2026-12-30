@@ -229,6 +229,9 @@ async fn sizes_and_numbers_are_limited() {
     let too_large = Err(NfsStat3::FBig);
     let written = bench.vfs.write(file, 0, &vec![7; max + 1]).await;
     assert_eq!(written.map(drop).map_err(|(stat, _)| stat), too_large);
+    // Whoever makes a claim waits for the answer, so nobody has to be told later.
+    assert!(bench.vfs.refused_writes().is_empty());
+    assert!(bench.vfs.refused_files().take_refused());
     assert_eq!(
         bench.resize(file, max as u64 + 1).await.map(drop),
         too_large
