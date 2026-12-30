@@ -136,6 +136,12 @@ pub enum Purpose<'a> {
         /// Longest life of the copy in the daemon. `None` leaves it to the source.
         ttl_hours: Option<u64>,
     },
+    /// One harness on this machine that has a Library, and the MCP servers that need them.
+    Harness {
+        to: ToServers<'a>,
+        /// Its name, as in `claude`.
+        program: &'a str,
+    },
 }
 
 /// What the operator is asked to agree to.
@@ -149,7 +155,7 @@ impl<'a> Terms<'a> {
     /// The servers that get the secrets. `None` for programs.
     const fn servers(&self) -> Option<ToServers<'a>> {
         match self.purpose {
-            Purpose::Servers { to, .. } => Some(to),
+            Purpose::Servers { to, .. } | Purpose::Harness { to, .. } => Some(to),
             Purpose::Space { .. } | Purpose::Command(_) => None,
         }
     }
@@ -160,7 +166,7 @@ impl<'a> Terms<'a> {
             Purpose::Space { ttl_hours, .. } | Purpose::Servers { ttl_hours, .. } => {
                 Some(ttl_hours.unwrap_or(SECRET_COPY_HOURS))
             }
-            Purpose::Command(_) => None,
+            Purpose::Command(_) | Purpose::Harness { .. } => None,
         }
     }
 
@@ -169,7 +175,7 @@ impl<'a> Terms<'a> {
         match (self.purpose, self.receiver) {
             (Purpose::Space { .. } | Purpose::Servers { .. }, _) => "Nothing was sent",
             (Purpose::Command(_), Receiver::NewNode { .. }) => "Nothing was launched",
-            (Purpose::Command(_), _) => "No program was started",
+            (Purpose::Command(_) | Purpose::Harness { .. }, _) => "No program was started",
         }
     }
 }
@@ -343,10 +349,12 @@ impl<'a> Plan<'a> {
         }
         let ttl_hours = match terms.purpose {
             Purpose::Space { ttl_hours, .. } | Purpose::Servers { ttl_hours, .. } => ttl_hours,
-            Purpose::Command(_) => None,
+            Purpose::Command(_) | Purpose::Harness { .. } => None,
         };
+        // The harness has them until it ends, whenever that is.
+        let is_for_harness = matches!(terms.purpose, Purpose::Harness { .. });
         let hours = match ttl_hours {
-            None if !stored.is_empty() => Some(SECRET_COPY_HOURS),
+            None if !stored.is_empty() && !is_for_harness => Some(SECRET_COPY_HOURS),
             hours => hours,
         };
         let until = match hours {
@@ -441,7 +449,7 @@ impl<'a> Consented<'_, 'a> {
         if expires <= now_unix()? {
             return Err(ended());
         }
-        assert!(all.len() == self.plan.entries.len() && expires < u64::MAX);
+        assert_eq!(all.len(), self.plan.entries.len());
         Ok((all, expires))
     }
 
@@ -573,7 +581,9 @@ async fn ask_for_session<'p, 'a>(
     let purpose = match terms.purpose {
         Purpose::Space { name, .. } => format!("space:{name}"),
         Purpose::Command(programs) => programs.to_owned(),
-        Purpose::Servers { to, .. } => servers_of(to.needs, planned.name),
+        Purpose::Servers { to, .. } | Purpose::Harness { to, .. } => {
+            servers_of(to.needs, planned.name)
+        }
     };
     let question = format!(
         "Authorize {label} {}{} via {} for {} on {}?",
@@ -654,7 +664,9 @@ async fn ask_for_stored(
     ));
     let infos = open.iter().map(|(info, _)| *info);
     facts.extend(match terms.purpose {
-        Purpose::Servers { to, .. } => table_of_servers(infos, to.needs),
+        Purpose::Servers { to, .. } | Purpose::Harness { to, .. } => {
+            table_of_servers(infos, to.needs)
+        }
         Purpose::Space { .. } | Purpose::Command(_) => creds::table(infos),
     });
     let purpose = match terms.purpose {
@@ -664,6 +676,13 @@ async fn ask_for_stored(
         }
         Purpose::Command(programs) => programs.to_owned(),
         Purpose::Servers { .. } => format!("these servers, until {}", utc_minutes(until)),
+        Purpose::Harness { program, .. } => {
+            facts.push(format!(
+                "{program} itself gets them in its environment, so everything that it starts can \
+                 read them too"
+            ));
+            format!("{program} and these servers, until it ends")
+        }
     };
     let question = format!("Send them to {} for {purpose}?", terms.receiver);
     if consent.ask(&facts, &question).await? {

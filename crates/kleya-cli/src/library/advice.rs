@@ -1,6 +1,6 @@
 //! What the operator should know or do after a change of the set of a project.
 
-use super::{here::tell_left_out, project::Done, repository::has};
+use super::{project::Done, repository::has, secrets::Secrets};
 use crate::{caller::Kleya, output};
 use library_store::Used;
 use node_core::library::{
@@ -11,7 +11,7 @@ use node_core::library::{
 use std::path::Path;
 
 /// Say it on stderr.
-pub(super) fn on_project(done: &Done, is_removal: bool) {
+pub(super) fn on_project(done: &Done, is_removal: bool, secrets: &Secrets<'_>) {
     let Some(root) = &done.path else {
         return;
     };
@@ -27,7 +27,7 @@ pub(super) fn on_project(done: &Done, is_removal: bool) {
         );
         return;
     }
-    tell_left_out(&used.left_out);
+    secrets.tell_left_out(&used.left_out);
     tell_what_stays(used);
     if used.report.outcome != LibraryOutcome::Changed {
         return;

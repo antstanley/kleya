@@ -89,6 +89,7 @@ impl Machine {
             source: Path::new("/libraries/team"),
             harnesses: None,
             follow_links,
+            grants: None,
             options,
         };
         self.with(|set, around| set.install(request, around, &|| Ok(())))
@@ -451,6 +452,7 @@ fn only_the_harnesses_of_the_last_use_have_the_set() {
             source: Path::new("/libraries/team"),
             harnesses: Some(harnesses),
             follow_links: false,
+            grants: None,
             options: Options::default(),
         };
         machine.with(|set, around| set.install(request, around, &|| Ok(())))
@@ -476,6 +478,7 @@ fn only_the_harnesses_of_the_last_use_have_the_set() {
             source: Path::new("/libraries/team"),
             harnesses: Some(&[harness][..]),
             follow_links: false,
+            grants: None,
             options: Options::default(),
         };
         machine.with(|set, around| set.install(request, around, &|| Ok(())))
@@ -497,7 +500,7 @@ fn a_server_that_needs_a_credential_is_left_out() {
     let names = |used: &Used| {
         used.left_out
             .iter()
-            .map(ToString::to_string)
+            .map(|one| one.server.to_string())
             .collect::<Vec<_>>()
     };
     assert_eq!(names(&used), ["api", "docs"]);
@@ -555,6 +558,7 @@ fn a_refusal_right_before_the_first_write_changes_nothing() {
         source: Path::new("/libraries/team"),
         harnesses: None,
         follow_links: false,
+        grants: None,
         options: Options::default(),
     };
     let before = machine.snapshot();

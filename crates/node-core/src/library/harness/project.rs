@@ -3,7 +3,7 @@
 //! The files of a project belong to a team, so Kleya never merges into one. It writes whole files
 //! of its own, each beside a `.gitignore` that keeps it out of the repository.
 
-use super::{ConfigFormat, ConfigTable, FileSource, Rendered, RenderedFile};
+use super::{ConfigFormat, ConfigTable, FileSource, Receivers, Rendered, RenderedFile};
 use crate::{
     config_invalid,
     library::{
@@ -199,10 +199,14 @@ impl Rendered {
     }
 }
 
-/// The servers that `harness` gets in a project, which are those without a credential.
+/// The servers that `harness` gets in a project.
 #[must_use]
-pub fn project_servers(library: &Library, harness: HarnessId) -> BTreeSet<LibraryServerName> {
-    let reader = super::Reader::Project(&[]);
+pub fn project_servers(
+    library: &Library,
+    harness: HarnessId,
+    receivers: &Receivers,
+) -> BTreeSet<LibraryServerName> {
+    let reader = super::Reader::Project(&[], receivers);
     let servers = library.index().servers.iter();
     let servers = servers.filter(|(name, entry)| reader.reads(harness, name, entry));
     servers.map(|(name, _)| name.clone()).collect()
@@ -214,10 +218,11 @@ pub fn project_servers(library: &Library, harness: HarnessId) -> BTreeSet<Librar
 pub fn servers_that_omp_finds(
     library: &Library,
     harnesses: &[HarnessId],
+    receivers: &Receivers,
 ) -> BTreeSet<LibraryServerName> {
     let of = |harness| {
         let is_in_use = harnesses.contains(&harness);
-        let servers = is_in_use.then(|| project_servers(library, harness));
+        let servers = is_in_use.then(|| project_servers(library, harness, receivers));
         servers.unwrap_or_default()
     };
     let mut found = of(HarnessId::Codex);
@@ -226,7 +231,11 @@ pub fn servers_that_omp_finds(
 }
 
 /// Refuse what is harmless in the file of its harness, but not where another program reads it.
-pub(super) fn check(library: &Library, harnesses: &[HarnessId]) -> Result<()> {
+pub(super) fn check(
+    library: &Library,
+    harnesses: &[HarnessId],
+    receivers: &Receivers,
+) -> Result<()> {
     let index = library.index();
     if index
         .skills
@@ -238,7 +247,9 @@ pub(super) fn check(library: &Library, harnesses: &[HarnessId]) -> Result<()> {
              because the plugin with its servers has this name there"
         )));
     }
-    for name in servers_that_omp_finds(library, harnesses) {
+    // The file has no literal of a server that `kleya` starts.
+    let found = servers_that_omp_finds(library, harnesses, receivers);
+    for name in &found - &receivers.started {
         let settings: Vec<(String, &Setting)> = match &index.servers[&name].server.transport {
             Transport::Stdio { env, .. } => settings_of(env),
             Transport::Http { headers, .. } => settings_of(headers),

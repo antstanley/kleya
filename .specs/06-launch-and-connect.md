@@ -1,6 +1,6 @@
 # 06 — Launch and Connect
 
-**Status:** Draft · **Date:** 2026-12-27 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-30 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 This page describes the runtime orchestration that turns `kleya launch`, `kleya connect`, and `kleya terminate` into authenticated `kleya/core/1` + `kleya/node/1` sessions across pluggable compute providers. See [`cli/specs/03-provisioning-and-orchestration.md`](cli/specs/03-provisioning-and-orchestration.md) and [`nodes/specs/05-compute-provider-plugins.md`](nodes/specs/05-compute-provider-plugins.md) for full cross-capability and plugin RPC flows.
 
@@ -37,7 +37,7 @@ Machine settings, `--library`, jobs, `--space`, `--wait-bootstrap`, and `--conne
 
 ## Library of a launch
 
-`--library LIBRARY` attaches a [Library](changes/2026-12-26-node_library.md#specsnodesspecs06-librarymd-add-new-page) to the new Node. Without it, `default_library` of the configuration does, and stderr begins with the reason:
+`--library LIBRARY` attaches a [Library](nodes/specs/06-library.md) to the new Node. Without it, `default_library` of the configuration does, and stderr begins with the reason:
 
 ```text
 using the Library 'team', which is default_library in /home/me/.config/kleya/config.toml; --no-library leaves it out
@@ -45,7 +45,7 @@ using the Library 'team', which is default_library in /home/me/.config/kleya/con
 
 `--no-library` attaches none. Both options together are refused (`2`).
 
-- **Checked first.** The Library is read, checked and packed before `kleya` asks for `--preset` or contacts the provider, also with `--dry-run`. An invalid or missing one ends the launch with `2`, and nothing is started. For `default_library`, the error also names the file with the setting and `--no-library`, because it can have been set long ago. Settings of `--machine` with which the Node would refuse the Library end the launch in the same way (see [Conflicts](changes/2026-12-26-node_library.md#specsnodesspecs06-librarymd-add-new-page)). The Node gets what was checked, also if the files change while it starts.
+- **Checked first.** The Library is read, checked and packed before `kleya` asks for `--preset` or contacts the provider, also with `--dry-run`. An invalid or missing one ends the launch with `2`, and nothing is started. For `default_library`, the error also names the file with the setting and `--no-library`, because it can have been set long ago. Settings of `--machine` with which the Node would refuse the Library end the launch in the same way (see [Conflicts](nodes/specs/06-library.md)). The Node gets what was checked, also if the files change while it starts.
 - **Launches that do not wait.** `--library` counts as one of the options that `--no-wait-bootstrap` excludes. `--enrollment fingerprint` returns before the Node is paired and attaches none. A launch that attaches none does not read `default_library`, so a mistake in it does not stop the launch, and stderr begins with `this launch does not attach the Library 'team', which is default_library in <file>, because it does not wait for its Node`. A Library that `--library` names is checked.
 - **What the servers lack.** A missing command or credential of an MCP server is a warning on stderr and does not change the exit code. For credentials, stderr also names the `kleya library creds sync` command. A launch does not send them itself.
 - **A failure.** If the Node refuses the Library, for example because of a conflict, the launch stops like at any failed stage and exits with `2`. If it does not answer or cannot write, that is `74`. The Node stays paired and keeps running. stderr names the items, and then the commands that attach the Library, run the job and open the shell:

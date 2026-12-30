@@ -15,6 +15,11 @@ use std::{
 /// Returns I/O or ownership/permission errors if `dir` is not private.
 pub fn private_dir(dir: &Path) -> Result<()> {
     DirBuilder::new().mode(0o700).recursive(true).create(dir)?;
+    is_private(dir)
+}
+
+/// Refuse a directory that is not there, or that is not private. Creates nothing.
+pub fn is_private(dir: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(dir)?;
     if meta.is_symlink()
         || !meta.is_dir()

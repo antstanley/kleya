@@ -1,6 +1,6 @@
 # Nodes (`kleya-noded` and `node-provider/v1`) — Design Overview
 
-**Status:** Draft · **Date:** 2026-12-27 · **Owner:** Ant Stanley · **Scope:** nodes
+**Status:** Draft · **Date:** 2026-12-30 · **Owner:** Ant Stanley · **Scope:** nodes
 
 **Read first:** [`../../architecture-principles.md`](../../architecture-principles.md) and [`../../core/specs/03-capability-bus-ipc.md`](../../core/specs/03-capability-bus-ipc.md).
 
@@ -18,6 +18,7 @@ The Nodes capability spans two cleanly separated roles backed by shared `node-co
 3. Preserve 100% of Kleya's execution guarantees: atomic `.config/` rollback, BLAKE3 payload checks, zstd level-1 pipe streaming, PTY raw-mode/resize handling, 4,096-entry op-ID replay protection, and resumable BLAKE3 file copy.
 4. Support heterogeneous compute targets (`aws-ec2`, `aws-fargate`, `aws-microvm`, `bare-metal`, `macos`, `container`) via pluggable `NodeReadinessProbe` checks and provider-neutral `node-provider/v1` schemas.
 5. Keep pure-client operator laptops free of remote-execution attack surface by never installing `kleya-noded` unless explicitly enabled.
+6. Give every coding harness on every chosen Node the same skills and MCP servers from one definition (see [`06-library.md`](06-library.md)).
 
 ## Non-goals
 
@@ -25,6 +26,7 @@ The Nodes capability spans two cleanly separated roles backed by shared `node-co
 - Supporting legacy SSH provisioning, launch templates, or OpenSSH keypair management.
 - Providing OCI containers, namespaces, or privilege sandboxing beyond the configured development user's OS trust boundary.
 - Managing distributed filesystems or S3 storage (owned by `kleya-spaced`).
+- Installing coding harnesses or the runtimes of MCP servers, and managing other settings of a harness than its skills and MCP servers.
 
 ---
 

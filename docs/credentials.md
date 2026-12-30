@@ -7,7 +7,7 @@ There are two ways:
 - **[Stored secrets](#stored-secrets)** for a token that works until somebody ends it, such as the one of `claude setup-token` or of npm. You paste it once on your own machine. This is what most people need.
 - **[Session credentials](#credential-presets-and-allowed-environment-variables)** for a login that expires by itself, such as one of AWS or GitHub. Kleya takes it from the tool with which you have signed in (`aws sso login`, `gh auth login`, `gcloud auth login`, `az login` or `op signin`).
 
-Name either of them with `--preset`: for [one program](#secrets-for-one-program), or for [all programs of a Space](#interactive-consent-and-syncing-into-spaces) on a machine. For the MCP servers of a Library there is [`kleya library creds sync`](library.md#send-credentials-to-a-node). The program gets it as an environment variable. Before Kleya sends anything, it asks you at the terminal. For stored secrets, you can [agree in advance](#approving-secrets-in-advance).
+Name either of them with `--preset`: for [one program](#secrets-for-one-program), or for [all programs of a Space](#interactive-consent-and-syncing-into-spaces) on a machine. For the MCP servers of a Library there is [`kleya library creds sync`](library.md#send-credentials-to-a-node) for a Node, and on your own machine [`kleya library use`](library.md#credentials-on-this-machine) asks for each server. The program gets it as an environment variable. Before Kleya sends anything, it asks you at the terminal. For stored secrets, you can [agree in advance](#approving-secrets-in-advance).
 
 ## Stored secrets
 

@@ -118,6 +118,14 @@ impl SharedLock {
         }
     }
 
+    /// Whether anybody still has the lock of `directory`. Leaves it to others: two that ask at
+    /// once are in nobody's way.
+    pub fn is_held(directory: &Path) -> Result<bool> {
+        let directory = open_root(directory)?;
+        let answer = judge(flock(&directory, FlockOperation::NonBlockingLockShared))?;
+        Ok(answer == Answer::Taken)
+    }
+
     /// Let the programs that this process starts from now on inherit the lock.
     pub fn share(&self) -> Result<()> {
         fcntl_setfd(&self.0, FdFlags::empty()).map_err(io)

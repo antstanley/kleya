@@ -1,8 +1,10 @@
 # Change: Attach a Library of skills, MCP servers and plugins to Nodes
 
-**Status:** Accepted · **Date:** 2026-12-26 · **Owner:** Ant Stanley · **Target:** nodes, cli
+**Status:** Merged · **Merged:** 2026-12-30 · **Date:** 2026-12-26 · **Owner:** Ant Stanley · **Target:** nodes, cli
 
 An operator will define a Library once: a directory with a manifest of skills, MCP servers and plugins. `kleya library attach` and `kleya launch --library` will send it to Nodes over `kleya/node/1`. `kleya-noded` will install it at user level for Claude Code, Codex, OpenCode, Grok Build and Antigravity CLI, record what it wrote, and report drift. Secrets of MCP servers come from the presets and stored secrets that programs on Nodes use too, and Kleya will write none of them to the disk of a Node. The operator will be able to approve the keys of named servers in advance.
+
+> **As built.** The canonical pages are [Library of Skills, MCP Servers and Plugins](../../nodes/specs/06-library.md) and [Library on This Machine](../../cli/specs/04-local-library.md). Where a block below differs from them, they are right.
 
 ---
 
@@ -19,23 +21,23 @@ Skills and plugins now have vendor-neutral formats that most harnesses read, and
 | Canonical page | Nature of change |
 |---|---|
 | Adds `.specs/nodes/specs/06-library.md` | The whole feature: manifest, harness support, bundle, attach, status, credentials and limits |
-| [`01-domain-model.md`](../01-domain-model.md) | Add `LibraryName` |
-| [`architecture-principles.md`](../architecture-principles.md) | Name the new module and user page in the workspace layout |
-| [`nodes/README.md`](../nodes/README.md) | List the new page |
-| [`nodes/specs/00-overview.md`](../nodes/specs/00-overview.md) | Add a goal and a non-goal |
-| [`nodes/specs/01-protocol-and-readiness.md`](../nodes/specs/01-protocol-and-readiness.md) | Add three requests, stream role `9` and the control requests of `kleya-noded` |
-| [`nodes/specs/02-machine-and-jobs.md`](../nodes/specs/02-machine-and-jobs.md) | Refuse a machine document that conflicts with the Library |
-| [`nodes/specs/03-process-io-and-terminals.md`](../nodes/specs/03-process-io-and-terminals.md) | Add the variables of the Library to the environment of programs |
-| [`cli/specs/01-command-tree.md`](../cli/specs/01-command-tree.md) | Add the `kleya library` group, its commands and exit codes, and `--library` for `kleya creds approve` |
-| [`cli/specs/03-provisioning-and-orchestration.md`](../cli/specs/03-provisioning-and-orchestration.md) | Attach the Library during a launch |
-| [`02-cli-surface.md`](../02-cli-surface.md) | Add `kleya library`, `kleya creds approve --library`, the options of `kleya launch`, JSON output and SIGINT |
-| [`03-configuration.md`](../03-configuration.md) | Add `default_library` |
-| [`06-launch-and-connect.md`](../06-launch-and-connect.md) | Add the Library to the order of a launch |
-| [`11-credentials-and-sso.md`](../11-credentials-and-sso.md) | Add delivery to MCP servers and an approval that fixes the servers |
-| [`08-testing.md`](../08-testing.md) | Add coverage |
-| [`canonical-types.schema.json`](../canonical-types.schema.json), [`nodes`](../nodes/specs/canonical-types.schema.json) and [`cli`](../cli/specs/canonical-types.schema.json) | Fold in [Type changes](#type-changes) |
+| [`01-domain-model.md`](../../01-domain-model.md) | Add `LibraryName` |
+| [`architecture-principles.md`](../../architecture-principles.md) | Name the new module and user page in the workspace layout |
+| [`nodes/README.md`](../../nodes/README.md) | List the new page |
+| [`nodes/specs/00-overview.md`](../../nodes/specs/00-overview.md) | Add a goal and a non-goal |
+| [`nodes/specs/01-protocol-and-readiness.md`](../../nodes/specs/01-protocol-and-readiness.md) | Add three requests, stream role `9` and the control requests of `kleya-noded` |
+| [`nodes/specs/02-machine-and-jobs.md`](../../nodes/specs/02-machine-and-jobs.md) | Refuse a machine document that conflicts with the Library |
+| [`nodes/specs/03-process-io-and-terminals.md`](../../nodes/specs/03-process-io-and-terminals.md) | Add the variables of the Library to the environment of programs |
+| [`cli/specs/01-command-tree.md`](../../cli/specs/01-command-tree.md) | Add the `kleya library` group, its commands and exit codes, and `--library` for `kleya creds approve` |
+| [`cli/specs/03-provisioning-and-orchestration.md`](../../cli/specs/03-provisioning-and-orchestration.md) | Attach the Library during a launch |
+| [`02-cli-surface.md`](../../02-cli-surface.md) | Add `kleya library`, `kleya creds approve --library`, the options of `kleya launch`, JSON output and SIGINT |
+| [`03-configuration.md`](../../03-configuration.md) | Add `default_library` |
+| [`06-launch-and-connect.md`](../../06-launch-and-connect.md) | Add the Library to the order of a launch |
+| [`11-credentials-and-sso.md`](../../11-credentials-and-sso.md) | Add delivery to MCP servers and an approval that fixes the servers |
+| [`08-testing.md`](../../08-testing.md) | Add coverage |
+| [`canonical-types.schema.json`](../../canonical-types.schema.json), [`nodes`](../../nodes/specs/canonical-types.schema.json) and [`cli`](../../cli/specs/canonical-types.schema.json) | Fold in [Type changes](#type-changes) |
 
-Each pull request changes the user documentation of what it adds: a new `docs/library.md`, [`docs/README.md`](../../docs/README.md), [`docs/nodes.md`](../../docs/nodes.md), [`docs/cli-reference.md`](../../docs/cli-reference.md), [`docs/configuration.md`](../../docs/configuration.md), [`docs/credentials.md`](../../docs/credentials.md), [`docs/troubleshooting.md`](../../docs/troubleshooting.md), [`skills/using-kleya/`](../../skills/using-kleya/SKILL.md) with its `evals/evals.json`, and the specification map of [`AGENTS.md`](../../AGENTS.md).
+Each pull request changes the user documentation of what it adds: a new `docs/library.md`, [`docs/README.md`](../../../docs/README.md), [`docs/nodes.md`](../../../docs/nodes.md), [`docs/cli-reference.md`](../../../docs/cli-reference.md), [`docs/configuration.md`](../../../docs/configuration.md), [`docs/credentials.md`](../../../docs/credentials.md), [`docs/troubleshooting.md`](../../../docs/troubleshooting.md), [`skills/using-kleya/`](../../../skills/using-kleya/SKILL.md) with its `evals/evals.json`, and the specification map of [`AGENTS.md`](../../../AGENTS.md).
 
 ---
 
@@ -49,7 +51,7 @@ Links in the quoted text resolve from this file and are adjusted at the merge.
 >
 > **Status:** Draft · **Date:** 2026-12-26 · **Owner:** Ant Stanley · **Scope:** nodes
 >
-> A **Library** is a named set of skills, MCP servers and plugins that an operator defines once and attaches to Nodes. `kleya` validates and packs it, and `kleya-noded` installs it for every supported coding harness. The types are in [`canonical-types.schema.json`](../nodes/specs/canonical-types.schema.json).
+> A **Library** is a named set of skills, MCP servers and plugins that an operator defines once and attaches to Nodes. `kleya` validates and packs it, and `kleya-noded` installs it for every supported coding harness. The types are in [`canonical-types.schema.json`](../../nodes/specs/canonical-types.schema.json).
 >
 > ---
 >
@@ -152,7 +154,7 @@ Links in the quoted text resolve from this file and are adjusted at the merge.
 > | `grok` | `command`, `args`, `env` | `url`, `headers` | `${V:-}` |
 > | `antigravity` | `command`, `args`, `env` | `serverUrl`, `headers` | Refused |
 >
-> `V` is a [variable of the Library](#credentials-for-mcp-servers). *Refused* means that validation fails, on the operator's machine and before any Node is contacted, until the server's `harnesses` leaves that harness out. Nothing is dropped without an entry in the manifest that says so.
+> `V` is a [variable of the Library](../../nodes/specs/06-library.md#credentials-for-mcp-servers). *Refused* means that validation fails, on the operator's machine and before any Node is contacted, until the server's `harnesses` leaves that harness out. Nothing is dropped without an entry in the manifest that says so.
 >
 > **Launcher.** A stdio server with a credential or a `cwd` is started through `/bin/sh -c <script> sh [<cwd>] <command> <args>…`, in the same form for every harness:
 >
@@ -183,7 +185,7 @@ Links in the quoted text resolve from this file and are adjusted at the merge.
 >
 > A Node has at most one Library. Attaching another replaces it. `kleya` sends the bundle on a `LIBRARY` stream. `kleya-noded` reads all of it, checks its size and digest, and applies the rules for index, literals, paths and skills again. Then it takes the lock that also protects the machine settings:
 >
-> 1. Finish an [interrupted change](#interrupted-changes).
+> 1. Finish an [interrupted change](../../nodes/specs/06-library.md#interrupted-changes).
 > 2. Render every adapter, and compare the result with the ownership record and the files on disk. Stop here with a report for `--dry-run`, for a conflict, or if nothing differs.
 > 3. Unpack the bundle into a private temporary directory and rename it to `<state_dir>/library/<digest>/`.
 > 4. Write the intended ownership record to `pending-library.json`, then each file and configuration file by an atomic rename, remove owned items that the new Library does not have, and write `library.json`. Remove the journal.
@@ -245,11 +247,11 @@ Links in the quoted text resolve from this file and are adjusted at the merge.
 >
 > ## Credentials for MCP servers
 >
-> `library.toml` never holds a secret. It names one in `credential`: a [secret that the operator has stored](../11-credentials-and-sso.md), or a preset. `variable` selects one of the values of `aws` and `azure`, and is an error for any other name, which stands for one value. `agent` and `git` are refused. A literal value is refused for the headers `Authorization`, `Proxy-Authorization` and `Cookie`, and for any header, environment variable or URL query parameter whose last words are `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY` or `PRIVATE_KEY`, in any case and with `-` or `_` between words. `args` are not checked. They show in the process list and must not hold a secret. An error about a credential does not repeat what was given, because that can be the secret itself.
+> `library.toml` never holds a secret. It names one in `credential`: a [secret that the operator has stored](../../11-credentials-and-sso.md), or a preset. `variable` selects one of the values of `aws` and `azure`, and is an error for any other name, which stands for one value. `agent` and `git` are refused. A literal value is refused for the headers `Authorization`, `Proxy-Authorization` and `Cookie`, and for any header, environment variable or URL query parameter whose last words are `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY` or `PRIVATE_KEY`, in any case and with `-` or `_` between words. `args` are not checked. They show in the process list and must not hold a secret. An error about a credential does not repeat what was given, because that can be the secret itself.
 >
 > `kleya library creds sync LIBRARY --node HANDLE` runs the `describe` step for each name, asks for consent on the terminal, and runs `issue`. It sends the packet to `kleya-noded` in `CoreFrame::CapabilityControl` over `kleya/core/1`, which has a post-quantum key exchange. It reads the Library once, and the questions, the check of an approval and the digest in the packet all come from what it read. Before the first question, it lists the Node, each server with its command or URL, and the name of the secret that it gets. The question about a preset such as `github` names its servers too. A command or URL of more than 256 characters is cut, and the line says that `kleya library check` shows all of it. The expiry is known only after `issue` and is printed at the end.
 >
-> A stored secret follows [its rules](../11-credentials-and-sso.md): the sources and their order, the one question for all of them, all or nothing, the steps of a delivery, `--ttl-hours`, and the list of deliveries, with one entry for each variable and the end of the copy. The variable with which it was stored does not matter here. The question names every server that gets a secret, with its URL or command as the Library has it now:
+> A stored secret follows [its rules](../../11-credentials-and-sso.md): the sources and their order, the one question for all of them, all or nothing, the steps of a delivery, `--ttl-hours`, and the list of deliveries, with one entry for each variable and the end of the copy. The variable with which it was stored does not matter here. The question names every server that gets a secret, with its URL or command as the Library has it now:
 >
 > ```text
 > Programs on the Node can read and keep these secrets, and each works until its issuer ends it:
@@ -260,7 +262,7 @@ Links in the quoted text resolve from this file and are adjusted at the merge.
 >
 > All values of a packet are wiped at the earliest of their ends. For a stored secret, `creds sync` and `kleya library status` therefore show when the copy ends, not the secret.
 >
-> **Approval in advance.** `kleya creds approve NAME... --library LIBRARY [--hours HOURS]` allows `creds sync` to send stored secrets without a question, like [any approval](../11-credentials-and-sso.md) and with the same limits, but to the servers that the Library now has for each name. The question lists them as above. The approval keeps the name of each server and a digest of its whole definition: command, arguments, environment, directory, URL, headers, credentials and harnesses, and for a server of a plugin also all files of the plugin.
+> **Approval in advance.** `kleya creds approve NAME... --library LIBRARY [--hours HOURS]` allows `creds sync` to send stored secrets without a question, like [any approval](../../11-credentials-and-sso.md) and with the same limits, but to the servers that the Library now has for each name. The question lists them as above. The approval keeps the name of each server and a digest of its whole definition: command, arguments, environment, directory, URL, headers, credentials and harnesses, and for a server of a plugin also all files of the plugin.
 >
 > - At `creds sync`, every server that would get the secret has to be in the approval with the same digest. If one is new or has changed, the secret is not covered: on a terminal `creds sync` asks, and otherwise it sends nothing and exits `10` with the name of the server and the `approve` command. A Library that has changed in other places, or has fewer servers, does not matter.
 > - If the Node reports a modified or missing item of its Library, no approval covers a server there, and the same follows. The harness could start or call another server than the one that was approved.
@@ -331,7 +333,7 @@ Links in the quoted text resolve from this file and are adjusted at the merge.
 > | `LIBRARY_STATUS_NODES_MAX` | `8` | Nodes that one `status` asks at a time |
 > | `LIBRARY_STATUS_TIMEOUT_SECONDS` | `10` | Limit for each Node in `status` |
 >
-> Stored secrets and approvals have the limits of the [credentials page](../11-credentials-and-sso.md). All values of one packet also have to fit `LIBRARY_CONTROL_BYTES_MAX`. `kleya` checks that after the questions and before it sends anything, and exits `2`.
+> Stored secrets and approvals have the limits of the [credentials page](../../11-credentials-and-sso.md). All values of one packet also have to fit `LIBRARY_CONTROL_BYTES_MAX`. `kleya` checks that after the questions and before it sends anything, and exits `2`.
 >
 > A Library above a limit is `ConfigInvalid` (2), on the operator's machine and in the answer of a Node. Compile-time assertions: `LIBRARY_INDEX_BYTES_MAX < LIBRARY_BUNDLE_BYTES_MAX`, and `LIBRARY_CONTROL_BYTES_MAX.div_ceil(3) * 4 + 16_384 < IPC_FRAME_BYTES_MAX`, which leaves 16 KiB for the bus request around it.
 >
@@ -341,7 +343,7 @@ Links in the quoted text resolve from this file and are adjusted at the merge.
 >
 > **Assumptions**
 >
-> - The harnesses read the user-level locations listed under [Supported harnesses](#supported-harnesses).
+> - The harnesses read the user-level locations listed under [Supported harnesses](../../nodes/specs/06-library.md#supported-harnesses).
 > - The harness runs as the development user, with the home directory that `kleya-noded` uses. The Node has `/bin/sh` and `printenv`.
 >
 > **Decisions**
@@ -372,7 +374,7 @@ Links in the quoted text resolve from this file and are adjusted at the merge.
 
 ### `.specs/01-domain-model.md` → Identifiers and names (Add)
 
-> | `LibraryName` | `^[a-z][a-z0-9-]{0,31}$`, not `kleya-library` | 32 | [model/primitives.rs](../../crates/kleya-core/src/model/primitives.rs) |
+> | `LibraryName` | `^[a-z][a-z0-9-]{0,31}$`, not `kleya-library` | 32 | [model/primitives.rs](../../../crates/kleya-core/src/model/primitives.rs) |
 
 ### `.specs/architecture-principles.md` → Workspace layout (Add)
 
@@ -385,13 +387,13 @@ In the tree, below `src/session.rs` of `kleya-cli` and below `nodes.md` of `docs
 
 ### `.specs/nodes/README.md` → page table (Add)
 
-> | [`specs/06-library.md`](#specsnodesspecs06-librarymd-add-new-page) | Library of skills, MCP servers and plugins: manifest, harness support, bundle, attach, drift and MCP credentials |
+> | [`specs/06-library.md`](../../nodes/specs/06-library.md) | Library of skills, MCP servers and plugins: manifest, harness support, bundle, attach, drift and MCP credentials |
 
 ### `.specs/nodes/specs/00-overview.md` → Goals and Non-goals (Add)
 
 Goal 6:
 
-> 6. Give every coding harness on every chosen Node the same skills and MCP servers from one definition (see [`06-library.md`](#specsnodesspecs06-librarymd-add-new-page)).
+> 6. Give every coding harness on every chosen Node the same skills and MCP servers from one definition (see [`06-library.md`](../../nodes/specs/06-library.md)).
 
 Non-goals:
 
@@ -413,7 +415,7 @@ Add to the role table:
 
 Add after the role table:
 
-> A `library-*` request is answered with `NodeFrame::Library`, which carries a `LibraryReport`, or with `Invalid` or `Failed`. `Invalid` means that the bundle breaks a rule or does not match its size or digest. A request that is refused because of conflicts or changed items gets a `Library` frame with the outcome `refused`, which names them in the state `conflict`, `modified` or `missing`. After a `Library` frame of any outcome, the session can take another request. `library_env` in `run` adds the [credentials of the Library](#specsnodesspecs06-librarymd-add-new-page) to the environment of the program. `kleya node harness` sets it, and so does `kleya launch --connect --space` for its shell. `kleya node exec` does not, and leaves the field out, so that it still works with a `kleya-noded` that does not know it. `shell` and `terminal` always add them.
+> A `library-*` request is answered with `NodeFrame::Library`, which carries a `LibraryReport`, or with `Invalid` or `Failed`. `Invalid` means that the bundle breaks a rule or does not match its size or digest. A request that is refused because of conflicts or changed items gets a `Library` frame with the outcome `refused`, which names them in the state `conflict`, `modified` or `missing`. After a `Library` frame of any outcome, the session can take another request. `library_env` in `run` adds the [credentials of the Library](../../nodes/specs/06-library.md) to the environment of the program. `kleya node harness` sets it, and so does `kleya launch --connect --space` for its shell. `kleya node exec` does not, and leaves the field out, so that it still works with a `kleya-noded` that does not know it. `shell` and `terminal` always add them.
 
 ### `.specs/nodes/specs/01-protocol-and-readiness.md` → Replay protection, start semantics and readiness (Modify)
 
@@ -435,13 +437,13 @@ Becomes:
 
 Append to the paragraph:
 
-> A document that manages a file into which the [Library](#specsnodesspecs06-librarymd-add-new-page) of the Node has written, or that moves the configuration directory of one of its harnesses, is refused before anything is changed. The Library is not part of `RemoteMachine` and stays attached when settings are replaced.
+> A document that manages a file into which the [Library](../../nodes/specs/06-library.md) of the Node has written, or that moves the configuration directory of one of its harnesses, is refused before anything is changed. The Library is not part of `RemoteMachine` and stays attached when settings are replaced.
 
 ### `.specs/nodes/specs/03-process-io-and-terminals.md` → Environment of programs (Modify)
 
-[Start an agent on a Node in one step](2026-12-26-node_agents.md) adds this section with a table of all variables that a program gets. A row between "`RemoteMachine.env`, then `RemoteJob.env`" and "Secrets of the command":
+[Start an agent on a Node in one step](../2026-12-26-node_agents.md) adds this section with a table of all variables that a program gets. A row between "`RemoteMachine.env`, then `RemoteJob.env`" and "Secrets of the command":
 
-> | [Library](#specsnodesspecs06-librarymd-add-new-page) | `KLEYA_MCP_<SERVER>__<NAME>` for each credential that the Node has now, in programs of `kleya node harness`, `kleya node terminal` and `kleya connect` only |
+> | [Library](../../nodes/specs/06-library.md) | `KLEYA_MCP_<SERVER>__<NAME>` for each credential that the Node has now, in programs of `kleya node harness`, `kleya node terminal` and `kleya connect` only |
 
 ### `.specs/cli/specs/01-command-tree.md` → Subcommand groups and dependency requirements (Add)
 
@@ -450,7 +452,7 @@ Add to the table:
 > | **Library (local)** | `kleya library check` | No | None |
 > | **Library (Nodes)** | `kleya library attach\|detach\|status\|creds` | Only if cloud lookup | Local `kleyad` + remote `kleyad` + `kleya-noded` |
 
-In the row **Stored secrets**, which [Start an agent on a Node in one step](2026-12-26-node_agents.md) adds, `kleya creds approve` also takes `--library`.
+In the row **Stored secrets**, which [Start an agent on a Node in one step](../2026-12-26-node_agents.md) adds, `kleya creds approve` also takes `--library`.
 
 ### `.specs/cli/specs/01-command-tree.md` → Library (Add)
 
@@ -465,7 +467,7 @@ In the row **Stored secrets**, which [Start an agent on a Node in one step](2026
 > kleya library creds revoke --node HANDLE
 > ```
 >
-> `<LIBRARY>` is a name or a path (see [Manifest](#specsnodesspecs06-librarymd-add-new-page)).
+> `<LIBRARY>` is a name or a path (see [Manifest](../../nodes/specs/06-library.md)).
 >
 > | Command | Effect |
 > |---|---|
@@ -496,7 +498,7 @@ Current text:
 
 Becomes:
 
->   5. Applies `RemoteMachine`, attaches the [Library](#specsnodesspecs06-librarymd-add-new-page), runs `RemoteJob`, and opens the shell or harness inside `~/space/<space>/ws/<ws>` when `--connect` is requested, then closes the `kleya-node-<p>` plugin cleanly.
+>   5. Applies `RemoteMachine`, attaches the [Library](../../nodes/specs/06-library.md), runs `RemoteJob`, and opens the shell or harness inside `~/space/<space>/ws/<ws>` when `--connect` is requested, then closes the `kleya-node-<p>` plugin cleanly.
 
 Current text:
 
@@ -521,14 +523,14 @@ Add to the block, after `kleya node revoke`:
 
 > kleya library <check|attach|detach|status|creds> ...
 
-In the block that [Start an agent on a Node in one step](2026-12-26-node_agents.md) adds, after its first line on `kleya creds approve`:
+In the block that [Start an agent on a Node in one step](../2026-12-26-node_agents.md) adds, after its first line on `kleya creds approve`:
 
 > kleya creds approve NAME... --library LIBRARY [--hours HOURS]
 
-Add below [`kleya node` and `kleya space`](../02-cli-surface.md#kleya-node-and-kleya-space):
+Add below [`kleya node` and `kleya space`](../../02-cli-surface.md#kleya-node-and-kleya-space):
 
-> - `kleya library` checks a [Library](#specsnodesspecs06-librarymd-add-new-page) of skills, MCP servers and plugins, and attaches it to paired Nodes. See [Library](#specsclispecs01-command-treemd--library-add).
-> - `kleya launch` attaches the Library of `--library`, or else `default_library`. `--no-library` attaches none. See [Library of a launch](../06-launch-and-connect.md#library-of-a-launch). If the Library needs credentials, stderr names the `kleya library creds sync` command.
+> - `kleya library` checks a [Library](../../nodes/specs/06-library.md) of skills, MCP servers and plugins, and attaches it to paired Nodes. See [Library](#specsclispecs01-command-treemd--library-add).
+> - `kleya launch` attaches the Library of `--library`, or else `default_library`. `--no-library` attaches none. See [Library of a launch](../../06-launch-and-connect.md#library-of-a-launch). If the Library needs credentials, stderr names the `kleya library creds sync` command.
 
 ### `.specs/02-cli-surface.md` → Output conventions (Modify)
 
@@ -587,7 +589,7 @@ Append to the paragraph:
 
 > `--library` counts as one of these options. `default_library` does not: with `--no-wait-bootstrap`, it is neither read nor attached, and stderr names the `kleya library attach` command. `--enrollment fingerprint` returns before the Node is paired and names that command in both cases, and does not read `default_library` either. Any other invalid Library fails before anything is launched, also with `--dry-run`, and so do settings of `--machine` with which the Node would refuse the Library. A conflict stops the launch like any failed stage and exits with `2`. A missing command or credential of an MCP server is a warning here and does not change the exit code.
 
-Pull request 3 has applied this as a section of its own, [Library of a launch](../06-launch-and-connect.md#library-of-a-launch), which also says what stderr has when `default_library` is used, and which commands it names if the Library was not attached.
+Pull request 3 has applied this as a section of its own, [Library of a launch](../../06-launch-and-connect.md#library-of-a-launch), which also says what stderr has when `default_library` is used, and which commands it names if the Library was not attached.
 
 ### `.specs/11-credentials-and-sso.md` → Session provider contract (Modify)
 
@@ -597,13 +599,13 @@ Current text:
 
 Becomes:
 
-> Issued `SessionPacket` payloads are delivered exclusively in memory to `kleya-spaced`, or to `kleya-noded` for the [MCP servers of a Library](#specsnodesspecs06-librarymd-add-new-page), rather than through legacy SSH `SendEnv` helpers. For a Library, `kleya` renames each value to the variable that the server's configuration reads, and leaves out every other value of the grant.
+> Issued `SessionPacket` payloads are delivered exclusively in memory to `kleya-spaced`, or to `kleya-noded` for the [MCP servers of a Library](../../nodes/specs/06-library.md), rather than through legacy SSH `SendEnv` helpers. For a Library, `kleya` renames each value to the variable that the server's configuration reads, and leaves out every other value of the grant.
 
 ### `.specs/11-credentials-and-sso.md` → Approval in advance (Add)
 
-[Start an agent on a Node in one step](2026-12-26-node_agents.md) adds this section. At its end:
+[Start an agent on a Node in one step](../2026-12-26-node_agents.md) adds this section. At its end:
 
-> **For MCP servers.** `kleya creds approve NAME... --library LIBRARY [--hours HOURS]` approves stored secrets for the servers that a [Library](#specsnodesspecs06-librarymd-add-new-page) now has for them, instead of for programs. The approval ends for a secret in the same ways, and does not cover a server that is new or has changed since. `kleya creds status` names the servers.
+> **For MCP servers.** `kleya creds approve NAME... --library LIBRARY [--hours HOURS]` approves stored secrets for the servers that a [Library](../../nodes/specs/06-library.md) now has for them, instead of for programs. The approval ends for a secret in the same ways, and does not cover a server that is new or has changed since. `kleya creds status` names the servers.
 
 ### `.specs/08-testing.md` → Regression coverage (Add)
 
@@ -621,7 +623,7 @@ Becomes:
 
 ## Type changes
 
-`expires` in the packet and `credentials_expire` in `LibraryReport` are the end of the copy on the Node if a stored secret is among the values. `SecretName` comes from [Start an agent on a Node in one step](2026-12-26-node_agents.md).
+`expires` in the packet and `credentials_expire` in `LibraryReport` are the end of the copy on the Node if a stored secret is among the values. `SecretName` comes from [Start an agent on a Node in one step](../2026-12-26-node_agents.md).
 
 Additions and changes to `.specs/canonical-types.schema.json`:
 
@@ -803,7 +805,7 @@ Additions and changes to `.specs/nodes/specs/canonical-types.schema.json`:
 }
 ```
 
-Additions to `.specs/cli/specs/canonical-types.schema.json`. In what [Start an agent on a Node in one step](2026-12-26-node_agents.md) adds there, `SecretApproval` gets the optional property `servers`, a `ServerApprovals`; if it is present, the approval is for these servers only. The object under `approval` in `CredsStatus` gets the optional property `servers`, a list of `LibraryServerName`. `variable` in `SecretDelivery` can also be a `LibraryVariable`:
+Additions to `.specs/cli/specs/canonical-types.schema.json`. In what [Start an agent on a Node in one step](../2026-12-26-node_agents.md) adds there, `SecretApproval` gets the optional property `servers`, a `ServerApprovals`; if it is present, the approval is for these servers only. The object under `approval` in `CredsStatus` gets the optional property `servers`, a list of `LibraryServerName`. `variable` in `SecretDelivery` can also be a `LibraryVariable`:
 
 ```json
 {
@@ -885,26 +887,26 @@ Each step is one pull request that can be tested without the next.
 | 4. Credentials | `NodeControlRequest`, the memory store, environment of `harness`, `terminal` and `connect`; `kleya library creds` | Loopback E2E, scan of files and logs for a marker value |
 | 5. Approval for servers | `kleya creds approve --library`, the digest of a server, the check in `library creds sync`, `servers` in `kleya creds status` | Boundary tests, loopback E2E without a terminal |
 
-PRs 3 and 4 depend on 2 and not on each other. Until PR 4, `attach` works for a Library with credentials, and names them as missing. Its message names no command, because there is none yet. Since PR 4, stderr names it. PR 4 depends on pull requests 6 and 8 of [Start an agent on a Node in one step](2026-12-26-node_agents.md), which bring stored secrets, their question, the list of deliveries, the steps of a delivery and the control socket. PR 5 depends on PR 4 and on pull request 9 there, the approval in advance. PRs 1 to 3 do not need that document.
+PRs 3 and 4 depend on 2 and not on each other. Until PR 4, `attach` works for a Library with credentials, and names them as missing. Its message names no command, because there is none yet. Since PR 4, stderr names it. PR 4 depends on pull requests 6 and 8 of [Start an agent on a Node in one step](../2026-12-26-node_agents.md), which bring stored secrets, their question, the list of deliveries, the steps of a delivery and the control socket. PR 5 depends on PR 4 and on pull request 9 there, the approval in advance. PRs 1 to 3 do not need that document.
 
 ### Code
 
-- [`crates/node-core/src/wire.rs`](../../crates/node-core/src/wire.rs) — `StreamRole` (l. 30), `Payload` (l. 152), `NodeRequest` (l. 238), `NodeFrame` (l. 381) and their `validate`. `Payload` stops at 1 MiB, so the bundle gets the type `LibraryPayload`.
-- [`crates/node-core/src/document.rs`](../../crates/node-core/src/document.rs) — reuse `relative`, `validate_argv` and `parse_bounded`. `parse_bounded` rejects duplicate keys.
-- [`crates/node-daemon/src/storage.rs`](../../crates/node-daemon/src/storage.rs) — `MachineStore` (l. 158) is the pattern for journal, recovery and rollback. Reuse `beneath`, `atomic_write`, `read_optional` and `remove_durable`. `beneath` already refuses symlinks. `atomic_write` sets `0600`, so the mode of an existing configuration file must be kept separately. `LibraryStore` got its own file access (`tree.rs`, now in `crates/library-store/src/`), because `beneath` looks at the path and then opens it, and a link could be put there in between. It opens each directory relative to the one above and follows no link. Unlike `MachineStore`, the Library must reject an unowned file with equal bytes as well, or a detach would delete it.
-- [`crates/node-daemon/src/session.rs`](../../crates/node-daemon/src/session.rs) — `execute` (l. 450) dispatches requests, `receive_payload` (l. 260) reads a stream whose size and digest are known, and `with_machine_store` (l. 406) holds `machine.lock`, which the Library shares and where its recovery belongs. `serve_session` (l. 313) ends the session after every answer except `Finished { status: 0 }` and `Created`; `Library` joins these two. `SessionContext` (l. 129) gets the credential store.
-- [`crates/node-daemon/src/process.rs`](../../crates/node-daemon/src/process.rs) — `Settings::resolve` (l. 64) builds the environment. Add the credentials in the callers for `harness`, `terminal` and `shell` only. `run` serves both `exec` and `harness` today, which is why it gets the field `library_env`.
-- [`crates/node-daemon/src/bus.rs`](../../crates/node-daemon/src/bus.rs) — `handle_local_control` (l. 130) ignores its payload today and becomes the server of `NodeControlRequest`.
-- [`crates/kleya-cli/src/node.rs`](../../crates/kleya-cli/src/node.rs) — `validate_launch_flags` (l. 232) and `finish_launch_bootstrap` (l. 435).
-- [`crates/kleya-cli/src/session.rs`](../../crates/kleya-cli/src/session.rs) — `authorize_presets` (l. 184) returns the values by variable. The Library needs them by name, to rename each for its servers. The question gets the list of servers in place of the variables.
-- [`crates/kleya-cli/src/space.rs`](../../crates/kleya-cli/src/space.rs) — l. 1383 shows a `CapabilityControl` round trip, and `default_mountpoint` (l. 1467) is where a Space is mounted unless `kleya-spaced` reports another mountpoint.
-- [`crates/kleya-ipc/src/trust.rs`](../../crates/kleya-ipc/src/trust.rs) — `verify_trusted_bin_dir` (l. 25) shows the check of owner and mode.
+- [`crates/node-core/src/wire.rs`](../../../crates/node-core/src/wire.rs) — `StreamRole` (l. 30), `Payload` (l. 152), `NodeRequest` (l. 238), `NodeFrame` (l. 381) and their `validate`. `Payload` stops at 1 MiB, so the bundle gets the type `LibraryPayload`.
+- [`crates/node-core/src/document.rs`](../../../crates/node-core/src/document.rs) — reuse `relative`, `validate_argv` and `parse_bounded`. `parse_bounded` rejects duplicate keys.
+- [`crates/node-daemon/src/storage.rs`](../../../crates/node-daemon/src/storage.rs) — `MachineStore` (l. 158) is the pattern for journal, recovery and rollback. Reuse `beneath`, `atomic_write`, `read_optional` and `remove_durable`. `beneath` already refuses symlinks. `atomic_write` sets `0600`, so the mode of an existing configuration file must be kept separately. `LibraryStore` got its own file access (`tree.rs`, now in `crates/library-store/src/`), because `beneath` looks at the path and then opens it, and a link could be put there in between. It opens each directory relative to the one above and follows no link. Unlike `MachineStore`, the Library must reject an unowned file with equal bytes as well, or a detach would delete it.
+- [`crates/node-daemon/src/session.rs`](../../../crates/node-daemon/src/session.rs) — `execute` (l. 450) dispatches requests, `receive_payload` (l. 260) reads a stream whose size and digest are known, and `with_machine_store` (l. 406) holds `machine.lock`, which the Library shares and where its recovery belongs. `serve_session` (l. 313) ends the session after every answer except `Finished { status: 0 }` and `Created`; `Library` joins these two. `SessionContext` (l. 129) gets the credential store.
+- [`crates/node-daemon/src/process.rs`](../../../crates/node-daemon/src/process.rs) — `Settings::resolve` (l. 64) builds the environment. Add the credentials in the callers for `harness`, `terminal` and `shell` only. `run` serves both `exec` and `harness` today, which is why it gets the field `library_env`.
+- [`crates/node-daemon/src/bus.rs`](../../../crates/node-daemon/src/bus.rs) — `handle_local_control` (l. 130) ignores its payload today and becomes the server of `NodeControlRequest`.
+- [`crates/kleya-cli/src/node.rs`](../../../crates/kleya-cli/src/node.rs) — `validate_launch_flags` (l. 232) and `finish_launch_bootstrap` (l. 435).
+- [`crates/kleya-cli/src/session.rs`](../../../crates/kleya-cli/src/session.rs) — `authorize_presets` (l. 184) returns the values by variable. The Library needs them by name, to rename each for its servers. The question gets the list of servers in place of the variables.
+- [`crates/kleya-cli/src/space.rs`](../../../crates/kleya-cli/src/space.rs) — l. 1383 shows a `CapabilityControl` round trip, and `default_mountpoint` (l. 1467) is where a Space is mounted unless `kleya-spaced` reports another mountpoint.
+- [`crates/kleya-ipc/src/trust.rs`](../../../crates/kleya-ipc/src/trust.rs) — `verify_trusted_bin_dir` (l. 25) shows the check of owner and mode.
 
 `node-core` needs two parsers that keep formatting, and one for YAML. `jsonc-parser` 0.34 is a dependency of the workspace already and has a `cst` feature for this. `toml_edit` 0.25 is in `Cargo.lock` and becomes a direct dependency. `serde-saphyr` 3 is a dependency of the workspace. None adds a network, cloud or mount dependency. `kleya-cli` reads the Library directory and parses `library.toml` with the `toml` crate that it has.
 
 ### Check with real harnesses
 
-[`tools/library-harness-check/`](../../tools/library-harness-check/README.md) attaches a Library with the store of `kleya-noded` to a home directory that has settings with comments, runs real harnesses there without a login, and detaches it. On 2026-12-27, on Linux arm64, it found this, and after the detach every setting was as before. The stdio servers got a secret with quotes, `$(…)`, backquotes, `${HOME}` and `\`, the HTTP server one without the characters that are refused for a header.
+[`tools/library-harness-check/`](../../../tools/library-harness-check/README.md) attaches a Library with the store of `kleya-noded` to a home directory that has settings with comments, runs real harnesses there without a login, and detaches it. On 2026-12-27, on Linux arm64, it found this, and after the detach every setting was as before. The stdio servers got a secret with quotes, `$(…)`, backquotes, `${HOME}` and `\`, the HTTP server one without the characters that are refused for a header.
 
 | Harness | Version | stdio, own and of a plugin | HTTP with a credential | HTTP with a literal header | Skills, own and of a plugin |
 |---|---|---|---|---|---|
@@ -920,7 +922,7 @@ PRs 3 and 4 depend on 2 and not on each other. Until PR 4, `attach` works for a 
 What the documentation does not say, or says elsewhere:
 
 - Claude Code loads `~/.claude/skills/<name>/` as a plugin if it has a `.claude-plugin/plugin.json`. A `SessionStart` hook and an MCP server from such a "skill" ran in a directory that had never been trusted.
-- A credential with `${HOME}` in a header reached the server with the home directory in its place from Claude Code. `$HOME` stayed as it was. With quotes in the value, OpenCode 1 refused its whole configuration file as invalid JSON, and printed it with the secret. A value that was made for it added a second server with a command of its own. This is why such values are [refused for a header](#specsnodesspecs06-librarymd-add-new-page).
+- A credential with `${HOME}` in a header reached the server with the home directory in its place from Claude Code. `$HOME` stayed as it was. With quotes in the value, OpenCode 1 refused its whole configuration file as invalid JSON, and printed it with the secret. A value that was made for it added a second server with a command of its own. This is why such values are [refused for a header](../../nodes/specs/06-library.md).
 - Claude Code passes `${V}` on as text if `V` is not set, so the adapters write `${V:-}`.
 - Grok Build also replaces `$V` without braces in `args`, and prints the result in `grok mcp doctor`.
 - Antigravity CLI replaces neither `${V}` nor `$V` in `env`, but passes its environment on to a stdio server. That is enough for the launcher.
@@ -950,7 +952,7 @@ Read on 2026-12-26. The implementer should read them again, because these produc
 
 ## Merge plan
 
-The blocks on stored secrets and approvals change text that [Start an agent on a Node in one step](2026-12-26-node_agents.md) adds, so that document is merged first. Both documents add the section "Control socket" and the types `NodeControlRequest` and `NodeControlReply`. This one, merged second, adds its requests to that section and its variants to those types. Five more blocks here quote text that the other document changes, or would drop what it adds:
+The blocks on stored secrets and approvals change text that [Start an agent on a Node in one step](../2026-12-26-node_agents.md) adds, so that document is merged first. Both documents add the section "Control socket" and the types `NodeControlRequest` and `NodeControlReply`. This one, merged second, adds its requests to that section and its variants to those types. Five more blocks here quote text that the other document changes, or would drop what it adds:
 
 - In `NodeRequest`, the variants `run`, `shell`, `terminal` and `apply` also keep the optional property `credentials`.
 - `Config`, its example and the sentence on unknown fields in `03-configuration.md` also keep `required_presets`, and `SessionSources` stays as that document leaves it.

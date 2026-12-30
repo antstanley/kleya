@@ -5,20 +5,23 @@
 use crate::{
     failure, is_rendered,
     items::{Finding, Items},
-    outcome_of, outcome_of_removal, plan, private_dir, projects,
+    outcome_of, outcome_of_removal,
+    permissions::{Allowed, Grants},
+    places::Places,
+    plan, private_dir, projects,
     record::{Record, SetRecord},
     report,
     resolve::{path_of, resolve, HomeDirectory},
     tree::{Found, Tree},
-    user::{chosen, servers_left_out, text, Request, Used},
+    user::{chosen, text, Request, Used},
     Home, IgnoreRecord, LibraryStore, Options, Stored, Surroundings, Told,
 };
 use kleya_core::Result;
 use node_core::library::{
     config::{server_names, Edited},
     harness::{
-        other_project_name, project_servers, render_project, rival_files, NodePaths, Rendered,
-        RivalFile, Scope, IGNORE_FILE,
+        other_project_name, project_servers, render_project, rival_files, NodePaths, Receivers,
+        Rendered, RivalFile, Scope, IGNORE_FILE,
     },
     limits::{LIBRARY_BUNDLE_BYTES_MAX, LIBRARY_CONFIG_BYTES_MAX},
     HarnessId, Library, LibraryCause, LibraryOutcome, LibraryServerName,
@@ -107,11 +110,15 @@ impl<'a> ProjectSet<'a> {
     pub fn paths_of(
         library: &Library,
         harnesses: Option<&[HarnessId]>,
+        grants: Option<&Grants>,
     ) -> Result<BTreeSet<String>> {
         // The names do not depend on these.
         let paths = NodePaths::new("/home/user", "/home/user/state")?;
         let harnesses = chosen(library, harnesses)?;
-        Ok(render_project(library, &paths, &harnesses)?.project_paths())
+        // A file for servers is only there if a server is in it.
+        let allowed = Allowed::new(grants, (library, &harnesses), None, true)?;
+        let receivers = allowed.receivers(Path::new("0"));
+        Ok(render_project(library, &paths, &harnesses, &receivers)?.project_paths())
     }
 
     fn tracked(&self, paths: &BTreeSet<String>) -> Result<BTreeSet<String>> {
@@ -227,19 +234,20 @@ impl<'a> ProjectSet<'a> {
     ) -> Result<Used> {
         let library = request.library;
         let harnesses = chosen(library, request.harnesses)?;
-        let rendered = render_project(library, &self.store.node_paths()?, &harnesses)?;
         let mut old = self.settled()?;
+        let for_library = (library, harnesses.as_slice());
+        let dry_run = request.options.dry_run;
+        let allowed = Allowed::new(request.grants, for_library, old.as_ref(), dry_run)?;
+        let receivers = allowed.receivers(self.store.state_path);
+        let paths = self.store.node_paths()?;
+        let rendered = render_project(library, &paths, &harnesses, &receivers)?;
         let given_up = match &mut old {
             Some(old) => self.give_up(old)?.0,
             None => BTreeSet::new(),
         };
         let set = SetRecord {
-            source: text(request.source)?,
-            harnesses: harnesses.clone(),
-            places: crate::places::Places::default(),
-            originals: BTreeMap::new(),
             ignores: self.ignores(&rendered, old.as_ref())?,
-            given_up: BTreeSet::new(),
+            ..allowed.set(text(request.source)?, &harnesses, Places::default())
         };
         let store = &self.store;
         let (next, _) =
@@ -249,7 +257,8 @@ impl<'a> ProjectSet<'a> {
             plan.items
                 .add(path.clone(), Finding::Conflict(LibraryCause::Tracked));
         }
-        self.add_rivals(&mut plan.items, (library, &harnesses), old.as_ref(), &next)?;
+        let records = (old.as_ref(), &next);
+        self.add_rivals(&mut plan.items, for_library, &receivers, records)?;
         self.add_hidden(&mut plan.items, library, &harnesses, around)?;
         let outcome = outcome_of(old.as_ref(), &next, &plan, request.options.dry_run);
         let (mut attached, mut told) = (old.clone(), Told::default());
@@ -271,10 +280,10 @@ impl<'a> ProjectSet<'a> {
         }
         let mut report = report(outcome, attached.as_ref(), &plan.items);
         self.store
-            .add_needs_here(&mut report, library, &harnesses, around.search_path);
+            .add_needs_here(&mut report, for_library, &allowed, around.search_path);
         let mut used = Used::new(report);
-        used.left_out = servers_left_out(library, &harnesses);
         used.harnesses = harnesses;
+        used.tell_secrets(library, &allowed);
         self.tell(&mut used, &told, &given_up);
         Ok(used)
     }
@@ -367,28 +376,32 @@ impl<'a> ProjectSet<'a> {
             plan.items
                 .add(path, Finding::Conflict(LibraryCause::Tracked));
         }
-        let mut left_out = Vec::new();
+        let allowed = whole.allowed();
         let mut stale = false;
         let stored = store.contents().load(&whole.digest)?;
         if let Stored::Whole(library) = &stored {
             self.add_hidden(&mut plan.items, library, &set.harnesses, around)?;
+            let receivers = allowed.receivers(store.state_path);
             // A Library that this version refuses is one that it would write differently.
             stale = store
                 .node_paths()
-                .and_then(|paths| render_project(library, &paths, &set.harnesses))
+                .and_then(|paths| render_project(library, &paths, &set.harnesses, &receivers))
                 .and_then(|rendered| is_rendered(library, &rendered, &whole))
                 .map_or(true, |is_rendered| !is_rendered);
-            left_out = servers_left_out(library, &set.harnesses);
         }
         let mut report = report(LibraryOutcome::Status, Some(&whole), &plan.items);
         report.stale = stale;
         report.loose_files = plan::loose_project_files(&store.home, &record)?;
         if let Stored::Whole(library) = &stored {
-            store.add_needs_here(&mut report, library, &set.harnesses, around.search_path);
+            let for_library = (&**library, set.harnesses.as_slice());
+            store.add_needs_here(&mut report, for_library, &allowed, around.search_path);
         }
         let mut used = Used::new(report);
         used.source = Some(PathBuf::from(set.source));
-        (used.harnesses, used.left_out) = (set.harnesses, left_out);
+        used.harnesses = set.harnesses;
+        if let Stored::Whole(library) = &stored {
+            used.tell_secrets(library, &allowed);
+        }
         Ok(used)
     }
 
@@ -398,8 +411,8 @@ impl<'a> ProjectSet<'a> {
         &self,
         items: &mut Items,
         (library, harnesses): (&Library, &[HarnessId]),
-        old: Option<&Record>,
-        next: &Record,
+        receivers: &Receivers,
+        (old, next): (Option<&Record>, &Record),
     ) -> Result<()> {
         let home = &self.store.home;
         let is_ours = |path: &str| old.is_some_and(|old| old.files.contains_key(path));
@@ -424,7 +437,7 @@ impl<'a> ProjectSet<'a> {
                 if is_ours(rival.path) || next.files.contains_key(rival.path) {
                     continue;
                 }
-                let names = project_servers(library, *harness);
+                let names = project_servers(library, *harness, receivers);
                 match find_servers(home, rival, &names)? {
                     Ok(found) => {
                         for key in found {

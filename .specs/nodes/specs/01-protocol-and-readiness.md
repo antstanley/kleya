@@ -1,6 +1,6 @@
 # 01 — Protocol, Replay Protection and Readiness
 
-**Status:** Draft · **Date:** 2026-12-27 · **Owner:** Ant Stanley · **Scope:** nodes
+**Status:** Draft · **Date:** 2026-12-30 · **Owner:** Ant Stanley · **Scope:** nodes
 
 On startup `kleya-noded` connects to `kleyad.sock`, completes `BusHello { ipc_version: 1, client_kind: "capability", revision }`, and sends `RegisterCapability { capability: "nodes", instance: "default", alpn: "kleya/node/1", route_key: null, auth_policy: "paired-controller-only", control_socket: "<run>/caps/nodes/default.sock", revision, ipc_version: 1 }`. If `kleyad` restarts, `kleya-noded` reconnects with jittered backoff (200 ms to 2 s) and re-registers automatically.
 
@@ -20,7 +20,7 @@ Each accepted `BusResponse::SessionOpened` on `kleya/node/1` comes from a peer t
 | `6` (`SCRIPT`) | Controller → Node | Optional `RemoteJob` Bash script (`<= 1 MiB`) |
 | `7` (`FETCH`) | Node → Controller | `copy` regular file bytes from Node |
 | `8` (`STORE`) | Controller → Node | `copy` regular file bytes to Node |
-| `9` (`LIBRARY`) | Controller → Node | Bundle of a [Library](../../changes/2026-12-26-node_library.md#specsnodesspecs06-librarymd-add-new-page) (`<= 16 MiB`) |
+| `9` (`LIBRARY`) | Controller → Node | Bundle of a [Library](06-library.md) (`<= 16 MiB`) |
 
 A `library-*` request is answered with `NodeFrame::Library`, which carries a `LibraryReport`, or with `Invalid` or `Failed`. `Invalid` means that the bundle breaks a rule or does not match its size or digest. A request that is refused because of conflicts or changed items gets a `Library` frame with the outcome `refused`, which names them in the state `conflict`, `modified` or `missing`. After a `Library` frame of any outcome, the session can take another request.
 
@@ -73,7 +73,7 @@ A record can hold an error of any length and content, so `<why>`, `<stage>` and 
 
 A request takes its packet when `Start` arrives, after the checks for replay and readiness, so a repeated operation ID takes nothing. The packet is then gone, whatever becomes of the program. If there is none under the identifier, the request fails with `credentials of this run are gone` once its streams are open, and starts nothing. A packet that no request has named after `RUN_CREDENTIALS_SECONDS` is wiped. The allocator of `kleya-noded` wipes all memory of its heap when it is freed, so the copies that it makes to read a packet or to start a program are wiped too.
 
-`library-credentials` stores the values for the MCP servers of the attached [Library](../../changes/2026-12-26-node_library.md#specsnodesspecs06-librarymd-add-new-page) and replaces all earlier ones. `kleya-noded` refuses:
+`library-credentials` stores the values for the MCP servers of the attached [Library](06-library.md) and replaces all earlier ones. `kleya-noded` refuses:
 
 - a request with another digest than that of the attached Library, also while a change of the Library is not completed
 - a variable that is not one of this Library's credentials, or a packet without a value

@@ -10,4 +10,5 @@
 | [`specs/03-process-io-and-terminals.md`](specs/03-process-io-and-terminals.md) | Pipe zstd framing, PTY handling, backpressure bounds, and process-group cancellation |
 | [`specs/04-file-copy.md`](specs/04-file-copy.md) | Streaming BLAKE3 `Fetch`/`Store`, atomic staging, `--force`, and prefix-verified `--resume` |
 | [`specs/05-compute-provider-plugins.md`](specs/05-compute-provider-plugins.md) | Out-of-process `node-provider/v1` stdio JSON-RPC plugin contract and reference `kleya-node-aws` binary |
+| [`specs/06-library.md`](specs/06-library.md) | Library of skills, MCP servers and plugins: manifest, harness support, bundle, attach, drift and MCP credentials |
 | [`specs/canonical-types.schema.json`](specs/canonical-types.schema.json) | JSON Schema (Draft 2020-12) for `kleya/node/1` frames, readiness config, `NodeDaemonConfig`, and `node-provider/v1` messages |
