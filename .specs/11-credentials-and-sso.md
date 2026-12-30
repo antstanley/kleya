@@ -256,7 +256,7 @@ The last column of a delivery to one command is `one program`, also for a job or
 - **All or nothing.** If one credential has no source, is refused or has a value that cannot go where the Library puts it, none is sent.
 - **One version of the Library.** The questions, the values and the digest in the packet come from one reading of the Library. The Node takes the packet only if it has the same digest, so a server that has changed does not get a secret that was meant for the earlier one.
 - **A person at a terminal**, unless every credential is a stored secret with an [approval for these servers](#approval-for-mcp-servers). Then stderr has a line for each variable, such as `sending docs as KLEYA_MCP_DOCS__AUTHORIZATION (9c04e7a15d2b8f36) to node ...`.
-- **The end.** `kleya-noded` wipes all values of a packet at the earliest of their ends, which is not the end of the secret itself. The exact rules are with the [control socket](nodes/specs/01-protocol-and-readiness.md#control-socket).
+- **The end.** `kleya-noded` wipes all values of a packet at the earliest of their ends, which is not the end of the secret itself. The exact rules are with the [control socket](nodes/specs/01-protocol-and-readiness.md#control-socket). From two hours before the end, `kleya status` names it as a [problem](cli/specs/01-command-tree.md#what-is-a-problem).
 
 `kleya library creds revoke --node HANDLE` wipes them earlier. Programs that run keep what they got. `kleya node revoke` does not wipe them, and afterwards this host cannot do it either.
 

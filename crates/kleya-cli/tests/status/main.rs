@@ -410,6 +410,7 @@ fn healthy() -> NodeHealth {
             reason: None,
         }),
         sessions: Some(0),
+        library_credentials_expire_at: None,
     }
 }
 

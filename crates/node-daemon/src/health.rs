@@ -71,8 +71,11 @@ impl Health {
         // No path below the mount of a Space, which can wait for another host.
         let paths = [ctx.home_dir.clone(), PathBuf::from("/tmp")];
         let volumes = move || measure_volumes(&paths);
-        self.measure_with(volumes, readiness::evaluate(&ctx.readiness))
-            .await
+        let measured = self.measure_with(volumes, readiness::evaluate(&ctx.readiness));
+        NodeHealth {
+            library_credentials_expire_at: ctx.library_credentials.expire_at(),
+            ..measured.await
+        }
     }
 
     /// Measure with these parts at the same time, for at most the limit.

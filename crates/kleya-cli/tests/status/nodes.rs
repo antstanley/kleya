@@ -536,6 +536,22 @@ async fn a_node_that_is_not_ready_is_a_problem_with_its_reason() {
     );
 }
 
+#[tokio::test]
+async fn credentials_of_a_library_that_end_soon_are_a_problem_of_their_node() {
+    for (left, code) in [(HOUR, 1), (3 * HOUR, 0)] {
+        let end = now() + left;
+        let (out, dev) = status_of(move || {
+            let mut health = healthy();
+            health.library_credentials_expire_at = Some(end);
+            measured(&health)
+        })
+        .await;
+        assert_eq!(out.code, code, "{out:?}");
+        assert_eq!(dev["health"]["library_credentials_expire_at"], end);
+        assert_eq!(kinds(&dev), vec!["credentials-end"; usize::from(code == 1)]);
+    }
+}
+
 /// Each line is a claim that no Node can have measured, and what is unknown because of it.
 #[tokio::test]
 async fn numbers_that_cannot_be_are_unknown_and_never_shown() {

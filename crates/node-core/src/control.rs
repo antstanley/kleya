@@ -144,7 +144,7 @@ mod tests {
     fn the_wire_form_is_fixed() {
         let health = serde_json::to_string(&NodeControlRequest::Health {}).unwrap();
         assert_eq!(health, r#"{"kind":"health"}"#);
-        let reply = r#"{"kind":"health","capability":"nodes","instance":"default","revision":"r","status":"ok","health":{"volumes":[],"load":0.5,"readiness":{"ready":false,"reason":"why"},"sessions":2}}"#;
+        let reply = r#"{"kind":"health","capability":"nodes","instance":"default","revision":"r","status":"ok","health":{"volumes":[],"load":0.5,"readiness":{"ready":false,"reason":"why"},"sessions":2,"library_credentials_expire_at":7}}"#;
         let read: NodeControlReply = serde_json::from_str(reply).unwrap();
         assert_eq!(serde_json::to_string(&read).unwrap(), reply);
         let ok = serde_json::to_string(&NodeControlReply::Ok).unwrap();

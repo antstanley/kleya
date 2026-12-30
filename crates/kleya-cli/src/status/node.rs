@@ -210,7 +210,7 @@ async fn ask_daemons(
     // else for this Node meanwhile. So a `kleya-noded` that hangs would hide the Spaces.
     if says_health(host) {
         *awaited = Awaited::Health;
-        ask_health(paired, bus, host).await?;
+        ask_health(asker, paired, bus, host).await?;
     }
     Ok(())
 }
@@ -227,7 +227,12 @@ fn health_unknown(host: &mut HostStatus, why: &str) {
 }
 
 /// Ask `kleya-noded` how the Node is.
-async fn ask_health(paired: &Paired, bus: &mut KleyadBus, host: &mut HostStatus) -> Result<()> {
+async fn ask_health(
+    asker: &Asker,
+    paired: &Paired,
+    bus: &mut KleyadBus,
+    host: &mut HostStatus,
+) -> Result<()> {
     let payload = serde_json::to_vec(&NodeControlRequest::Health {}).map_err(io::Error::other)?;
     let frame = CoreFrame::CapabilityControl {
         capability: CapabilityName::new("nodes")?,
@@ -253,6 +258,7 @@ async fn ask_health(paired: &Paired, bus: &mut KleyadBus, host: &mut HostStatus)
     let node = Measurer {
         name: &paired.name,
         kind: paired.binding.node_kind,
+        now: asker.now,
     };
     judge_node(host, node, *health);
     Ok(())

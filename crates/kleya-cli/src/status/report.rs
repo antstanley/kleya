@@ -16,6 +16,8 @@ pub(super) enum ProblemKind {
     Memory,
     /// Access to a Space ends soon, or has ended.
     AccessEnds,
+    /// The credentials for the MCP servers of a Library end soon, or have ended.
+    CredentialsEnd,
     /// A Space has taken in nothing complete from its bucket for a while, or the bucket lacks
     /// commits.
     Bucket,

@@ -2,7 +2,7 @@
 
 **Status:** Proposed · **Date:** 2026-12-26 · **Owner:** Kleya maintainers · **Target:** cli, with additions to nodes, core and spaces
 
-`kleya status` asks this host and every paired Node at the same time and prints what needs attention first: a disk or memory that is nearly full, access to a Space that ends soon, edits that are not stored, a Node that does not answer or runs another build. Below that comes one line for each host and one for each Space on it. The exit code tells a script whether all is well, something needs attention, or a Node could not be asked. A Node that is slow or gone does not hold up the others, because `kleyad` serves requests to different Nodes at the same time. Pull requests 1, 2 and 3 are done. Their text is in the spec pages, which have changed since, and is no longer repeated here. The command shows disk, memory, load and running programs of every Node. When the credentials on a Node end, and how full the volume with the local store of a Space is, is still to come.
+`kleya status` asks this host and every paired Node at the same time and prints what needs attention first: a disk or memory that is nearly full, access to a Space that ends soon, edits that are not stored, a Node that does not answer or runs another build. Below that comes one line for each host and one for each Space on it. The exit code tells a script whether all is well, something needs attention, or a Node could not be asked. A Node that is slow or gone does not hold up the others, because `kleyad` serves requests to different Nodes at the same time. Pull requests 1, 2, 3 and 6 are done. Their text is in the spec pages, which have changed since, and is no longer repeated here. The command shows disk, memory, load and running programs of every Node, and when the credentials for the MCP servers of its Library end. When the credentials end that were synced to a Space, and how full the volume with the local store of a Space is, is still to come.
 
 ---
 
@@ -23,8 +23,8 @@ With three Nodes and five agents, these things were found out by chance or too l
 
 | Canonical page | Nature of change |
 |---|---|
-| [`cli/specs/01-command-tree.md`](../cli/specs/01-command-tree.md) | [Status of all hosts](../cli/specs/01-command-tree.md#status-of-all-hosts): one new kind of problem, and tasks |
-| [`nodes/specs/01-protocol-and-readiness.md`](../nodes/specs/01-protocol-and-readiness.md) | [Health](../nodes/specs/01-protocol-and-readiness.md#health): what it says of tasks and credentials |
+| [`cli/specs/01-command-tree.md`](../cli/specs/01-command-tree.md) | [Status of all hosts](../cli/specs/01-command-tree.md#status-of-all-hosts): one more reason for the problem `credentials-end`, the volume of the store, and tasks |
+| [`nodes/specs/01-protocol-and-readiness.md`](../nodes/specs/01-protocol-and-readiness.md) | [Health](../nodes/specs/01-protocol-and-readiness.md#health): what it says of tasks |
 | [`spaces/specs/06-ipc-and-daemon.md`](../spaces/specs/06-ipc-and-daemon.md) | Two more facts in `Status` |
 | [`08-testing.md`](../08-testing.md) | The tests |
 | The schemas of [`cli`](../cli/specs/canonical-types.schema.json), [`nodes`](../nodes/specs/canonical-types.schema.json) and [`spaces`](../spaces/specs/canonical-types.schema.json) | Fold in [Type changes](#type-changes) |
@@ -43,7 +43,7 @@ All blocks for `01-command-tree.md` are in the section "Status of all hosts". Th
 
 In the example, the last column of `dev` becomes `3 sessions, 2 tasks`.
 
-### `.specs/cli/specs/01-command-tree.md` → What is a problem (Modify) [4 and 6]
+### `.specs/cli/specs/01-command-tree.md` → What is a problem (Modify) [4]
 
 Current text:
 
@@ -53,11 +53,7 @@ Becomes [4]:
 
 > | `disk` | Of a volume, also that of the local store of a Space, less than
 
-After the row `access-ends` [6]:
-
-> | `credentials-end` | The [credentials for the MCP servers of a Library](../11-credentials-and-sso.md#credentials-for-the-servers-of-a-library) on a Node end in less than `STATUS_END_SECONDS`. Or they have ended, and nobody has sent or revoked any since, or changed the Library |
-
-The same row, with this added [4]:
+Added to the row `credentials-end` [4]:
 
 > The credentials [synced to a Space](../11-credentials-and-sso.md) end in less than `STATUS_END_SECONDS`, and before its grant. Or they have ended, and nobody has synced or revoked any since
 
@@ -75,15 +71,9 @@ Becomes [4]:
 
 The decision *Count of sessions* is then about sessions and tasks, and adds that `kleya task list` has the names of tasks.
 
-### `.specs/nodes/specs/01-protocol-and-readiness.md` → Health (Modify) [4, 5 and 6]
+### `.specs/nodes/specs/01-protocol-and-readiness.md` → Health (Modify) [4 and 5]
 
 Added to "A volume that hangs" [4]: `kleya-spaced` reports the volume of its local store itself. Added to "Work" [5]: the number of running tasks.
-
-A row and an item for the credentials of a Library [6]:
-
-> | Credentials of the Library | When those for its [MCP servers](../11-credentials-and-sso.md#credentials-for-the-servers-of-a-library) end, or have ended (`library_credentials_expire_at`). Absent if the Node has got none | The same |
-
-> - **Credentials that have ended.** `kleya-noded` wipes them and keeps only the time. `kleya library creds revoke`, new credentials, another Library or none, and the end of the daemon drop it. `kleya library status` finds a Library that was changed by other means. If the clock was set back, the time is that of the wiping.
 
 ### `.specs/spaces/specs/06-ipc-and-daemon.md` → `kleya space` command mapping (Modify) [4]
 
@@ -95,7 +85,7 @@ Becomes:
 
 > `Status` carries that `SpaceGrant` as `grant`, and `--json` has its `role`, `workspaces`, `shared_write`, `site`, `issued_at` and `expires_at`, or `null` without one. `Status` also has `credentials_expire_at`, the end of the last synced credentials, and `store_volume`, the size and free space of the volume with the local store. `kleya space status` prints both, and `--json` has them under the same names, or `null`. No value of a credential and no name of a variable is in the answer. When synced credentials end, the daemon wipes them and keeps this time, so that `status` can say that they have ended. `kleya space creds revoke`, a new packet, and the end of the daemon drop it.
 
-### `.specs/08-testing.md` → Regression coverage (Modify) [4 and 6]
+### `.specs/08-testing.md` → Regression coverage (Modify) [4]
 
 The item on `kleya status` also names synced credentials that end, have ended, or were revoked.
 
@@ -103,19 +93,17 @@ The item on `kleya status` also names synced credentials that end, have ended, o
 
 ## Type changes
 
-`HostStatus`, `VolumeSpace` and `NodeHealth`, with `readiness` and `sessions`, are in the schemas already. What is left:
+`HostStatus`, `VolumeSpace` and `NodeHealth` are in the schemas already, and so is the problem `credentials-end`. What is left:
 
 In [`cli/specs/canonical-types.schema.json`](../cli/specs/canonical-types.schema.json), for `HostStatus`:
 
-- `kind` of a problem gets `credentials-end` (pull request 6, also used by 4).
-- An item of `spaces` gets two optional properties (4): `credentials_expire_at` (an integer, at least 0) and `store_volume` (a `VolumeSpace` of the global schema).
+- An item of `spaces` gets two optional properties (pull request 4): `credentials_expire_at` (an integer, at least 0) and `store_volume` (a `VolumeSpace` of the global schema).
 
-In [`nodes/specs/canonical-types.schema.json`](../nodes/specs/canonical-types.schema.json), `NodeHealth` gets two optional properties: `tasks` with pull request 5, and `library_credentials_expire_at` with 6. `kleya` leaves them out for this host:
+In [`nodes/specs/canonical-types.schema.json`](../nodes/specs/canonical-types.schema.json), `NodeHealth` gets the optional property `tasks` with pull request 5. `kleya` leaves it out for this host:
 
 ```json
 {
-  "tasks": { "type": "integer", "minimum": 0 },
-  "library_credentials_expire_at": { "type": "integer", "minimum": 0 }
+  "tasks": { "type": "integer", "minimum": 0 }
 }
 ```
 
@@ -134,9 +122,9 @@ In [`spaces/specs/canonical-types.schema.json`](../spaces/specs/canonical-types.
 1. **One lock for each Node.** Done. A Node that is gone holds up no request to another one ([Inbound dial fairness and connection parking](../core/specs/02-transport-and-alpn-router.md)).
 2. **`kleya status`** with everything that existed already. Done. A Node shows `-` for the rest. It also brought `node_core::health` for this host, and the rule for a bucket that is silent.
 3. **`health`.** Done. Disk, memory, load, readiness and sessions of Nodes. `kleya-noded` measures with `node_core::health`, which `kleya` uses for its own host. `kleya` asks for it after the Spaces, because `kleyad` finishes a request to a capability even if the asker has left.
-4. **`credentials_expire_at` and `store_volume`** in `Status`, and the problem `credentials-end`.
+4. **`credentials_expire_at` and `store_volume`** in `Status`, and the problem `credentials-end` also for them.
 5. **Tasks**, once [Let agents on a Node go on without the caller](2026-12-26-node_agent_jobs.md) is there. Pull request 4 does not wait for it.
-6. **`library_credentials_expire_at`** in `NodeHealth`, for the credentials of the MCP servers of a Library.
+6. **`library_credentials_expire_at`** in `NodeHealth`, for the credentials of the MCP servers of a Library. Done. It brought the problem `credentials-end`.
 
 - `kleya status` does not ask a Node of another build for `health`. A command that sends secrets does, if `KLEYA_ALLOW_REVISION_MISMATCH=1` admits that build, to learn whether it can take them ([Secrets for programs](../11-credentials-and-sso.md#secrets-for-programs)). v0.1.0-rc.9 can, and its answer lacks the new required property. So this check looks only at `kind`.
 
@@ -148,7 +136,7 @@ In [`spaces/specs/canonical-types.schema.json`](../spaces/specs/canonical-types.
 
 ## Merge plan
 
-1. Apply each block to its page with its pull request, and set the date of that page to that of the merge. The text of pull requests 1 to 3 is there already and is not applied again.
+1. Apply each block to its page with its pull request, and set the date of that page to that of the merge. The text of pull requests 1, 2, 3 and 6 is there already and is not applied again.
 2. Fold the Type changes into the three schemas.
 3. Set the status here to `Merged`, move this file to `merged/`, adjust its links, and update `.specs/README.md`.
 
@@ -184,7 +172,7 @@ In [`spaces/specs/canonical-types.schema.json`](../spaces/specs/canonical-types.
 - *`kleya launch` and `kleya node harness` do not warn of a full disk or an access that ends.* **`kleya status` does.** With `--detach`, the start of a task says when access ends.
 - *A Node that the provider took back is not recognised here.* **That needs the provider and its login.** The line names `kleya list --provider NAME`, which knows, and `kleya terminate`, which asks before it removes the record.
 
-- *`kleya status` also says when the credentials for the MCP servers of a [Library](2026-12-26-node_library.md) end.* **In a small pull request after pull request 3.** `kleya library creds sync` came after this proposal, and nothing shows when its credentials end. `kleya-noded` knows the time: `NodeHealth` gets it as `library_credentials_expire_at`, and the problem `credentials-end` covers it.
+- *`kleya status` also says when the credentials for the MCP servers of a [Library](2026-12-26-node_library.md) end.* **In a small pull request after pull request 3.** `kleya library creds sync` came after this proposal, and only `kleya library status` showed when its credentials end. `kleya-noded` knows the time: `NodeHealth` gets it as `library_credentials_expire_at`, and the problem `credentials-end` covers it.
 
 **Open questions**
 

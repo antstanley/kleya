@@ -393,7 +393,7 @@
             "additionalProperties": false,
             "required": ["kind", "text"],
             "properties": {
-              "kind": { "enum": ["disk", "memory", "access-ends", "bucket", "edits", "mount", "revision", "not-ready", "nodes-stopped"] },
+              "kind": { "enum": ["disk", "memory", "access-ends", "credentials-end", "bucket", "edits", "mount", "revision", "not-ready", "nodes-stopped"] },
               "space": { "$ref": "https://kleya.dev/schemas/spaces-canonical-types.schema.json#/$defs/SpaceName" },
               "text": { "type": "string", "minLength": 1 }
             }

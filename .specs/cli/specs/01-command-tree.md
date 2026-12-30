@@ -105,6 +105,7 @@ The fourth column of a `space` line is the time for which the host still has acc
 | `disk` | Of a volume, less than `STATUS_DISK_FREE_PERCENT_MIN` (10) percent and less than `STATUS_DISK_FREE_BYTES_MIN` (20 GiB) is free |
 | `memory` | On Linux, less than `STATUS_MEMORY_FREE_PERCENT_MIN` (10) percent is free |
 | `access-ends` | The grant of a Space ends in less than `STATUS_END_SECONDS` (7,200), or has ended while the daemon still holds a local store |
+| `credentials-end` | The [credentials for the MCP servers of a Library](../../11-credentials-and-sso.md#credentials-for-the-servers-of-a-library) on a Node end in less than `STATUS_END_SECONDS`. Or they have ended, and nobody has sent or revoked any since, or changed the Library |
 | `bucket` | A Space with access has heard nothing complete from its bucket for `STATUS_BUCKET_SILENT_SECONDS` (300) or longer, and its daemon names an error or says that the shared data is `incomplete` |
 | `edits` | A workspace is `failing`, `paused`, `fenced` or `suspended`; the shared data is `failing`; edits are in quarantine that are not restored; a retained store may have edits that are not stored; a [local copy](../../spaces/specs/08-local-copy.md) is `failing`, `failed`, `kept`, or `left` without access or with an error, or lacks a workspace that could not be copied in; or `lost_writes` is set |
 | `mount` | A Space with access has a mountpoint and is not mounted, or `stuck_mount` is set |

@@ -98,11 +98,13 @@ Processes of the same user on the Node can reach the control socket too. They ca
 | Load | The first number of `/proc/loadavg`, and the number of processors | The same from the system |
 | Readiness | The result of the [probe](#replay-protection-start-semantics-and-readiness), with its reason | The same |
 | Work | The number of programs that `kleya node exec`, `kleya node harness` and `kleya connect` have started and that still run (`sessions`) | The same |
+| Credentials of the Library | When those for its [MCP servers](../../11-credentials-and-sso.md#credentials-for-the-servers-of-a-library) end, or have ended (`library_credentials_expire_at`). Absent if the Node has got none | The same |
 
 - **Memory of a control group.** Used is `memory.current` without `active_file`, `inactive_file` and `slab_reclaimable` of `memory.stat`, because the kernel gives these up before it ends a process. What is in a `tmpfs` counts as used. For `kleya-noded` on a launched Node this finds the limit of `kleya.slice`. `kleya status` that runs in a session there finds that of [its session](03-process-io-and-terminals.md). In a container it finds that of the container, where `/proc/meminfo` shows the whole machine.
 - **Used above the limit.** A control group can use more than its limit for a moment, for example after somebody has lowered it. It then counts as full. A machine cannot, so `kleya` treats such an answer as not known.
 - **Readiness.** The probe is that of `Check`, and it can start the readiness command of the Node. If it takes longer than the limit, the answer has no `readiness`, and `kleya` shows an `unknown` line.
 - **A volume that hangs.** `statvfs` runs on a thread of its own, and there is never more than one. A request waits for that of an earlier one, and if it does not end in time, the volumes are absent. No path below the mount of a Space is measured.
+- **Credentials that have ended.** `kleya-noded` wipes them and keeps only the time. `kleya library creds revoke`, new credentials, another Library or none, and the end of the daemon drop it. `kleya library status` finds a Library that was changed by other means. If the clock was set back, the time is that of the wiping.
 
 ---
 

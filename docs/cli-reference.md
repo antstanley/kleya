@@ -197,6 +197,7 @@ These are problems:
 | `disk` | Less than 10 % and less than 20 GiB of the volume of the home directory or of `/tmp` is free |
 | `memory` | On Linux, less than 10 % is free. A lower limit of a container or service counts, such as that for the programs of a Node |
 | `access-ends` | Access to a Space ends within two hours, or has ended |
+| `credentials-end` | The credentials for the MCP servers of a [Library](library.md#send-credentials-to-a-node) on a Node end within two hours, or have ended and nobody has sent new ones or revoked them |
 | `bucket` | A Space has heard nothing complete from its bucket for five minutes, and reports an error or misses commits |
 | `edits` | Edits are not stored: a workspace is `failing`, `paused`, `fenced` or `suspended`, shared data is `failing`, edits are in quarantine and not restored, or a Space without access may have some |
 | `mount` | A Space is not mounted where it was, or a mount hangs |
@@ -215,7 +216,7 @@ These are problems:
 
 Each Node has 15 seconds, and 16 are asked at the same time. After three seconds, stderr names those that have not answered.
 
-With `--json`, emits `JsonList<HostStatus>`, also with `1` and `74`. Each item has `host`, `is_this_host`, `state`, `problems` (`kind`, `text` and, for a Space, `space`), `unknown` and `spaces`, and if known `host_id`, `kleyad_revision`, `noded_revision` and `health`. `health` has `volumes`, `memory`, `processors` and `load` in bytes and numbers, and for a Node also `readiness` and `sessions`. A machine that you have paired under several names has one item, with the others in `other_names`. Decide by `state` and `kind`; the texts can change.
+With `--json`, emits `JsonList<HostStatus>`, also with `1` and `74`. Each item has `host`, `is_this_host`, `state`, `problems` (`kind`, `text` and, for a Space, `space`), `unknown` and `spaces`, and if known `host_id`, `kleyad_revision`, `noded_revision` and `health`. `health` has `volumes`, `memory`, `processors` and `load` in bytes and numbers, and for a Node also `readiness`, `sessions` and, if it has got credentials for its Library, `library_credentials_expire_at` in Unix seconds. A machine that you have paired under several names has one item, with the others in `other_names`. Decide by `state` and `kind`; the texts can change.
 
 ### `kleya connect`
 

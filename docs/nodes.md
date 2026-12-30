@@ -230,6 +230,7 @@ Below that is a line for each host, and one for each Space on it with the time u
 
 - **Disk, memory and load** are those of each machine. If a limit for memory applies to the programs on it, as on every Node that `kleya launch` starts, `memory` is the share of that limit. Only the disks of the home directory and of `/tmp` are measured, and not another one on which you [keep the local store of a Space](spaces.md#put-the-local-store-on-another-disk).
 - **The last column** counts the programs that `kleya node exec`, `kleya node harness` and `kleya connect` have started on the Node and that still run. It is `idle` if there is none, and `-` for your own machine. No program is named.
+- **Credentials of a Library** that end within two hours, or have ended, are a problem of their Node. [Send new ones](library.md#send-credentials-to-a-node), or take them back with `kleya library creds revoke --node dev`.
 - **Some Nodes only:** `kleya status dev dev-2`.
 - **More than 16 Nodes** are asked in turns, so it can take 15 seconds for each 16 that do not answer.
 - **Do not take it as proof.** A Node reports about itself. Before you delete something, look at the Node or let `kleya terminate` unmount its Spaces.

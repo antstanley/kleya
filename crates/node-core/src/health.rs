@@ -105,6 +105,10 @@ pub struct NodeHealth {
     /// that still run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sessions: Option<u64>,
+    /// When the credentials for the MCP servers of its Library end, in Unix seconds, or when they
+    /// have ended. Absent if the Node has got none, or if they were taken back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library_credentials_expire_at: Option<u64>,
 }
 
 impl NodeHealth {

@@ -1,10 +1,16 @@
 //! How a host is. This one is measured by `kleya` itself, and a Node by its `kleya-noded` with the
 //! same code. What a Node says is a claim, so it is checked for values that no host can have.
 
-use super::report::{cut, HostStatus, ProblemKind};
+use super::{
+    report::{cut, HostStatus, ProblemKind},
+    show::duration,
+};
 use crate::{caller::Kleya, space::size};
 use kleya_core::{
-    limits::HEALTH_MEASURE_SECONDS, remote::NodeKind, util::shell_word, volume::VolumeSpace,
+    limits::{HEALTH_MEASURE_SECONDS, STATUS_END_SECONDS},
+    remote::NodeKind,
+    util::shell_word,
+    volume::VolumeSpace,
 };
 use kleya_ipc::store_place::answer_within;
 use node_core::health::{measure_system, measure_volumes, NodeHealth, Readiness};
@@ -87,6 +93,8 @@ pub(super) struct Measurer<'a> {
     /// The name that a command takes for it.
     pub(super) name: &'a str,
     pub(super) kind: NodeKind,
+    /// Clock of this host, which has set the end of the credentials that it sent.
+    pub(super) now: u64,
 }
 
 /// Add what a Node says about itself, and what of it needs attention.
@@ -111,7 +119,29 @@ pub(super) fn judge_node(host: &mut HostStatus, node: Measurer<'_>, claimed: Nod
     if health.sessions.is_none() {
         host.unknown("how many programs run there".to_owned());
     }
+    if let Some(end) = health.library_credentials_expire_at {
+        judge_library_credentials(host, node, end);
+    }
     judge(host, (health, volumes), node.kind != NodeKind::Macos);
+}
+
+fn judge_library_credentials(host: &mut HostStatus, node: Measurer<'_>, end: u64) {
+    let left = end.saturating_sub(node.now);
+    if left >= STATUS_END_SECONDS {
+        return;
+    }
+    let state = if left == 0 {
+        "have ended, and programs start without them".to_owned()
+    } else {
+        format!("end in {}", duration(left))
+    };
+    let name = shell_word(node.name);
+    let text = format!(
+        "the credentials for the MCP servers of its Library {state}. To send new ones, run \
+         {Kleya} library creds sync with that Library and --node {name}. If nobody needs them, \
+         run {Kleya} library creds revoke --node {name}"
+    );
+    host.problem(ProblemKind::CredentialsEnd, text);
 }
 
 /// A text of a Node on one line, and cut.
@@ -189,6 +219,37 @@ mod tests {
             text.starts_with("disk of /home/me: 3.9 GiB of 100 GiB free. "),
             "{text}"
         );
+    }
+
+    #[test]
+    fn library_credentials_that_end_within_two_hours_are_a_problem() {
+        assert_eq!(STATUS_END_SECONDS, 7_200);
+        let now = 1_000_000;
+        let node = Measurer {
+            name: "my dev",
+            kind: NodeKind::BareMetal,
+            now,
+        };
+        for (end, state) in [
+            (0, Some("have ended, and programs start without them. ")),
+            (now, Some("have ended, and programs start without them. ")),
+            (now + 1, Some("end in 1s. ")),
+            (now + 7_199, Some("end in 1h 59m. ")),
+            (now + 7_200, None),
+            (now + 7_201, None),
+            (u64::MAX, None),
+        ] {
+            let mut host = HostStatus::of_this_host();
+            judge_library_credentials(&mut host, node, end);
+            assert_eq!(host.problems.len(), usize::from(state.is_some()), "{end}");
+            if let Some(state) = state {
+                let problem = &host.problems[0];
+                assert_eq!(problem.kind, ProblemKind::CredentialsEnd);
+                assert!(problem.text.contains(state), "{}", problem.text);
+                let command = "kleya library creds revoke --node 'my dev'";
+                assert!(problem.text.ends_with(command), "{}", problem.text);
+            }
+        }
     }
 
     #[test]
