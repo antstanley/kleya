@@ -309,7 +309,7 @@ What some harness does not support is refused until you leave it out with `omit`
 | `omit` entry | Leaves out |
 |---|---|
 | `hooks` | `hooks.json` |
-| `extensions` | Parts for a single client: fields `extensions`, and root directories with a `.` in their name |
+| `extensions` | Parts for a single client: fields `extensions`, and root directories with a `.` in their name. A directory that only has a `marketplace.json`, such as `.agents/plugins/marketplace.json`, needs no `omit`: it lists plugins for a marketplace, and Kleya leaves it out by itself. If an entry in it adds a part to a plugin, such as `hooks`, it still needs `omit` |
 | `mcp.<server>` | One server, for example one with the transport `sse` |
 
 A table `[plugins.<label>.mcp.<server>]` adds credentials (`env`, `headers`, `bearer`), `harnesses` or `floating` to a server of the plugin. It cannot replace what the plugin sets.

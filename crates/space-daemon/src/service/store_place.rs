@@ -170,7 +170,7 @@ impl SpaceDaemon {
     fn attach_again(&self, option: &str) -> String {
         format!(
             "and on the machine that controls this Node, repeat the `kleya space attach \
-             {}{option}` command with the options that it had",
+             {}{option}` command with all options that it had, each --ws among them",
             self.options.space
         )
     }

@@ -307,6 +307,7 @@
         "market": { "enum": ["spot", "on-demand", null] },
         "started_at": { "type": ["string", "null"], "format": "date-time" },
         "expires_at": { "type": ["string", "null"], "format": "date-time" },
+        "reclaimed": { "type": "boolean", "description": "Whether the provider has stopped or ended the Node because it needed its spot capacity. Sent only if true." },
         "summary": { "type": ["string", "null"] }
       }
     },

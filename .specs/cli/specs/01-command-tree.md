@@ -80,7 +80,7 @@ kleya node provider teardown <provider> [--space-access BUCKET/PREFIX]...
 ```text
 $ kleya status
 problem	this-host	disk of /home/me: 3.9 GiB of 100 GiB free. Delete what is not needed, for example the output of old builds
-problem	dev	space 'work': access ends in 1h 40m. Before that, run kleya space attach work --node dev with the --ws or --shared-write that it should have
+problem	dev	space 'work': access ends in 1h 40m. Before that, run kleya space attach work --node dev with every --ws, or the --shared-write, that it should have
 unknown	dev-3	did not answer within 15 s. It may be starting, stopped or gone. 'kleya list --provider aws' shows its state. 'kleya terminate dev-3 --provider aws' with the --region and --profile of its launch removes the record if it is gone, and asks before it ends one that is not
 host	this-host	problem	disk 97%	memory 48%	load 2.1/10	-
 host	dev	problem	-	-	-	-
@@ -150,7 +150,7 @@ This works on a Node that is not ready, starts no program, and does not wait for
 
 Everything in the answer is a claim of the Node. A Node can hide a problem or invent one. So nothing in Kleya acts on the answer, and the output is no proof that a Node is safe or that edits are stored: `kleya terminate` still asks each Space to unmount.
 
-- **No command from a claim.** A printed command contains only names that this host has itself, quoted for the shell. A Space that is not configured on this host appears in no command. The grant in `Status` is not checked, because that needs the root key. The line about access therefore never repeats the workspaces or the `--shared-write` that the Node says it has: an operator who copies the command would otherwise give a Node what it asks for.
+- **No command from a claim.** A printed command contains only names that this host has itself, quoted for the shell. A Space that is not configured on this host appears in no command. The grant in `Status` is not checked, because that needs the root key. The line about access therefore never repeats the workspaces or the `--shared-write` that the Node says it has: an operator who copies the command would otherwise give a Node what it asks for. It says instead that every `--ws` has to be given, because each attach replaces the last grant.
 - **Marked.** A text from the Node only follows words of `kleya` that say what it is, because agents act on these lines. The text of `stuck_mount`, which ends with a command, is shown for this host only, and whole. For a Node, the line names `kleya space status`.
 - **Bounded.** An answer has at most the size of a frame. One that is too large, not valid or for another Space is `unknown` for that part. A text from the Node, such as a reason, is cut after `REMOTE_REASON_CHARS_MAX` (200) characters and [escaped](../../design-guidelines.md#text-from-other-hosts). A `space` line names at most `STATUS_WORKSPACES_SHOWN` (8) workspaces and the number of the others.
 - **Its own lines only.** Names of Nodes are those of this host, so a Node cannot speak for another.

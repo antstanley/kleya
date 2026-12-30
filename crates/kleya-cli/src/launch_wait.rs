@@ -12,7 +12,7 @@ use kleya_core::{
     limits::{CLOUD_INIT_TIMEOUT_SECONDS, LAUNCH_PROGRESS_SECONDS, REMOTE_REASON_CHARS_MAX},
     Error, ParsedConfig, PluginName, Result,
 };
-use kleya_ipc::{CoreFrame, HostBinding, HostBindingState, RemoteCoreOptions};
+use kleya_ipc::{BusErrorCode, CoreFrame, HostBinding, HostBindingState, RemoteCoreOptions};
 use std::{fmt, future::Future, time::Duration};
 use tokio::time::Instant;
 
@@ -23,6 +23,8 @@ const PROGRESS_INTERVAL: Duration = Duration::from_secs(LAUNCH_PROGRESS_SECONDS)
 
 /// Why a launch waits before its first attempt has ended.
 const UNANSWERED: &str = "it has not answered yet";
+/// What a wait shows as long as nothing has ever connected. That is what a start looks like.
+const BOOTING: &str = "the Node is still booting";
 
 /// How often a wait looks whether a line is due.
 const TELL_INTERVAL: Duration = Duration::from_secs(1);
@@ -80,6 +82,8 @@ pub(crate) struct Progress {
     report: WaitReport,
     /// Why the last attempt failed.
     reason: Option<String>,
+    /// Whether `reason` is only that the Node has not come up yet.
+    is_booting: bool,
 }
 
 impl Progress {
@@ -94,6 +98,7 @@ impl Progress {
             deadline: Instant::now() + READY_BUDGET,
             report: WaitReport::default(),
             reason: None,
+            is_booting: false,
         };
         progress.begin_stage();
         progress
@@ -103,6 +108,7 @@ impl Progress {
     /// its own only if it takes longer than [`PROGRESS_INTERVAL`].
     fn begin_stage(&mut self) {
         self.reason = None;
+        self.is_booting = false;
         self.report.said(UNANSWERED, self.started.elapsed());
     }
 
@@ -116,13 +122,25 @@ impl Progress {
     }
 
     fn failed(&mut self, reason: &str) {
+        self.is_booting = false;
+        self.reason = Some(shortened(reason));
+        self.tell();
+    }
+
+    /// Note that no connection has been there yet. `reason` is what the end of the wait names.
+    fn still_boots(&mut self, reason: &str) {
+        self.is_booting = true;
         self.reason = Some(shortened(reason));
         self.tell();
     }
 
     /// Print why the launch still waits, if it is time for that.
     fn tell(&mut self) {
-        let reason = self.reason.as_deref().unwrap_or(UNANSWERED);
+        let reason = if self.is_booting {
+            BOOTING
+        } else {
+            self.reason.as_deref().unwrap_or(UNANSWERED)
+        };
         if let Some(line) = self.report.line(self.started.elapsed(), reason) {
             output::hint(line);
         }
@@ -248,6 +266,7 @@ async fn pair(
     progress: &mut Progress,
 ) -> std::result::Result<(HostBinding, String), WaitEnd> {
     let mut pause = Pause(POLL_MIN);
+    let mut was_connected = false;
     loop {
         let Some(bus) = progress.attempt(quiet_bus(cfg)).await else {
             return Err(never_connected(progress.last_reason(), provider_config));
@@ -263,15 +282,24 @@ async fn pair(
         let Some(answer) = progress.attempt(asked).await else {
             return Err(never_connected(progress.last_reason(), provider_config));
         };
-        let reason = match answer {
+        match answer {
             Ok(Ok(answer)) => match paired(answer) {
                 Ok(paired) => return Ok(paired),
-                Err(reason) => reason,
+                Err(reason) => {
+                    was_connected = true;
+                    progress.failed(&reason);
+                }
             },
-            Ok(Err(failure)) => failure.reason,
-            Err(error) => error.to_string(),
-        };
-        progress.failed(&reason);
+            Ok(Err(failure)) if failure.code == BusErrorCode::NoAnswer && !was_connected => {
+                progress.still_boots(&failure.reason);
+            }
+            Ok(Err(failure)) => {
+                // Only a Node that was reached can leave a request without its answer.
+                was_connected |= failure.code == BusErrorCode::Stale;
+                progress.failed(&failure.reason);
+            }
+            Err(error) => progress.failed(&error.to_string()),
+        }
         pause.wait().await;
     }
 }
@@ -421,7 +449,23 @@ mod tests {
             deadline: Instant::now() + READY_BUDGET,
             report: WaitReport::default(),
             reason: None,
+            is_booting: false,
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_node_that_boots_is_no_error_until_the_wait_ends() {
+        let shown = |progress: &Progress| progress.report.printed.last().unwrap().0.clone();
+        let mut progress = progress();
+        progress.still_boots("no connection");
+        assert_eq!(shown(&progress), BOOTING);
+        assert_eq!(progress.last_reason(), "no connection");
+        progress.failed("no route");
+        assert_eq!(shown(&progress), "no route");
+        progress.still_boots("no connection");
+        progress.node_is_paired();
+        assert_eq!(shown(&progress), UNANSWERED);
+        assert_eq!(progress.last_reason(), UNANSWERED);
     }
 
     #[tokio::test(start_paused = true)]

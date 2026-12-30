@@ -101,7 +101,7 @@ kleya node configure dev machine.json
 kleya node apply dev job.json
 ```
 
-If the connection ends without a result, `kleya` exits `74` and says `the connection to Node '...' ended before the program did`. The program was ended too. Do not simply start it again: run `kleya status`, and read `journalctl -u kleyad -u kleya-noded` on the Node, because a lack of memory can be the cause. With `ended before it answered` (`node configure`, `copy`, `terminal`), the Node may have carried out the request, so check that first.
+If the connection ends without a result, `kleya` exits `74` and says `the connection to Node '...' ended before the program did`. The program was ended too. If the message says that the Node was terminated or stopped, and perhaps that its spot capacity was taken back, tell the user: a terminated Node does not come back, and a stopped one only starts again by itself if its spot request is `persistent`. Otherwise, do not simply start the program again: run `kleya status`, and read `journalctl -u kleyad -u kleya-noded` on the Node, because a lack of memory can be the cause. With `ended before it answered` (`node configure`, `copy`, `terminal`), the Node may have carried out the request, so check that first.
 
 ### Memory on a Node
 
@@ -355,7 +355,6 @@ instance_type = "m8g.xlarge"
 disk_gib = 100
 market = "spot"
 spot_type = "one-time"
-ami_alias = "amazon-linux-2023-arm64"
 install_ghostty_terminfo = true
 ```
 
@@ -365,7 +364,7 @@ Use `kleya config show` and `kleya config path` to inspect effective settings. N
 
 ### Picking AWS instance types
 
-AL2023 ARM (`amazon-linux-2023-arm64`) is the default AMI alias, so pick Graviton types unless x86 is needed (when switching to x86, set `ami_alias = "amazon-linux-2023-x86_64"`):
+Pick Graviton types (ARM) unless x86 is needed. Leave `ami_alias` out of the config: `kleya launch` then takes the Amazon Linux 2023 image that fits the type, so `--instance-type c7i.large` is enough for x86. If `ami_alias` or `ami_id` is set for the other architecture, the launch exits `2` and starts nothing:
 - Light editing / cheap: `t4g.medium` or `t4g.large`
 - General-purpose dev: `m7g.xlarge` or `m8g.xlarge` (default)
 - CPU-heavy builds/tests: `c7g.2xlarge`, `c7g.4xlarge`, or `c7g.8xlarge`

@@ -254,6 +254,46 @@ fn unsupported_parts_need_omit() {
 }
 
 #[test]
+fn a_directory_that_only_lists_plugins_is_left_out_without_omit() {
+    let list = |entry: Value| json!({ "name": "p", "plugins": [entry] }).to_string();
+    let source = json!({ "source": "local", "path": "./" });
+    let listed = list(json!({ "name": "p", "source": source, "category": "Coding",
+        "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" } }));
+    for path in [
+        ".agents/plugins/marketplace.json",
+        ".claude-plugin/marketplace.json",
+    ] {
+        // An entry that omits it, as was needed before, stays valid.
+        for entry in [json!({}), json!({ "omit": ["extensions"] })] {
+            let (library, notes) = with_plugin(entry, &[(path, &listed)]).unwrap();
+            assert_eq!(library.contents(&format!("plugins/p/{path}")), None);
+            let note = &notes[0].note;
+            assert!(note.contains("only lists plugins"), "{note}");
+        }
+    }
+    let marketplace = (".agents/plugins/marketplace.json", listed.as_str());
+    let adds = |field: &str| list(json!({ "name": "p", "source": "./", field: {} }));
+    let (hooks, themes, unknown) = (adds("hooks"), adds("themes"), adds("newParts"));
+    for (path, text) in [
+        (".agents/skills/a/SKILL.md", "text"),
+        (".agents/plugins/other.json", listed.as_str()),
+        (".agents/x/marketplace.json", hooks.as_str()),
+        (".agents/x/marketplace.json", themes.as_str()),
+        (".agents/x/marketplace.json", unknown.as_str()),
+        (".agents/x/marketplace.json", "{}"),
+        (".agents/x/marketplace.json", "no JSON"),
+    ] {
+        let refused = reason(with_plugin(json!({}), &[marketplace, (path, text)]));
+        for part in [path, "'.agents/'", "omit = [\"extensions\"]"] {
+            assert!(refused.contains(part), "{part}: {refused}");
+        }
+        let omitted = json!({ "omit": ["extensions"] });
+        let (library, _) = with_plugin(omitted, &[marketplace, (path, text)]).unwrap();
+        assert_eq!(library.contents(&format!("plugins/p/{path}")), None);
+    }
+}
+
+#[test]
 fn settings_of_a_plugin_replace_nothing() {
     let servers = mcp(&json!({
         "api": { "type": "stdio", "command": "a", "env": { "A": "1" } },
