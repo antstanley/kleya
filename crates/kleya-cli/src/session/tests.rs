@@ -131,10 +131,28 @@ impl Machine {
         self.write_approval(name, info.fingerprint.as_str(), given, expires);
     }
 
+    /// The same for the servers `mcp` as they are now.
+    fn approve_for(&self, name: &str, mcp: &serde_json::Value, given: u64, expires: u64) {
+        let library = servers::tests::library(mcp);
+        let name = store_tests::name(name);
+        let info = self.store.info(&name).unwrap().unwrap();
+        self.write(
+            name.as_str(),
+            &serde_json::json!({
+                "version": "1", "fingerprint": info.fingerprint.as_str(), "given": given,
+                "expires": expires, "servers": servers_with(&needs_of(&library).unwrap(), &name),
+            }),
+        );
+    }
+
     fn write_approval(&self, name: &str, fingerprint: &str, given: u64, expires: u64) {
         let approval = serde_json::json!({
             "version": "1", "fingerprint": fingerprint, "given": given, "expires": expires,
         });
+        self.write(name, &approval);
+    }
+
+    fn write(&self, name: &str, approval: &serde_json::Value) {
         let dir = self.tmp.path().join("creds/approvals");
         fs::create_dir_all(&dir).unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
@@ -537,6 +555,21 @@ async fn a_secret_that_changes_while_the_question_waits_is_not_sent() {
 }
 
 #[test]
+fn a_copy_lives_for_1_to_168_hours() {
+    for (hours, is_allowed) in [
+        (Some(0), false),
+        (Some(1), true),
+        (Some(167), true),
+        (Some(168), true),
+        (Some(169), false),
+        (Some(u64::MAX), false),
+        (None, true),
+    ] {
+        assert_eq!(check_ttl(hours).is_ok(), is_allowed, "{hours:?}");
+    }
+}
+
+#[test]
 fn a_name_that_is_no_preset_has_the_variable_of_a_secret() {
     assert!(variables_of("npm").is_none());
     for preset in kleya_core::secrets::SESSION_PRESETS {
@@ -701,11 +734,12 @@ async fn what_ends_an_approval_after_the_first_check_stops_the_delivery() {
             "set back" => got.packet.expires += HOUR,
             _ => {}
         }
-        match delivery::still_approved(&machine.store, receiver, &got) {
+        match delivery::still_approved(&machine.store, receiver, &got.outgoing()) {
             Ok(approved) => {
                 assert_eq!(case, "kept");
                 assert_eq!(approved.len(), 1);
-                assert_eq!((&approved[0].0.name, approved[0].1), (&npm, now + HOUR));
+                let (sent, until) = approved[0];
+                assert_eq!((&sent.info.name, until), (&npm, now + HOUR));
             }
             Err(error) => {
                 assert_ne!(case, "kept");
@@ -713,4 +747,276 @@ async fn what_ends_an_approval_after_the_first_check_stops_the_delivery() {
             }
         }
     }
+}
+
+/// The servers that most tests have: one secret for two of them, and one for a program.
+fn servers() -> serde_json::Value {
+    serde_json::json!({
+        "docs": {"url": "https://mcp.example.com/docs", "bearer": {"credential": "docs"}},
+        "issues": {"command": "sh", "env": {"ISSUES_TOKEN": {"credential": "github"}}},
+        "search": {"command": "sh", "args": ["-x"], "env": {"SEARCH_KEY": {"credential": "docs"}}},
+    })
+}
+
+/// What the servers of a Library would get.
+struct Delivered {
+    packet: node_core::library::LibraryPacket,
+    stored: Vec<StoredUse>,
+}
+
+impl Machine {
+    /// Ask for the credentials of the servers `mcp`, and get them.
+    async fn for_servers(&self, mcp: &serde_json::Value, person: &mut Person) -> Result<Delivered> {
+        let library = servers::tests::library(mcp);
+        let needs = needs_of(&library)?;
+        let names: std::collections::BTreeSet<_> = needs.iter().map(Need::secret).collect();
+        let uses = names.into_iter().map(|name| PresetUse {
+            name: name.clone(),
+            variable: None,
+        });
+        let uses: Vec<_> = uses.collect();
+        let bin = self.bin();
+        let sources = Sources {
+            provider: self.provider.clone(),
+            bin_dir: Some(&bin),
+            configured: &self.configured,
+            store: &self.store,
+        };
+        let plan = Plan::for_servers(&uses, &sources)?;
+        let to = ToServers {
+            library: "team",
+            needs: &needs,
+            changed_on_node: false,
+        };
+        let terms = Terms {
+            receiver: Receiver::Node {
+                handle: "dev",
+                host_id: "box-1",
+                enrollment: self.enrollment,
+            },
+            purpose: Purpose::Servers {
+                to,
+                ttl_hours: self.ttl_hours,
+            },
+        };
+        let consented = plan.ask(&terms, person).await?;
+        let got = ForServers::issue(&consented, &library, to)?;
+        Ok(Delivered {
+            packet: got.packet().clone(),
+            stored: got.stored().to_vec(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn the_question_names_each_server_and_each_gets_only_its_own_value() {
+    let machine = Machine::new();
+    machine.put("docs", "DOCS_TOKEN", MARKER);
+    machine.plugin("github", MOCK_AUTH);
+    let mut person = Person::who_answers(&[]);
+    let got = machine.for_servers(&servers(), &mut person).await.unwrap();
+    let values = got.packet.values.iter();
+    let values: Vec<_> = values.map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    assert_eq!(
+        values,
+        [
+            ("KLEYA_MCP_DOCS__AUTHORIZATION", "Bearer marker-value-0815"),
+            ("KLEYA_MCP_ISSUES__ISSUES_TOKEN", "synthetic-secret"),
+            ("KLEYA_MCP_SEARCH__SEARCH_KEY", MARKER),
+        ]
+    );
+    let [session, stored] = &person.asked[..] else {
+        panic!("{:?}", person.asked);
+    };
+    assert!(
+        session.ends_with(" for issues (sh) on node 'dev' (box-1)?"),
+        "{session}"
+    );
+    let info = machine.store.info(&store_tests::name("docs")).unwrap();
+    let print = info.unwrap().fingerprint;
+    let lines: Vec<&str> = stored.lines().collect();
+    assert_eq!(lines.len(), 4, "{stored}");
+    assert_eq!(
+        lines[1],
+        format!("  docs  {print}  for docs (https://mcp.example.com/docs)")
+    );
+    assert_eq!(lines[2], format!("  docs  {print}  for search (sh -x)"));
+    assert!(lines[3].starts_with("Send them to node 'dev' (box-1) for these servers, until "));
+    assert!(!person.asked.concat().contains("marker"));
+    // One entry in the list of deliveries for each server.
+    let delivered = got.stored.iter().map(|it| it.delivered_as.to_string());
+    let delivered: Vec<_> = delivered.collect();
+    assert_eq!(delivered, [values[0].0, values[2].0]);
+}
+
+#[tokio::test]
+async fn an_approval_for_programs_covers_no_server() {
+    let machine = Machine::new();
+    machine.put("docs", "DOCS_TOKEN", MARKER);
+    let now = now_unix().unwrap();
+    machine.approve("docs", now, now + HOUR);
+    let docs = serde_json::json!({"docs": servers()["docs"]});
+    let outcome = machine.for_servers(&docs, &mut nobody()).await;
+    assert!(matches!(outcome, Err(Error::UserAborted)));
+    let mut person = Person::who_answers(&[]);
+    let got = machine.for_servers(&docs, &mut person).await.unwrap();
+    assert!(got.stored.iter().all(|it| !it.approved));
+    let asked = &person.asked[0];
+    assert!(asked.contains("needs an answer: its approval is for programs"));
+    let mut person = Person::who_answers(&[false]);
+    let outcome = machine.for_servers(&docs, &mut person).await;
+    assert!(matches!(outcome, Err(Error::UserAborted)));
+}
+
+#[tokio::test]
+async fn an_approval_for_servers_sends_to_them_with_nobody_there() {
+    let mut machine = Machine::new();
+    machine.put("docs", "DOCS_TOKEN", MARKER);
+    let now = now_unix().unwrap();
+    let mut mcp = servers();
+    mcp.as_object_mut().unwrap().remove("issues");
+    machine.approve_for("docs", &mcp, now, now + HOUR);
+    let got = machine.for_servers(&mcp, &mut nobody()).await.unwrap();
+    assert_eq!(got.packet.values.len(), 2);
+    assert!(got.stored.iter().all(|it| it.approved));
+    // Fewer servers are covered too, and programs are not.
+    let docs = serde_json::json!({"docs": mcp["docs"]});
+    machine.for_servers(&docs, &mut nobody()).await.unwrap();
+    let outcome = machine.authorize("docs", &mut nobody()).await;
+    assert!(matches!(outcome, Err(Error::UserAborted)));
+    // Neither is a server that gets another credential.
+    machine.plugin("github", MOCK_AUTH);
+    let outcome = machine.for_servers(&servers(), &mut nobody()).await;
+    assert!(matches!(outcome, Err(Error::UserAborted)));
+
+    let mut changed = mcp.clone();
+    changed["search"]["args"] = serde_json::json!(["-y"]);
+    let outcome = machine.for_servers(&changed, &mut nobody()).await;
+    assert!(matches!(outcome, Err(Error::UserAborted)));
+    // One server that has changed is enough for a question about all that get the secret.
+    let mut person = Person::who_answers(&[]);
+    let got = machine.for_servers(&changed, &mut person).await.unwrap();
+    assert!(got.stored.iter().all(|it| !it.approved));
+    let [asked] = &person.asked[..] else {
+        panic!("{:?}", person.asked);
+    };
+    assert!(asked.contains("the server 'search' has changed"), "{asked}");
+    assert!(asked.contains("for docs (") && asked.contains("for search (sh -y)"));
+
+    machine.ttl_hours = Some(25);
+    let outcome = machine.for_servers(&mcp, &mut nobody()).await;
+    assert!(matches!(outcome, Err(Error::UserAborted)));
+    machine.ttl_hours = None;
+    machine.enrollment = Enrollment::Fingerprint;
+    let outcome = machine.for_servers(&mcp, &mut nobody()).await;
+    assert!(matches!(outcome, Err(Error::UserAborted)));
+}
+
+#[tokio::test]
+async fn an_approval_for_other_servers_after_the_first_check_sends_nothing() {
+    let machine = Machine::new();
+    machine.put("docs", "DOCS_TOKEN", MARKER);
+    let now = now_unix().unwrap();
+    let mcp = serde_json::json!({"docs": servers()["docs"]});
+    let other = serde_json::json!({"docs": servers()["search"]});
+    machine.approve_for("docs", &mcp, now, now + HOUR);
+    let got = machine.for_servers(&mcp, &mut nobody()).await.unwrap();
+    let library = servers::tests::library(&mcp);
+    let needs = needs_of(&library).unwrap();
+    let outgoing = Outgoing {
+        stored: &got.stored,
+        servers: Some(ToServers {
+            library: "team",
+            needs: &needs,
+            changed_on_node: false,
+        }),
+        copy_hours: Some(24),
+        expires: got.packet.expires,
+    };
+    let receiver = Receiver::Node {
+        handle: "dev",
+        host_id: "box-1",
+        enrollment: Enrollment::Secret,
+    };
+    let still = || delivery::still_approved(&machine.store, receiver, &outgoing);
+    assert_eq!(still().unwrap().len(), 1);
+    machine.approve_for("docs", &other, now, now + HOUR);
+    assert!(matches!(still(), Err(Error::UserAborted)));
+    machine.approve("docs", now, now + HOUR);
+    assert!(matches!(still(), Err(Error::UserAborted)));
+}
+
+#[tokio::test]
+async fn the_first_credential_that_ends_ends_all_of_them() {
+    let mut machine = Machine::new();
+    machine.put("docs", "DOCS_TOKEN", MARKER);
+    let now = now_unix().unwrap();
+    machine.plugin("github", &grant(now + 2 * HOUR, "\"GH_TOKEN\":\"x\""));
+    let docs = serde_json::json!({"docs": servers()["docs"]});
+    let issues = serde_json::json!({"issues": servers()["issues"]});
+    for (mcp, ttl_hours, hours) in [
+        (&docs, None, 24),
+        (&docs, Some(168), 168),
+        (&issues, None, 2),
+        (&issues, Some(1), 1),
+        (&servers(), Some(168), 2),
+        (&servers(), Some(1), 1),
+    ] {
+        machine.ttl_hours = ttl_hours;
+        let mut person = Person::who_answers(&[]);
+        let got = machine.for_servers(mcp, &mut person);
+        let ends = got.await.unwrap().packet.expires;
+        let expected = now + hours * HOUR;
+        assert!((expected..expected + 60).contains(&ends), "{ttl_hours:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_value_that_a_header_cannot_have_is_refused_and_not_repeated() {
+    let machine = Machine::new();
+    machine.put("docs", "DOCS_TOKEN", "marker${HOME}");
+    let mut person = Person::who_answers(&[]);
+    let docs = serde_json::json!({"docs": servers()["docs"]});
+    let Err(refused) = machine.for_servers(&docs, &mut person).await else {
+        panic!("it was sent");
+    };
+    let text = refused.to_string();
+    assert!(text.contains("the server 'docs' cannot get docs"), "{text}");
+    assert!(text.ends_with("nothing was sent") && !text.contains("marker"));
+    // A program gets it unchanged.
+    let search = serde_json::json!({"search": servers()["search"]});
+    assert!(machine.for_servers(&search, &mut person).await.is_ok());
+}
+
+#[tokio::test]
+async fn a_library_can_need_more_secrets_than_a_command_names() {
+    let machine = Machine::new();
+    let mut mcp = serde_json::Map::new();
+    for at in 0..=PRESETS_MAX {
+        // Each has the variable of a login, which only programs can have once.
+        machine.put(&format!("s{at}"), "OPENAI_API_KEY", MARKER);
+        let env = serde_json::json!({"API_KEY": {"credential": format!("s{at}")}});
+        mcp.insert(
+            format!("server-{at}"),
+            serde_json::json!({"command": "sh", "env": env}),
+        );
+    }
+    let mcp = mcp.into();
+    let mut person = Person::who_answers(&[]);
+    let got = machine.for_servers(&mcp, &mut person).await.unwrap();
+    assert_eq!(got.packet.values.len(), PRESETS_MAX + 1);
+    assert_eq!(person.asked.len(), 1);
+}
+
+#[tokio::test]
+async fn a_server_without_a_source_is_refused_before_a_question() {
+    let machine = Machine::new();
+    machine.plugin("github", MOCK_AUTH);
+    let mut person = Person::who_answers(&[]);
+    let Err(refused) = machine.for_servers(&servers(), &mut person).await else {
+        panic!("it was sent");
+    };
+    let text = refused.to_string();
+    assert!(text.ends_with("kleya creds store docs --variable DOCS_TOKEN"));
+    assert_eq!(person.asked.len(), 0);
 }

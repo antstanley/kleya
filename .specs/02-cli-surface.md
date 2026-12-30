@@ -65,7 +65,7 @@ kleya node provider teardown <provider> [--space-access BUCKET/PREFIX]... [--del
              [--delete-enrollment-key] [--account ID] [--dry-run] [--yes] [--json]
 kleya node <configure|apply|exec|harness|terminal|copy|enroll|update> HANDLE ...
 kleya node revoke HANDLE [--spaces] [--json]
-kleya library <check|use|run|attach|detach|status> ...
+kleya library <check|use|run|attach|detach|status|creds> ...
 kleya space <init|mount|unmount|status|store|ws|attach|quarantine|scratch|artifact|creds|verify-commit|sign-commit|exec|gc|recover|members|revoke|rotate-keys|daemon> ...
 kleya creds <store|remove|approve|status> ...
 kleya update [--check] [--yes|-y] [--version <V>] [--pre] [--json]
@@ -107,6 +107,7 @@ kleya completions <shell>
   kleya creds store NAME [--variable VARIABLE]
   kleya creds remove NAME
   kleya creds approve NAME... [--hours HOURS]
+  kleya creds approve NAME... --library LIBRARY [--hours HOURS]
   kleya creds approve --end [NAME...]
   kleya creds status [NAME] [--json]
   kleya node exec HANDLE [--preset NAME[=VARIABLE]]... -- ARGV...
@@ -115,8 +116,8 @@ kleya completions <shell>
   kleya node apply HANDLE FILE [--preset NAME[=VARIABLE]]...
   kleya space creds sync NAME --preset NAME[=VARIABLE]... [--ttl-hours HOURS] [--persist-s3] [--node HANDLE]
   ```
-- `kleya library` checks a [Library](changes/2026-12-26-node_library.md#specsnodesspecs06-librarymd-add-new-page) of skills, MCP servers and plugins, uses it [on this machine](cli/specs/04-local-library.md) or in one project, attaches it to paired Nodes, compares and removes it. See [Library](cli/specs/01-command-tree.md#library).
-- `kleya launch` attaches the Library of `--library`, or else `default_library`. `--no-library` attaches none. See [Library of a launch](06-launch-and-connect.md#library-of-a-launch).
+- `kleya library` checks a [Library](changes/2026-12-26-node_library.md#specsnodesspecs06-librarymd-add-new-page) of skills, MCP servers and plugins, uses it [on this machine](cli/specs/04-local-library.md) or in one project, attaches it to paired Nodes, compares and removes it, and sends the credentials of its servers. See [Library](cli/specs/01-command-tree.md#library).
+- `kleya launch` attaches the Library of `--library`, or else `default_library`. `--no-library` attaches none. If the Library needs credentials, stderr names the `kleya library creds sync` command. See [Library of a launch](06-launch-and-connect.md#library-of-a-launch).
 
 ### `kleya update` (alias `upgrade`)
 
@@ -145,7 +146,7 @@ Any clap parse error exits 2 before `code_for` is reached. `kleya` prints clap's
 - Kleya writes result payloads to stdout. Diagnostics, consent summaries, fingerprint guidance, and confirmation prompts go to stderr. Log format affects diagnostics only.
 - `--log-format json` changes the formatter only. See [logging filters](architecture-principles.md#logging-shape).
 - Confirmation prompts (`terminate`, `update`, `space unmount --discard` and `space quarantine delete` without `--yes`) write to **stderr** and read one line from stdin. Only trimmed `y` or `yes`, ignoring ASCII case, confirms. Blank input or EOF declines (`UserAborted`, 10). The second question of `terminate` and the question of `node revoke` are asked only when stdin and stderr are both terminals, have a time limit, and discard input typed before they appeared. Declining the latter keeps the exit code of the Node's own revocation.
-- `kleya creds approve` asks like the second question of `terminate`: only when stdin and stderr are both terminals, with a time limit, and without input typed before. No option answers it. The approval that it stores replaces later questions, and only those about the secrets that it names.
+- `kleya creds approve` asks like the second question of `terminate`: only when stdin and stderr are both terminals, with a time limit, and without input typed before. No option answers it. The approval that it stores replaces later questions, and only those about the secrets that it names, for programs or for the MCP servers that a Library had then.
 - Errors are rendered via `tracing::error!(error = %e)` and the process exits with `code_for(&e)`.
 - Every result line, prompt and diagnostic is escaped as described in [Text from other hosts](design-guidelines.md#text-from-other-hosts). List columns are separated by single tabs, and a value never contains a raw tab or line feed.
 - Results, diagnostics, help and usage errors carry no color. Redirected and interactive output have the same bytes, except that help wraps at the terminal's width.
@@ -172,6 +173,8 @@ SIGINT does not interrupt the local step of `kleya node revoke`. During the noti
 `kleya space attach` and a request to a Node or a provider plugin that no other paragraph here names also exit `10`. Every other `kleya space` command exits `130` (`NodeWaitCancelled`) after SIGINT, except `kleya space exec` once its program runs, which has the exit status of that. This holds also while it waits for the first answer of a `kleya-spaced` that runs and does not answer, for the next daemon after an unmount, or for the user of a key store. `op` is then ended, and the modes of the terminal are restored. Nothing is left half done: before the daemon has a request that changes something, nothing was changed, and after that the daemon completes it as a whole, which stderr says. `kleya space store move` tells the daemon to give up the move, also one that still waits for an unmount, and waits at most `INTERRUPT_ANSWER_TIMEOUT` (2 s) for the answer. `kleya cap list --node` and `kleya cap disable --node` exit `130` too, and a Node that has the request to disable completes it.
 
 SIGINT during `kleya library attach` or `detach` ends the wait and exits `130`. No further Node is changed, and a Node that has received the whole request completes it. The same holds while `kleya launch` attaches a Library. stderr then names the commands that go on.
+
+`kleya library creds sync` exits `10` after SIGINT at a question, and nothing was sent. While it or `creds revoke` waits for the Node, SIGINT exits `130`. If `sync` has begun to send, the Node can have the credentials. stderr then says so and names the command that wipes them there.
 
 SIGINT during `kleya library use` changes nothing if no file was written yet, and ends the search of a history. Otherwise the change is completed first. Both exit `130`.
 

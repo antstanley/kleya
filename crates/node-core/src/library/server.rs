@@ -246,11 +246,24 @@ pub(super) fn sorted_harnesses(mut harnesses: Vec<HarnessId>) -> Result<Vec<Harn
     Ok(harnesses)
 }
 
+/// How a server gets a credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialPlace {
+    /// As an environment variable.
+    Variable,
+    /// As a header.
+    Header,
+    /// As the token of `Authorization: Bearer`.
+    Bearer,
+}
+
 /// A credential of a server, with the variable that holds it on a Node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerCredential<'a> {
     /// The environment variable or header that gets the value.
     pub name: &'a str,
+    /// What the server does with the value.
+    pub place: CredentialPlace,
     /// Where the value comes from.
     pub source: &'a CredentialRef,
     /// The variable on the Node.
@@ -264,27 +277,32 @@ impl LibraryServer {
     ///
     /// Returns [`kleya_core::Error::ConfigInvalid`] if two names give the same variable.
     pub fn credentials(&self, name: &LibraryServerName) -> Result<Vec<ServerCredential<'_>>> {
-        let mut found: Vec<(&str, &CredentialRef)> = Vec::new();
+        use CredentialPlace::{Bearer, Header, Variable};
+        let mut found: Vec<(&str, CredentialPlace, &CredentialRef)> = Vec::new();
         match &self.transport {
             Transport::Stdio { env, .. } => {
                 found.extend(
                     env.iter()
-                        .filter_map(|(k, v)| Some((k.as_str(), v.credential()?))),
+                        .filter_map(|(k, v)| Some((k.as_str(), Variable, v.credential()?))),
                 );
             }
             Transport::Http {
                 headers, bearer, ..
             } => {
-                found.extend(bearer.iter().map(|source| ("Authorization", source)));
+                found.extend(
+                    bearer
+                        .iter()
+                        .map(|source| ("Authorization", Bearer, source)),
+                );
                 found.extend(
                     headers
                         .iter()
-                        .filter_map(|(k, v)| Some((k.as_str(), v.credential()?))),
+                        .filter_map(|(k, v)| Some((k.as_str(), Header, v.credential()?))),
                 );
             }
         }
         let mut credentials: Vec<ServerCredential<'_>> = Vec::with_capacity(found.len());
-        for (key, source) in found {
+        for (key, place, source) in found {
             let variable = LibraryVariable::of(name, key)?;
             if let Some(other) = credentials.iter().find(|c| c.variable == variable) {
                 return Err(config_invalid(format!(
@@ -294,6 +312,7 @@ impl LibraryServer {
             }
             credentials.push(ServerCredential {
                 name: key,
+                place,
                 source,
                 variable,
             });

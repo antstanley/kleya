@@ -8,9 +8,11 @@ use kleya_core::{
     limits::DELIVERIES_BYTES_MAX, model::primitives::SecretName, secrets::SecretVariable, Error,
     Result,
 };
+use node_core::library::LibraryVariable;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
+    fmt,
     fs::{self, File, OpenOptions},
     io::{self, BufRead as _, BufReader, Read as _, Write as _},
     os::unix::fs::OpenOptionsExt as _,
@@ -28,6 +30,25 @@ const _: () = assert!(12 * (NODE_CHARS_MAX + HOST_ID_CHARS_MAX) + 1_024 < LINE_B
 /// Lines of one file that are named because they cannot be read. The others are counted.
 const BAD_LINES_NAMED_MAX: usize = 5;
 
+/// The environment variable that has a secret on the Node.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum DeliveredAs {
+    /// For programs.
+    Secret(SecretVariable),
+    /// For one server of a Library.
+    Library(LibraryVariable),
+}
+
+impl fmt::Display for DeliveredAs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Secret(variable) => variable.fmt(f),
+            Self::Library(variable) => variable.fmt(f),
+        }
+    }
+}
+
 /// One line of the list: a stored secret that went to a Node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -38,7 +59,7 @@ pub struct SecretDelivery {
     pub node: String,
     pub host_id: String,
     pub name: SecretName,
-    pub variable: SecretVariable,
+    pub variable: DeliveredAs,
     pub fingerprint: SecretFingerprint,
     /// Whether an approval in advance covered it. Otherwise a person was asked.
     pub approved: bool,
@@ -60,7 +81,7 @@ impl SecretDelivery {
     }
 }
 
-type Key = (String, (SecretName, SecretVariable), SecretFingerprint);
+type Key = (String, (SecretName, DeliveredAs), SecretFingerprint);
 
 /// What the list says.
 #[derive(Debug, Default)]
@@ -265,7 +286,7 @@ mod tests {
             node: "dev".into(),
             host_id: host_id.into(),
             name: SecretName::new("npm").unwrap(),
-            variable: SecretVariable::new("NPM_TOKEN").unwrap(),
+            variable: DeliveredAs::Secret(SecretVariable::new("NPM_TOKEN").unwrap()),
             fingerprint: SecretFingerprint::try_from("0123456789abcdef".to_owned()).unwrap(),
             approved: false,
             copy_until: Some(time + 10),
@@ -309,6 +330,21 @@ mod tests {
             fs::write(root.join(other), "not a part of the list").unwrap();
         }
         assert_eq!(read(&root).unwrap().problems.len(), 0);
+    }
+
+    #[test]
+    fn a_secret_for_two_servers_has_two_entries() {
+        let (_tmp, root) = root();
+        let of = |name: &str| SecretDelivery {
+            variable: DeliveredAs::Library(LibraryVariable::new(name).unwrap()),
+            ..entry("a", 1)
+        };
+        let both = ["KLEYA_MCP_DOCS__AUTHORIZATION", "KLEYA_MCP_ISSUES__TOKEN"].map(of);
+        record(&root, &both, 1).unwrap();
+        record(&root, &[entry("a", 1)], 1).unwrap();
+        let found = read(&root).unwrap();
+        assert_eq!((found.entries.len(), found.problems.len()), (3, 0));
+        assert!(both.iter().all(|it| found.entries.contains(it)));
     }
 
     #[test]

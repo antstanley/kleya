@@ -151,13 +151,16 @@ Kleya refuses to execute `kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-*`
 
 ### `... was not sent to node ...` (exit `10`)
 
-A command with `--preset` asks before it sends, and there was no terminal to ask at: stdin and stderr must both be one. No option answers the question. The message says why no [approval in advance](credentials.md#approving-secrets-in-advance) covered the secret:
+A command with `--preset`, and `kleya library creds sync`, asks before it sends, and there was no terminal to ask at: stdin and stderr must both be one. No option answers the question. The message says why no [approval in advance](credentials.md#approving-secrets-in-advance) covered the secret:
 
 | Reason | What helps |
 |---|---|
 | It is not approved, its approval has ended, or is for another value because the secret was stored again | Run the `kleya creds approve` of the message at a terminal |
 | The Node was enrolled by hand, or is this machine | Repeat the command at a terminal. An approval covers only Nodes that this machine launched and that enrolled by themselves |
 | The copy would be kept for more than 24 hours | Use a shorter `--ttl-hours`, or repeat the command at a terminal |
+| The approval is for programs, and the secret for the MCP servers of a Library, or the other way round | Run the `kleya creds approve` of the message at a terminal. It replaces the approval, so store the secret under two names if you need both |
+| Somebody has changed files of the Library on the Node | Look at them with `kleya library status --node dev`. Attach the Library again with `--force`, or repeat the command at a terminal |
+| An MCP server has changed since, or is not in the approval | Look at it with `kleya library check`. Then run the `kleya creds approve ... --library` of the message at a terminal |
 | It comes from another source, such as `gh` or a plugin | Repeat the command at a terminal |
 | The clock shows a time before the approval was given | Set the clock right, or approve again |
 | The clock was set back while the command ran | Repeat the command |
@@ -955,6 +958,13 @@ The message names the file or entry and the rule. The [Library Guide](library.md
 - **`fetches a program without an exact version`:** Name an exact version in `args`, or set `floating = true` for this server.
 - **`omp leaves out the header …, because it is empty`:** Give the header a value, or give the server a `harnesses` list without `omp`.
 - **`antigravity reads only literal headers`:** Give the server a `harnesses` list without `antigravity`. If Antigravity CLI needs it too, add a second server with a `command` and `harnesses = ["antigravity"]`, which gets the credential in `env`.
+
+## `kleya library creds sync` sends nothing
+
+- **`node 'dev' has another version of the Library` (exit `2`):** You changed the Library since you attached it, or the Node has another one. Run the `kleya library attach` of the message, then repeat `creds sync`.
+- **`the Node did not take the credentials` (exit `74`):** The message ends with the reason. If another Library is attached, somebody has changed it while the question waited: run `kleya library status --node dev`, then repeat. If the request took long, repeat it.
+- **`kleya-noded on this Node cannot take secrets` (exit `74`):** You have allowed another version with `KLEYA_ALLOW_REVISION_MISMATCH=1`, and the one on the Node is too old. [Update the Node](nodes.md#updating-revoking-and-terminating-nodes).
+- **The credentials were sent, but a server still lacks its login:** Start the harness again, because a program gets only what was there when it started. See [Send credentials to a Node](library.md#send-credentials-to-a-node).
 
 ## `kleya library attach` or `detach` is refused (exit `2`)
 

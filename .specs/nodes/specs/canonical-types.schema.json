@@ -102,7 +102,8 @@
             "term": { "type": ["string", "null"] },
             "zstd": { "type": "boolean" },
             "memory": { "anyOf": [{ "type": "null" }, { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/MemorySize" }] },
-            "credentials": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/RunCredentialsId" }] }
+            "credentials": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/RunCredentialsId" }] },
+            "library_env": { "type": "boolean", "default": false, "description": "Add the credentials of the attached Library to the environment of the program. kleya node harness sets it. shell and terminal always add them." }
           }
         },
         {
@@ -181,7 +182,7 @@
       "description": "Names a packet that was stored with run-credentials."
     },
     "NodeControlRequest": {
-      "description": "JSON payload of CoreFrame::CapabilityControl for the capability nodes. The packet is at most RUN_CREDENTIALS_BYTES_MAX bytes.",
+      "description": "JSON payload of CoreFrame::CapabilityControl for the capability nodes. The packet of run-credentials is at most RUN_CREDENTIALS_BYTES_MAX bytes, and a whole library-credentials request LIBRARY_CONTROL_BYTES_MAX. A value for a header also has none of the characters \", \\, $ and {, which the attached Library decides and this schema cannot say.",
       "oneOf": [
         {
           "type": "object",
@@ -198,8 +199,44 @@
             "id": { "$ref": "#/$defs/RunCredentialsId" },
             "packet": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/SessionPacket" }
           }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "library", "packet"],
+          "properties": {
+            "kind": { "const": "library-credentials" },
+            "library": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" },
+            "packet": { "$ref": "#/$defs/LibraryPacket" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": { "kind": { "const": "library-credentials-revoke" } }
         }
       ]
+    },
+    "LibraryPacket": {
+      "description": "Values for the MCP servers of a Library. expires is when kleya-noded wipes all of them, in seconds since 1970.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["expires", "values"],
+      "properties": {
+        "expires": { "type": "integer", "minimum": 0 },
+        "values": {
+          "type": "object",
+          "minProperties": 1,
+          "maxProperties": 32,
+          "propertyNames": { "$ref": "#/$defs/LibraryVariable" },
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "\\S",
+            "not": { "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]" }
+          }
+        }
+      }
     },
     "NodeControlReply": {
       "oneOf": [

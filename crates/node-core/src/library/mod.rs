@@ -8,6 +8,7 @@
 mod assemble;
 mod bundle;
 pub mod config;
+mod credentials;
 pub mod harness;
 mod index;
 pub mod limits;
@@ -24,6 +25,7 @@ mod skill;
 
 pub use assemble::{assemble, LibraryFile, LibrarySources, LibraryTree, Note};
 pub use bundle::{Library, LibraryPayload};
+pub use credentials::LibraryPacket;
 pub use index::{IndexedFile, IndexedServer, LibraryIndex};
 pub use manifest::{LibraryManifest, PluginEntry, ServerSettings, SkillEntry};
 pub use names::{
@@ -31,5 +33,7 @@ pub use names::{
 };
 pub use paths::{is_ignored, safe_path, IGNORED_NAMES};
 pub use report::{LibraryCause, LibraryItem, LibraryItemState, LibraryOutcome, LibraryReport};
-pub use server::{CredentialRef, LibraryServer, ServerCredential, Setting, Transport};
+pub use server::{
+    CredentialPlace, CredentialRef, LibraryServer, ServerCredential, Setting, Transport,
+};
 pub use skill::SKILL_FILE;

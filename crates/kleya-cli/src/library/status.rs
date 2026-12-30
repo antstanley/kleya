@@ -1,7 +1,9 @@
 //! What a Node says about its Library: whether that can be true, and what it means here.
 
-use crate::{exit_code, output};
-use kleya_core::{limits::REMOTE_REASON_CHARS_MAX, Blake3Digest, Error, LibraryName, Result};
+use crate::{caller::Kleya, creds::utc_minutes, exit_code, launch_rest::operand, output};
+use kleya_core::{
+    limits::REMOTE_REASON_CHARS_MAX, util::shell_word, Blake3Digest, Error, LibraryName, Result,
+};
 use node_core::library::{
     Library, LibraryCause, LibraryItemState, LibraryOutcome, LibraryReport, LibraryServerName,
     LibraryVariable,
@@ -277,6 +279,9 @@ impl LibraryNodeStatus {
         for variable in &report.credentials_needed {
             output::row(&[node, &"missing-credential", variable])?;
         }
+        if let Some(expire) = report.credentials_expire {
+            output::row(&[node, &"credentials-until", &utc_minutes(expire)])?;
+        }
         Ok(())
     }
 
@@ -299,7 +304,7 @@ impl LibraryNodeStatus {
     }
 
     /// Say on stderr what a launch, whose stdout is for scripts, has to tell about the Library.
-    pub fn tell_at_launch(&self) {
+    pub fn tell_at_launch(&self, library: &str) {
         let Some(report) = &self.report else {
             return;
         };
@@ -320,11 +325,11 @@ impl LibraryNodeStatus {
                  it"
             ));
         }
-        self.advise();
+        self.advise(Some(library));
     }
 
-    /// Say on stderr what the operator can do about this Node.
-    pub fn advise(&self) {
+    /// Say on stderr what the operator, who calls the Library `library`, can do about this Node.
+    pub fn advise(&self, library: Option<&str>) {
         let Some(report) = &self.report else {
             return;
         };
@@ -339,14 +344,35 @@ impl LibraryNodeStatus {
                 output::hint("  --force gives up what was modified or is missing on the Node");
             }
         }
-        if !report.credentials_needed.is_empty() {
-            output::hint(format_args!(
-                "servers of node '{node}' start without {} credentials, which this version of \
-                 kleya cannot deliver",
-                report.credentials_needed.len()
-            ));
+        let advice = library.and_then(|library| advice_on_credentials(report, node, library));
+        if let Some(advice) = advice {
+            output::hint(advice);
         }
     }
+}
+
+/// What gives the servers of `library` on `node` their credentials. None if they need none, or the
+/// Library is not attached.
+fn advice_on_credentials(report: &LibraryReport, node: &str, library: &str) -> Option<String> {
+    let when = match report.outcome {
+        LibraryOutcome::Planned => "once the Library is attached",
+        LibraryOutcome::Changed | LibraryOutcome::Unchanged => "to send them",
+        LibraryOutcome::Refused | LibraryOutcome::Status => return None,
+    };
+    let count = report.credentials_needed.len();
+    let credentials = if count == 1 {
+        "credential"
+    } else {
+        "credentials"
+    };
+    (count > 0).then(|| {
+        format!(
+            "servers of node '{node}' start without {count} {credentials}; {when}, run: {Kleya} \
+             library creds sync {} --node {}",
+            operand(library),
+            shell_word(node)
+        )
+    })
 }
 
 /// How many items the report counts but does not name.

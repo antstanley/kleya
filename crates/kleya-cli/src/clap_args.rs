@@ -204,7 +204,8 @@ pub enum CredsCommand {
     ///
     /// Asks at the terminal, and no option answers that. Covers the Nodes that this machine has
     /// launched already too, but none that was enrolled by hand. Any program that runs as you on
-    /// this machine can use the approval.
+    /// this machine can use the approval. It is for programs, or with --library for the MCP servers
+    /// that the Library has now, and a new one replaces the one before.
     Approve {
         /// Names of the stored secrets
         #[arg(required_unless_present = "end")]
@@ -212,8 +213,12 @@ pub enum CredsCommand {
         /// Hours until Kleya asks again, 1 to 168 [default: 12]
         #[arg(long, value_name = "HOURS")]
         hours: Option<u64>,
+        /// Only for the MCP servers of this Library, as they are now: its name, or a path that
+        /// contains a '/'
+        #[arg(long, value_name = "LIBRARY")]
+        library: Option<String>,
         /// End the approvals of these secrets, or all without a name. Nodes keep what they got
-        #[arg(long, conflicts_with = "hours")]
+        #[arg(long, conflicts_with_all = ["hours", "library"])]
         end: bool,
     },
     /// List the stored secrets and the Nodes that got one, without any value
@@ -274,6 +279,9 @@ pub enum LibraryCommand {
         #[command(flatten)]
         change: LibraryChangeArgs,
     },
+    /// Send credentials to the MCP servers of an attached Library, or wipe them
+    #[command(subcommand)]
+    Creds(LibraryCredsCommand),
     /// Compare the Library in use here and on each Node with its files and with its source
     Status {
         /// Library to compare with. Default: the one that was used here, and for a Node the one
@@ -289,6 +297,38 @@ pub enum LibraryCommand {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum LibraryCredsCommand {
+    /// Send the credentials that the servers of a Library name, after a question
+    ///
+    /// `kleya creds approve --library` answers it in advance for stored secrets.
+    /// The Node keeps them in memory only, and gives them to programs of `kleya node harness`,
+    /// `kleya node terminal` and `kleya connect`.
+    #[command(
+        override_usage = "kleya library creds sync [OPTIONS] <LIBRARY>\n       --node <HANDLE>"
+    )]
+    Sync(LibraryCredsSyncArgs),
+    /// Wipe the credentials on a Node. Programs that run keep what they got
+    Revoke {
+        /// Node whose credentials are wiped
+        #[arg(long, value_name = "HANDLE")]
+        node: String,
+    },
+}
+
+#[derive(Args, Debug)]
+pub struct LibraryCredsSyncArgs {
+    /// Name below ~/.config/kleya/libraries, or a path that contains a '/'
+    pub library: String,
+    /// Node that has this Library
+    #[arg(long, value_name = "HANDLE")]
+    pub node: String,
+    /// Hours until the Node wipes its copy, 1 to 168 [default: when the source ends, and 24 for a
+    /// stored secret]
+    #[arg(long, value_name = "HOURS")]
+    pub ttl_hours: Option<u64>,
 }
 
 #[derive(Args, Debug)]

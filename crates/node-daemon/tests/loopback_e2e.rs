@@ -141,6 +141,7 @@ async fn start_on_terminal(
         zstd: false,
         memory: None,
         credentials: None,
+        library_env: false,
     };
     let start = NodeFrame::Start {
         id: op_id(id),
@@ -360,6 +361,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
                     zstd: false,
                     memory: None,
                     credentials: None,
+                    library_env: false,
                 },
                 ignore_readiness: false,
             },
@@ -390,6 +392,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
                     zstd: true,
                     memory: None,
                     credentials: None,
+                    library_env: false,
                 },
                 ignore_readiness: false,
             },
@@ -506,6 +509,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
                     zstd: false,
                     memory: None,
                     credentials: None,
+                    library_env: false,
                 },
                 ignore_readiness: false,
             },

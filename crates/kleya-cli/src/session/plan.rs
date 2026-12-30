@@ -5,10 +5,11 @@ use super::{
     approval::{self, NotCovered, Use},
     fingerprint, invalid, io, now_unix,
     providers::{Choice, Git},
+    servers::{table_of_servers, Need, ToServers},
     variables_of, verify_identity, Consent, Error, Result, SessionPacket, SESSION_PACKET_MAX,
 };
 use crate::{
-    creds::{self, utc_minutes, SecretInfo, SecretStore},
+    creds::{self, utc_minutes, DeliveredAs, SecretInfo, SecretStore},
     output, plugin,
 };
 use kleya_core::{
@@ -19,6 +20,7 @@ use kleya_core::{
     sources::SessionSources,
 };
 use kleya_ipc::HostBinding;
+use node_core::library::limits::LIBRARY_CREDENTIAL_VALUES_MAX;
 use std::{
     collections::BTreeMap,
     fmt,
@@ -128,6 +130,12 @@ pub enum Purpose<'a> {
     },
     /// Those of one command, as in `one program`.
     Command(&'a str),
+    /// The MCP servers of a Library, and the harnesses that start them.
+    Servers {
+        to: ToServers<'a>,
+        /// Longest life of the copy in the daemon. `None` leaves it to the source.
+        ttl_hours: Option<u64>,
+    },
 }
 
 /// What the operator is asked to agree to.
@@ -137,11 +145,21 @@ pub struct Terms<'a> {
     pub purpose: Purpose<'a>,
 }
 
-impl Terms<'_> {
+impl<'a> Terms<'a> {
+    /// The servers that get the secrets. `None` for programs.
+    const fn servers(&self) -> Option<ToServers<'a>> {
+        match self.purpose {
+            Purpose::Servers { to, .. } => Some(to),
+            Purpose::Space { .. } | Purpose::Command(_) => None,
+        }
+    }
+
     /// Life of the copy of a stored secret in the daemon, if one keeps it.
     fn copy_hours(&self) -> Option<u64> {
         match self.purpose {
-            Purpose::Space { ttl_hours, .. } => Some(ttl_hours.unwrap_or(SECRET_COPY_HOURS)),
+            Purpose::Space { ttl_hours, .. } | Purpose::Servers { ttl_hours, .. } => {
+                Some(ttl_hours.unwrap_or(SECRET_COPY_HOURS))
+            }
             Purpose::Command(_) => None,
         }
     }
@@ -149,7 +167,7 @@ impl Terms<'_> {
     /// What did not happen, because nobody has agreed.
     const fn left_undone(&self) -> &'static str {
         match (self.purpose, self.receiver) {
-            (Purpose::Space { .. }, _) => "Nothing was sent",
+            (Purpose::Space { .. } | Purpose::Servers { .. }, _) => "Nothing was sent",
             (Purpose::Command(_), Receiver::NewNode { .. }) => "Nothing was launched",
             (Purpose::Command(_), _) => "No program was started",
         }
@@ -160,6 +178,7 @@ impl Terms<'_> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredUse {
     pub info: SecretInfo,
+    pub delivered_as: DeliveredAs,
     /// Whether an approval in advance covered it, so that nobody was asked.
     pub approved: bool,
 }
@@ -173,6 +192,33 @@ pub struct Authorized {
     /// Life of the copy in a daemon. `None` for the programs of one command.
     pub copy_hours: Option<u64>,
 }
+
+impl Authorized {
+    /// What the steps before a delivery look at.
+    pub(crate) fn outgoing(&self) -> Outgoing<'_> {
+        Outgoing {
+            stored: &self.stored,
+            servers: None,
+            copy_hours: self.copy_hours,
+            expires: self.packet.expires,
+        }
+    }
+}
+
+/// What is about to be sent, without any value.
+#[derive(Debug, Clone, Copy)]
+pub struct Outgoing<'a> {
+    pub stored: &'a [StoredUse],
+    /// The MCP servers that get it. `None` for programs.
+    pub servers: Option<ToServers<'a>>,
+    /// Life of the copy in a daemon. `None` for the programs of one command.
+    pub copy_hours: Option<u64>,
+    /// Unix time.
+    pub expires: u64,
+}
+
+/// The values of one name, by the variable that the source gives them.
+pub(super) type Values = BTreeMap<String, Zeroizing<String>>;
 
 /// What the operator has agreed to. No value has been read yet.
 pub struct Consented<'p, 'a> {
@@ -226,6 +272,18 @@ impl<'a> Plan<'a> {
         })
     }
 
+    /// Find the source of each of `names`, which the servers of a Library need. Every name is there
+    /// once, and gets its variables later, so that none can be in the way of another.
+    pub fn for_servers(names: &'a [PresetUse], sources: &Sources<'a>) -> Result<Self> {
+        assert!((1..=LIBRARY_CREDENTIAL_VALUES_MAX).contains(&names.len()));
+        debug_assert!(names.iter().all(|it| it.variable.is_none()));
+        let entries: Result<Vec<_>> = names.iter().map(|it| find_source(it, sources)).collect();
+        Ok(Self {
+            entries: entries?,
+            store: sources.store,
+        })
+    }
+
     /// The stored secrets among the entries, with the variable that each gets.
     #[must_use]
     pub fn stored(&self) -> Vec<SecretInfo> {
@@ -261,6 +319,7 @@ impl<'a> Plan<'a> {
         let copy_hours = terms.copy_hours();
         let what = Use {
             enrollment: terms.receiver.enrollment(),
+            servers: terms.servers(),
             copy_hours,
             copy_until: None,
         };
@@ -283,7 +342,7 @@ impl<'a> Plan<'a> {
             }
         }
         let ttl_hours = match terms.purpose {
-            Purpose::Space { ttl_hours, .. } => ttl_hours,
+            Purpose::Space { ttl_hours, .. } | Purpose::Servers { ttl_hours, .. } => ttl_hours,
             Purpose::Command(_) => None,
         };
         let hours = match ttl_hours {
@@ -302,6 +361,7 @@ impl<'a> Plan<'a> {
             .zip(&covered)
             .map(|(info, covered)| StoredUse {
                 info: info.clone(),
+                delivered_as: DeliveredAs::Secret(info.variable.clone()),
                 approved: covered.is_ok(),
             });
         Ok(Consented {
@@ -328,7 +388,8 @@ impl<'a> Plan<'a> {
                 ));
             }
         }
-        explain_not_sent(open, terms.receiver, left_undone);
+        let library = terms.servers().map(|it| it.library);
+        explain_not_sent(open, terms.receiver, library, left_undone);
     }
 }
 
@@ -348,6 +409,40 @@ impl<'a> Consented<'_, 'a> {
             stored: self.stored.clone(),
             copy_hours: self.copy_hours,
         })
+    }
+
+    /// Whether the secret `name` is a stored one, and how it may be sent.
+    pub(super) fn stored(&self, name: &SecretName) -> Option<&StoredUse> {
+        self.stored.iter().find(|it| it.info.name == *name)
+    }
+
+    /// Life of the copy of a stored secret in the daemon.
+    pub(super) const fn copy_hours(&self) -> Option<u64> {
+        self.copy_hours
+    }
+
+    /// Get the values of each name, either all of them or none, and when the first of them ends.
+    pub(super) fn values(&self) -> Result<(BTreeMap<&SecretName, Values>, u64)> {
+        let mut expires = self.until;
+        let mut all = BTreeMap::new();
+        for session in &self.agreed {
+            let (values, end) = session.values()?;
+            expires = expires.min(end);
+            all.insert(session.planned.name, values);
+        }
+        for planned in &self.plan.entries {
+            if let Source::Stored(info) = &planned.source {
+                let value = self.plan.store.value(info, self.may_ask)?;
+                let value = Zeroizing::new(value.expose().to_owned());
+                let values = Values::from([(info.variable.as_str().to_owned(), value)]);
+                all.insert(planned.name, values);
+            }
+        }
+        if expires <= now_unix()? {
+            return Err(ended());
+        }
+        assert!(all.len() == self.plan.entries.len() && expires < u64::MAX);
+        Ok((all, expires))
     }
 
     fn packet(&self) -> Result<SessionPacket> {
@@ -371,18 +466,28 @@ impl<'a> Consented<'_, 'a> {
             packet.values.insert(variable.to_owned(), value);
         }
         if packet.expires <= now_unix()? {
-            return Err(invalid("session expired during authorization"));
+            return Err(ended());
         }
         assert!(!packet.values.is_empty() && packet.expires < u64::MAX);
         Ok(packet)
     }
 }
 
+fn ended() -> Error {
+    invalid("session expired during authorization")
+}
+
 /// A stored secret about which a person has to be asked, and why.
 type Open<'a> = (&'a SecretInfo, &'a NotCovered);
 
-/// Say why each of `open` was not sent, and what helps.
-pub(super) fn explain_not_sent(open: &[Open<'_>], receiver: Receiver<'_>, left_undone: &str) {
+/// Say why each of `open` was not sent, to the servers of `library` if there is one, and what
+/// helps.
+pub(super) fn explain_not_sent(
+    open: &[Open<'_>],
+    receiver: Receiver<'_>,
+    library: Option<&str>,
+    left_undone: &str,
+) {
     let mut named = Vec::new();
     for (info, why) in open {
         // One secret can have two variables.
@@ -395,7 +500,7 @@ pub(super) fn explain_not_sent(open: &[Open<'_>], receiver: Receiver<'_>, left_u
             info.name,
             info.fingerprint,
             why.reason,
-            why.way_out(info)
+            why.way_out(info, library)
         ));
     }
 }
@@ -468,6 +573,7 @@ async fn ask_for_session<'p, 'a>(
     let purpose = match terms.purpose {
         Purpose::Space { name, .. } => format!("space:{name}"),
         Purpose::Command(programs) => programs.to_owned(),
+        Purpose::Servers { to, .. } => servers_of(to.needs, planned.name),
     };
     let question = format!(
         "Authorize {label} {}{} via {} for {} on {}?",
@@ -488,6 +594,14 @@ async fn ask_for_session<'p, 'a>(
         author: ask_for_author(author, consent).await?,
         asked_at,
     })
+}
+
+/// The servers that get the credential `name`, for a question.
+fn servers_of(needs: &[Need<'_>], name: &SecretName) -> String {
+    let own = needs.iter().filter(|need| need.secret() == name);
+    let own: Vec<_> = own.map(Need::server).collect();
+    debug_assert!(!own.is_empty(), "every name is there for a server");
+    own.join(" and ")
 }
 
 /// Ask for each field of the author. A grant without any would be empty.
@@ -538,13 +652,18 @@ async fn ask_for_stored(
         "Programs on {place} can read and keep these secrets, and each works until its issuer \
          ends it:"
     ));
-    facts.extend(creds::table(open.iter().map(|(info, _)| *info)));
+    let infos = open.iter().map(|(info, _)| *info);
+    facts.extend(match terms.purpose {
+        Purpose::Servers { to, .. } => table_of_servers(infos, to.needs),
+        Purpose::Space { .. } | Purpose::Command(_) => creds::table(infos),
+    });
     let purpose = match terms.purpose {
         Purpose::Space { name, .. } => {
             let until = utc_minutes(until);
             format!("programs in space '{name}', until {until}")
         }
         Purpose::Command(programs) => programs.to_owned(),
+        Purpose::Servers { .. } => format!("these servers, until {}", utc_minutes(until)),
     };
     let question = format!("Send them to {} for {purpose}?", terms.receiver);
     if consent.ask(&facts, &question).await? {
@@ -555,8 +674,8 @@ async fn ask_for_stored(
 }
 
 impl Agreed<'_, '_> {
-    /// Get the values of this session and put them into `packet`.
-    fn issue(&self, packet: &mut SessionPacket, taken: &mut Taken) -> Result<()> {
+    /// Get the values of this session, and when they end.
+    fn values(&self) -> Result<(Values, u64)> {
         let (name, choice) = (self.planned.name, self.choice);
         let is_own_git = name.as_str() == "git" && !choice.is_external();
         if name.as_str() == "git"
@@ -564,7 +683,7 @@ impl Agreed<'_, '_> {
         {
             return Err(choice.diagnostic(invalid("SSH agent identity changed")));
         }
-        let grant = choice
+        let mut grant = choice
             .issue(&self.identity, self.author.clone())
             .map_err(|e| choice.diagnostic(e))?;
         if !grant.verified
@@ -578,18 +697,31 @@ impl Agreed<'_, '_> {
                 "session authorization invalid, expired or identity changed",
             )));
         }
+        let mut end = grant.expires;
         if is_own_git {
-            packet.expires = packet.expires.min(self.asked_at + GIT_GRANT_SECONDS);
+            end = end.min(self.asked_at + GIT_GRANT_SECONDS);
         }
-        packet.expires = packet.expires.min(grant.expires);
-        assert!(self.planned.variable.is_none() || grant.values.len() == 1);
-        for (variable, value) in &grant.values {
+        let values = std::mem::take(&mut grant.values).into_iter();
+        let values: Values = values
+            .map(|(variable, value)| (variable, Zeroizing::new(value)))
+            .collect();
+        assert!(self.planned.variable.is_none() || values.len() == 1);
+        Ok((values, end))
+    }
+
+    /// Get the values of this session and put them into `packet`.
+    fn issue(&self, packet: &mut SessionPacket, taken: &mut Taken) -> Result<()> {
+        let (values, end) = self.values()?;
+        packet.expires = packet.expires.min(end);
+        for (variable, mut value) in values {
             let variable = self
                 .planned
                 .variable
                 .map_or(variable.as_str(), |it| it.as_str());
-            taken.add(name, variable)?;
-            packet.values.insert(variable.to_owned(), value.clone());
+            taken.add(self.planned.name, variable)?;
+            packet
+                .values
+                .insert(variable.to_owned(), std::mem::take(&mut *value));
         }
         Ok(())
     }

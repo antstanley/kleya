@@ -3,7 +3,7 @@
 use super::{
     approval::{self, Use},
     invalid, io, now_unix,
-    plan::{explain_not_sent, Consented},
+    plan::{explain_not_sent, Consented, Outgoing},
     Authorized, Plan, Receiver, Result, Sources, StoredUse,
 };
 use crate::{
@@ -22,11 +22,11 @@ use kleya_core::{
     limits::{IPC_FRAME_BYTES_MAX, RUN_CREDENTIALS_BYTES_MAX},
     secrets::PresetUse,
     sources::SessionSources,
-    CapabilityName, Error, ParsedConfig,
+    CapabilityName, Error, ParsedConfig, SecretName,
 };
 use kleya_ipc::{forbid_core_dumps, CoreFrame, HostBinding, HostBindingState};
 use node_core::{NodeControlReply, NodeControlRequest, RunCredentialsId};
-use std::path::PathBuf;
+use std::{collections::BTreeSet, path::PathBuf};
 use zeroize::Zeroizing;
 
 /// Room in a frame to a Node for what is around the payload, such as the binding.
@@ -53,7 +53,20 @@ impl Named {
     ) -> Result<Self> {
         forbid_core_dumps()?;
         let uses: Result<_> = presets.iter().map(|raw| raw.parse()).collect();
-        let uses = uses?;
+        Self::from_uses(uses?, space, cfg)
+    }
+
+    /// The secrets `names`, for the servers of a Library.
+    pub(crate) fn for_servers(names: BTreeSet<SecretName>, cfg: &ParsedConfig) -> Result<Self> {
+        forbid_core_dumps()?;
+        let uses = names.into_iter().map(|name| PresetUse {
+            name,
+            variable: None,
+        });
+        Self::from_uses(uses.collect(), None, cfg)
+    }
+
+    fn from_uses(uses: Vec<PresetUse>, space: Option<&str>, cfg: &ParsedConfig) -> Result<Self> {
         let mut configured = cfg.credentials.clone();
         if let Some(space) = space {
             configured.extend(load_space_config(space)?.credential_sources);
@@ -69,13 +82,21 @@ impl Named {
 
     /// Find the source of each secret. Nobody is asked, and no value is read.
     pub(crate) fn plan(&self) -> Result<Plan<'_>> {
-        let sources = Sources {
+        Plan::resolve(&self.uses, &self.sources())
+    }
+
+    /// [`Self::plan`] for [`Self::for_servers`].
+    pub(crate) fn plan_for_servers(&self) -> Result<Plan<'_>> {
+        Plan::for_servers(&self.uses, &self.sources())
+    }
+
+    fn sources(&self) -> Sources<'_> {
+        Sources {
             provider: self.provider.clone(),
             bin_dir: self.bin_dir.as_deref(),
             configured: &self.configured,
             store: &self.store,
-        };
-        Plan::resolve(&self.uses, &sources)
+        }
     }
 }
 
@@ -100,17 +121,19 @@ fn still_paired(asked: &HostBinding) -> Result<HostBinding> {
 /// goes without a question, and until when it is approved.
 ///
 /// A secret about which a person has just answered needs no approval.
-pub(super) fn still_approved(
+pub(super) fn still_approved<'a>(
     store: &SecretStore,
     receiver: Receiver<'_>,
-    authorized: &Authorized,
-) -> Result<Vec<(SecretInfo, u64)>> {
-    let approved = authorized.stored.iter().filter(|it| it.approved);
-    let infos: Vec<SecretInfo> = approved.map(|it| it.info.clone()).collect();
+    outgoing: &Outgoing<'a>,
+) -> Result<Vec<(&'a StoredUse, u64)>> {
+    let approved = outgoing.stored.iter().filter(|it| it.approved);
+    let approved: Vec<&StoredUse> = approved.collect();
+    let infos: Vec<SecretInfo> = approved.iter().map(|it| it.info.clone()).collect();
     let what = Use {
         enrollment: receiver.enrollment(),
-        copy_hours: authorized.copy_hours,
-        copy_until: authorized.copy_hours.map(|_| authorized.packet.expires),
+        servers: outgoing.servers,
+        copy_hours: outgoing.copy_hours,
+        copy_until: outgoing.copy_hours.map(|_| outgoing.expires),
     };
     let checked = approval::check(store, &infos, what)?;
     assert_eq!(checked.len(), infos.len());
@@ -118,24 +141,26 @@ pub(super) fn still_approved(
     let ended = pairs.filter_map(|(info, checked)| Some((info, checked.as_ref().err()?)));
     let ended: Vec<_> = ended.collect();
     if !ended.is_empty() {
-        let left_undone = match authorized.copy_hours {
+        let left_undone = match outgoing.copy_hours {
             Some(_) => "Nothing was sent",
             None => "No program was started",
         };
-        explain_not_sent(&ended, receiver, left_undone);
+        let library = outgoing.servers.map(|it| it.library);
+        explain_not_sent(&ended, receiver, library, left_undone);
         return Err(Error::UserAborted);
     }
     let until: Vec<u64> = checked.into_iter().flatten().collect();
-    Ok(infos.into_iter().zip(until).collect())
+    Ok(approved.into_iter().zip(until).collect())
 }
 
 /// Tell the operator what goes to `receiver` although nobody was asked.
-fn say_sending(approved: &[(SecretInfo, u64)], receiver: Receiver<'_>) {
-    for (info, until) in approved {
+fn say_sending(approved: &[(&StoredUse, u64)], receiver: Receiver<'_>) {
+    for (stored, until) in approved {
+        let info = &stored.info;
         output::hint(format_args!(
             "sending {} as {} ({}) to {receiver} without asking: approved until {}",
             info.name,
-            info.variable,
+            stored.delivered_as,
             info.fingerprint,
             utc_minutes(*until)
         ));
@@ -145,18 +170,18 @@ fn say_sending(approved: &[(SecretInfo, u64)], receiver: Receiver<'_>) {
 /// Refuse to send what this machine would not send any more: to a Node that it does not trust now,
 /// under an approval that has ended, or after the end of the credentials. Returns each secret that
 /// goes without a question, and until when it is approved.
-fn look_again(
+fn look_again<'a>(
     store: &SecretStore,
     node: Option<(&str, &HostBinding)>,
-    authorized: &Authorized,
-) -> Result<Vec<(SecretInfo, u64)>> {
+    outgoing: &Outgoing<'a>,
+) -> Result<Vec<(&'a StoredUse, u64)>> {
     let current = node.map(|(_, binding)| still_paired(binding)).transpose()?;
     let receiver = match (node, &current) {
         (Some((handle, _)), Some(binding)) => Receiver::node(handle, binding),
         _ => Receiver::ThisMachine,
     };
-    let approved = still_approved(store, receiver, authorized)?;
-    if authorized.packet.expires <= now_unix()? {
+    let approved = still_approved(store, receiver, outgoing)?;
+    if outgoing.expires <= now_unix()? {
         return Err(invalid(
             "the credentials ended before they could be sent; nothing was sent",
         ));
@@ -172,30 +197,30 @@ fn look_again(
 pub(crate) fn prepare_to_send(
     store: &SecretStore,
     node: Option<(&str, &HostBinding)>,
-    authorized: &Authorized,
+    outgoing: &Outgoing<'_>,
     copy_until: Option<u64>,
 ) -> Result<()> {
-    let approved = look_again(store, node, authorized)?;
+    let approved = look_again(store, node, outgoing)?;
     let Some((handle, binding)) = node else {
         assert!(approved.is_empty(), "no approval covers this machine");
         return Ok(());
     };
     let now = now_unix()?;
-    let entry = |StoredUse { info, approved }: &StoredUse| SecretDelivery {
+    let entry = |stored: &StoredUse| SecretDelivery {
         time: now,
         node: handle.to_owned(),
         host_id: binding.host_id.clone(),
-        name: info.name.clone(),
-        variable: info.variable.clone(),
-        fingerprint: info.fingerprint.clone(),
-        approved: *approved,
+        name: stored.info.name.clone(),
+        variable: stored.delivered_as.clone(),
+        fingerprint: stored.info.fingerprint.clone(),
+        approved: stored.approved,
         copy_until,
     };
-    let entries: Vec<_> = authorized.stored.iter().map(entry).collect();
+    let entries: Vec<_> = outgoing.stored.iter().map(entry).collect();
     creds::record(store, &entries, now)?;
     say_sending(&approved, Receiver::node(handle, binding));
     // The disk can have been slow, and a paused terminal keeps a line for as long as it likes.
-    look_again(store, node, authorized).map(drop)
+    look_again(store, node, outgoing).map(drop)
 }
 
 /// Refuse a payload that is too large for the way to a Node, before it is in the list.
@@ -272,46 +297,63 @@ impl<'a> ForRun<'a> {
     }
 
     async fn send(self, bus: &mut KleyadBus) -> Result<RunCredentialsId> {
-        if mismatch_allowed() {
-            // An older one says that all is well, whatever it is sent.
-            let health = NodeControlRequest::Health {};
-            let answer = ask_noded(bus, &self.binding, &health).await;
-            if !matches!(answer, Ok(NodeControlReply::Health { .. })) {
-                return Err(io(&format!(
-                    "kleya-noded on this Node cannot take secrets for a program; nothing was \
-                     sent. Update it with {Kleya} node update"
-                )));
-            }
-        }
+        check_takes_secrets(bus, &self.binding).await?;
         let mut random = [0; 32];
         let filled = SystemRandom::new().fill(&mut random);
         filled.map_err(|_| io("OS CSPRNG failed"))?;
         let id = RunCredentialsId::new(hex::encode(random))?;
         let node = Some((self.handle.as_str(), &self.binding));
-        prepare_to_send(self.store, node, &self.authorized, None)?;
+        prepare_to_send(self.store, node, &self.authorized.outgoing(), None)?;
         let request = NodeControlRequest::RunCredentials {
             id: id.clone(),
             packet: self.authorized.packet,
         };
-        match ask_noded(bus, &self.binding, &request).await? {
+        match ask_noded(bus, &self.binding, &request, NOT_STARTED).await? {
             NodeControlReply::Ok => Ok(id),
             NodeControlReply::Invalid { reason } => Err(io(&format!(
                 "the Node did not take the secrets, and no program was started: {reason}"
             ))),
-            NodeControlReply::Health { .. } => Err(unreadable()),
+            NodeControlReply::Health { .. } => Err(unreadable(NOT_STARTED)),
         }
     }
 }
 
-fn unreadable() -> Error {
-    io("kleya-noded gave an answer that this kleya cannot read; no program was started")
+/// Refuse a Node whose `kleya-noded` is too old for secrets, before one is sent. Only an operator
+/// who allows other revisions gets that far.
+pub(crate) async fn check_takes_secrets(bus: &mut KleyadBus, binding: &HostBinding) -> Result<()> {
+    if !mismatch_allowed() {
+        return Ok(());
+    }
+    // An older one says that all is well, whatever it is sent.
+    let request = NodeControlRequest::Health {};
+    let answer = ask_noded(bus, binding, &request, "nothing was sent").await;
+    if matches!(answer, Ok(NodeControlReply::Health { .. })) {
+        return Ok(());
+    }
+    Err(io(&format!(
+        "kleya-noded on this Node cannot take secrets; nothing was sent. Update it with {Kleya} \
+         node update"
+    )))
 }
 
-/// Ask the `kleya-noded` of a Node on its control socket.
-async fn ask_noded(
+/// What follows for a command that starts a program.
+const NOT_STARTED: &str = "no program was started";
+/// What follows if a change was asked for.
+pub(crate) const NOT_KNOWN: &str = "what it did is not known";
+
+pub(crate) fn unreadable(what_follows: &str) -> Error {
+    io(&format!(
+        "kleya-noded gave an answer that this kleya cannot read; {what_follows}"
+    ))
+}
+
+/// Ask the `kleya-noded` of a Node on its control socket. `what_follows` is for the error about an
+/// answer that nobody can read.
+pub(crate) async fn ask_noded(
     bus: &mut KleyadBus,
     binding: &HostBinding,
     request: &NodeControlRequest,
+    what_follows: &str,
 ) -> Result<NodeControlReply> {
     // With all its room at the start, because growing leaves copies behind.
     let mut payload = Zeroizing::new(Vec::with_capacity(IPC_FRAME_BYTES_MAX));
@@ -324,11 +366,13 @@ async fn ask_noded(
     };
     match bus.remote_core(binding.clone(), frame).await? {
         CoreFrame::CapabilityControlReply { payload_b64 } => {
-            let reply = B64.decode(payload_b64).map_err(|_| unreadable())?;
-            serde_json::from_slice(&reply).map_err(|_| unreadable())
+            let reply = B64
+                .decode(payload_b64)
+                .map_err(|_| unreadable(what_follows))?;
+            serde_json::from_slice(&reply).map_err(|_| unreadable(what_follows))
         }
         CoreFrame::Error { code, reason } => Err(map_core_error(code, &reason)),
-        _ => Err(unreadable()),
+        _ => Err(unreadable(what_follows)),
     }
 }
 

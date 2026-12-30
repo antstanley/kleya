@@ -731,6 +731,7 @@ async fn set_up_node(
         let shell = space::enter::remote_argv(space, args.ws.as_deref(), &own, &[])?;
         let mode = RunMode {
             pty: true,
+            library_env: true,
             ..RunMode::default()
         };
         let run = run_node_exec(cfg, binding, shell, mode, secrets);
@@ -952,6 +953,7 @@ pub async fn run_node(
             let mode = RunMode {
                 pty,
                 memory: limit.memory,
+                library_env: true,
                 ..RunMode::default()
             };
             let place = Place {
@@ -1357,6 +1359,8 @@ struct RunMode {
     ignore_readiness: bool,
     /// With this limit in place of that of the machine settings.
     memory: Option<MemorySize>,
+    /// With the credentials that the Node has for the MCP servers of its Library.
+    library_env: bool,
 }
 
 async fn run_node_exec(
@@ -1370,6 +1374,7 @@ async fn run_node_exec(
         pty,
         ignore_readiness,
         memory,
+        library_env,
     } = mode;
     let term = pty.then(|| std::env::var("TERM").ok()).flatten();
     if pty {
@@ -1386,6 +1391,7 @@ async fn run_node_exec(
         zstd,
         memory,
         credentials,
+        library_env,
     };
     let mut ctrl = Control::start(ctrl, &binding.host_id, request, ignore_readiness).await?;
     pump_interactive_session(&mut bus, &session_id, &mut ctrl, pty, zstd).await
