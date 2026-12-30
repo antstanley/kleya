@@ -334,6 +334,7 @@ This needs Git 2.48 or newer, and `jj` 0.39.0 or newer if you use `jj`, installe
 - **Commits of deleted branches stay visible** in `jj log`. Remove those that you no longer need with `jj abandon`.
 - **If `jj` says that the working copy is stale**, another host has rewritten a commit that your work is built on. Run `jj workspace update-stale`. Your edits stay. Until the other host's operations arrive, both versions of the commit can show as divergent.
 - **If you set the value to `true` yourself** in a repository, with `jj config set --repo`, Kleya leaves it, and `jj` can remove files again. A `true` in your own `config.toml` has no effect in a Space.
+- **`jj util gc` cleans up on one host only.** Other hosts keep the commits, because their workspaces can need them. To free space on another host, run it there too.
 - **Setting up a new repository:** the setting is there after the next flush, usually within seconds, and always before anything of another host arrives. In a repository that you make in a subdirectory of a workspace with the Git repository of the Space, run `jj config set --repo git.abandon-unreachable-commits false` yourself.
 - **If the setting cannot be made**, `kleya space status` says [`jj may hide commits`](troubleshooting.md#jj-may-hide-commits-or-files-disappeared-after-a-jj-command).
 

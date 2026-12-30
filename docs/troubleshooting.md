@@ -509,7 +509,7 @@ If the line begins with `unknown` and says that no reason is known, the machine 
 
 ### `commits of '...' are missing here and in the shared data`
 
-`kleya space status` says this with `state=incomplete`, and `kleya status` says `it cannot show all shared branches`. A branch or tag is there, but some of its commits are not in the bucket. This host shows the other branches, and none that lacks commits. Your files are not affected.
+`kleya space status` says this with `state=incomplete`, and `kleya status` says `it cannot show all shared branches`. A branch or tag is there, but some of its commits are not in the bucket. This host shows the other branches, and none that lacks commits. New operations of `jj` from other hosts wait until the commits are there. Your files are not affected.
 
 A host with access to the whole Space that still has these commits publishes them by itself:
 
@@ -530,6 +530,18 @@ Look at the `shared` line of `kleya space status <SPACE>` on both hosts.
 - **On the other host**, `state=incomplete` means that commits [are missing in the bucket](#commits-of--are-missing-here-and-in-the-shared-data). `last_error` names a contribution that could not be shown, for example because an object is damaged or Git holds a lock on the ref. It is tried again by itself, at the latest after ten minutes. `large objects are still being fetched` is no failure: files larger than 10 MiB arrive after the other commits.
 
 - **If the branch did not move although the commits are there**, it is checked out on that host. Its new value is at `space-shared/<branch>`. A branch that both hosts had changed is at `space-diverged/<branch>-<host>`. See [Branches that all hosts share](spaces.md#branches-that-all-hosts-share).
+
+### `the shared '...' is not applied, because a Git command has locked it`
+
+Git locks a branch or tag while it changes it, and Kleya waits for that. New operations of `jj` from other hosts wait too, because `jj` would otherwise delete or move back the bookmark. The next look, after 30 seconds at the latest, applies both, and the message goes.
+
+If it stays, a Git command was killed and has left its lock. Make sure that no `git` or `jj` command is running in the Space on this host, and delete the files that the message names, for example:
+
+```bash
+rm -f ~/space/work/repo/.git/refs/heads/main.lock ~/space/work/repo/.git/packed-refs.lock
+```
+
+### `snapshot CBOR exceeds limit`
 
 If `last_error` says `snapshot CBOR exceeds limit`, the repository has too many loose objects for one snapshot. Run `git gc` in the Space on the host with the commits.
 

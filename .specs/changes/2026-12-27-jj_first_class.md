@@ -24,6 +24,7 @@ The other gaps cost work and not data: a new Space has no `jj` repository, commi
 |---|---|
 | [`spaces/specs/02-namespace-and-vcs.md`](../spaces/specs/02-namespace-and-vcs.md) | The setting of `jj` that the daemon keeps; remote-tracking refs and tags in a contribution; place of contributions; signing with `jj`; commands for merging; Decisions |
 | [`spaces/specs/01-domain-model.md`](../spaces/specs/01-domain-model.md) | Place of contributions |
+| [`spaces/specs/03-sparse-storage-and-s3.md`](../spaces/specs/03-sparse-storage-and-s3.md) | Operation heads wait for refs |
 | [`spaces/specs/04-mesh-and-credentials.md`](../spaces/specs/04-mesh-and-credentials.md) | `JJ_CONFIG` in `kleya space exec` |
 | [`spaces/specs/05-loopback-nfs-and-recovery.md`](../spaces/specs/05-loopback-nfs-and-recovery.md) | Place of the contribution of a quarantine |
 | [`spaces/specs/08-local-copy.md`](../spaces/specs/08-local-copy.md) | Place of contributions; tags among what is lost |
@@ -101,7 +102,19 @@ With J5, current text:
 
 Becomes:
 
-> If that fails, or the daemon finds no recent `jj`, the operations of the other host are not used here, and `status` names the reason. Operation heads also wait for the next pass if this one could not apply a shared ref because Git had locked it or a commit was missing.
+> If that fails, or the daemon finds no recent `jj`, the operations of the other host are not used here, and `status` names the reason. Operation heads of other hosts also wait for the next pass if this one could not apply a shared ref, because Git had locked it, a commit was missing, or the ref had changed meanwhile. Otherwise `jj` would take the bookmark of that ref for one that was deleted or moved back. The heads of this host are published all the same. `status` names a ref that is locked, and the lock file to delete if a Git command has left it.
+
+At the end of the paragraph "**Git refs.**", as a paragraph of its own [J5]:
+
+> **Marks of `jj`.** Refs in `refs/jj/keep/` are an exception to the table: they are only added, like objects. A ref in `refs/jj/keep/` that is deleted on one host, as `jj util gc` does, stays in the shared data and on the others, because their workspaces can need its commit. It does not come back on the host that has deleted it, unless that host reads all shared data anew. If a daemon of an earlier version has deleted one from the shared data, a host with full access that has it publishes it again, and a limited one contributes it.
+
+In the table of what is published, in the row of `.git/refs/`, with J5, current text:
+
+> | Per ref, [below](#shared-slices); the stored value of a symbolic ref wins |
+
+Becomes:
+
+> | Per ref, [below](#shared-slices); the stored value of a symbolic ref wins, and refs in `refs/jj/keep/` are only added |
 
 ### `.specs/spaces/specs/02-namespace-and-vcs.md` → Contributions (Modify) [J2]
 
@@ -189,11 +202,15 @@ Becomes:
 
 > shows them at `refs/space/<ws>@epoch-<E>/`
 
-### `.specs/spaces/specs/02-namespace-and-vcs.md` → Contributions (Add) [J5]
+### `.specs/spaces/specs/03-sparse-storage-and-s3.md` → Shared slice publication (Modify) [J5]
 
-At the end of the bullet "**`jj`.**" in the list below the table of parts:
+Current text:
 
-> A ref in `refs/jj/keep/` that is deleted on one host, as `jj util gc` does, stays on the others, because their workspaces can need its commit.
+> A ref or operation head whose objects are missing is not applied and is reported, and the others are applied all the same.
+
+Becomes:
+
+> A ref or operation head whose objects are missing is not applied and is reported. Other refs are applied all the same, but operation heads [wait](02-namespace-and-vcs.md#shared-slices) until every ref is. A pass that begins by publishing heads of the last one applies only heads that the bucket had before the last one looked at the refs.
 
 ### `.specs/spaces/specs/02-namespace-and-vcs.md` → Merging Nodes (Modify) [J1]
 
@@ -408,7 +425,11 @@ The names that a snapshot has do not change, so hosts of both versions read each
 
 **J4.** Line 40 of [`setup_devbox.sh.j2`](../../crates/kleya-bootstrap-assets/assets/setup_devbox.sh.j2) becomes `jj-cli@<version>`, and `cargo install jj-cli` in [`ci.yml`](../../.github/workflows/ci.yml) gets `--version`. The macOS jobs go on with `brew install jj`, which cannot install an older version, and so show early what a new one breaks.
 
-**J5.** `try_heads` in [`heads.rs`](../../crates/space-daemon/src/publication/heads.rs) returns early for fewer than two heads, so the rule cannot be a part of the trial: most new heads just follow the last one.
+**J5.** `try_heads` in [`heads.rs`](../../crates/space-daemon/src/publication/heads.rs) returns early for fewer than two heads, so the rule cannot be a part of the trial: most new heads just follow the last one. Three things that an earlier text did not say:
+
+- The rule for `refs/jj/keep/` belongs to the shared slices and not to contributions, where a missing ref never deletes one. The shared data keeps the ref too. If it did not, a host that mounts the Space later would lack it. The list of refs therefore only grows, by about 100 bytes for each commit of `jj`, less than the commit itself takes in `union-cas`, which only grows as well.
+- A host with full access publishes heads that have waited for a flush at the start of the next pass, before that pass looks at the refs. It took the heads of others from the bucket at the same moment, so these came before their refs. It now uses the heads that it had read before the last look at the refs.
+- A lock that a killed Git command has left would hold up the operations of other hosts for good without a word. So `status` names it.
 
 ### Guides and messages
 
@@ -417,6 +438,7 @@ The names that a snapshot has do not change, so hosts of both versions read each
 | J0 | [`docs/spaces.md`](../../docs/spaces.md): with `jj`, commits of deleted branches stay until `jj abandon`, and when to run `jj workspace update-stale`. [`docs/troubleshooting.md`](../../docs/troubleshooting.md): the new line of `status`, and how to get commits back that `jj` has hidden before this change (`jj op log`, `jj op restore`) |
 | J2 | `docs/spaces.md`, "Some things stay on their host": no tags. "Merging the work of several agents": `git switch main` stays for a Space with Git only. In one with `jj` as well, the example is `jj new main <name> -m "merge"` and `jj bookmark set main`, and says that `git switch` would keep the branch from following others. [`docs/cli-reference.md`](../../docs/cli-reference.md): another example than `refs/tags/v1` for `local_only`. The [skill](../../skills/using-kleya/SKILL.md) where it says that tags stay |
 | J1 | `docs/spaces.md`, "Commits of other hosts" and "Merging the work of several agents": `git for-each-ref refs/space` for `git branch -r --list 'space/*'`, and `git branch <name> space/agent-1/feature` for `agent-1/feature@space`. The skill and `docs/troubleshooting.md`: `refs/remotes/space/<ws>@epoch-<E>/`. The messages in `service/quarantine/commits.rs` build the name from the constant, and the one in `contributions/restore.rs` names `space/<ws>/head`, which Git resolves in both places |
+| J5 | `docs/spaces.md`, "Using `jj` in a Space": `jj util gc` cleans up on its own host only. `docs/troubleshooting.md`: the line of `status` about a lock, with a pointer from the skill |
 | J3 | `docs/spaces.md` on signing: when `jj` signs, what is not signed, and that commit IDs change at the push |
 
 **What users of Git see with J1:** `git log --all` shows the commits of others as before. `git log` does not print their ref names unless it gets `--clear-decorations`. `git clone` and `git fetch` from a mount bring neither the old nor the new refs, and `git clone --mirror` brings both. `git merge`, `git log`, `git branch <name>` and `git switch --detach` accept `space/<ws>/<branch>`. All of this was tried with Git 2.50.1.
