@@ -194,6 +194,8 @@ Repeating the command after any of these is safe. After an interruption the copy
 
 **`ws release`** stores the workspace with its [contribution](02-namespace-and-vcs.md#contributions) first, and fails if it cannot. It then warns if `repo/` is still unpublished, and names what the next host will not have, such as a stash.
 
+**No daemon serves the Space.** A command that only a running daemon can answer exits `74`, and so does `status` if nothing of the Space is kept on this host. The message names the Space and `kleya space mount <name>`. On a host that has no settings for the Space, it also says to check the name, and how a Node gets the Space. `exec` exits `2` with a message of its own.
+
 **`status`** shows each workspace that the host holds, or held until it was fenced, with its state, its unflushed counts, its last flush by this host and the error of a failed one:
 
 | State | Meaning |

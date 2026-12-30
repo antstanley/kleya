@@ -1320,11 +1320,16 @@ pub(crate) async fn send_local_space_ipc(
     req.validate().map_err(map_space_err)?;
     let paths = resolve_runtime_paths()?;
     let cap = CapabilityName::new("spaces")?;
-    ask_space(
-        &capability_socket_path(&paths.runtime_dir, &cap, space_name)?,
-        req,
-    )
-    .await
+    let socket = capability_socket_path(&paths.runtime_dir, &cap, space_name)?;
+    match ask_space(&socket, req).await {
+        // The kind stays, because callers go by it.
+        Err(Error::Io(err)) if is_absent(&err) => {
+            let space = parse_space_name(space_name)?;
+            let text = enter::not_served(&space);
+            Err(Error::Io(io::Error::new(err.kind(), text)))
+        }
+        answer => answer,
+    }
 }
 
 async fn send_remote_space_ipc(

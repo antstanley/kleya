@@ -77,6 +77,21 @@ pub(super) fn not_mounted(space: &SpaceName, workspace: &WorkspaceName) -> Error
     }
 }
 
+/// Say that no daemon on this host serves `space`, and where the Space can be mounted.
+pub(super) fn not_served(space: &SpaceName) -> String {
+    if load_space_config(space.as_str()).is_ok() {
+        return format!(
+            "space '{space}' is not mounted on this host; to mount it, run: {Kleya} space mount \
+             {space}"
+        );
+    }
+    format!(
+        "space '{space}' is not mounted on this host, which has no settings for it either. Check \
+         the name. A Space is mounted on the machine of its owner with `kleya space mount {space}`, \
+         and on a Node from there with `kleya space attach {space} --node <NODE>`"
+    )
+}
+
 /// The login shell of the user, and the argument that makes it one.
 pub(super) fn login_shell() -> Vec<String> {
     let user = User::from_uid(geteuid()).ok().flatten();
