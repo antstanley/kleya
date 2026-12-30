@@ -245,6 +245,7 @@ In [`spaces/specs/canonical-types.schema.json`](../spaces/specs/canonical-types.
 3. **`health`.** Disk, memory, load, readiness and sessions of Nodes. This is the part that operators miss most: the full disk and the lack of memory of the motivation were on Nodes, where `kleya status` shows `-` today. `kleya-noded` measures with `node_core::health`, which `kleya` uses for its own host already. `answer_control` in [`bus.rs`](../../crates/node-daemon/src/bus.rs) answers `health`, and a control request may take 10 seconds there, which is more than `HEALTH_MEASURE_SECONDS`.
 4. **`credentials_expire_at` and `store_volume`** in `Status`, and the problem `credentials-end`.
 5. **Tasks**, once [Let agents on a Node go on without the caller](2026-12-26-node_agent_jobs.md) is there. Pull requests 3 and 4 do not wait for it.
+6. **`library_credentials_expire_at`** in `NodeHealth`, for the credentials of the MCP servers of a Library. After pull request 3.
 
 - The constants are in `limits.rs` of `kleya-core` already. A compile-time assertion is added: `HEALTH_MEASURE_SECONDS` is less than the time limit of a control request in `kleya-noded`.
 - A Node of another build is not asked for `health`, so the new required property needs no fallback.
@@ -297,6 +298,8 @@ In [`spaces/specs/canonical-types.schema.json`](../spaces/specs/canonical-types.
 - *`kleya launch` and `kleya node harness` do not warn of a full disk or an access that ends.* **`kleya status` does.** With `--detach`, the start of a task says when access ends.
 - *A Node that the provider took back is not recognised here.* **That needs the provider and its login.** The line names `kleya list --provider NAME`, which knows, and `kleya terminate`, which asks before it removes the record.
 
+- *`kleya status` also says when the credentials for the MCP servers of a [Library](merged/2026-12-26-node_library.md) end.* **In a small pull request after pull request 3.** `kleya library creds sync` came after this proposal, and nothing shows when its credentials end. `kleya-noded` knows the time: `NodeHealth` gets it as `library_credentials_expire_at`, and the problem `credentials-end` covers it.
+
 **Open questions**
 
-- *Should `kleya status` also say when the credentials for the MCP servers of a [Library](merged/2026-12-26-node_library.md) end?* `kleya library creds sync` came after this proposal. Its credentials end after a time like those of a Space, and nothing shows it. `kleya-noded` knows the time, so `NodeHealth` could have it as `library_credentials_expire_at`, and `credentials-end` could cover it. **Recommendation:** yes, in a small pull request after pull request 3. Nothing here has to wait for it.
+- None.
