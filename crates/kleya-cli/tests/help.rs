@@ -88,6 +88,7 @@ fn the_help_of_space_init_says_which_key_stores_it_refuses() {
         let (code, said) = run(&[&bucket[..], &["--key-store", store]].concat());
         assert_eq!(code, Some(2), "{said}");
         assert!(said.contains("--key-store file"), "{said}");
+        assert!(said.contains(&format!("'{store}'")), "{said}");
     }
 }
 

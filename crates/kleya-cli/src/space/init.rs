@@ -357,18 +357,20 @@ fn key_place(dir: &Path, config: &SpaceConfig) -> String {
 
 /// Fail for a key store that [`create_key`] cannot write to.
 fn check_key_store(store: KeyStoreKind) -> Result<()> {
+    let by_hand = |store| Error::ConfigInvalid {
+        reason: format!(
+            "`kleya space init` cannot put the root key into '{store}'. Use --key-store file, and \
+             import the key file into that store afterwards"
+        ),
+    };
     match store {
         KeyStoreKind::File => Ok(()),
         KeyStoreKind::MacosKeychain if cfg!(target_os = "macos") => Ok(()),
         KeyStoreKind::MacosKeychain => Err(Error::ConfigInvalid {
             reason: "macos-keychain key store is only supported on macOS".into(),
         }),
-        KeyStoreKind::WindowsCredentialManager | KeyStoreKind::Op => Err(Error::ConfigInvalid {
-            reason: format!(
-                "key store '{store:?}' requires importing the KeyEnvelope into that store \
-                 manually or using --key-store file"
-            ),
-        }),
+        KeyStoreKind::Op => Err(by_hand("op")),
+        KeyStoreKind::WindowsCredentialManager => Err(by_hand("windows-credential-manager")),
     }
 }
 
