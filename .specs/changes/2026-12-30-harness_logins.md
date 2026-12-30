@@ -287,7 +287,7 @@ Read on 2026-12-30. No login was used or tried for this document.
 
 | Harness | Login for a Node | Valid | Limits, and what is not known |
 |---|---|---|---|
-| Claude Code | [`claude setup-token`](https://code.claude.com/docs/en/authentication), made for scripts and machines without a browser. Pro, Max, Ultra, Team or Enterprise | One year | Not for `--bare`. Whether several machines may use one token at once is not stated. See the open questions |
+| Claude Code | [`claude setup-token`](https://code.claude.com/docs/en/authentication), made for scripts and machines without a browser. Pro, Max, Ultra, Team or Enterprise | One year | Not for `--bare`. Whether several machines may use one token at once is not stated. See the decisions |
 | | `ANTHROPIC_API_KEY`, paid by use | Until it is deleted | The first interactive start asks once whether to use it |
 | Codex | [`CODEX_API_KEY`](https://learn.chatgpt.com/docs/non-interactive-mode), paid by use | Until it is deleted | Documented for `codex exec`, `codex review`, the TypeScript SDK and `codex exec-server --remote`, not for the interactive program. The page asks to "make sure no untrusted code runs in the same process environment" |
 | | [`CODEX_ACCESS_TOKEN`](https://learn.chatgpt.com/docs/enterprise/access-tokens.md), for a subscription | At least one day, chosen by the operator. The page suggests 7 to 90 days | Only ChatGPT Business and Enterprise. "Use access tokens only on trusted runners" |

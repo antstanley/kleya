@@ -172,7 +172,7 @@ Checked on 2026-12-30 with the documentation and release lists of mise and the p
 
 | Language | Ready-made in mise | Size | In `dnf` | Result |
 |---|---|---|---|---|
-| Node.js | Yes, from [nodejs.org](https://mise.jdx.dev/lang/node.html) | 58 MB, 198 MB | 20, 22, 24, 26 | mise |
+| Node.js | Yes, from [nodejs.org](https://mise.jdx.dev/lang/node.html) | 63 MB, 234 MB | 20, 22, 24, 26 | mise |
 | Python | Yes, [python-build-standalone](https://mise.jdx.dev/lang/python.html) | 30 MB, 76 MB | 3.11 to 3.15 | mise |
 | Go | Yes, from [go.dev](https://mise.jdx.dev/lang/go.html) | 65 MB, 239 MB | 1.26 | mise |
 | Java | Yes, [several vendors](https://mise.jdx.dev/lang/java.html) | 140 MB, 316 MB | Corretto 11, 17, 21 to 27 | mise |
