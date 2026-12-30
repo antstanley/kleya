@@ -54,10 +54,10 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 - [See the state of all Nodes at once](changes/2026-12-26-node_health.md)
 - [Show Nodes that have ended in one line, and remove their records together](changes/2026-12-30-ended_nodes.md)
 - [Serve OMP and Kiro from a Library, and complete Antigravity](changes/2026-12-27-library_harnesses.md)
-- [Notice hosts of a Space with an older Kleya, and keep them from harming the others](changes/2026-12-30-space_versions.md)
 
 ### Merged
 
+- [Notice hosts of a Space with an older Kleya, and keep them from harming the others](changes/merged/2026-12-30-space_versions.md)
 - [Name the writes that a Space has refused](changes/merged/2026-12-30-refused_writes.md)
 - [Keep the file with the AWS login whole](changes/merged/2026-12-30-aws_login_file.md)
 - [Use a Library on the operator's own machine and in one project](changes/merged/2026-12-27-library_use.md)

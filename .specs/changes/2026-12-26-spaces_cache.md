@@ -423,11 +423,11 @@ A row for the table of records:
 
 Current text:
 
-> Four objects are not judged by storage time.
+> Five objects are not judged by storage time.
 
 Becomes:
 
-> Five objects are not judged by storage time. `BuildCacheClear` is signed by the root key, and the one with the latest `cleared_at` that a host has seen counts.
+> Six objects are not judged by storage time. `BuildCacheClear` is signed by the root key, and the one with the latest `cleared_at` that a host has seen counts.
 
 Current text:
 
