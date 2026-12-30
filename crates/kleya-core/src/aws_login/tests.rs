@@ -516,7 +516,15 @@ async fn the_lock_is_held_while_a_login_is_renewed() {
 fn the_home_directory_is_that_of_the_environment() {
     let home = std::env::var("HOME").unwrap();
     let expected = LoginFile::in_home(Path::new(&home), "corp");
-    assert_eq!(LoginFile::of_session("corp"), Some(expected));
+    assert_eq!(LoginFile::of_session("corp"), Some(expected.clone()));
+    assert_eq!(LoginFile::of(RenewedLogin::Session("corp")), Some(expected));
+
+    let dir = std::env::var("AWS_LOGIN_CACHE_DIRECTORY");
+    let dir = dir.unwrap_or_else(|_| format!("{home}/.aws/login/cache"));
+    let expected = LoginFile::console_in(Path::new(&dir), "dev", "me");
+    let (profile, session) = ("dev", "me");
+    let console = RenewedLogin::Console { profile, session };
+    assert_eq!(LoginFile::of(console), Some(expected));
 }
 
 #[test]
