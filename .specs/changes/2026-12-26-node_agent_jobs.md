@@ -12,6 +12,8 @@ An agent on a Node lives only as long as the `kleya node exec` or `kleya node ha
 
 Five more days with up to three Nodes added one more script: it runs agents one after the other in a workspace, first one that builds and then a new one that reviews. It runs on the operator's machine, so the chain stops when that machine sleeps, and it has to find out by itself whether an agent goes on after its connection was lost.
 
+Another operator, on another project, ran about 24 Nodes over two days, up to seven agents at once, and came to the same scripts. Their machine had to stay awake for all that time. Three things were new. Each agent ran with `--space` and `--preset`, so tasks without them would have replaced none of the scripts. The most frequent command after the start was to continue an agent with a new prompt, mostly because a usage limit of the model provider had ended several agents at once. And AWS took back nine of the Nodes. The commits were safe in the Space each time, but the sessions of the agents were gone.
+
 What exists does not replace those scripts:
 
 | Way | What is missing |
@@ -584,6 +586,8 @@ In [`core/specs/canonical-types.schema.json`](../core/specs/canonical-types.sche
 5. **`--after`**, with `waiting`, `blocked`, and `continues` of `resume`. Replaces the script that runs agents one after the other.
 6. **`kleya terminate`.**
 
+Pull requests 1 to 4 belong in the same release. An agent in a Space with a stored secret, whose session can be continued, is what the scripts are for, and it needs all four.
+
 - `crates/node-daemon/src/task.rs` has the supervisor and `tasks.rs` what `kleya-noded` does with the directory. The supervisor uses the helper and `groups.rs` of the other change spec, and one Tokio thread. Its session comes from `rustix::process::setsid`, which is safe to call.
 - In a container, a supervisor whose `kleya-noded` has ended belongs to process 1, which has to reap it. `docs/nodes.md` says so.
 - On `SIGTERM` that did not come through the socket, which is how systemd stops the unit at a shutdown, the supervisor ends the program and records `lost`. `TimeoutStopSec` is longer than the grace period, which a test compares.
@@ -656,6 +660,8 @@ In [`core/specs/canonical-types.schema.json`](../core/specs/canonical-types.sche
 - *Two harnesses.* **Claude Code and Codex.** These are the ones that a launched Node will have. Everything else works for the others too.
 - *The output is not stored in the Space.* **Not the report either.** Every member of the Space could read it, with any secret in it. An agent that is told to write its report into the workspace does this already, with the usual flush and history.
 - *Other harnesses.* **A report and `resume` when somebody needs one.** It takes a row in the table and a recorded session as its test.
+
+- *The session of a harness stays on the Node.* **It is not copied into the Space or to the operator.** It holds everything that the agent has read, which can include secrets, and a harness keeps it in a form of its own that changes. What has to outlive the Node goes into the workspace: commits, and a report that the agent writes as it goes. The documentation says so where it shows `--detach`.
 
 **Open questions**
 
