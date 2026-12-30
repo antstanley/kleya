@@ -15,7 +15,8 @@ const TWO_WORKSPACES: &str = "
     cd ws/agent-2
     jj git init --quiet --colocate 2> /dev/null
     cp -R .jj/repo/. ../../repo/.jj/repo/
-    rm -rf .jj/repo
+    # The daemon configures what is at '.jj/repo', which must not grow while 'rm' empties it.
+    mv .jj/repo .jj/made; rm -rf .jj/made
     printf ../../../repo/.jj/repo > .jj/repo
     printf ../../../.git > ../../repo/.jj/repo/store/git_target
     echo base > base.txt
@@ -29,7 +30,7 @@ const TWO_WORKSPACES: &str = "
     jj -R ../agent-1 status --quiet";
 
 /// The owner, who has full access and works in `agent-2`, and a host that is limited to `agent-1`.
-async fn owner_and_limited(lab: &Lab) -> (Host, Host) {
+pub(super) async fn owner_and_limited(lab: &Lab) -> (Host, Host) {
     let (owner, limited) = (lab.publisher().await, lab.host_for(&["agent-1"]).await);
     owner.attach("agent-1", false).await;
     owner.attach("agent-2", false).await;
@@ -50,7 +51,7 @@ pub(super) async fn forget_attributes() {
 }
 
 impl Host {
-    async fn in_workspace(&self, script: &str) -> String {
+    pub(super) async fn in_workspace(&self, script: &str) -> String {
         self.sh(&format!("cd ws/agent-1\n{script}")).await
     }
 
