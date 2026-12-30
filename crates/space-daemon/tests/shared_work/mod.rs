@@ -560,7 +560,8 @@ const JJ_REPOSITORY: &str = "
     cd ws/agent-1
     jj git init --quiet --git-repo ../../repo/.git
     cp -R .jj/repo/. ../../repo/.jj/repo/
-    rm -rf .jj/repo
+    # The daemon configures what is at '.jj/repo', which must not grow while 'rm' empties it.
+    mv .jj/repo .jj/made; rm -rf .jj/made
     printf ../../../repo/.jj/repo > .jj/repo
     printf ../../../.git > ../../repo/.jj/repo/store/git_target
     echo one > one.txt

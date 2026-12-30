@@ -653,7 +653,7 @@
       }
     },
     "LibraryItem": {
-      "description": "item is the directory of a skill or the configuration file, below the home directory, and for an entry also # and its key. It can also be a variable of the machine settings, or the stored contents. cause says why it is in conflict.",
+      "description": "item is the directory of a skill or the configuration file, below the home directory, or absolute if it lies outside, and for an entry also # and its key. It can also be a variable of the machine settings or of the environment, or the stored contents. cause says why it is in conflict.",
       "type": "object",
       "additionalProperties": false,
       "required": ["item", "state"],

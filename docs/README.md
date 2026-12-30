@@ -7,7 +7,7 @@ Start with the [overview](../README.md), then follow [Getting Started](getting-s
 - [Getting Started](getting-started.md): install Kleya, start or connect your first Node, make your first Space and Library, and update
 - [Nodes Guide](nodes.md): remote machines in AWS or of your own, running programs and jobs on them, copying files, and updating and ending them
 - [Spaces Guide](spaces.md): encrypted folders that several machines share, with a workspace for each agent
-- [Library Guide](library.md): one definition of skills, MCP servers and plugins for your coding agents, and how to put it on Nodes
+- [Library Guide](library.md): one definition of skills, MCP servers and plugins for your coding agents, and how to use it on your machine and put it on Nodes
 - [AWS Setup](aws-setup.md): what Kleya makes in your AWS account with one command, the permissions it needs, and how to remove it
 - [Credentials Guide](credentials.md): how to give programs on a Node a login or a secret
 

@@ -11,6 +11,7 @@ const PLUGIN_FILE: &str = ".claude/skills/kleya-library/.claude-plugin/plugin.js
 
 pub(super) fn plugin(
     servers: &BTreeMap<LibraryServerName, Resolved>,
+    description: &str,
     files: &mut BTreeMap<String, RenderedFile>,
 ) {
     let entries: Map<_, _> = servers
@@ -19,7 +20,7 @@ pub(super) fn plugin(
         .collect();
     let about = json!({
         "name": "kleya-library",
-        "description": "MCP servers of the Kleya Library of this Node",
+        "description": description,
     });
     for (path, value) in [
         (PLUGIN_FILE, about),

@@ -63,11 +63,24 @@ impl HomeLock {
     ///
     /// Returns an I/O error if the directory cannot be opened or locked.
     pub fn wait(home: &Path, limit: Duration) -> Result<Locking> {
+        Self::wait_unless(home, limit, &|| false)
+    }
+
+    /// Like [`Self::wait`], but give up as soon as `is_cancelled` says so.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the directory cannot be opened or locked.
+    pub fn wait_unless(
+        home: &Path,
+        limit: Duration,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<Locking> {
         let begun = Instant::now();
         loop {
             let locking = Self::attempt(home)?;
             let left = limit.saturating_sub(begun.elapsed());
-            if !matches!(locking, Locking::Taken) || left.is_zero() {
+            if !matches!(locking, Locking::Taken) || left.is_zero() || is_cancelled() {
                 return Ok(locking);
             }
             sleep(RETRY.min(left));

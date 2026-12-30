@@ -34,7 +34,7 @@ use support::{
     gated_space,
     kernel::{
         blocking, can_mount, mount_table, names_without_attributes, run, run_as, run_ok, text,
-        unmount, MountGuard, Seen, Tap, ESTALE,
+        unmount, MountGuard, Seen, Tap, ESTALE, STEP_LIMIT,
     },
     owner_uid, private_dir, RpcClient,
 };
@@ -369,14 +369,22 @@ async fn delayed_writes_carry_the_uid_of_the_owner_whoever_causes_them() {
         return;
     };
     let file = space.write_and_hold("late.txt", b"written late").await;
-    let synced = run("sudo", &["-n", "sync"]).await;
-    assert!(synced.status.success(), "{synced:?}");
+    // It sends the pages of every file system of the machine, and ends only when all of them are
+    // written. Those of others can take longer than this test may, so nothing waits for its end.
+    let synced = tokio::spawn(run("sudo", &["-n", "sync"]));
     let started = Instant::now();
-    while space.stored("late.txt").await != b"written late" {
-        assert!(started.elapsed() < UNMOUNT_LIMIT, "the pages are not sent");
+    // The contents are there a little before the answer to the kernel.
+    while space.stored("late.txt").await != b"written late" || space.tap().stored().is_empty() {
+        assert!(started.elapsed() < STEP_LIMIT, "the pages are not sent");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     eprintln!("the pages arrived {:?} after sync", started.elapsed());
+    if synced.is_finished() {
+        let synced = synced.await.unwrap();
+        assert!(synced.status.success(), "{synced:?}");
+    } else {
+        synced.abort();
+    }
     let stored: BTreeSet<_> = space.tap().stored().into_iter().collect();
     assert_eq!(stored, BTreeSet::from([(Some(owner_uid()), Some(0))]));
     blocking(move || drop(file)).await;

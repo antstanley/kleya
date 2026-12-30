@@ -111,6 +111,7 @@ A tree that is `placed` or `lost` and nowhere on the disk is forgotten with a wa
 - While no worktree is on the disk, no program can have a branch checked out. A branch then moves as on a mount.
 - As soon as there is one, branches are only created. One that exists with another value stays where it is, also if only the last holder has moved it. The other value becomes a branch below `space-diverged/`, and `status` names it under `diverged_refs`. The worktree that was copied in has the commit of its last holder checked out, without a branch if it was one of these.
 - If Git has a lock, or a program changes a branch meanwhile, it is tried again.
+- On a [disk that takes several names for one](#names-that-the-disk-takes-for-one), a branch or tag without room gets the name of a copy, and a remote-tracking ref is left out.
 
 If the takeover fails, for example because the bucket has no answer for a commit, the workspace waits and `status` says why. It is tried again after `COPY_PASS_GAP_MAX_SECONDS`. Other workspaces are copied in meanwhile, and passes and flushes run.
 
@@ -132,7 +133,7 @@ A file is read if its inode number, size, mode, modification time or **change ti
 
 ### From the disk to the store
 
-What a pass finds goes into the store as if a client of the mount had changed it: under the same checks, with the same edit marks and names, and with the state of the file on the disk in the same transaction. A crash therefore never leaves a file that counts as stored although its content is not. A file that is read again and has the same content is no edit, and only its noted state changes.
+What a pass finds goes into the store as if a client of the mount had changed it: under the same checks, with the same edit marks and names, and with the state of the file on the disk in the same transaction. A crash therefore never leaves a file that counts as stored although its content is not. A file that is read again and has the same content is no edit, and only its noted state changes. If the store cannot read its own version of a file, the one on the disk replaces it. If the daemon has no file descriptor or memory left for the comparison, nothing is known, so the pass fails and the next one tries again.
 
 The transaction is durable a moment later and not at once, as for a client that has not asked for `fsync`. A power failure can undo the latest ones, content and noted states together, and the next pass finds the changes again. So the store is synced before a file is deleted from the disk because the store has it.
 
@@ -200,7 +201,7 @@ Each write to a settled file changes its time: the write-back has made its pages
 **The daemon never moves a branch that a program can have checked out.** It writes to the repository of the copy only new objects, `refs/space/`, `refs/remotes/space-shared/`, `kleya-space/allowed_signers`, and the branches that [come with a workspace](#copying-in). Everything else in `repo/.git/` goes from the disk to the store.
 
 - **What others contribute** comes to the store as on a mount, and then to the disk: first the checked objects, then the refs. An object is written below `.kleya/new/` and gets its name with one rename, a pack before its index. It gets the time of that moment, so that `git gc` does not delete it as an old one before the refs are there. Objects wait while a workspace is being copied in. Git can delete a directory of `objects/` meanwhile, because it has packed all that was in it. The store keeps such a directory if an object waits in it, and the daemon makes it again.
-- **The daemon's refs** are changed by `git update-ref --stdin`, under Git's own locks: one transaction deletes, and a second one writes, because `a` can only take the place of `a/b` once that is gone. If Git has a lock, the change waits for the next look. The store has the right values, so the refs on the disk are compared with it each time the host looks for changes of others, at least every `SHARED_POLL_SECONDS`. That undoes what programs have changed there. Neither such a change nor one of `kleya-space/` is ever taken over. A file or link in the place of one of these directories is deleted, because Git would follow the link out of the copy. If `refs/` or `refs/remotes/` itself is a link or a file, it stays, no ref of others is written, and `status` says why. `git verify-commit` on such a host proves as little as the file it reads. `kleya space verify-commit` does not use it.
+- **The daemon's refs** are changed by `git update-ref --stdin`, under Git's own locks: one transaction deletes, and a second one writes, because `a` can only take the place of `a/b` once that is gone. If Git has a lock, the change waits for the next look. The store has the right values, so the refs on the disk are compared with it each time the host looks for changes of others, at least every `SHARED_POLL_SECONDS`. That undoes what programs have changed there. A ref for which [the disk has no room](#names-that-the-disk-takes-for-one) beside the others is not written. Neither such a change nor one of `kleya-space/` is ever taken over. A file or link in the place of one of these directories is deleted, because Git would follow the link out of the copy. If `refs/` or `refs/remotes/` itself is a link or a file, it stays, no ref of others is written, and `status` says why. `git verify-commit` on such a host proves as little as the file it reads. `kleya space verify-commit` does not use it.
 - **A commit that was deleted here**, by `git gc --prune=now` before a ref led to it, is noticed when its ref is to be written. The ref waits, and the contribution is applied again from the bucket.
 - **Every branch counts as checked out** when a [shared slice](02-namespace-and-vcs.md#shared-slices) is applied. If a shared branch moves, its value appears at `refs/remotes/space-shared/<branch>`, and the local branch stays where it is, like one beside its `origin`. An agent merges it or rebases onto it. A new shared branch appears there only. Shared tags are not created.
 - **Config** gets its [managed settings](02-namespace-and-vcs.md#git-git-worktree-mechanics) and the shared keys before it is copied in. The daemon waits for the shared data for at most `SHARED_FIRST_TIMEOUT` (10 s), and goes on without it. After that only programs change the file. Shared keys that others change come with the next copying in.
@@ -336,6 +337,29 @@ If the directory of a copy is gone, or nothing but its own empty directories is 
 
 ---
 
+## Names that the disk takes for one
+
+A mount tells all names apart. A disk may not: XFS that was made with `-n version=ci` ignores the case of ASCII letters, and ext4 ignores case and Unicode form in a directory with the attribute `casefold`. The daemon does not go by the system or the kind of the file system. It creates two files in `.kleya/` for a moment, once for each copy that it has in use, and looks for them under another spelling.
+
+Git keeps each ref as a file. On such a disk it refuses `refs/heads/foo` beside `refs/heads/Foo`, and all other changes of the same transaction with it. If `foo` is only in `packed-refs`, a new `Foo` would hide it without an error, and `Foo/bar` would become `foo/bar` in a directory of that name. So a ref has **no room** if the disk has another spelling of its name, or of a directory above it. That includes the directories of the daemon, such as `refs/remotes/space/`. Letters are compared by a rule that takes more names for one than a disk does, and never fewer: without case, `ß` is `ss`, and without form, `ﬁ` is `fi`.
+
+| Ref without room | What happens |
+|---|---|
+| Branch or tag that comes with a workspace | It gets the name of a copy, like one that has [diverged](02-namespace-and-vcs.md#contributions), and `status` names it under `diverged_refs`. If a directory of that name has no room either, the copy has `-` in place of each `/` |
+| Remote-tracking ref that comes with a workspace | It is left out, and the log of the daemon names it. The remote still has it |
+| Ref that shows the work of another host | It is not written until there is room. The first in the order of their names is, and `space/<ws>/head` before any branch. The store has all of them |
+
+**The refs keep their names for the others.** A ref that came with a workspace and has no room is contributed under its own name. Otherwise the next holder of the workspace would take it for deleted, and so would `jj`, whose operations name it. The host notes in its store, for each workspace, which refs these are, in the transaction that takes the workspace over.
+
+- A copy stands for its branch or tag. Whoever commits to it moves the branch for the next holder, and whoever deletes it deletes the branch there. Tags are never deleted by a move. The copy itself is not contributed.
+- A remote-tracking ref that is left out goes on at the commit that it had, as long as this host has that commit.
+- If the last holder has moved or deleted the branch when the workspace comes back, the old copy goes, unless a worktree is on the disk already.
+- If this host has made a ref of that name itself since, or one that Git cannot keep beside it, the copy is contributed under the name that it has here.
+
+This holds for refs only. If the store has two files in one workspace whose names the disk takes for one, or two such branches from a time when the Space was mounted, copying in fails and names the file.
+
+---
+
 ## Assumptions and open questions
 
 **Assumptions**
@@ -357,6 +381,7 @@ If the directory of a copy is gone, or nothing but its own empty directories is 
 - *Look, do not watch.* **Compare the whole tree every few seconds.** `inotify` has a limit on watches that a container cannot raise, drops events when its queue is full, says nothing about mapped writes, and misses files in directories that are created quickly. A full comparison is needed to repair all of that, and is cheap enough to be the only way.
 - *Everything is copied.* **No files on demand and no partial clones.** An agent reads most of a source tree within its first commands, and Git itself needs a complete repository to be shared.
 - *Branches belong to the programs.* **The daemon moves none once a worktree is there, and shows other values beside them.** Moving a branch safely would mean to hold `HEAD.lock` in every worktree, which breaks a `git switch` halfway. The cost is that a local `main` does not follow the shared one by itself.
+- *Names that are one on the disk.* **A copy name, by a rule that is known before Git runs.** Git reports only the first ref that it refuses, and hides some without a report, so its answer is no help. Keeping such refs in `packed-refs` alone does not work: Git writes each later change to a file.
 - *The repository comes first.* **It is copied in alone, and what the last holder left is taken over on the disk.** Doing that in the store before would be one way less, but only for the first workspace: for a further one, programs already use the repository. Git also needs a repository to answer which commit contains which.
 - *A deletion needs proof.* **Two listings, a placed tree and the right `copy-id`.** The absence of a file is the one change that a scan can see by mistake, and the one that destroys work.
 - *Never delete what is not stored.* **Leave the file and fail.** A copy exists because of what programs write there, so the end is where a silent loss would hurt most.

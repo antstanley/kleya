@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Breaking changes
+
+- **`kleya library status` also shows this machine,** as its first row. In `--json`, each item now has `place` (`machine` or `node`) and `path`, and `node` is `null` for this machine. A script that expects a Node in every item has to look at `place`, or name its Nodes with `--node`.
+
 ### Nodes
 
 - **`kleya launch --instance-type c7i.large` works without a setting for the image.** If you have set neither `ami_alias` nor `ami_id`, the image is the one for the architecture of the instance type. If you have set one that does not fit, the launch exits `2`, says which setting it is, and starts nothing. Before, AWS refused it with exit `70`. The same holds for `--dry-run`, and for a launch without binaries for the architecture.
@@ -22,16 +26,10 @@
 
 ### Library
 
+- **Use a Library on your own machine.** `kleya library use team` gives its skills and MCP servers to the coding agents on the machine where you run it, without a Node, a daemon or a cloud account. `kleya library use --none` takes them away and puts your configuration files back byte for byte. `--harness` picks some of the agents, `--follow-links` allows settings that are linked into a repository, and `kleya library status --here` shows what is in use. Servers that need a credential are left out for now. See [Use it on this machine](docs/library.md#use-it-on-this-machine).
 - **Kiro CLI is checked with a login.** Kiro CLI 3.14.0 on macOS, with both of its engines, reads the servers and skills of a Library, gets every value as you wrote it, and leaves your settings as they were. Nothing changes in what Kleya writes.
 - **A plugin may bring its entry for a marketplace.** A directory such as `.agents/` that only has a `marketplace.json` is left out of the package and no longer needs `omit = ["extensions"]`. If something else in it is refused, the message names the file.
 - **The Library Guide says what to look out for.** In a run without a terminal, Kiro also asks before it reads a skill, so allow the skills as well as the servers. Its V2 engine, which such a run uses by default, ignores all of `mcp.json` for one comment or trailing comma. `127.0.0.1` works in a `url` like `localhost`. See [Kiro](docs/library.md#kiro) and [Sessions without a terminal](docs/library.md#sessions-without-a-terminal).
-
-### Fixed: Spaces
-
-- **New hosts of a Space get all branches again.** Once a Space had many commits, `kleya` could list a Git pack in a way that hosts which joined later did not find it. They showed no branches at all, and every host said `clean`. Your data was in the bucket all the time. This heals by itself: a new host finds such a pack, and after the update a host with access to the whole Space lists it again for older ones. Unmount the Space and mount it again after the update.
-- **A host publishes what the shared data lacks.** If the host has commits that a shared branch needs and that are not in the bucket, it stores them, and says `unpublished=repo/` until that is done.
-- **`kleya space status` says `state=incomplete`** in place of `clean` if commits of shared branches are missing on this host, and what to do. `last_applied` stays at the time when everything was there, and `kleya status` reports a problem after five minutes. A script that waits for `clean` should end at `incomplete` too, because nothing of this host waits then. An older `kleya` cannot read the new state, so update your own machine before the Nodes. See [Troubleshooting](docs/troubleshooting.md#commits-of--are-missing-here-and-in-the-shared-data).
-- A copy of a diverged branch whose commits are missing no longer keeps other branches from moving.
 
 ### Fixed: Spaces
 
@@ -41,7 +39,13 @@
 - Commits are stored after `jj bookmark delete` of a bookmark that was pushed. Before, a host that is limited to workspaces stored none until the bookmark was deleted on the remote too, and `ws release` failed with `jj printed no bookmark`.
 - A host that loses its access to the whole Space keeps the branches of a workspace that it had from a limited host. Before, it dropped them, and the next host took them for deleted.
 - `kleya space quarantine delete --yes` stops if a tag of the quarantine would be lost, and names it with its object. Before, a commit that only a tag led to was deleted without a word.
+- A workspace comes to a local copy (`--copy`) also if two of its branches or tags differ only in case and the disk ignores that. Before, the takeover failed each time. One of the two gets a name below `space-diverged/`, and the next host has it under its own name again.
+- A local copy (`--copy`) no longer stores unchanged files as edits of yours if `kleya-spaced` has too many files open. The pass fails instead, and the next one tries again.
 - Taking over a workspace no longer hangs or fails if a branch, such as `space-diverged`, has the name of the directory in which a second value of a branch is kept.
+- **New hosts of a Space get all branches again.** Once a Space had many commits, `kleya` could list a Git pack in a way that hosts which joined later did not find it. They showed no branches at all, and every host said `clean`. Your data was in the bucket all the time. This heals by itself: a new host finds such a pack, and after the update a host with access to the whole Space lists it again for older ones. Unmount the Space and mount it again after the update.
+- **A host publishes what the shared data lacks.** If the host has commits that a shared branch needs and that are not in the bucket, it stores them, and says `unpublished=repo/` until that is done.
+- **`kleya space status` says `state=incomplete`** in place of `clean` if commits of shared branches are missing on this host, and what to do. `last_applied` stays at the time when everything was there, and `kleya status` reports a problem after five minutes. A script that waits for `clean` should end at `incomplete` too, because nothing of this host waits then. An older `kleya` cannot read the new state, so update your own machine before the Nodes. See [Troubleshooting](docs/troubleshooting.md#commits-of--are-missing-here-and-in-the-shared-data).
+- A copy of a diverged branch whose commits are missing no longer keeps other branches from moving.
 
 ### Fixed: Nodes
 

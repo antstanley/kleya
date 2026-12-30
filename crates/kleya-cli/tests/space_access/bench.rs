@@ -565,9 +565,12 @@ impl Bench {
         let server = Arc::new(Server(tokio::spawn(Arc::clone(&workers).serve(listener))));
         let bin = tempfile::tempdir_in("/tmp").unwrap();
         let script = bin.path().join("kleya-spaced");
+        // One process, as a real worker is: a second one that starts while the signal of a test
+        // arrives would outlive the others and keep their stderr open.
         let text = format!(
             "#!/bin/bash\nexec 3<>/dev/tcp/127.0.0.1/{port}\n\
-             printf '%s\\n%s\\n' \"${{KLEYA_SPACES_DIR%/spaces}}\" \"$(cat)\" >&3\ncat <&3\n"
+             printf '%s\\n%s\\n' \"${{KLEYA_SPACES_DIR%/spaces}}\" \"$(cat)\" >&3\n\
+             exec cat <&3\n"
         );
         fs::write(&script, text).unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();

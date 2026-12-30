@@ -15,6 +15,7 @@ use crate::{
         reader::Tips,
         repository::{find, Repository},
         tools::config_entries,
+        without_room,
     },
     limits::JJ_HEADS_MAX,
     publication::SharedNames,
@@ -25,8 +26,8 @@ use space_core::{
     model::WorkspaceName,
     shared::{
         classify_repo_path, contributed_branches, encode_branches, repository_blocker, resolve,
-        shareable_config, shown_refs, Branches, ContributedBranches, Oid, RepoPath, SharedConfig,
-        LINKED_ARTIFACTS, LINKED_HEAD, LINKED_REFS, LINKED_REPO,
+        shareable_config, shown_refs, Branches, ContributedBranches, Oid, RefName, RepoPath,
+        SharedConfig, WithoutRoom, LINKED_ARTIFACTS, LINKED_HEAD, LINKED_REFS, LINKED_REPO,
     },
     Result, SpaceError,
 };
@@ -92,6 +93,8 @@ impl Repository {
         }
         let refs = self.refs.refs.values();
         let refs = refs.filter_map(|value| resolve(&self.refs.refs, value));
+        // One that the disk has no room for is only among the chosen ones.
+        let refs = refs.chain(chosen.branches.passed_on.values().copied());
         let refs = refs.filter(|oid| !chosen.missing.contains(oid));
         let mut refs: BTreeSet<Oid> = refs.collect();
         refs.extend(chosen.branches.branches.values().copied());
@@ -108,7 +111,7 @@ impl Repository {
     async fn choose(
         &self,
         linked: &LinkedJob,
-        workspace: &WorkspaceName,
+        (workspace, without): (&WorkspaceName, &WithoutRoom),
         config: SharedConfig,
         shared: &SharedNames,
     ) -> Result<Chosen> {
@@ -119,6 +122,8 @@ impl Repository {
             missing: BTreeSet::new(),
             is_complete: true,
         };
+        let is_shared = |name: &RefName, oid| shared.has_ref(name, oid);
+        without.add_to(&mut chosen.branches, &self.refs, is_shared);
         let named = chosen.branches.passed_on.values().copied().collect();
         chosen.missing = linked.reader.missing(linked.tools.as_ref(), named).await;
         chosen.branches.leave_out_missing(&chosen.missing);
@@ -284,9 +289,9 @@ pub(super) async fn find_linked<G: Clone + Send + 'static>(
     } else {
         let chosen = {
             let config = shareable_config(config);
-            repository
-                .choose(linked, &workspace, config, &shared)
-                .await?
+            let without = without_room(job.files.vfs.store(), &workspace)?;
+            let of = (&workspace, &without);
+            repository.choose(linked, of, config, &shared).await?
         };
         let tips = repository.tips(&chosen);
         let (vfs, reader) = (&job.files.vfs, &linked.reader);

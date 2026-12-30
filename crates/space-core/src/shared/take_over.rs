@@ -5,6 +5,7 @@
 
 use super::{
     copy_suffix,
+    folding::{Folding, Spellings},
     ref_merge::{copy_place, copy_ref},
     refs::{clashes, has_parent, COPIES_OF_BRANCHES},
     since, Ancestry, AncestryQuestion, HeldRefs, Oid, RefName, Since,
@@ -41,6 +42,8 @@ pub struct TakeOverInput<'a> {
     pub held: &'a HeldRefs,
     /// What is known about commits.
     pub ancestry: &'a Ancestry,
+    /// What the disk ignores on which Git keeps the branches of this host.
+    pub folding: Folding,
 }
 
 /// What a new holder has to change.
@@ -85,6 +88,8 @@ pub fn take_over(input: TakeOverInput<'_>) -> TakeOver {
             result.remove(name);
         }
     }
+    let there = result.keys().chain(input.blocked);
+    let mut spellings = Spellings::new(input.folding, there);
     for (name, theirs) in input.contributed {
         let mine = input.local.get(name);
         let wins = match (since(input.bases.get(name), mine, Some(theirs)), mine) {
@@ -95,20 +100,20 @@ pub fn take_over(input: TakeOverInput<'_>) -> TakeOver {
         };
         // A branch that is here already has no name in its way.
         let has_room = mine.is_some() || !clashes(&result, name.as_str());
-        if wins && has_room && is_free(name) {
+        if wins && has_room && is_free(name) && spellings.add(name.as_str()) {
             result.insert(name.clone(), *theirs);
         } else {
             copies.push((name, *theirs));
         }
     }
     for (name, oid) in copies {
-        let copy = keep_copy(&mut result, input, copy_place(name), oid);
+        let copy = keep_copy((&mut result, &mut spellings), input, copy_place(name), oid);
         done.diverged.insert(name.clone(), copy);
     }
     if let Some((workspace, oid)) = input.unnamed {
         if !result.values().any(|named| *named == oid) {
             let place = (COPIES_OF_BRANCHES, workspace.as_str());
-            done.named = Some(keep_copy(&mut result, input, place, oid));
+            done.named = Some(keep_copy((&mut result, &mut spellings), input, place, oid));
         }
     }
     for name in input.local.keys().chain(result.keys()) {
@@ -122,12 +127,14 @@ pub fn take_over(input: TakeOverInput<'_>) -> TakeOver {
 
 /// Keep `oid` in `dir` under a name that says from which host and branch, or workspace, it comes.
 fn keep_copy(
-    result: &mut Branches,
+    (result, spellings): (&mut Branches, &mut Spellings),
     input: TakeOverInput<'_>,
     place: (&str, &str),
     oid: Oid,
 ) -> RefName {
-    let copy = copy_name(result, input.blocked, (place, input.author_short), &oid);
+    let refs = (&*result, input.blocked, &*spellings);
+    let copy = copy_name(refs, (place, input.author_short), &oid);
+    spellings.add(copy.as_str());
     result.insert(copy.clone(), oid);
     copy
 }
@@ -135,8 +142,7 @@ fn keep_copy(
 /// A name in `dir` for the copy of `tail` of the host `author`, at which `value` is already or
 /// that is free.
 pub(super) fn copy_name<V: PartialEq>(
-    refs: &BTreeMap<RefName, V>,
-    blocked: &BTreeSet<RefName>,
+    (refs, blocked, spellings): (&BTreeMap<RefName, V>, &BTreeSet<RefName>, &Spellings),
     ((dir, tail), author): ((&str, &str), &str),
     value: &V,
 ) -> RefName {
@@ -144,11 +150,13 @@ pub(super) fn copy_name<V: PartialEq>(
     // own, the copy has none that a ref can have the name of. If one has the name of `dir` itself,
     // the copy is beside it.
     let (above, last) = dir.rsplit_once('/').unwrap_or(("refs", dir));
-    let is_taken = refs.contains_key(dir) || blocked.contains(dir);
+    let is_taken = refs.contains_key(dir) || blocked.contains(dir) || !spellings.has_room(dir);
     let dir = if is_taken { above } else { dir };
+    let path = format!("{dir}/{tail}");
+    let below = path.rsplit_once('/').map_or("", |(below, _)| below);
     let tail = if is_taken {
         format!("{last}-{}", tail.replace('/', "-"))
-    } else if has_parent(refs, &format!("{dir}/{tail}")) {
+    } else if has_parent(refs, &path) || !spellings.has_room(below) {
         tail.replace('/', "-")
     } else {
         tail.to_owned()
@@ -160,7 +168,7 @@ pub(super) fn copy_name<V: PartialEq>(
             return copy;
         }
         let is_new = !refs.contains_key(&copy) && !blocked.contains(&copy);
-        if is_new && !clashes(refs, copy.as_str()) {
+        if is_new && !clashes(refs, copy.as_str()) && spellings.has_room(copy.as_str()) {
             return copy;
         }
         // There are more numbers than refs.
@@ -173,6 +181,10 @@ mod tests {
     use super::*;
 
     const AUTHOR: &str = "0a0b0c0d";
+    const FOLDING: Folding = Folding {
+        ignores_case: true,
+        ignores_form: true,
+    };
 
     fn name(text: &str) -> RefName {
         RefName::new(text).unwrap()
@@ -216,6 +228,7 @@ mod tests {
         blocked: BTreeSet<RefName>,
         missing: BTreeSet<RefName>,
         unnamed: Option<Oid>,
+        folding: Folding,
     }
 
     impl Case {
@@ -228,6 +241,7 @@ mod tests {
                 blocked: BTreeSet::new(),
                 missing: BTreeSet::new(),
                 unnamed: None,
+                folding: Folding::default(),
             }
         }
 
@@ -243,6 +257,7 @@ mod tests {
                 unnamed: self.unnamed.map(|oid| (&workspace, oid)),
                 held: &self.held,
                 ancestry,
+                folding: self.folding,
             });
             let mut result = self.local.clone();
             for (name, value) in &done.changes {
@@ -340,6 +355,60 @@ mod tests {
         assert_eq!(result.len(), 3);
     }
 
+    /// Git would refuse the second one, or read one in place of the other.
+    #[test]
+    fn a_branch_that_a_disk_takes_for_another_one_is_a_copy() {
+        let copy_of = |tail: &str| format!("space-diverged/{tail}-{AUTHOR}");
+        for (local, theirs, copy) in [
+            (Some("foo"), "Foo", copy_of("Foo")),
+            (Some("foo"), "Foo/bar", copy_of("Foo/bar")),
+            (Some("Foo/bar"), "foo", copy_of("foo")),
+            (Some("dir/a"), "Dir/b", copy_of("Dir/b")),
+            (Some("caf\u{e9}"), "cafe\u{301}", copy_of("cafe\u{301}")),
+            // Their directory is there with another spelling.
+            (Some("Space-Diverged/x"), "SPACE-diverged/x", {
+                format!("space-diverged-SPACE-diverged-x-{AUTHOR}")
+            }),
+        ] {
+            let local: Vec<_> = local.into_iter().map(|name| (name, 1)).collect();
+            let mut case = Case::new(&[], &local, &[(theirs, 2)]);
+            let (exact, done) = case.run(&ancestry());
+            let is_free = !clashes(&case.local, &format!("refs/heads/{theirs}"));
+            assert_eq!(done.diverged.is_empty(), is_free, "{theirs}");
+            assert_eq!(exact.len(), 2);
+            case.folding = FOLDING;
+            let (result, done) = case.run(&ancestry());
+            let expected = [local, vec![(copy.as_str(), 2)]].concat();
+            assert_eq!(result, branches(&expected), "{theirs}");
+            assert_eq!(done.diverged.len(), 1);
+            // A second time finds the copy.
+            case.local = result;
+            let (_, done) = case.run(&ancestry());
+            assert_eq!((done.changes.len(), done.diverged.len()), (0, 1));
+        }
+        // Of two in the contribution, one stays. Copies of both need two names as well.
+        for (local, expected) in [
+            (vec![], vec![("Foo".to_owned(), 1), (copy_of("foo"), 2)]),
+            (
+                vec![("Foo", 4)],
+                vec![
+                    ("Foo".to_owned(), 4),
+                    (copy_of("Foo"), 1),
+                    (copy_of("foo") + "-2", 2),
+                ],
+            ),
+        ] {
+            let mut case = Case::new(&[], &local, &[("Foo", 1), ("foo", 2)]);
+            case.folding = FOLDING;
+            let expected: Vec<_> = expected.iter().map(|(at, of)| (at.as_str(), *of)).collect();
+            assert_eq!(case.run(&ancestry()).0, branches(&expected));
+        }
+        // The last holder has only changed the spelling.
+        let mut case = Case::new(&[("foo", 1)], &[("foo", 1)], &[("Foo", 1)]);
+        case.folding = FOLDING;
+        assert_eq!(case.run(&ancestry()).0, case.contributed);
+    }
+
     #[test]
     fn a_branch_whose_commits_are_missing_is_not_a_deleted_one() {
         let mut case = Case::new(
@@ -388,10 +457,18 @@ mod tests {
     /// Every combination of three branches, of which two are in each other's way.
     #[test]
     fn no_commit_gets_lost_and_a_second_time_changes_nothing() {
+        check_every_combination(["a", "a/b", "c"], Folding::default());
+        // The same on a disk that ignores case.
+        check_every_combination(["a", "a/b", "c"], FOLDING);
+        check_every_combination(["a", "A/b", "c"], FOLDING);
+        check_every_combination(["a", "A", "c"], FOLDING);
+        check_every_combination(["d/a", "D/b", "c"], FOLDING);
+    }
+
+    fn check_every_combination(names: [&str; 3], folding: Folding) {
         let ancestry = ancestry();
         let values = [0_u8, 1, 2, 3];
         let state = |number: usize| {
-            let names = ["a", "a/b", "c"];
             let picks = [number % 4, number / 4 % 4, number / 16 % 4].map(|at| values[at]);
             let entries: Vec<_> = names
                 .into_iter()
@@ -409,6 +486,7 @@ mod tests {
             for contributed in &states {
                 let mut case = Case::new(&[], &[], &[]);
                 (case.bases, case.local) = (bases.clone(), local.clone());
+                case.folding = folding;
                 case.contributed.clone_from(contributed);
                 let (result, _) = case.run(&ancestry);
                 let is_kept = |oid: &Oid| {
@@ -430,6 +508,9 @@ mod tests {
                     );
                 }
                 assert!(result.keys().all(|name| !clashes(&result, name.as_str())));
+                let spellings = Spellings::new(folding, result.keys());
+                let mut names = result.keys();
+                assert!(names.all(|name| spellings.has_room(name.as_str())));
                 case.bases.clone_from(contributed);
                 case.local = result;
                 assert_eq!(case.run(&ancestry).1.changes, BTreeMap::new());

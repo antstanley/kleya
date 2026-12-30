@@ -539,6 +539,7 @@ On the Linux machine itself, `kleya space mount work --ws agent-1 --copy` does t
 
 - Work with Git in `ws/<ws>/`, also in `kleya space exec` and `kleya node harness --space`. Edits and commits are stored in the bucket like those of a mount, and `kleya space ws flush` waits for them.
 - Commits and branches of other hosts arrive. A branch that exists in the copy already is not moved: the other value is at `space-diverged/<branch>-<host>`.
+- If the disk ignores case, it cannot hold both `Foo` and `foo`. One of two such branches or tags is then at `space-diverged/<branch>-<host>` or `refs/space-diverged/tags/<tag>-<host>`, and `kleya space status` names it. Work on that branch as on any other: the next host that attaches the workspace has it as `foo` again, with your commits. If you delete it, `foo` is deleted there. A remote-tracking ref such as `origin/foo` is left out here, and the next host has it. Two such files in one workspace cannot be copied, and the command names the file.
 - After a crash or a restart, repeat the command to go on. If another host takes the workspace, your edits are kept.
 
 **What does not work yet:**

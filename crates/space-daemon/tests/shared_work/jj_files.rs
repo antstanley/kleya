@@ -16,7 +16,8 @@ const TWO_WORKSPACES: &str = "
     cd ws/agent-2
     jj git init --quiet --colocate 2> /dev/null
     cp -R .jj/repo/. ../../repo/.jj/repo/
-    rm -rf .jj/repo
+    # The daemon configures what is at '.jj/repo', which must not grow while 'rm' empties it.
+    mv .jj/repo .jj/made; rm -rf .jj/made
     printf ../../../repo/.jj/repo > .jj/repo
     printf ../../../.git > ../../repo/.jj/repo/store/git_target
     echo base > base.txt
