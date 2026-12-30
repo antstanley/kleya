@@ -773,22 +773,23 @@ impl SpaceDaemon {
     /// for without the mount. If there is no repository, everything is left to the flush that
     /// follows the unmount.
     pub(super) async fn publish_before_unmount(&self) -> Result<()> {
-        let (mounted_at, vfs, waiting) = {
+        let (mount, waiting) = {
             let Ok(attached) = self.lock_attached().await else {
                 return Ok(());
             };
-            let Some(mounted_at) = attached.mounted_at() else {
+            let Some(mount) = attached.mount() else {
                 return Ok(());
             };
             let held: Vec<_> = attached.leases.keys().cloned().collect();
-            (mounted_at, Arc::clone(&attached.vfs), held)
+            (mount, held)
         };
         let published = async {
+            let vfs = Arc::clone(&mount.vfs);
             let asked = tokio::task::spawn_blocking(move || needs_tools(&vfs)).await;
             if !asked.map_err(std::io::Error::other)?? && !self.wants_to_publish().await? {
                 return Ok(());
             }
-            self.try_write_back(&mounted_at).await?;
+            self.try_write_back(&mount).await?;
             self.publish_all_shared().await?;
             for workspace in waiting {
                 let is_wanted = {

@@ -11,10 +11,10 @@ use kleya_ipc::{
     PrivateUnixListener, KLEYAD_SOCKET_NAME,
 };
 use space_core::model::{
-    DurabilityStatus, HostFilesStatus, HostFilesTool, LocalStoreRecord, SharedPublicationState,
-    SharedPublicationStatus, SpaceId, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse,
-    SpaceName, UnpublishedArea, WorkspaceDurability, WorkspaceFlushState, WorkspaceName,
-    LOCAL_STORE_RECORD_FILE,
+    DurabilityStatus, HostFilesStatus, HostFilesTool, LocalStoreRecord, RefusedWrite,
+    RefusedWriteReason, SharedPublicationState, SharedPublicationStatus, SpaceId,
+    SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, SpaceName, UnpublishedArea,
+    WorkspaceDurability, WorkspaceFlushState, WorkspaceName, LOCAL_STORE_RECORD_FILE,
 };
 use std::{
     fs,
@@ -61,6 +61,8 @@ fn status(store_retained: bool, durability: Option<DurabilityStatus>) -> SpaceIp
         grant: None,
         stuck_mount: None,
         lost_writes: None,
+        refused_writes: Vec::new(),
+        refused_writes_left_out: 0,
         copy: None,
         store_dir: None,
         quarantines: None,
@@ -74,6 +76,8 @@ fn unmounted(store_retained: bool, durability: Option<DurabilityStatus>) -> Spac
         durability,
         stuck_mount: None,
         lost_writes: None,
+        refused_writes: Vec::new(),
+        refused_writes_left_out: 0,
         host_files_left: None,
     }
 }
@@ -356,6 +360,88 @@ async fn what_ended_mounts_have_left_is_said_on_stderr() {
     );
     let said = shown["data"]["lost_writes"].as_str().unwrap();
     assert!(said.starts_with("not all was stored"), "{said}");
+}
+
+/// `answer` with two files that lack a refused write, of which one has escape codes in its name.
+fn with_refused(mut answer: SpaceIpcResponse) -> SpaceIpcResponse {
+    let write = |path: &str, workspace: &str| RefusedWrite {
+        path: path.into(),
+        workspace: Some(WorkspaceName::new(workspace).unwrap()),
+        reason: RefusedWriteReason::NoSpace,
+        count: 3,
+        first_at: 1_760_000_000,
+        last_at: 1_760_000_009,
+    };
+    let (SpaceIpcResponse::Status {
+        refused_writes,
+        refused_writes_left_out,
+        ..
+    }
+    | SpaceIpcResponse::Unmounted {
+        refused_writes,
+        refused_writes_left_out,
+        ..
+    }) = &mut answer
+    else {
+        panic!("{answer:?} has no refused writes");
+    };
+    *refused_writes = vec![
+        write("ws/main/a\u{1b}[2J.log", "main"),
+        write("ws/other/b.log", "other"),
+    ];
+    *refused_writes_left_out = 5;
+    answer
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn files_that_lack_a_refused_write_are_named_on_stderr() {
+    let host = Host::new();
+    let last = with_refused(unmounted(false, Some(DurabilityStatus::default())));
+    host.serve(with_refused(status(false, None)), last);
+    for args in [&["status", "demo"][..], &["unmount", "demo"]] {
+        let (code, stdout, stderr) = host.run(args).await;
+        assert_eq!(code, 0, "{stderr}");
+        let note = "7 files of space 'demo' may lack something that programs have written, which \
+                    was refused: 'ws/main/a\\u001b[2J.log' (no room on the disk), \
+                    'ws/other/b.log' (no room on the disk) and 5 more. Write them again, or \
+                    delete them";
+        assert!(stderr.contains(note), "{stderr}");
+        assert!(!stdout.contains("b.log"), "{stdout}");
+    }
+    let (_, stdout, _) = host.run(&["status", "demo", "--json"]).await;
+    let shown: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let expected = serde_json::json!({
+        "path": "ws/main/a\u{1b}[2J.log", "workspace": "main", "reason": "no-space", "count": 3,
+        "first_at": 1_760_000_000, "last_at": 1_760_000_009,
+    });
+    assert_eq!(shown["data"]["refused_writes"][0], expected);
+    assert_eq!(shown["data"]["refused_writes_left_out"], 5);
+}
+
+/// A program that reads the document finds the fields also if there is nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_status_in_json_always_has_the_refused_writes() {
+    let host = Host::new();
+    host.serve(status(false, None), unmounted(false, None));
+    let (_, stdout, _) = host.run(&["status", "demo", "--json"]).await;
+    let shown: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(shown["data"]["refused_writes"], serde_json::json!([]));
+    assert_eq!(shown["data"]["refused_writes_left_out"], 0);
+}
+
+/// The flush has done its work, so it does not fail for a file of another workspace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_flush_names_the_files_of_other_workspaces_and_succeeds() {
+    let host = Host::new();
+    let last = unmounted(false, None);
+    host.serve(with_refused(status(false, None)), last);
+    let (code, stdout, stderr) = host.run(&["ws", "flush", "demo", FLUSHED]).await;
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stdout, "flushed workspace 'main' in space 'demo'\n");
+    let note = "1 file of other workspaces of space 'demo' may lack something that programs have \
+                written, which was refused: 'ws/other/b.log' (no room on the disk). Write it";
+    assert!(stderr.contains(note), "{stderr}");
+    assert!(!stderr.contains("ws/main/"), "{stderr}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

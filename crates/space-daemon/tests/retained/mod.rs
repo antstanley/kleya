@@ -142,6 +142,8 @@ async fn assert_only_the_store_is_reported(t: &Timed, node: &Node, daemon: &Runn
         grant: None,
         stuck_mount: None,
         lost_writes: None,
+        refused_writes: Vec::new(),
+        refused_writes_left_out: 0,
         copy: None,
         store_dir: Some(node.place().display().to_string()),
         quarantines: None,
@@ -173,6 +175,8 @@ async fn local_commits_survive_a_clean_unmount_and_the_next_mount() {
         durability: None,
         stuck_mount: None,
         lost_writes: None,
+        refused_writes: Vec::new(),
+        refused_writes_left_out: 0,
         host_files_left: None,
     };
     assert_eq!(send(&daemon, &unmount(PLAIN)).await, ended);
@@ -234,7 +238,7 @@ async fn no_unmount_without_discard_loses_an_edit() {
 }
 
 /// Lose what has been written to the disk but not synced yet, so that the next sync fails.
-async fn fail_the_disk(t: &Timed, daemon: &RunningDaemon, lost: &Path) {
+pub(super) async fn fail_the_disk(t: &Timed, daemon: &RunningDaemon, lost: &Path) {
     let store = std::sync::Arc::clone(daemon.daemon().vfs().await.unwrap().store());
     let extents = || -> Vec<_> {
         let files = std::fs::read_dir(store.upper_dir()).unwrap();
@@ -352,6 +356,8 @@ async fn discard_needs_no_key() {
         durability: None,
         stuck_mount: None,
         lost_writes: None,
+        refused_writes: Vec::new(),
+        refused_writes_left_out: 0,
         host_files_left: None,
     };
     assert_eq!(send(&daemon, &unmount(DISCARD)).await, ended);

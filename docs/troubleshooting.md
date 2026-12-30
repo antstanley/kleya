@@ -486,11 +486,28 @@ The disk that holds the Space's local store is full, even without the [chunk cac
 
 Remove files in the Space, or free space elsewhere on the disk. The Space keeps 32 MiB of the disk so that files can be removed even if another program has filled it. If removing fails too, that has been used up, so free some space elsewhere first. The Space goes on without being mounted again.
 
+### `lack something that programs have written` (exit `74`)
+
+A program wrote to a file in a Space, and Kleya could not take the data. The system had already told the program that the write was fine, so the program may not know. `kleya space ws flush`, `ws release`, `unmount` and `quarantine restore` name the files with the reason, and fail once for them. The next run succeeds, although the files still lack the data.
+
+| Reason | What to do |
+|---|---|
+| `no room on the disk` | [Free some space](#no-space-left-on-device-inside-a-space) |
+| `read-only here` | This host may not change the file. See the state of its workspace in `kleya space status` |
+| `larger than a file can be` | A file in a Space can have at most 16 GiB |
+| `its content could not be read or stored` | The bucket did not answer in time, or the local store has failed. See `kleya space status` |
+
+Look at each file, and write it again: save it once more, or repeat the build or download. Then repeat the command. If you do not need the file, delete it. `kleya space status` lists it as one that `may lack` something until it is deleted, replaced or emptied, or the Space is unmounted. On a Node that Kleya has launched, `journalctl -u kleya-spaced@<SPACE>` has a line for each file, also after the Space has ended. On your own machine there is no such log.
+
+A flush or release of one workspace does not fail for a file of another. It names that file on stderr.
+
+If the message says that `the system reports a write that was refused and that kleya-spaced has not seen`, no file is known. Compare the files that were written last with what you expect.
+
 ### Every write to a Space fails with `Input/output error`
 
 The disk with the Space's local store has reported an error while Kleya synced it. From then on Kleya cannot know what is on the disk, so it takes no more changes and calls nothing stored. Files stay readable, but edits that are not in the bucket yet are not uploaded either. `kleya space status` shows the workspaces as `failing`, and like the log of `kleya-spaced` says `the local store could not be synced`, with the reason.
 
-Check the disk first. Then unmount the Space with `kleya space unmount work --offline`, and mount it again. If the command says that the Space has refused some of what programs have written, that part is lost: repeat the command. Everything that was synced before the error is there. Compare the files that you changed last.
+Check the disk first. Then unmount the Space with `kleya space unmount work --offline`, and mount it again. Everything that was synced before the error is there. Compare the files that you changed last.
 
 ### `the mountpoint is busy`
 

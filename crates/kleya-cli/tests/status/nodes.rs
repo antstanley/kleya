@@ -1,6 +1,7 @@
 //! What scripted Nodes say, and what becomes of it.
 
 use super::*;
+use space_core::model::{RefusedWrite, RefusedWriteReason};
 use std::sync::Mutex;
 
 /// `dev` has a Space that ends soon, `dev-2` is well, and `dev-3` does not answer.
@@ -275,6 +276,10 @@ async fn a_node_cannot_forge_lines_or_hide_behind_a_broken_answer() {
             "{space}"
         );
     }
+    // Only the number of the files, and where to see their names.
+    let refused = "1 file may lack something that programs have written, which was refused. '";
+    let is_refused = |line: &&str| line.contains(refused) && line.contains("kleya space status");
+    assert_eq!(out.stdout.lines().filter(is_refused).count(), 1, "{out:?}");
     for problem in items[0]["problems"].as_array().unwrap() {
         assert!(
             problem["text"].as_str().unwrap().chars().count() < 600,
@@ -291,6 +296,7 @@ fn hostile_space() -> SpaceIpcResponse {
         durability: Some(durability),
         stuck_mount,
         lost_writes,
+        refused_writes,
         ..
     } = &mut status
     {
@@ -301,6 +307,14 @@ fn hostile_space() -> SpaceIpcResponse {
         durability.shared.last_error = Some(text.clone());
         *stuck_mount = Some(text.clone());
         *lost_writes = Some(text);
+        *refused_writes = vec![RefusedWrite {
+            path: format!("ws/main/{HOSTILE}"),
+            workspace: None,
+            reason: RefusedWriteReason::Failed,
+            count: 1,
+            first_at: 1,
+            last_at: 1,
+        }];
     }
     status
 }
