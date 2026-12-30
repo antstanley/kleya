@@ -7,8 +7,9 @@ use crate::library::{
     literal::{self, PLUGIN_ROOT},
     names::{HarnessId, LibraryServerName, LibraryVariable},
     server::{split_plugin_cwd, Setting, Transport},
+    Library,
 };
-use kleya_core::{Blake3Digest, Result};
+use kleya_core::{Blake3Digest, Result, SecretName};
 use std::collections::BTreeMap;
 
 /// Runs the script of the launcher.
@@ -30,6 +31,74 @@ pub(super) enum Resolved {
         /// The variable for the whole value of each header with a credential.
         credentials: BTreeMap<String, LibraryVariable>,
     },
+}
+
+/// A server with a program, before a harness or `kleya` starts it.
+struct Plain {
+    command: String,
+    args: Vec<String>,
+    /// Literal values only.
+    env: BTreeMap<String, String>,
+    /// None for the directory of whoever starts it.
+    directory: Option<String>,
+}
+
+/// A program that `kleya library start-server` starts for a harness.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Program {
+    /// Name on the `PATH`, or an absolute path.
+    pub command: String,
+    /// Arguments.
+    pub args: Vec<String>,
+    /// Variables with public values.
+    pub env: BTreeMap<String, String>,
+    /// Variables that get a secret.
+    pub secrets: Vec<ProgramSecret>,
+    /// Its working directory, if its definition or its plugin gives it one.
+    pub directory: Option<String>,
+}
+
+/// A variable of a program that gets a secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramSecret {
+    /// The variable that the program reads.
+    pub name: String,
+    /// The secret.
+    pub secret: SecretName,
+    /// The variable that has the value in the environment of a harness, if one has it.
+    pub variable: LibraryVariable,
+}
+
+/// What starts the server `name` with stored secrets. None if it is not in the Library, or if
+/// a harness reaches it through a URL.
+///
+/// # Errors
+///
+/// Returns [`kleya_core::Error::ConfigInvalid`] if the server cannot be expressed.
+pub fn program_of(
+    library: &Library,
+    name: &LibraryServerName,
+    paths: &NodePaths,
+) -> Result<Option<Program>> {
+    let Some(entry) = library.index().servers.get(name) else {
+        return Ok(None);
+    };
+    let Some(plain) = plain(entry, library.digest(), paths)? else {
+        return Ok(None);
+    };
+    let credentials = entry.server.credentials(name)?;
+    let secrets = credentials.into_iter().map(|one| ProgramSecret {
+        name: one.name.to_owned(),
+        secret: one.source.credential.clone(),
+        variable: one.variable,
+    });
+    Ok(Some(Program {
+        command: plain.command,
+        args: plain.args,
+        env: plain.env,
+        secrets: secrets.collect(),
+        directory: plain.directory,
+    }))
 }
 
 /// Directories of the plugin that a server comes from.
@@ -54,56 +123,73 @@ pub(super) fn resolve(
     paths: &NodePaths,
 ) -> Result<Resolved> {
     let credentials = entry.server.credentials(name)?;
-    match &entry.server.transport {
-        Transport::Http { url, headers, .. } => Ok(Resolved::Http {
+    if let Transport::Http { url, headers, .. } = &entry.server.transport {
+        return Ok(Resolved::Http {
             url: url.clone(),
             headers: literals(headers.iter().map(|(name, value)| (name.as_str(), value))),
             credentials: credentials
                 .into_iter()
                 .map(|c| (c.name.to_owned(), c.variable))
                 .collect(),
-        }),
-        Transport::Stdio {
-            command,
-            args,
-            env,
-            cwd,
-            ..
-        } => {
-            let plugin = entry.plugin.as_ref().map(|label| PluginPaths {
-                root: format!("{}/plugins/{label}", paths.contents(digest)),
-                data: paths.plugin_data(label),
-            });
-            let mut env = literals(env.iter().map(|(name, value)| (name.as_str(), value)));
-            let mut args = args.clone();
-            let mut command = command.clone();
-            let mut directory = cwd.as_ref().map(|cwd| format!("{}/{cwd}", paths.home));
-            if let Some(plugin) = &plugin {
-                args = args.iter().map(|arg| plugin.expand(arg)).collect();
-                for value in env.values_mut() {
-                    *value = plugin.expand(value);
-                }
-                env.insert("PLUGIN_ROOT".into(), plugin.root.clone());
-                env.insert("PLUGIN_DATA".into(), plugin.data.clone());
-                if let Some(file) = command.strip_prefix("./") {
-                    command = format!("{}/{file}", plugin.root);
-                }
-                directory = Some(plugin_directory(plugin, cwd.as_deref())?);
-            }
-            let secrets: Vec<_> = credentials.iter().map(|c| (c.name, &c.variable)).collect();
-            let has_prefix = harness == HarnessId::Omp && !env.is_empty();
-            if !secrets.is_empty() || directory.is_some() || has_prefix {
-                args = launch(&secrets, directory, command, args);
-                command = SHELL.into();
-            }
-            Ok(Resolved::Stdio {
-                command,
-                args,
-                env,
-                variables: credentials.into_iter().map(|c| c.variable).collect(),
-            })
-        }
+        });
     }
+    let plain = plain(entry, digest, paths)?;
+    let plain = plain.ok_or_else(|| config_invalid("a server has neither a command nor a url"))?;
+    let Plain {
+        mut command,
+        mut args,
+        env,
+        directory,
+    } = plain;
+    let secrets: Vec<_> = credentials.iter().map(|c| (c.name, &c.variable)).collect();
+    let has_prefix = harness == HarnessId::Omp && !env.is_empty();
+    if !secrets.is_empty() || directory.is_some() || has_prefix {
+        args = launch(&secrets, directory, command, args);
+        command = SHELL.into();
+    }
+    Ok(Resolved::Stdio {
+        command,
+        args,
+        env,
+        variables: credentials.into_iter().map(|c| c.variable).collect(),
+    })
+}
+
+/// The program of a server with the absolute paths of this machine, or none if it has a URL.
+fn plain(entry: &IndexedServer, digest: &Blake3Digest, paths: &NodePaths) -> Result<Option<Plain>> {
+    let Transport::Stdio {
+        command,
+        args,
+        env,
+        cwd,
+        ..
+    } = &entry.server.transport
+    else {
+        return Ok(None);
+    };
+    let mut plain = Plain {
+        command: command.clone(),
+        args: args.clone(),
+        env: literals(env.iter().map(|(name, value)| (name.as_str(), value))),
+        directory: cwd.as_ref().map(|cwd| format!("{}/{cwd}", paths.home)),
+    };
+    if let Some(label) = &entry.plugin {
+        let plugin = PluginPaths {
+            root: format!("{}/plugins/{label}", paths.contents(digest)),
+            data: paths.plugin_data(label),
+        };
+        plain.args = args.iter().map(|arg| plugin.expand(arg)).collect();
+        for value in plain.env.values_mut() {
+            *value = plugin.expand(value);
+        }
+        if let Some(file) = command.strip_prefix("./") {
+            plain.command = format!("{}/{file}", plugin.root);
+        }
+        plain.directory = Some(plugin_directory(&plugin, cwd.as_deref())?);
+        plain.env.insert("PLUGIN_ROOT".into(), plugin.root);
+        plain.env.insert("PLUGIN_DATA".into(), plugin.data);
+    }
+    Ok(Some(plain))
 }
 
 fn literals<'a>(

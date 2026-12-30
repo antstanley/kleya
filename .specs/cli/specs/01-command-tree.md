@@ -1,6 +1,6 @@
 # 01 — Unified Command Tree and Stream Rules
 
-**Status:** Draft · **Date:** 2026-12-27 · **Owner:** Ant Stanley · **Scope:** cli
+**Status:** Draft · **Date:** 2026-12-30 · **Owner:** Ant Stanley · **Scope:** cli
 
 Every operator and agent workflow enters through `kleya` ([`crates/kleya-cli/src/clap_args.rs`](../../../crates/kleya-cli/src/clap_args.rs)). Commands are partitioned by whether they require a compute provider plugin so Spaces-only and bare-metal workflows never fail on absent cloud plugins.
 
@@ -21,7 +21,7 @@ Every operator and agent workflow enters through `kleya` ([`crates/kleya-cli/src
 | **Node revocation** | `kleya node revoke HANDLE [--spaces] [--json]` | Only if cloud lookup | Local `kleyad`; the Node is told if it can be reached. Ending its access to Spaces also needs `kleya-spaced`, the root key and the bucket of each |
 | **Spaces (local)** | `kleya space init\|mount\|unmount\|status\|store\|ws\|quarantine\|scratch\|artifact\|creds\|verify-commit\|sign-commit\|exec\|gc\|recover\|members\|revoke\|rotate-keys\|daemon` | No | Local `kleya-spaced` (+ `kleyad` when mounted or copied) |
 | **Spaces (remote attach)** | `kleya space attach SPACE --node HANDLE (--ws WS... \| --shared-write [--ws WS]) [--mountpoint PATH \| --no-mount]` | Only if cloud lookup | Local `kleyad` + `kleya-spaced` with bucket access, remote `kleyad` + `kleya-spaced` |
-| **Library (local)** | `kleya library check\|use\|run`, `kleya library status --here` | No | None |
+| **Library (local)** | `kleya library check\|use\|run\|start-server`, `kleya library status --here` | No | None |
 | **Library (Nodes)** | `kleya library attach\|detach\|status` | Only if cloud lookup | Local `kleyad` + remote `kleyad` + `kleya-noded`. `status` needs none of them if no Node is paired |
 | **Self-update** | `kleya update [--check] [--yes] [--version V] [--pre] [--json]` | No | None (stops idle `kleyad`) |
 | **Stored secrets** | `kleya creds store\|remove\|approve\|status` | No | None |
@@ -245,7 +245,7 @@ kleya library creds sync <LIBRARY> --node HANDLE [--ttl-hours HOURS]
 kleya library creds revoke --node HANDLE
 ```
 
-`<LIBRARY>` is the name of a [Library](../../changes/2026-12-26-node_library.md#specsnodesspecs06-librarymd-add-new-page) in `~/.config/kleya/libraries/`, or a path that contains a `/`. `--node` is given once for each Node.
+`<LIBRARY>` is the name of a [Library](../../nodes/specs/06-library.md) in `~/.config/kleya/libraries/`, or a path that contains a `/`. `--node` is given once for each Node.
 
 | Command | Effect |
 |---|---|
@@ -273,6 +273,7 @@ If credentials are still needed, stderr of `attach` names the `creds sync` comma
 | `creds sync`: the Node has none or another version of the Library, a name has no source, a value cannot go where the Library puts it, or `--ttl-hours` is out of range | `2` |
 | `creds sync`: declined or interrupted at the question, or no terminal to ask at and no [approval](../../11-credentials-and-sso.md#approval-for-mcp-servers) for all of it | `10` |
 | A Node did not answer, or a write failed there. `creds`: the Node did not take or wipe the credentials | `74` |
+| `use`, `run`: a question about secrets was declined, or could not be asked. Nothing is changed, and no program is started | `10` |
 | `use`: another command changes the set, or a write failed and the earlier state is back | `74` |
 
 If the `mcp.json` of Kiro is not strict JSON, because of a comment, a trailing comma or a byte order mark, one engine of Kiro ignores all of it and starts none of its servers. The harness has another engine that reads it, so this is neither a conflict nor a part of the state or the exit code. The report names the file in `loose_files`. In a project, where the whole file is that of Kleya, it is `modified` as well, and only `status` warns. Otherwise `attach`, `use`, `status` and a launch with a Library warn on stderr, with the file and what to do.
@@ -280,6 +281,8 @@ If the `mcp.json` of Kiro is not strict JSON, because of a comment, a trailing c
 If Nodes end differently, the first of `74`, `2` and `1` that occurred is the exit code. SIGINT starts no further Node and exits with `130`. With `--json`, stdout then has the Nodes that were done before, if there are any. A Node that has the whole bundle completes the change on its own, and `status` shows the result.
 
 `kleya library run` returns the status of the harness. If a harness or Library is refused, it exits `2` and starts nothing.
+
+`kleya library start-server <SET> <SERVER>` is for the entries that `use` and `run` write, and `--help` does not list it. It replaces itself with the [server](04-local-library.md#credentials-for-mcp-servers). If it cannot, it exits `2`, or `10` if macOS would have to ask, and stdout stays empty.
 
 ---
 

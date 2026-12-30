@@ -1,6 +1,6 @@
 # 02 — CLI Surface
 
-**Status:** Draft · **Date:** 2026-12-27 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-30 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 The CLI is a `clap` derive tree rooted at [`clap_args::Cli`](../crates/kleya-cli/src/clap_args.rs). `main.rs` parses argv, constructs the Tokio runtime, installs the SIGINT handler, and hands a parsed `Cli` to `dispatch::run`. See [`cli/specs/01-command-tree.md`](cli/specs/01-command-tree.md) for the complete per-package command matrix.
 
@@ -116,7 +116,7 @@ kleya completions <shell>
   kleya node apply HANDLE FILE [--preset NAME[=VARIABLE]]...
   kleya space creds sync NAME --preset NAME[=VARIABLE]... [--ttl-hours HOURS] [--persist-s3] [--node HANDLE]
   ```
-- `kleya library` checks a [Library](changes/2026-12-26-node_library.md#specsnodesspecs06-librarymd-add-new-page) of skills, MCP servers and plugins, uses it [on this machine](cli/specs/04-local-library.md) or in one project, attaches it to paired Nodes, compares and removes it, and sends the credentials of its servers. See [Library](cli/specs/01-command-tree.md#library).
+- `kleya library` checks a [Library](nodes/specs/06-library.md) of skills, MCP servers and plugins, uses it [on this machine](cli/specs/04-local-library.md) or in one project, attaches it to paired Nodes, compares and removes it, and sends the credentials of its servers. See [Library](cli/specs/01-command-tree.md#library).
 - `kleya launch` attaches the Library of `--library`, or else `default_library`. `--no-library` attaches none. If the Library needs credentials, stderr names the `kleya library creds sync` command. See [Library of a launch](06-launch-and-connect.md#library-of-a-launch).
 
 ### `kleya update` (alias `upgrade`)
@@ -176,7 +176,7 @@ SIGINT during `kleya library attach` or `detach` ends the wait and exits `130`. 
 
 `kleya library creds sync` exits `10` after SIGINT at a question, and nothing was sent. While it or `creds revoke` waits for the Node, SIGINT exits `130`. If `sync` has begun to send, the Node can have the credentials. stderr then says so and names the command that wipes them there.
 
-SIGINT during `kleya library use` changes nothing if no file was written yet, and ends the search of a history. Otherwise the change is completed first. Both exit `130`.
+SIGINT during `kleya library use` changes nothing if no file was written yet, and ends the search of a history or a question about secrets. Otherwise the change is completed first. Both exit `130`.
 
 SIGINT at the first question of `kleya terminate` declines it (`10`). At the second question, or while the Spaces unmount, it ends the command with `130` and the Node is not terminated.
 

@@ -7,7 +7,13 @@ const STATE: &str = "/home/dev/.config/kleya/in-use/run/0";
 
 fn run(harness: HarnessId, with_skills: bool) -> Result<RenderedRun> {
     let paths = NodePaths::new("/home/dev", STATE).unwrap();
-    render_run(&everything(), &paths, harness, with_skills)
+    render_run(
+        &everything(),
+        &paths,
+        harness,
+        with_skills,
+        &Receivers::default(),
+    )
 }
 
 fn library(manifest: Value, sources: LibrarySources) -> Library {
@@ -82,7 +88,13 @@ fn a_harness_that_would_get_less_than_expected_is_refused() {
         .insert(LibraryLabel::new("s").unwrap(), skill);
     let library = library(manifest, sources);
     let answer = |harness, with_skills| {
-        let run = render_run(&library, &paths, harness, with_skills);
+        let run = render_run(
+            &library,
+            &paths,
+            harness,
+            with_skills,
+            &Receivers::default(),
+        );
         run.map_err(|error| error.to_string())
     };
     assert!(answer(ClaudeCode, true).is_ok());
@@ -113,7 +125,14 @@ fn an_argument_of_codex_is_one_line_with_the_same_value() {
     });
     let library = library(manifest, LibrarySources::default());
     let paths = NodePaths::new("/home/dev", STATE).unwrap();
-    let run = render_run(&library, &paths, HarnessId::Codex, true).unwrap();
+    let run = render_run(
+        &library,
+        &paths,
+        HarnessId::Codex,
+        true,
+        &Receivers::default(),
+    )
+    .unwrap();
     assert_eq!(run.args.len(), 4);
     assert_eq!(run.merged.len(), 2);
     for (pair, (name, entry)) in run.args.chunks(2).zip(&run.merged) {

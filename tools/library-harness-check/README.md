@@ -2,7 +2,7 @@
 
 `node-core::library::harness` writes what each coding harness reads: skills and MCP servers. Snapshots show that this output has not changed. Only the harness itself shows that it understands it. This check attaches a Library to a home directory that already has settings, starts real harnesses there and compares what two recording MCP servers got with what the Library defines, among them values with quotes, `$(…)` and backquotes. At the end it removes the Library, and the settings must be there as before.
 
-Run it by hand on a throwaway Linux host, or on macOS, after a change to an adapter, to `launcher.rs` or to the merge of configuration files, and record the versions and results in the [Library specification](../../.specs/changes/2026-12-26-node_library.md#check-with-real-harnesses). CI does not run it, because it would have to download the harnesses.
+Run it by hand on a throwaway Linux host, or on macOS, after a change to an adapter, to `launcher.rs` or to the merge of configuration files, and record the versions and results in the [Library specification](../../.specs/nodes/specs/06-library.md#check-with-real-harnesses). CI does not run it, because it would have to download the harnesses.
 
 ## Run it
 
@@ -40,7 +40,22 @@ python3 tools/library-harness-check/check.py \
   claude-code="$(command -v claude)" codex="$CHECK/codex/node_modules/.bin/codex"
 ```
 
-The servers get literals only, because `run` leaves out one that needs a credential, which is a point too. `keeps its files without kleya` kills `kleya` beside the harness: the harness must keep the lock of its files until it ends. This point fails if a new version of a harness closes what it inherits. `opencode-2` must be refused. Record the results in the [change](../../.specs/changes/2026-12-27-library_use.md#what-was-measured).
+The servers get literals only, because no secret is stored here, and `run` leaves out a server whose secret is missing, which is a point too. `keeps its files without kleya` kills `kleya` beside the harness: the harness must keep the lock of its files until it ends. This point fails if a new version of a harness closes what it inherits. `opencode-2` must be refused. Record the results in the [change](../../.specs/changes/merged/2026-12-27-library_use.md#what-was-measured).
+
+## Check secrets on this machine
+
+`credentials.py` stores a secret in a home directory of its own and starts each harness three times: with a Library for the user, with one for a project, and with `kleya library run`. It answers the questions of `kleya` on a terminal, so nobody has to sit there. It takes `claude-code`, `codex` and `opencode-1`, needs no login, and runs only on Linux:
+
+```sh
+cargo build -p kleya-cli
+python3 tools/library-harness-check/credentials.py \
+  --kleya "${CARGO_TARGET_DIR:-target}/debug/kleya" \
+  --path "$(dirname "$(command -v node)")" \
+  --work "$CHECK/credentials" \
+  claude-code="$(command -v claude)" codex="$(command -v codex)"
+```
+
+The project has a program with the name of the server, also in `node_modules/.bin`, which stands first in `PATH`. It must not be started. At the end the script looks for the secret in every file and in the arguments of every process. Record the results in the [specification](../../.specs/cli/specs/04-local-library.md#check-with-real-harnesses).
 
 ## Pinned versions
 
@@ -105,7 +120,7 @@ Every point must be `ok`. If `configuration is read` says that nobody is logged 
 
 This way has been tried only with a stand-in for Kiro, not with a key.
 
-Record the results in the [Library specification](../../.specs/changes/2026-12-27-library_harnesses.md#check-with-real-harnesses).
+Record the results in the [Library specification](../../.specs/nodes/specs/06-library.md#check-with-real-harnesses).
 
 ### OMP 19.8.14
 
@@ -130,6 +145,7 @@ Every point must be `ok`: `omp read mcp://` lists the resources of all servers, 
 | `check.py` | Writes the Library, prepares one home directory for each harness, starts it and compares |
 | `kiro.py` | The points that only Kiro CLI has, and its sessions over ACP |
 | `one_process.py` | The points of `--run` |
+| `credentials.py` | Secrets for servers on this machine, with a script of its own |
 | `test_check.py` | Tests of the script itself with a stand-in for Kiro. Run `python3 tools/library-harness-check/test_check.py` after a change to it. CI does not |
 | `server.py` | MCP server over stdio and Streamable HTTP that records how it is started and called |
 | [`attach_library.rs`](../../crates/kleya-cli/examples/attach_library.rs) | Attaches a Library to a home directory with the store that `kleya-noded` uses, or removes it |
