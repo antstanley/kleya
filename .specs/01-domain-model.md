@@ -1,6 +1,6 @@
 # 01 — Domain Model
 
-**Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-30 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 `kleya-core::model` holds shared workspace domain identifiers and primitives. Constructors validate identifiers at parse time. Component-specific domain models live in [`core/specs/01-identity-and-enrollment.md`](core/specs/01-identity-and-enrollment.md), [`nodes/specs/00-overview.md`](nodes/specs/00-overview.md), and [`spaces/specs/01-domain-model.md`](spaces/specs/01-domain-model.md).
 
@@ -30,6 +30,7 @@ See [`canonical-types.schema.json`](canonical-types.schema.json) for the JSON Sc
 | `CapabilityName` | `^[a-z][a-z0-9-]{0,31}$` | 32 | [model/primitives.rs](../crates/kleya-core/src/model/primitives.rs) |
 | `PluginName` | `^[a-z][a-z0-9-]{0,31}$` | 32 | [model/primitives.rs](../crates/kleya-core/src/model/primitives.rs) |
 | `SecretName` | `^[a-z][a-z0-9-]{0,31}$` | 32 | [model/primitives.rs](../crates/kleya-core/src/model/primitives.rs) |
+| `LibraryName` | `^[a-z][a-z0-9-]{0,31}$`, not `kleya-library` | 32 | [model/primitives.rs](../crates/kleya-core/src/model/primitives.rs) |
 | `SecretVariable` | See [Stored secrets](11-credentials-and-sso.md#stored-secrets) | `SECRET_VARIABLE_BYTES_MAX = 128` | [secrets.rs](../crates/kleya-core/src/secrets.rs) |
 | `AlpnName` | `^kleya/(core\|node\|space\|cap/[a-z][a-z0-9-]{0,31})/[1-9][0-9]*$` | `ALPN_BYTES_MAX = 64` | [model/primitives.rs](../crates/kleya-core/src/model/primitives.rs) |
 | `IpcVersion` | integer `>= 1` | `u32` | [model/primitives.rs](../crates/kleya-core/src/model/primitives.rs) |

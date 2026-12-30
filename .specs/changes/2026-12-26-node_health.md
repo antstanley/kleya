@@ -202,7 +202,7 @@ Becomes:
 
 ### `.specs/nodes/specs/01-protocol-and-readiness.md` → Control socket (Modify)
 
-This section is added by [Start an agent on a Node in one step](2026-12-26-node_agents.md) and [Library](2026-12-26-node_library.md). Current text there:
+This section is added by [Start an agent on a Node in one step](2026-12-26-node_agents.md) and [Library](merged/2026-12-26-node_library.md). Current text there:
 
 > `health` returns the revision.
 
@@ -407,7 +407,7 @@ In [`spaces/specs/canonical-types.schema.json`](../spaces/specs/canonical-types.
 2. Fold the Type changes into the four schemas. Those of pull request 2 are there already.
 3. Set the status here to `Merged`, move this file to `merged/`, adjust its links, and update `.specs/README.md`.
 
-- **Control socket.** The section and the types `NodeControlRequest` and `NodeControlReply` come from [Start an agent on a Node in one step](2026-12-26-node_agents.md) or [Library](2026-12-26-node_library.md). If pull request 3 is first, it brings the section with `health` alone.
+- **Control socket.** The section and the types `NodeControlRequest` and `NodeControlReply` come from [Start an agent on a Node in one step](2026-12-26-node_agents.md) or [Library](merged/2026-12-26-node_library.md). If pull request 3 is first, it brings the section with `health` alone.
 - **Exit code `77` and the limit of a session** come from [Keep a lack of memory inside one session](2026-12-26-node_session_limits.md). Nothing here depends on them.
 - **`NODES_ASKED_AT_ONCE` and `NODES_ASKED_SECONDS`** are also used by `kleya task list` of [Let agents on a Node go on without the caller](2026-12-26-node_agent_jobs.md), which needs pull request 1 from here.
 - **[Say what a launch waits for](2026-12-26-launch_progress.md)** gives the reasons for `not-ready`, `NODE_WAIT_HINT_SECONDS` and the answer `no-answer`. It also names paired Nodes that `kleya list` does not show; that stays. All of this is on `main`, and pull request 2 uses it.

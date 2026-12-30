@@ -539,7 +539,7 @@ In [`core/specs/canonical-types.schema.json`](../core/specs/canonical-types.sche
 - **After** [Keep a lack of memory inside one session](2026-12-26-node_session_limits.md), whose slice, helper and `MemoryShortage` this uses. Pull requests 2 to 4 of that spec have to be there first, or the options and fields for memory are left out until they are.
 - **After** [Start an agent on a Node in one step](2026-12-26-node_agents.md) for pull request 3. That spec owns the presets, approvals and the author. This one adds only a request that uses them.
 - **After** pull request 1 of [See the state of all Nodes at once](2026-12-26-node_health.md). Until each Node has its own lock in `kleyad`, one Node that does not answer uses up the time of the others in `kleya task list`. Whichever of the two is first brings `NODES_ASKED_AT_ONCE` and `NODES_ASKED_SECONDS`.
-- [Library](2026-12-26-node_library.md) adds `06-library.md`, stream role 9 and variables for programs. Tasks add no role, and get those variables like `run`.
+- [Library](merged/2026-12-26-node_library.md) adds `06-library.md`, stream role 9 and variables for programs. Tasks add no role, and get those variables like `run`.
 - [More AWS compute backends](2026-12-26-aws_compute_backends.md): Nodes without systemd start the supervisor themselves. The end of a container ends its tasks, like a terminated Node.
 
 ---

@@ -39,7 +39,6 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 ### Proposed
 
 - [Recognise the end of the first boot](changes/2026-12-26-first_boot_readiness.md)
-- [Attach a Library of skills, MCP servers and plugins to Nodes](changes/2026-12-26-node_library.md)
 - [AWS resource setup and teardown](changes/2026-12-26-aws_resource_setup.md)
 - [More AWS compute backends for Nodes](changes/2026-12-26-aws_compute_backends.md)
 - [Keep installed packages and build files outside the mount](changes/2026-12-26-packages_outside_the_mount.md)
@@ -54,11 +53,12 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 - [Let agents on a Node go on without the caller](changes/2026-12-26-node_agent_jobs.md)
 - [See the state of all Nodes at once](changes/2026-12-26-node_health.md)
 - [Serve OMP and Kiro from a Library, and complete Antigravity](changes/2026-12-27-library_harnesses.md)
-- [Use a Library on the operator's own machine and in one project](changes/2026-12-27-library_use.md)
 - [Make `jj` safe and complete in a Space](changes/2026-12-27-jj_first_class.md)
 
 ### Merged
 
+- [Use a Library on the operator's own machine and in one project](changes/merged/2026-12-27-library_use.md)
+- [Attach a Library of skills, MCP servers and plugins to Nodes](changes/merged/2026-12-26-node_library.md)
 - [Say how to begin in an empty workspace, and make its worktree](changes/merged/2026-12-29-space_begin.md)
 - [Check with a logged-in Kiro CLI that it understands a Library](changes/merged/2026-12-28-library_kiro_checks.md)
 - [New Nodes get Node.js from mise](changes/merged/2026-12-28-node_mise.md)

@@ -987,7 +987,7 @@ Each is a proposal of its own. Of `node_agents`, `exec` that starts in the works
 | [`space_command_output`](2026-12-26-space_command_output.md) | Changes the output of `attach` and `status`, which get a line for the copy |
 | [`spaces_cache`](2026-12-26-spaces_cache.md) | Adds `07-build-cache.md`, hence the number 08 here. Its directory lies outside the mount and works beside a copy. It holds only compiled results. `SCCACHE_BASEDIRS` then has the path of the copy in place of the mountpoint |
 | [`packages_outside_the_mount`](2026-12-26-packages_outside_the_mount.md) | Adds `09-host-files.md`. Its settings for pnpm, uv and Cargo are not used on a copy, which is on the local disk already, so `exec` neither creates a directory nor sets their variables there |
-| [`node_library`](2026-12-26-node_library.md) | None in the design. It refuses a Library inside a mounted Space, and has to treat a copy the same way |
+| [`node_library`](merged/2026-12-26-node_library.md) | None in the design. It refuses a Library inside a mounted Space, and has to treat a copy the same way |
 
 ---
 
