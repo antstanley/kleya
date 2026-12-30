@@ -17,9 +17,10 @@ use space_nfs::{
 use std::{
     collections::HashMap,
     fmt, fs,
-    io::{ErrorKind, Read as _},
+    io::{ErrorKind, Read as _, Write as _},
+    os::unix::process::CommandExt as _,
     path::{Path, PathBuf},
-    process::{Output, Stdio},
+    process::{Child, Output, Stdio},
     sync::{
         atomic::{AtomicU64, Ordering},
         mpsc::{self, RecvTimeoutError},
@@ -37,6 +38,28 @@ const TEST_LIMIT: Duration = Duration::from_secs(240);
 pub const FORCE_LIMIT: Duration = Duration::from_secs(30);
 /// Time for a failed test to end by itself.
 const FAILED_TEST_LIMIT: Duration = Duration::from_secs(10);
+/// Ends the mount at `$1` if this process is killed, for example by nextest after its limit.
+/// Whoever looks at a mount without a server waits for ever.
+///
+/// The test says `done` when it needs nobody. Otherwise its end closes the pipe. Other processes of
+/// the test may go on with the mount or make another one there, so this waits until none of its
+/// group is left. The mountpoint is in a folder that the test has made, so nobody else has one there.
+const WATCH: &str = r#"
+group=$(ps -o pgid= -p "$PPID" | tr -d ' ')
+read -r _ && exit 0
+[ "${group:-0}" -gt 1 ] || exit 0
+seconds=3600
+while kill -0 -- "-$group" 2> /dev/null; do
+    [ "$seconds" -gt 0 ] || exit 0
+    seconds=$((seconds - 1))
+    sleep 1
+done
+[ -e /proc/self/mountinfo ] || exec /sbin/umount -f "$1"
+device=$(awk -v at="$1" '$5 == at { print $3 }' /proc/self/mountinfo | tail -n 1)
+[ -n "$device" ] || exit 0
+sudo -n sh -c 'echo 1 > "$1"' sh "/sys/fs/nfs/$device/shutdown"
+exec sudo -n umount -f -l "$1"
+"#;
 /// Error of a file whose server says that it is gone.
 #[cfg(target_os = "macos")]
 pub const ESTALE: i32 = 70;
@@ -116,13 +139,25 @@ pub fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// Forces the unmount when a test ends, and ends the process if the test takes too long.
+/// Start [`WATCH`] in a process group of its own, so that it outlives the one of the test.
+fn watch(mountpoint: &Path) -> Child {
+    let mut command = std::process::Command::new("sh");
+    command.args(["-c", WATCH, "sh"]).arg(mountpoint);
+    command.current_dir("/").process_group(0);
+    // Nextest waits for whoever has the output of a test.
+    command.stdout(Stdio::null()).stderr(Stdio::null());
+    command.stdin(Stdio::piped()).spawn().unwrap()
+}
+
+/// Forces the unmount when a test ends, and ends the process if the test takes too long. If the
+/// process is killed, a watcher does it.
 ///
 /// A process that waits for a server which is gone cannot be left to end by itself.
 pub struct MountGuard {
     mountpoint: PathBuf,
     /// The watching thread stops once this is dropped.
     finished: Option<mpsc::Sender<()>>,
+    watcher: Child,
 }
 
 impl MountGuard {
@@ -146,6 +181,7 @@ impl MountGuard {
         Self {
             mountpoint: mountpoint.to_path_buf(),
             finished: Some(finished),
+            watcher: watch(mountpoint),
         }
     }
 }
@@ -168,6 +204,10 @@ impl Drop for MountGuard {
             return;
         }
         force_unmount(&self.mountpoint);
+        let mut watched = self.watcher.stdin.take().unwrap();
+        if watched.write_all(b"done\n").is_ok() {
+            let _ = self.watcher.wait();
+        }
     }
 }
 

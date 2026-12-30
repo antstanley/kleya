@@ -12,6 +12,10 @@
 
 mod support;
 
+use nix::{
+    sys::signal::{killpg, Signal},
+    unistd::Pid,
+};
 use space_core::model::{SpaceName, WorkspaceName};
 #[cfg(target_os = "linux")]
 use space_nfs::proto::NfsStat3;
@@ -24,6 +28,7 @@ use space_nfs::{
 use std::os::unix::fs::PermissionsExt;
 use std::{
     fs,
+    os::unix::process::CommandExt as _,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::Arc,
@@ -418,4 +423,59 @@ async fn an_error_of_a_dead_mount_does_not_reach_the_next_one_on_its_port() {
     }
     unmount(&new.mountpoint).await;
     new.server.shutdown().await;
+}
+
+/// Where the test below says which mount it has made.
+const KILLED_AT: &str = "KLEYA_TEST_KILLED_AT";
+
+/// Nextest kills a test that takes too long, and every process that this has started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_mount_of_a_killed_test_is_ended_once_all_its_processes_are_gone() {
+    if !can_run() {
+        return;
+    }
+    let dir = private_dir();
+    let said = dir.path().join("mountpoint");
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args(["--exact", "is_killed_while_mounted", "--ignored"]);
+    command.env(KILLED_AT, &said).env("TMPDIR", dir.path());
+    let mut test = command.process_group(0).spawn().unwrap();
+    let group = Pid::from_raw(i32::try_from(test.id()).unwrap());
+    let started = Instant::now();
+    let mountpoint = loop {
+        assert!(started.elapsed() < PATIENCE, "nothing was mounted");
+        assert!(test.try_wait().unwrap().is_none(), "it has ended");
+        match fs::read_to_string(&said) {
+            Ok(at) if at.ends_with('\n') => break PathBuf::from(at.trim_end()),
+            _ => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+    };
+    let _guard = MountGuard::new(&mountpoint);
+    let name = SpaceName::new(NAME).unwrap();
+
+    // Another process of the test may still need the mount.
+    test.kill().unwrap();
+    test.wait().unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(is_space_left_mounted(&name, &mountpoint).await);
+
+    killpg(group, Signal::SIGKILL).unwrap();
+    let started = Instant::now();
+    while is_space_left_mounted(&name, &mountpoint).await {
+        assert!(started.elapsed() < PATIENCE, "the mount is left behind");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "another test runs it, and kills it"]
+async fn is_killed_while_mounted() {
+    let Some(said) = std::env::var_os(KILLED_AT) else {
+        return;
+    };
+    let served = Served::start().await;
+    served.mount(served.server.address()).await;
+    let _other = Command::new("sleep").arg("100").spawn().unwrap();
+    fs::write(said, format!("{}\n", served.mountpoint.display())).unwrap();
+    tokio::time::sleep(PATIENCE).await;
 }
