@@ -29,7 +29,7 @@ use change::Disk;
 use contents::{Contents, Stored};
 use home::Home;
 use items::{Finding, Items};
-use kleya_core::{Error, LibraryName, Result};
+use kleya_core::{Blake3Digest, Error, LibraryName, Result};
 use node_core::library::{
     harness::{render, NodePaths, Rendered},
     limits::LIBRARY_REPORT_ITEM_BYTES_MAX,
@@ -247,6 +247,38 @@ impl<'a> LibraryStore<'a> {
         Ok(report)
     }
 
+    /// The digest of the attached Library. There is none while a stopped change is pending, because
+    /// nobody knows then which one it will be.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the record cannot be read.
+    pub fn attached_digest(&self) -> Result<Option<Blake3Digest>> {
+        if self.is_interrupted()? {
+            return Ok(None);
+        }
+        Ok(self.disk().record()?.map(|record| record.digest))
+    }
+
+    /// The attached Library, as it was attached. There is none if a stopped change is pending, or
+    /// if its stored contents are gone or damaged.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the record or the contents cannot be read.
+    pub fn attached_library(&self) -> Result<Option<Library>> {
+        let Some(digest) = self.attached_digest()? else {
+            return Ok(None);
+        };
+        Ok(match self.contents().load(&digest)? {
+            Stored::Whole(library) => {
+                debug_assert_eq!(*library.digest(), digest);
+                Some(*library)
+            }
+            Stored::Damaged | Stored::Missing => None,
+        })
+    }
+
     /// What is attached, and then what a stopped change was going to attach.
     ///
     /// # Errors
@@ -377,7 +409,8 @@ impl Attached<'_> {
     }
 }
 
-/// The variables of the credentials of some servers. No Node has a value for one yet.
+/// The variables of the credentials of some servers. The files say nothing about values, which a
+/// Node has in memory only.
 fn needed_variables(
     library: &Library,
     is_wanted: impl Fn(&LibraryServerName) -> bool,

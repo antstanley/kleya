@@ -3,21 +3,34 @@
 //! They hold the lock of the home directory, which other programs of the user take too, and after
 //! it the lock of the machine settings.
 
-use super::{with_locked_store, SessionContext, SessionStreams};
-use crate::{failure, invalid, process::Settings, protocol, storage::MachineStore};
-use kleya_core::Result;
+use super::{with_locked_store, with_machine_store, SessionContext, SessionStreams};
+use crate::{
+    failure, invalid,
+    library_credentials::{LibraryCredentials, LibrarySecrets},
+    now_unix,
+    process::Settings,
+    protocol,
+    storage::MachineStore,
+};
+use kleya_core::{Blake3Digest, Result};
 use library_store::{HomeLock, LibraryStore, Locking, Options};
 use node_core::{
     library::{
-        limits::LIBRARY_LOCK_WAIT_SECONDS,
+        limits::{LIBRARY_CONTROL_LOCK_SECONDS, LIBRARY_LOCK_WAIT_SECONDS},
         machine::{managed, moved, Managed},
-        Library, LibraryPayload,
+        Library, LibraryPacket, LibraryPayload,
     },
     NodeFrame, NodeRequest, RemoteMachine, StreamRole,
 };
-use std::{path::Path, time::Duration};
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 
 const LOCK_WAIT: Duration = Duration::from_secs(LIBRARY_LOCK_WAIT_SECONDS);
+
+/// Longest wait for the settings before credentials are refused. The controller gets the answer.
+const CONTROL_WAIT: Duration = Duration::from_secs(LIBRARY_CONTROL_LOCK_SECONDS);
 
 /// Whether a request may change the files of a Library in the home directory.
 pub(super) enum HomeAccess {
@@ -101,6 +114,74 @@ fn check_machine(store: &LibraryStore<'_>, machine: &Managed) -> Result<()> {
     Ok(())
 }
 
+/// Keep `packet` for the servers of `library`, if that is attached.
+///
+/// # Errors
+///
+/// Returns [`kleya_core::Error::ConfigInvalid`] if the packet does not fit the attached Library,
+/// and another error if nothing can tell. The earlier credentials stay then.
+pub(crate) async fn keep_credentials(
+    ctx: &SessionContext,
+    library: Blake3Digest,
+    packet: LibraryPacket,
+) -> Result<()> {
+    let begin = Instant::now();
+    let kept = ctx.library_credentials.clone();
+    let arrival = kept.arrival();
+    with_machine_store(ctx, move |s| {
+        // Nobody may hear that this failed, and find the credentials here nevertheless.
+        if begin.elapsed() > CONTROL_WAIT {
+            return Err(failure("another request about this Node takes long"));
+        }
+        let store = LibraryStore::open(s.home, s.state)?;
+        if store.attached_digest()?.as_ref() != Some(&library) {
+            return Err(invalid("another Library is attached, or none"));
+        }
+        let attached = store.attached_library()?;
+        let attached = attached.ok_or_else(|| {
+            invalid("the stored contents of the Library are damaged; attach it again")
+        })?;
+        packet.check(&attached, now_unix()?)?;
+        if !kept.keep(arrival, library, packet) {
+            return Err(failure(
+                "the credentials were revoked before the Node had them",
+            ));
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// The credentials that a program gets for the servers of the attached Library.
+///
+/// A program starts without them if nothing can tell what is attached, because it may be what
+/// repairs that.
+pub(super) async fn secrets(ctx: &SessionContext) -> LibrarySecrets {
+    if ctx.library_credentials.is_empty() {
+        return None;
+    }
+    let kept = ctx.library_credentials.clone();
+    let found = with_machine_store(ctx, move |s| {
+        let attached = LibraryStore::open(s.home, s.state)?.attached_digest()?;
+        Ok(kept.current(attached.as_ref()))
+    });
+    found.await.unwrap_or_else(|error| {
+        tracing::warn!(%error, "a program starts without the credentials of the Library");
+        None
+    })
+}
+
+/// Wipe the credentials of a Library that is not attached any more, also after a failure.
+fn wipe_others(store: &LibraryStore<'_>, kept: &LibraryCredentials) {
+    match store.attached_digest() {
+        Ok(attached) => kept.keep_only(attached.as_ref()),
+        Err(error) => {
+            tracing::warn!(%error, "the credentials of the Library are wiped");
+            kept.wipe();
+        }
+    }
+}
+
 pub(super) async fn execute(
     ctx: &SessionContext,
     streams: &mut SessionStreams,
@@ -108,6 +189,7 @@ pub(super) async fn execute(
     op_id: &str,
 ) -> Result<NodeFrame> {
     let run_dir = ctx.run_dir.clone();
+    let kept = ctx.library_credentials.clone();
     let report = match request {
         NodeRequest::LibraryAttach {
             bundle,
@@ -123,7 +205,12 @@ pub(super) async fn execute(
                 let machine = s.recover()?;
                 let path = search_path(s, &run_dir, machine.clone())?;
                 let machine = Managed::from(&machine);
-                LibraryStore::open(s.home, s.state)?.attach(&library, options, &machine, &path)
+                let store = LibraryStore::open(s.home, s.state)?;
+                let report = store.attach(&library, options, &machine, &path);
+                wipe_others(&store, &kept);
+                let mut report = report?;
+                kept.add_to(&mut report, library.digest());
+                Ok(report)
             })
             .await?
         }
@@ -131,14 +218,24 @@ pub(super) async fn execute(
             ctx.mark_begun(op_id)?;
             let options = Options { dry_run, force };
             with_locked_store(ctx, lock_home, move |s| {
-                LibraryStore::open(s.home, s.state)?.detach(options)
+                let store = LibraryStore::open(s.home, s.state)?;
+                let report = store.detach(options);
+                wipe_others(&store, &kept);
+                report
             })
             .await?
         }
         NodeRequest::LibraryStatus => {
             with_locked_store(ctx, lock_home, move |s| {
                 let path = search_path(s, &run_dir, s.recover()?)?;
-                LibraryStore::open(s.home, s.state)?.status(&path)
+                let store = LibraryStore::open(s.home, s.state)?;
+                let report = store.status(&path);
+                wipe_others(&store, &kept);
+                let mut report = report?;
+                if let Some(attached) = report.digest.clone() {
+                    kept.add_to(&mut report, &attached);
+                }
+                Ok(report)
             })
             .await?
         }
