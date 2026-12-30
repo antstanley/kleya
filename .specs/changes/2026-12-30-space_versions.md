@@ -302,6 +302,8 @@ At the end of the paragraph on a `kleya-spaced` of another build:
 - *No translation and no older format on request.* **Hosts are updated.** Kleya has no release yet that must be supported for long, and two formats at once would double the tests of every shared record.
 - *The format is never lowered.* **A Space that was used with a newer Kleya stays with it.** Going back would need a translation too.
 
+- *`kleya node update` is to update all of Kleya on a Node.* **It will also bring `kleya` and `kleya-spaced` to the new build, in a change of its own.** Today it updates `kleyad` and `kleya-noded` only, and from a Mac the binaries for a Linux Node have to be named by hand. Until then the messages here name the commands that exist.
+
 **Open questions**
 
-- *Should `kleya node update` also bring `kleya` and `kleya-spaced` of a Node to the new build?* It updates `kleyad` and `kleya-noded` only, and from a Mac the binaries for a Linux Node have to be named by hand. **Recommendation:** yes, in a change of its own. Until then the messages here name the commands that exist.
+- None.

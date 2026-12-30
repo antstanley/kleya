@@ -19,7 +19,7 @@ use crate::{
         IrohEndpointId, ReaderIdentity, SiteLabel,
     },
 };
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 const S3: ChunkSourceId = ChunkSourceId::S3;
 const A: ChunkSourceId = peer(1);
@@ -945,6 +945,52 @@ fn a_flight_asks_a_source_itself_if_the_chunk_did_not_come_along() {
     flight.ride(ms(5), &mut at, A, ms(5));
     flight.ride(ms(5), &mut at, B, ms(5));
     assert!(!flight.is_riding());
+}
+
+#[test]
+fn a_flight_whose_chunk_was_just_taken_along_gives_its_place_back() {
+    for source in [A, S3] {
+        let mut at = selector(&[A, S3], &[]);
+        let mut flight = FlightPlan::new(&mut at, false);
+        let Step::Ask(asked) = flight.next(ms(1), &mut at, true) else {
+            panic!("a free source is asked at once");
+        };
+        assert_eq!(report(&at, asked).inflight, 1);
+        assert!(flight.ride_instead(ms(1), &mut at, asked, source, ms(0)));
+        assert!(flight.is_riding());
+        assert_eq!(report(&at, A).inflight + report(&at, S3).inflight, 0);
+        assert!(matches!(flight.next(ms(1), &mut at, true), Step::Wait(_)));
+        // Neither of them counts as asked.
+        flight.ride_over();
+        let mut left = BTreeSet::from([A, S3]);
+        while let Step::Ask(id) = flight.next(ms(2), &mut at, true) {
+            assert!(left.remove(&id), "{id}");
+            flight.answered(ms(2), &mut at, id, Answer::Missing);
+        }
+        assert!(left.is_empty());
+        flight.close(ms(3), &mut at);
+    }
+    // Only the question that was just decided on can be taken back, and a ride is none.
+    let mut at = selector(&[A, S3], &[]);
+    let mut flight = FlightPlan::new(&mut at, false);
+    let Step::Ask(asked) = flight.next(ms(1), &mut at, true) else {
+        panic!("a free source is asked at once");
+    };
+    let other = if asked == A { S3 } else { A };
+    assert!(!flight.ride_instead(ms(1), &mut at, other, other, ms(0)));
+    assert_eq!(report(&at, asked).inflight, 1);
+    assert!(flight.ride_instead(ms(1), &mut at, asked, asked, ms(0)));
+    assert!(!flight.ride_instead(ms(1), &mut at, asked, asked, ms(0)));
+    assert!(flight.is_riding());
+    flight.close(ms(2), &mut at);
+    // A source that the flight must not ask brings it nothing.
+    let mut at = selector(&[A], &[]);
+    let mut flight = FlightPlan::new(&mut at, false);
+    assert_eq!(flight.next(ms(1), &mut at, true), Step::Ask(A));
+    assert!(!flight.ride_instead(ms(1), &mut at, A, B, ms(0)));
+    assert!(!flight.is_riding());
+    assert_eq!(report(&at, A).inflight, 1);
+    flight.close(ms(2), &mut at);
 }
 
 /// Whether a request to `A` may bring other chunks, and go on for them, while `running` requests

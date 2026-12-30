@@ -181,6 +181,35 @@ impl FlightPlan {
         });
     }
 
+    /// Take the [`Step::Ask`] for `asked` back, which nobody has acted on yet: meanwhile a request
+    /// to `source`, sent at `began`, has taken the chunk along. Then this is
+    /// [`FlightPlan::ride`]. Returns whether the flight rides now. If it must not ask `source`, it
+    /// does not, and has to ask `asked` after all.
+    #[must_use]
+    pub fn ride_instead(
+        &mut self,
+        now: Duration,
+        selector: &mut Selector,
+        asked: ChunkSourceId,
+        source: ChunkSourceId,
+        began: Duration,
+    ) -> bool {
+        let [attempt] = self.running.as_slice() else {
+            return false;
+        };
+        let may_ride = source == asked || self.left.contains(&source);
+        if attempt.is_ride || attempt.source != asked || !may_ride {
+            return false;
+        }
+        attempt.end(now, selector, None);
+        self.running.clear();
+        let is_new = self.left.insert(asked);
+        assert!(is_new);
+        self.ride(now, selector, source, began);
+        assert!(self.is_riding());
+        true
+    }
+
     /// Whether the chunk comes along with the request of another flight.
     #[must_use]
     pub fn is_riding(&self) -> bool {

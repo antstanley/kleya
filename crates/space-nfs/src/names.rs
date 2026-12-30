@@ -18,7 +18,7 @@ use space_core::{limits::MODE_MASK, Result as SpaceResult};
 
 const FILE_MODE: u32 = 0o644;
 const DIR_MODE: u32 = 0o755;
-const LINK_MODE: u32 = 0o777;
+pub(crate) const LINK_MODE: u32 = 0o777;
 
 /// A name in a directory.
 #[derive(Debug, Clone, PartialEq, Eq)]

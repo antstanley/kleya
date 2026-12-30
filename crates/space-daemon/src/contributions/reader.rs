@@ -4,7 +4,7 @@
 use super::{
     carried::Carried,
     jj_setting::Unasked,
-    tools::{check_jj, JjState, RepoTools},
+    tools::{JjState, RepoTools},
 };
 use space_core::{model::WorkspaceName, shared::Oid, Result, SpaceError};
 use std::{
@@ -79,7 +79,7 @@ impl RepoReader {
                         .into(),
                 });
             };
-            if let Err(reason) = check_jj().await? {
+            if let Err(reason) = tools.check_jj().await? {
                 return Ok(Err(reason));
             }
             match tools.may_ask_jj(workspace).await? {
