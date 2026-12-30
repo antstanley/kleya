@@ -273,7 +273,7 @@ If credentials are still needed, stderr of `attach` names the `creds sync` comma
 | `status`: a Node, this machine or a project is neither `current` nor `unreachable`, or has a missing command or credential. `none` counts only for a Node that was named, and for this machine with `--here` | `1` |
 | Invalid Library, conflict, or changed items without `--force`. With `--project`, also a directory that cannot be a project, or a history that cannot be searched | `2` |
 | `creds sync`: the Node has none or another version of the Library, a name has no source, a value cannot go where the Library puts it, or `--ttl-hours` is out of range | `2` |
-| `creds sync`: declined or interrupted at the question, or no terminal to ask at | `10` |
+| `creds sync`: declined or interrupted at the question, or no terminal to ask at and no [approval](../../11-credentials-and-sso.md#approval-for-mcp-servers) for all of it | `10` |
 | A Node did not answer, or a write failed there. `creds`: the Node did not take or wipe the credentials | `74` |
 | `use`: another command changes the set, or a write failed and the earlier state is back | `74` |
 

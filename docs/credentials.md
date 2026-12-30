@@ -78,7 +78,7 @@ secret  npm   NPM_TOKEN            8c11d0e2a97b3f46  not approved
 sent    2026-12-26 18:31 UTC  dev  i-0123456789abcdef0  npm  NODE_AUTH_TOKEN  8c11d0e2a97b3f46  asked  copy until 2026-12-27 18:31 UTC
 ```
 
-`one program` in place of `copy until ...` means that a command with `--preset` sent it. A variable that begins with `KLEYA_MCP_` belongs to an MCP server of a [Library](library.md#send-credentials-to-a-node). The 16 digits are a fingerprint. It says which value was sent, and changes each time you store the secret. `not approved` means that Kleya asks you before each delivery, and `approved until ...` that you have [allowed it in advance](#approving-secrets-in-advance). In a line that begins with `sent`, `asked` and `approved` say which of the two it was. `kleya creds status npm` shows one secret, also after you have removed it. If a file cannot be used, the rest is printed, and the exit code is `2`.
+`one program` in place of `copy until ...` means that a command with `--preset` sent it. A variable that begins with `KLEYA_MCP_` belongs to an MCP server of a [Library](library.md#send-credentials-to-a-node). The 16 digits are a fingerprint. It says which value was sent, and changes each time you store the secret. `not approved` means that Kleya asks you before each delivery, and `approved until ...` that you have [allowed it in advance](#approving-secrets-in-advance). If the approval is for the MCP servers of a Library, their names follow. They do not say whether a server has changed since: `kleya library creds sync` checks that. In a line that begins with `sent`, `asked` and `approved` say which of the two it was. `kleya creds status npm` shows one secret, also after you have removed it. If a file cannot be used, the rest is printed, and the exit code is `2`.
 
 The list is `~/.config/kleya/creds/deliveries.jsonl`. It contains no values, and Kleya never deletes it.
 
@@ -104,7 +104,7 @@ sending npm as NODE_AUTH_TOKEN (8c11d0e2a97b3f46) to node 'dev-2' (i-0123456789a
 
 - **Hours:** 12 without `--hours`, and 1 to 168. Approving again replaces the approval, also to make it shorter. The clock goes on while your machine sleeps.
 - **Only at a terminal, and only by you.** No option answers the question. After 60 seconds without an answer nothing is approved.
-- **Only for programs.** The MCP servers of a Library are not covered, so `kleya library creds sync` still asks.
+- **For programs, or for the MCP servers of a Library.** Without `--library`, `kleya library creds sync` still asks. With `--library team`, the approval is only for the servers that this Library has now, and `--preset` still asks. A secret has one approval, and a new one replaces it. See [Approve servers in advance](library.md#approve-servers-in-advance).
 - **Only this value.** If you store the secret again or remove it, its approval ends.
 - **Only Nodes that this machine launched**, before or after the approval, and that enrolled by themselves. A Node that you enrolled with `kleya node enroll` or `--enrollment fingerprint` still asks. So does this machine, for its own Spaces.
 - **Only secrets of `kleya creds store`.** `github`, `aws` and whatever a plugin or a binding supplies still ask, also in the same command. If a plugin or a binding has the name of your stored secret, it is used and the stored one is not. `approve` then exits `2`, names the program and where it lies, and says how to use the stored secret.

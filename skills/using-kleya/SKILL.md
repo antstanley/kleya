@@ -267,6 +267,7 @@ kleya creds store npm --variable NPM_TOKEN    # any other name needs --variable
 kleya creds status --json                     # what is stored, and which Nodes got it. Has no values
 kleya creds remove npm                        # Nodes that got it keep it
 kleya creds approve agent npm --hours 12      # the user, at a terminal: send them to launched Nodes without asking
+kleya creds approve docs --library team       # the user too: only for the MCP servers that the Library has now
 kleya creds approve --end                     # end all approvals. Needs no terminal
 
 # To one program: exec, harness, terminal, apply, connect and launch have --preset NAME[=VARIABLE]
@@ -278,7 +279,7 @@ kleya space creds sync work --preset agent --preset npm --node dev
 
 - **Never handle the value.** Ask the user to run `kleya creds store` in their own terminal and to paste it there. Never ask for a token in the chat, write one into a command, a file or an environment variable, or read `~/.config/kleya/creds/secrets/`.
 - Only the user can agree to `--preset`, for `kleya space creds sync` and for each command that starts a program, or in advance with `kleya creds approve`. Exit `10` without a terminal means that no approval covers it. Show the user the reason and the command on stderr, and wait. Never open a pseudo terminal to answer a question, never run `kleya creds approve NAME` yourself, and never write a file below `~/.config/kleya/creds/`.
-- An approval covers the stored secrets that it names, with the value of that moment, on Nodes that this machine launched and that enrolled by themselves, and copies of up to 24 hours. It does not cover `github`, `aws` or other expiring presets, Nodes enrolled by hand, or this machine. Storing a secret again ends its approval.
+- An approval covers the stored secrets that it names, with the value of that moment, on Nodes that this machine launched and that enrolled by themselves, and copies of up to 24 hours. It does not cover `github`, `aws` or other expiring presets, Nodes enrolled by hand, or this machine. Storing a secret again ends its approval. It is for programs, or with `--library` only for the MCP servers of that Library: `approval.servers` in `kleya creds status --json` names them, and is absent if it is for programs. A new one of either kind replaces the other, so say so before you propose one.
 - If the user wants you to work on Nodes while they are away, propose `kleya creds approve` with only the names and hours that the work needs, and say that until then every program that runs as them on this machine can send these secrets to Nodes. When the work is done, end the approvals.
 - Before the user agrees, say that every program on the Node can read and keep the secret, also if it is sent for one program, and that only its issuer can end it. `kleya node revoke`, `kleya terminate` and `kleya space creds revoke` do not take it back.
 - Prefer `--preset` on the one command that needs the secret to a sync into the Space. It wins over a variable of the machine config, the job and the Space. Never put a secret into the `env` of a job or of the machine config.
@@ -336,7 +337,7 @@ kleya launch --name dev --library team   # checked before anything is started
 - If a Node or `use` answers `another program is changing a Library in this home directory`, nothing was changed. Run the command again after a few seconds.
 - Use `--force` only if the user agrees to lose what was changed there. It never replaces an item that Kleya did not write, so do not delete such an item to get past a conflict without asking.
 - Never write a secret into `library.toml`. Name it: `{ credential = "docs" }`, with a name that the user chooses, or the preset `github`, `gcp` or `cloudflare`. Only `aws` and `azure` also take a `variable`. The user can store such a secret with `kleya creds store docs --variable DOCS_TOKEN`. Only the user does that, in their own terminal; never ask for the value.
-- If `attach` shows `missing-credential`, the servers start without it. `kleya library creds sync team --node dev` sends it, but always asks at a terminal, also for a secret with an approval in advance. Without a terminal it exits `10` and sends nothing. So give the user the command and wait. Then restart the harness, because a running one keeps what it started with.
+- If `attach` shows `missing-credential`, the servers start without it. `kleya library creds sync team --node dev` sends it. It asks at a terminal, unless the user has approved every one of these secrets with `kleya creds approve docs --library team`. An approval without `--library` does not count. Try it once: exit `10` means that nothing was sent. Then show the user the reason and the command on stderr and wait. If stderr says that a server has changed since it was approved, show what changed, and do not change it back to get past that. An approval also does not count while files of the Library on the Node are changed: `kleya library status --node dev` shows them. Then restart the harness, because a running one keeps what it started with.
 - The Node wipes the credentials of servers after 24 hours or `--ttl-hours`, when it restarts, and when another version of the Library is attached. `status` shows `credentials-until` or `missing-credential`. `kleya node exec` and jobs never get them. `kleya library creds revoke --node dev` wipes them earlier.
 - Without a terminal, Kiro CLI and Antigravity CLI deny a call of a tool that nobody approved, and Kiro CLI also denies reading a skill. Kleya approves none. The Library Guide says how the user allows a server. Do not widen such a permission without asking.
 - OMP reads `~/.omp/agent/mcp.json` only as plain JSON, so do not add a comment there. `kiro-cli chat --no-interactive` uses its V2 engine, which ignores all of `~/.kiro/settings/mcp.json` for one comment or trailing comma and says nothing; `kleya library status` warns of it. The background process of OMP keeps servers and their credentials after a session ends: `omp ps` lists them.
@@ -474,7 +475,7 @@ kleya space init|mount|unmount|status|ws|attach|quarantine|scratch|artifact|cred
 # Stored secrets
 kleya creds store <name> [--variable <V>]
 kleya creds remove <name>
-kleya creds approve <name>... [--hours <h>] | --end [<name>...]     # only the user approves
+kleya creds approve <name>... [--library <name-or-path>] [--hours <h>] | --end [<name>...]     # only the user approves
 kleya creds status [<name>] [--json]
 kleya space creds sync <s> --preset <name[=V]>... [--ttl-hours <h>] [--persist-s3] [--node <h>]
 

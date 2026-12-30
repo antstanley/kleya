@@ -190,10 +190,7 @@ impl LibraryIndex {
     ///
     /// Returns [`kleya_core::Error::ConfigInvalid`] above `LIBRARY_INDEX_BYTES_MAX`.
     pub fn to_canonical_json(&self) -> Result<Vec<u8>> {
-        let value = serde_json::to_value(self)
-            .map_err(|_| config_invalid("the index cannot be written as JSON"))?;
-        let mut json = String::new();
-        write_canonical(&value, &mut json);
+        let json = canonical_json(self)?;
         if json.len() > LIBRARY_INDEX_BYTES_MAX {
             return Err(config_invalid(format!(
                 "the index is larger than {LIBRARY_INDEX_BYTES_MAX} bytes"
@@ -236,6 +233,15 @@ impl LibraryServer {
             Transport::Http { .. } => None,
         }
     }
+}
+
+/// `value` as JSON with keys sorted by bytes, and no whitespace.
+pub(super) fn canonical_json(value: &impl Serialize) -> Result<String> {
+    let value = serde_json::to_value(value)
+        .map_err(|_| config_invalid("the index cannot be written as JSON"))?;
+    let mut json = String::new();
+    write_canonical(&value, &mut json);
+    Ok(json)
 }
 
 /// Write `value` with sorted keys. The depth is that of the types of the index.
