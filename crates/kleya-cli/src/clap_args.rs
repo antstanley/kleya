@@ -1206,6 +1206,10 @@ pub enum SpaceWsCommand {
         /// Explicitly take over an existing lease from another host
         #[arg(long)]
         takeover: bool,
+        /// Check out this branch or commit in the workspace, which must be empty: a Git worktree,
+        /// and `jj` in it unless the Space was made for `git`
+        #[arg(long, value_name = "REVISION", allow_hyphen_values = true)]
+        from: Option<String>,
     },
     /// Store every edit made in a leased workspace now, and wait until that is confirmed
     Flush {

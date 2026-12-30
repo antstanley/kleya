@@ -1211,6 +1211,40 @@ async fn adversarial_cbor_merkle_authority_traversal_and_grant_expiry_longevity(
 }
 
 #[test]
+fn a_look_at_checkouts_has_its_wire_form() {
+    let ask = r#"{"kind":"checkouts","ipc_version":1}"#;
+    let request: SpaceIpcRequest = serde_json::from_str(ask).unwrap();
+    request.validate().unwrap();
+    assert_eq!(serde_json::to_string(&request).unwrap(), ask);
+    let later = r#"{"kind":"checkouts","ipc_version":2}"#;
+    let later: SpaceIpcRequest = serde_json::from_str(later).unwrap();
+    assert!(later.validate().is_err());
+
+    let answer = serde_json::json!({
+        "kind": "checkouts",
+        "mountpoint": "/home/dev/space/work",
+        "vcs": "both",
+        "repository": "filled",
+        "branch": "main",
+        "workspaces": [
+            { "workspace": "a", "state": "empty" },
+            { "workspace": "b", "state": "own-repository" },
+        ],
+    });
+    let read: SpaceIpcResponse = serde_json::from_value(answer.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&read).unwrap(), answer);
+    let mut without = answer;
+    without.as_object_mut().unwrap().remove("branch");
+    without["repository"] = "unread".into();
+    let read: SpaceIpcResponse = serde_json::from_value(without.clone()).unwrap();
+    assert!(matches!(
+        &read,
+        SpaceIpcResponse::Checkouts { branch: None, .. }
+    ));
+    assert_eq!(serde_json::to_value(&read).unwrap(), without);
+}
+
+#[test]
 fn a_lease_request_and_an_attach_without_a_mode_have_their_wire_forms() {
     let ask = r#"{"kind":"ws-lease","ipc_version":1,"workspace":"main"}"#;
     let request: SpaceIpcRequest = serde_json::from_str(ask).unwrap();

@@ -128,10 +128,12 @@ impl Host {
                     }
                     // Without an answer to this, the Space is taken for a mounted one, and
                     // nothing is said of quarantines.
-                    SpaceIpcRequest::Status { .. } => SpaceIpcResponse::Error {
-                        code: SpaceIpcErrorCode::Io,
-                        reason: "the status is not known".into(),
-                    },
+                    SpaceIpcRequest::Status { .. } | SpaceIpcRequest::Checkouts { .. } => {
+                        SpaceIpcResponse::Error {
+                            code: SpaceIpcErrorCode::Io,
+                            reason: "this is not known".into(),
+                        }
+                    }
                     other => unreachable!("unexpected request {other:?}"),
                 };
                 // The program may have been stopped meanwhile.

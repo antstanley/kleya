@@ -1593,6 +1593,16 @@
         }
       }
     },
+    "WorkspaceCheckout": {
+      "description": "A workspace in which work cannot begin yet because it has no file, or whose repository is not the one of the Space.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["workspace", "state"],
+      "properties": {
+        "workspace": { "$ref": "#/$defs/WorkspaceName" },
+        "state": { "enum": ["empty", "own-repository"] }
+      }
+    },
     "SpaceIpcRequest": {
       "description": "Local 0600 Unix-socket control requests from kleya CLI (or forwarded via kleyad CoreFrame::CapabilityControl) to kleya-spaced.",
       "oneOf": [
@@ -1619,6 +1629,7 @@
         { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "force", "offline", "discard"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "unmount" }, "force": { "type": "boolean" }, "offline": { "type": "boolean" }, "discard": { "type": "boolean" } } },
         { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "workspace"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "ws-attach" }, "workspace": { "$ref": "#/$defs/WorkspaceName" }, "mode": { "$ref": "#/$defs/LeaseMode", "description": "Without it, the mode with which the Space was last mounted or attached on this host." }, "takeover": { "type": "boolean", "default": false } } },
         { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "workspace"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "ws-lease" }, "workspace": { "$ref": "#/$defs/WorkspaceName" } } },
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "checkouts" } } },
         {
           "type": "object",
           "description": "Compare the setting with the record, and use the place that it names if no store has to be moved for that.",
@@ -1978,6 +1989,26 @@
           }
         },
         { "type": "object", "additionalProperties": false, "required": ["kind", "state"], "properties": { "kind": { "const": "ws-lease" }, "state": { "$ref": "#/$defs/WorkspaceLeaseState" } } },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "mountpoint", "vcs", "repository", "workspaces"],
+          "properties": {
+            "kind": { "const": "checkouts" },
+            "mountpoint": { "type": "string", "minLength": 1 },
+            "vcs": { "$ref": "#/$defs/VcsMode" },
+            "repository": {
+              "enum": ["unread", "empty", "filled"],
+              "description": "What the Git repository of the Space has on this host. unread: what other hosts share was not read since the attach, and the branch that HEAD names is not there."
+            },
+            "branch": { "type": "string", "minLength": 1, "description": "The branch that HEAD names, if it exists." },
+            "workspaces": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/WorkspaceCheckout" },
+              "description": "Only the workspaces that this host holds and that are in one of the two states."
+            }
+          }
+        },
         {
           "type": "object",
           "description": "Answer to use-store-dir. Places are paths of <dir>/<space>.",

@@ -15,7 +15,7 @@ rustup show active-toolchain   # compare with rust-toolchain.toml (1.100.1)
 cargo nextest --version        # cargo install cargo-nextest --locked
 cargo llvm-cov --version       # cargo install cargo-llvm-cov --locked
 cargo deny --version           # cargo install cargo-deny --locked
-jj --version                   # brew install jj
+jj --version                   # brew install jj (the tests of Spaces need 0.48.0 or newer)
 lefthook version               # brew install lefthook
 docker --version               # required for Floci AWS-shaped tests (optional locally)
 gh auth status                 # for pushing to the remote

@@ -8,13 +8,14 @@ use crate::{
         SIGN_PROGRAM_BYTES_MAX,
     },
     model::{
+        checkouts::{RepositoryContent, WorkspaceCheckout},
         copy_status::LocalCopyStatus,
         durability::{DurabilityStatus, WorkspaceLeaseState},
         host_files::{validate_host_path, HostFilesPlace, HostFilesStatus},
         hydration::HydrationStatus,
         identifiers::{
             AuthorIdentity, Blake3Digest, CommitVcs, IrohEndpointId, KeyId, LeaseMode, SpaceId,
-            SpaceName, WorkspaceName,
+            SpaceName, VcsMode, WorkspaceName,
         },
         mount_support::MountSupport,
         quarantine::{
@@ -141,6 +142,12 @@ pub enum SpaceIpcRequest {
         ipc_version: u32,
         /// Target workspace handle.
         workspace: WorkspaceName,
+    },
+    /// Ask in which held workspaces work cannot begin yet, or goes where no other host sees it.
+    /// Answered with `checkouts`.
+    Checkouts {
+        /// Protocol version (`1`).
+        ipc_version: u32,
     },
     /// Gracefully flush and release a leased workspace.
     WsRelease {
@@ -288,6 +295,7 @@ impl SpaceIpcRequest {
             | Self::Unmount { ipc_version, .. }
             | Self::WsAttach { ipc_version, .. }
             | Self::WsLease { ipc_version, .. }
+            | Self::Checkouts { ipc_version }
             | Self::WsRelease { ipc_version, .. }
             | Self::WsFlush { ipc_version, .. }
             | Self::ListArtifacts { ipc_version, .. }
@@ -594,6 +602,20 @@ pub enum SpaceIpcResponse {
     WsLease {
         /// State of the workspace on this host.
         state: WorkspaceLeaseState,
+    },
+    /// Answer to [`SpaceIpcRequest::Checkouts`].
+    Checkouts {
+        /// Where the Space is mounted.
+        mountpoint: String,
+        /// What the Space was made for.
+        vcs: VcsMode,
+        /// What its Git repository has on this host.
+        repository: RepositoryContent,
+        /// The branch that its `HEAD` names, if that exists.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+        /// Held workspaces that are in one of these states.
+        workspaces: Vec<WorkspaceCheckout>,
     },
     /// Answer to [`SpaceIpcRequest::ListArtifacts`].
     Artifacts {
