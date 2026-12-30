@@ -100,8 +100,8 @@ fn a_permission_starts_the_server_and_goes_with_the_set() {
     assert!(docs.directory.ends_with("user/library/start"));
     let mode = fs::metadata(&docs.directory).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o700);
-    let more = start(&machine, USER_SET, "more").unwrap();
-    assert!(more.directory.ends_with("home/work"));
+    let other = start(&machine, USER_SET, "more").unwrap();
+    assert!(other.directory.ends_with("home/work"));
     refused(&machine, "plain", "nobody has allowed it");
 
     // What a server has left there goes too.
