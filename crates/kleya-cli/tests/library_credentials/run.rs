@@ -17,7 +17,7 @@ for name in $(env | grep ^KLEYA_MCP_ | sed 's/=.*//' | sort); do
   echo "env:$name:$(printenv $name)"
 done
 grep -rl marker-value "$HOME/.config/kleya/in-use" && echo "in a file"
-grep -rq "https://example.com/mcp" "$HOME/.config/kleya/in-use/run" && echo "has web"
+grep -rq --include=.mcp.json --include="opencode.json*" "https://example.com/mcp" "$HOME/.config/kleya/in-use/run" && echo "has web"
 for id in $(ls "$HOME/.config/kleya/in-use/run"); do
   echo "id:$id"
   for name in docs hub; do
