@@ -13,6 +13,7 @@ pub mod codec;
 pub mod copy;
 pub mod credentials;
 pub mod groups;
+pub mod library_credentials;
 pub mod process;
 pub mod programs;
 pub mod readiness;
@@ -20,7 +21,8 @@ pub mod session;
 pub mod storage;
 pub mod terminal;
 
-use kleya_core::Error;
+use kleya_core::{Error, Result};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Build revision advertised on `kleya/node/1` and `kleyad.sock`.
 pub const LOCAL_REVISION: &str = env!("KLEYA_REVISION");
@@ -31,6 +33,12 @@ pub(crate) fn failure(msg: &str) -> Error {
 
 pub(crate) fn invalid(msg: &str) -> Error {
     Error::ConfigInvalid { reason: msg.into() }
+}
+
+/// Unix time in seconds.
+pub(crate) fn now_unix() -> Result<u64> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    Ok(now.map_err(|_| failure("the clock is not set"))?.as_secs())
 }
 
 pub(crate) fn protocol() -> Error {

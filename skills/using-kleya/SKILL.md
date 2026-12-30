@@ -333,7 +333,9 @@ kleya launch --name dev --library team   # checked before anything is started
 - If a launch ends with commands under `To go on`, or with `the Node does not have the Library`, the Node runs. Resolve what stderr names, run these commands as they are and in their order, and do not launch again.
 - If a Node or `use` answers `another program is changing a Library in this home directory`, nothing was changed. Run the command again after a few seconds.
 - Use `--force` only if the user agrees to lose what was changed there. It never replaces an item that Kleya did not write, so do not delete such an item to get past a conflict without asking.
-- Never write a secret into `library.toml`. Name it: `{ credential = "docs" }`, with a name that the user chooses, or the preset `github`, `gcp` or `cloudflare`. Only `aws` and `azure` also take a `variable`. The user can store such a secret with `kleya creds store docs --variable DOCS_TOKEN`. This release cannot deliver it to a server, so do not invent a command for that.
+- Never write a secret into `library.toml`. Name it: `{ credential = "docs" }`, with a name that the user chooses, or the preset `github`, `gcp` or `cloudflare`. Only `aws` and `azure` also take a `variable`. The user can store such a secret with `kleya creds store docs --variable DOCS_TOKEN`. Only the user does that, in their own terminal; never ask for the value.
+- If `attach` shows `missing-credential`, the servers start without it. `kleya library creds sync team --node dev` sends it, but always asks at a terminal, also for a secret with an approval in advance. Without a terminal it exits `10` and sends nothing. So give the user the command and wait. Then restart the harness, because a running one keeps what it started with.
+- The Node wipes the credentials of servers after 24 hours or `--ttl-hours`, when it restarts, and when another version of the Library is attached. `status` shows `credentials-until` or `missing-credential`. `kleya node exec` and jobs never get them. `kleya library creds revoke --node dev` wipes them earlier.
 - Without a terminal, Kiro CLI and Antigravity CLI deny a call of a tool that nobody approved, and Kiro CLI also denies reading a skill. Kleya approves none. The Library Guide says how the user allows a server. Do not widen such a permission without asking.
 - OMP reads `~/.omp/agent/mcp.json` only as plain JSON, so do not add a comment there. `kiro-cli chat --no-interactive` uses its V2 engine, which ignores all of `~/.kiro/settings/mcp.json` for one comment or trailing comma and says nothing. The background process of OMP keeps servers and their credentials after a session ends: `omp ps` lists them.
 - If `status` shows `outdated` after an update of `kleya` and nobody changed the Library, the release supports more harnesses. Ask before you run `attach` if others use the Node.
@@ -477,6 +479,8 @@ kleya library use <name-or-path> [--project[=<dir>]] [--harness <h>]... [--follo
 kleya library use --none [--project[=<dir>]] [--dry-run] [--force] [--json]
 kleya library run <name-or-path> [--without-skills] -- <claude|opencode|codex> [arg]...
 kleya library status [<name-or-path>] [--here] [--node <handle>...] [--json]
+kleya library creds sync <name-or-path> --node <handle> [--ttl-hours <h>]     # asks at a terminal
+kleya library creds revoke --node <handle>
 
 # Config, completions, updates
 kleya config show|path

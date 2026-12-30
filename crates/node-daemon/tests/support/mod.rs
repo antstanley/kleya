@@ -9,8 +9,8 @@ use kleya_net::{
     transport::{bind_endpoint, dial_alpn},
 };
 use node_core::{
-    NodeControlReply, NodeFrame, NodeRequest, Payload, RemoteArgv, RunCredentialsId, StreamRole,
-    TerminalSize,
+    library::LibraryReport, NodeControlReply, NodeFrame, NodeRequest, Payload, RemoteArgv,
+    RunCredentialsId, StreamRole, TerminalSize,
 };
 use node_daemon::LOCAL_REVISION;
 use std::{
@@ -302,6 +302,25 @@ impl Host {
         read_frame(&mut rx).await.unwrap()
     }
 
+    /// Send a request about the Library, with its bundle if it has one, and return the report.
+    #[allow(dead_code)] // Not every test file does.
+    pub async fn library(&self, request: NodeRequest, bundle: Option<&[u8]>) -> LibraryReport {
+        let (connection, mut tx, mut rx) = self.session().await;
+        write_frame(&mut tx, &self.start_frame(request))
+            .await
+            .unwrap();
+        if let Some(bundle) = bundle {
+            let mut stream = connection.open_uni().await.unwrap();
+            stream.write_u8(StreamRole::Library.as_u8()).await.unwrap();
+            stream.write_all(bundle).await.unwrap();
+            stream.finish().unwrap();
+        }
+        match read_frame(&mut rx).await.unwrap() {
+            NodeFrame::Library { report } => report,
+            other => panic!("expected a report, got {other:?}"),
+        }
+    }
+
     /// Run a job with these commands, no script and this limit, and return its last frame.
     #[allow(dead_code)] // Not every test file does.
     pub async fn apply(&self, commands: &[&[&str]], memory: Option<&str>) -> NodeFrame {
@@ -399,6 +418,7 @@ pub fn run_request(argv: &[&str]) -> NodeRequest {
         zstd: false,
         memory: None,
         credentials: None,
+        library_env: false,
     }
 }
 
@@ -411,6 +431,7 @@ pub fn terminal_request(argv: &[&str], size: TerminalSize) -> NodeRequest {
         zstd: false,
         memory: None,
         credentials: None,
+        library_env: false,
     }
 }
 

@@ -103,7 +103,7 @@ fn option(flag: &str, value: Option<&str>) -> String {
 }
 
 /// The name of a Library or a path, which would be taken for an option if it began with `-`.
-fn operand(value: &str) -> String {
+pub(crate) fn operand(value: &str) -> String {
     if value.starts_with('-') {
         return shell_word(&format!("./{value}"));
     }
