@@ -85,6 +85,7 @@
 
 - **Two `kleya-noded` with the same home directory no longer change its Library at the same time.** `kleya-noded` now locks the home directory for `kleya library attach`, `detach` and `status`, and waits up to five seconds for others. Other commands do not wait. If it cannot get the lock, [repeat the command](docs/troubleshooting.md#kleya-library-attach-or-detach-is-refused-exit-2).
 - **A program names its commit again after `cargo mutants`.** If a copy of the sources was built with the same `CARGO_TARGET_DIR`, the next build named only the package version, and `kleya` refused to work with its own daemons.
+- **A readiness command that hangs leaves no process on the Node.** `kleya-noded` ended only the command itself after its time limit, and not what a shell had started for it, so each question to the Node left another process there. It ends all of them now.
 
 ## v0.1.0-rc.9
 
