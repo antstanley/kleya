@@ -58,6 +58,7 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 - [One login for each harness](changes/2026-12-30-harness_logins.md)
 - [Serve OMP and Kiro from a Library, and complete Antigravity](changes/2026-12-27-library_harnesses.md)
 - [Notice hosts of a Space with an older Kleya, and keep them from harming the others](changes/2026-12-30-space_versions.md)
+- [Update all of Kleya on a Node with one command](changes/2026-12-30-node_update_all.md)
 
 ### Merged
 
