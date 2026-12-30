@@ -185,7 +185,7 @@ Shows how this host and all paired Nodes are now, or only the Nodes named. It ne
 |---|---|
 | `problem` | Host, and what needs attention with the command that helps |
 | `unknown` | Host, and what could not be asked and why |
-| `host` | Host, `ok`, `problem` or `unknown`, disk used, memory used, load and processors, and `-`. Disk, memory and load are those of this host only |
+| `host` | Host, `ok`, `problem` or `unknown`, disk used, memory used, load and processors, and for a Node the number of programs that `kleya node exec`, `kleya node harness` and `kleya connect` have started and that still run, or `idle`. This host has `-` there |
 | `space` | Host, Space, how long the access lasts, and the workspaces with their state. `ended` means that the access has ended and edits may still be on the host, `stopped` that only a local store is there and no daemon. `shared data outdated` at the end means that [Kleya has to be updated there](spaces.md#update-the-hosts-of-a-space) |
 
 `-` is a value that is not known or does not apply. The lines come in this order, with this host first.
@@ -195,12 +195,14 @@ These are problems:
 | `kind` in `--json` | When |
 |---|---|
 | `disk` | Less than 10 % and less than 20 GiB of the volume of the home directory or of `/tmp` is free |
-| `memory` | On Linux, less than 10 % is free. A lower limit of a container or service counts |
+| `memory` | On Linux, less than 10 % is free. A lower limit of a container or service counts, such as that for the programs of a Node |
 | `access-ends` | Access to a Space ends within two hours, or has ended |
+| `credentials-end` | The credentials for the MCP servers of a [Library](library.md#send-credentials-to-a-node) on a Node end within two hours, or have ended and nobody has sent new ones or revoked them |
 | `bucket` | A Space has heard nothing complete from its bucket for five minutes, and reports an error or misses commits |
 | `edits` | Edits are not stored: a workspace is `failing`, `paused`, `fenced` or `suspended`, shared data is `failing`, edits are in quarantine and not restored, or a Space without access may have some |
 | `mount` | A Space is not mounted where it was, or a mount hangs |
 | `revision` | `kleyad` or `kleya-noded` is of another build than this `kleya` and refuses commands, or the Kleya of a host is [too old for a Space](spaces.md#update-the-hosts-of-a-space) |
+| `not-ready` | The Node refuses programs, for example because its first boot runs or has failed. The text has the reason |
 | `nodes-stopped` | `kleya-noded` does not run on the Node |
 
 | Exit code | Meaning |
@@ -214,7 +216,7 @@ These are problems:
 
 Each Node has 15 seconds, and 16 are asked at the same time. After three seconds, stderr names those that have not answered.
 
-With `--json`, emits `JsonList<HostStatus>`, also with `1` and `74`. Each item has `host`, `is_this_host`, `state`, `problems` (`kind`, `text` and, for a Space, `space`), `unknown` and `spaces`, and if known `host_id`, `kleyad_revision`, `noded_revision` and `health`. A machine that you have paired under several names has one item, with the others in `other_names`. Decide by `state` and `kind`; the texts can change.
+With `--json`, emits `JsonList<HostStatus>`, also with `1` and `74`. Each item has `host`, `is_this_host`, `state`, `problems` (`kind`, `text` and, for a Space, `space`), `unknown` and `spaces`, and if known `host_id`, `kleyad_revision`, `noded_revision` and `health`. `health` has `volumes`, `memory`, `processors` and `load` in bytes and numbers, and for a Node also `readiness`, `sessions` and, if it has got credentials for its Library, `library_credentials_expire_at` in Unix seconds. `measured_at` is the clock of the Node, by which it ends these credentials. A machine that you have paired under several names has one item, with the others in `other_names`. Decide by `state` and `kind`; the texts can change.
 
 ### `kleya connect`
 

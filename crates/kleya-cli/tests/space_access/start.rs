@@ -174,7 +174,7 @@ async fn a_daemon_that_cannot_start_says_why() {
 /// A daemon outlives the harness or shell on a Node in which somebody runs `kleya`, and the end of
 /// the credentials that Kleya has put into the environment there.
 #[tokio::test(flavor = "multi_thread")]
-async fn no_daemon_inherits_the_credentials_of_mcp_servers() {
+async fn a_daemon_inherits_only_the_variables_that_it_needs() {
     let (site, ending) = just_unmounted().await;
     ending.wait().await.unwrap();
     let config = fs::read_to_string(site.config()).unwrap();
@@ -204,11 +204,27 @@ async fn no_daemon_inherits_the_credentials_of_mcp_servers() {
         mount
             .env("KLEYA_RUNTIME_DIR", run_dir)
             .env("KLEYA_MCP_DOCS__AUTHORIZATION", "Bearer marker-value-0815")
-            .env("KEPT_VARIABLE", "kept");
+            .env("NPM_TOKEN", "marker-value-0815")
+            .env("OTHER_VARIABLE", "marker-value-0815")
+            .env("LD_LIBRARY_PATH", "/marker-value-0815")
+            .env("AWS_PROFILE", "kept-profile")
+            .env("AWS_SESSION_TOKEN", "kept-token")
+            .env("SSL_CERT_FILE", "/kept/file");
         finish(mount.spawn().unwrap()).await.exits(code);
         let seen = machine.path(&format!("environment of {name}"));
         let seen = fs::read_to_string(seen).unwrap();
-        assert!(seen.contains("KEPT_VARIABLE=kept"), "{name}");
-        assert!(!seen.contains("KLEYA_MCP_") && !seen.contains("marker"));
+        for kept in [
+            "AWS_PROFILE=kept-profile",
+            "AWS_SESSION_TOKEN=kept-token",
+            "SSL_CERT_FILE=/kept/file",
+            "HOME=/",
+            "PATH=/",
+        ] {
+            assert!(
+                seen.lines().any(|line| line.starts_with(kept)),
+                "{name}: {kept}"
+            );
+        }
+        assert!(!seen.contains("marker") && !seen.contains("KLEYA_RUNTIME_DIR"));
     }
 }

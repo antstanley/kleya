@@ -83,8 +83,8 @@ problem	this-host	disk of /home/me: 3.9 GiB of 100 GiB free. Delete what is not 
 problem	dev	space 'work': access ends in 1h 40m. Before that, run kleya space attach work --node dev with every --ws, or the --shared-write, that it should have
 unknown	dev-3	did not answer within 15 s. It may be starting, stopped or gone. 'kleya list --provider aws' shows its state. 'kleya terminate dev-3 --provider aws' with the --region and --profile of its launch removes the record if it is gone, and asks before it ends one that is not
 host	this-host	problem	disk 97%	memory 48%	load 2.1/10	-
-host	dev	problem	-	-	-	-
-host	dev-2	ok	-	-	-	-
+host	dev	problem	disk 61%	memory 71%	load 14.2/16	3 sessions
+host	dev-2	ok	disk 22%	memory 12%	load 0.1/8	idle
 host	dev-3	unknown	-	-	-	-
 space	this-host	work	9h 5m left	main clean
 space	dev	work	1h 40m left	api pending 3 files, web clean
@@ -92,7 +92,7 @@ $ echo $?
 1
 ```
 
-The first word of a line says what it is. All `problem` lines come first, then all `unknown` lines, then the hosts, then the Spaces. If there is nothing to report, the output begins with the hosts. Hosts are in the order of their names, with this host first. Columns are separated by single tabs, and `-` stands for something that is not known or does not apply. The disk column shows the volume with the smallest share free. Disk, memory and load are those of this host: a Node does not report its own yet, and the last column, for its running work, is `-` for every host.
+The first word of a line says what it is. All `problem` lines come first, then all `unknown` lines, then the hosts, then the Spaces. If there is nothing to report, the output begins with the hosts. Hosts are in the order of their names, with this host first. Columns are separated by single tabs, and `-` stands for something that is not known or does not apply. The disk column shows the volume with the smallest share free. The last column has the running work of a Node, and is `-` for this host.
 
 The fourth column of a `space` line is the time for which the host still has access. It is `ended` if the access has ended and a local store is kept, `stopped` if a store is kept and no daemon runs, and `-` for a daemon without a Space. The fifth has the workspaces that the host holds, with their state and how many files are not stored, and ends with `shared data outdated` if the host is [too old for the format of the Space](../../spaces/specs/03-sparse-storage-and-s3.md#format-of-the-shared-data).
 
@@ -105,10 +105,12 @@ The fourth column of a `space` line is the time for which the host still has acc
 | `disk` | Of a volume, less than `STATUS_DISK_FREE_PERCENT_MIN` (10) percent and less than `STATUS_DISK_FREE_BYTES_MIN` (20 GiB) is free |
 | `memory` | On Linux, less than `STATUS_MEMORY_FREE_PERCENT_MIN` (10) percent is free |
 | `access-ends` | The grant of a Space ends in less than `STATUS_END_SECONDS` (7,200), or has ended while the daemon still holds a local store |
+| `credentials-end` | The [credentials for the MCP servers of a Library](../../11-credentials-and-sso.md#credentials-for-the-servers-of-a-library) on a Node end in less than `STATUS_END_SECONDS`. Or they have ended, and nobody has sent or revoked any since, or changed the Library |
 | `bucket` | A Space with access has heard nothing complete from its bucket for `STATUS_BUCKET_SILENT_SECONDS` (300) or longer, and its daemon names an error or says that the shared data is `incomplete`. Not if it is `outdated`, because the host reaches the bucket and applies nothing on purpose |
 | `edits` | A workspace is `failing`, `paused`, `fenced` or `suspended`; the shared data is `failing`; edits are in quarantine that are not restored; a retained store may have edits that are not stored; a [local copy](../../spaces/specs/08-local-copy.md) is `failing`, `failed`, `kept`, or `left` without access or with an error, or lacks a workspace that could not be copied in; `lost_writes` is set; or `refused_writes` is not empty |
 | `mount` | A Space with access has a mountpoint and is not mounted, or `stuck_mount` is set |
 | `revision` | `kleyad` or `kleya-noded` is of another build than this `kleya`, so that commands are refused, or the shared data of a Space is `outdated` |
+| `not-ready` | The Node refuses programs. The text has its [reason](../../nodes/specs/01-protocol-and-readiness.md#why-a-node-is-not-ready) |
 | `nodes-stopped` | On a Node, `kleya-noded` is not registered |
 
 The line about `refused_writes` names files only for this host. For a Node it has only their number and names `kleya space status`, because the names are a text from the Node.
@@ -121,7 +123,7 @@ The line has the [reason that the daemon names](../../spaces/specs/06-ipc-and-da
 
 **A clock that is wrong.** The time left is counted by the clock of this host, which has signed the grants that it gave. A grant or a contact with the bucket that begins more than `RECORD_TIME_SKEW_SECONDS` (300) in the future is an `unknown` line that names the clock, and not a Space that is well.
 
-A fact that a host should have given and did not, such as the status of one Space, is an `unknown` line of its own. The other facts of that host are shown. A binding that cannot be read is an `unknown` host.
+A fact that a host should have given and did not, such as its disk or the status of one Space, is an `unknown` line of its own. The other facts of that host are shown. A binding that cannot be read is an `unknown` host.
 
 ### Asking
 
@@ -130,10 +132,11 @@ A fact that a host should have given and did not, such as the status of one Spac
 1. `Park`, admitting another revision. The answer has the revision of `kleyad`. If it is another one, nothing more is asked, because the Node would be refused, and the `problem` line names `kleya node update`.
 2. `ListCapabilities`, for the revisions and the Spaces with a running daemon.
 3. `Status` to each Space listed, and to each Space configured on this host. The latter finds a Space whose daemon should run and does not: `kleyad` answers `io` for it and not `not-found`. At most `STATUS_SPACES_MAX` (16) Spaces are asked, those with a daemon first. A line says how many were left out.
+4. `health` to `kleya-noded`, if it is registered and of the same build. This comes last: `kleyad` cannot know whether a request to a capability only asks, so it finishes one even if the asker has left, and serves nobody else for this Node meanwhile. A `kleya-noded` that hangs would hide the Spaces.
 
-This works on a Node that is not ready, starts no program, and does not wait for a session of `kleya/node/1`.
+This works on a Node that is not ready, starts no program except the readiness command that a Node may be configured with, and does not wait for a session of `kleya/node/1`.
 
-**This host** is measured by `kleya` itself, within `HEALTH_MEASURE_SECONDS` (3): the volumes of the home directory and `/tmp`, the memory and the load (see [`node_core::health`](../../../crates/node-core/src/health.rs)). Its Spaces are those that are registered with `kleyad`, have a control socket or have left a local store, at most `STATUS_SPACES_MAX`. If no daemon runs, `kleya` reads `store.json`, as `kleya space status` does. The store is where this host [has recorded it](../../spaces/specs/05-loopback-nfs-and-recovery.md#place-of-the-local-store). If that place is missing, for example because its disk is not connected, the Space has an `unknown` line that says what to do. The disk of a store at another place is not measured. `kleyad` is asked if it runs, and started only if there is a Node to ask. If it is of another build than `kleya`, the line says `kleya daemon stop`, after which the next command starts the new one, and no Node is asked. A shell on a Node that lacks `KLEYA_RUNTIME_DIR` finds no daemons; an `unknown` line then says how to set it.
+**This host** is measured by `kleya` itself with the same code as [on a Node](../../nodes/specs/01-protocol-and-readiness.md#health), within `HEALTH_MEASURE_SECONDS` (3): the volumes of the home directory and `/tmp`, the memory and the load. Its Spaces are those that are registered with `kleyad`, have a control socket or have left a local store, at most `STATUS_SPACES_MAX`. If no daemon runs, `kleya` reads `store.json`, as `kleya space status` does. The store is where this host [has recorded it](../../spaces/specs/05-loopback-nfs-and-recovery.md#place-of-the-local-store). If that place is missing, for example because its disk is not connected, the Space has an `unknown` line that says what to do. The disk of a store at another place is not measured. `kleyad` is asked if it runs, and started only if there is a Node to ask. If it is of another build than `kleya`, the line says `kleya daemon stop`, after which the next command starts the new one, and no Node is asked. A shell on a Node that lacks `KLEYA_RUNTIME_DIR` finds no daemons; an `unknown` line then says how to set it.
 
 ### Exit code
 
@@ -154,10 +157,10 @@ Everything in the answer is a claim of the Node. A Node can hide a problem or in
 
 - **No command from a claim.** A printed command contains only names that this host has itself, quoted for the shell. A Space that is not configured on this host appears in no command. The grant in `Status` is not checked, because that needs the root key. The line about access therefore never repeats the workspaces or the `--shared-write` that the Node says it has: an operator who copies the command would otherwise give a Node what it asks for. It says instead that every `--ws` has to be given, because each attach replaces the last grant.
 - **Marked.** A text from the Node only follows words of `kleya` that say what it is, because agents act on these lines. The text of `stuck_mount`, which ends with a command, is shown for this host only, and whole. For a Node, the line names `kleya space status`.
-- **Bounded.** An answer has at most the size of a frame. One that is too large, not valid or for another Space is `unknown` for that part. A text from the Node, such as a reason, is cut after `REMOTE_REASON_CHARS_MAX` (200) characters and [escaped](../../design-guidelines.md#text-from-other-hosts). A `space` line names at most `STATUS_WORKSPACES_SHOWN` (8) workspaces and the number of the others.
+- **Bounded.** An answer has at most the size of a frame. One that is too large, not valid or for another Space is `unknown` for that part. Percentages are computed by `kleya`. A text from the Node, such as a reason, is cut after `REMOTE_REASON_CHARS_MAX` (200) characters and [escaped](../../design-guidelines.md#text-from-other-hosts). A `space` line names at most `STATUS_WORKSPACES_SHOWN` (8) workspaces and the number of the others.
 - **Its own lines only.** Names of Nodes are those of this host, so a Node cannot speak for another.
 
-**Who may ask.** Only the paired controller of a Node, over `kleya/core/1`, and programs of the same user on the Node. The other hosts of a Space learn nothing from this: disk, memory, load, builds and the names of Nodes are never sent over `kleya/space/1` and never stored in a bucket.
+**Who may ask.** Only the paired controller of a Node, over `kleya/core/1`, and programs of the same user on the Node. The other hosts of a Space learn nothing from this: disk, memory, load, the number of programs, builds and the names of Nodes are never sent over `kleya/space/1` and never stored in a bucket.
 
 ---
 
@@ -310,6 +313,7 @@ If Nodes end differently, the first of `74`, `2` and `1` that occurred is the ex
 - *Two conditions for a disk.* **A share and an amount.** 10 % of 2 TB is plenty, and 20 GiB is more than some Nodes have in all.
 - *Five minutes without the bucket.* **Four polls that each run into their time limit, and some more.** One lost request is no problem, and an expired login is seen long before the grant ends.
 - *Fixed limits.* **No setting.** The exact values are in `--json` for a script with other needs.
+- *Count of sessions.* **No names of programs.** An argument can contain a secret.
 - *Memory of macOS.* **Shown, and never a problem.** macOS compresses memory and swaps before it ends a program, so a low share says little there.
 
 - *Plan, then ask, then apply.* **The plan is made by the plugin and shown by `kleya`.** Only the plugin has the cloud SDK. Only `kleya` has the terminal. One plugin process serves the whole command, so the plan that is applied is the one that was shown.

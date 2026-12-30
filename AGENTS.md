@@ -132,7 +132,7 @@ cargo metadata --locked --format-version 1 > /dev/null   # CI only, first: Cargo
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo nextest run --workspace --no-fail-fast
-cargo llvm-cov nextest --workspace --fail-under-lines 50
+cargo llvm-cov nextest --workspace --fail-under-lines 50 --failure-mode all
 cargo deny check
 ```
 

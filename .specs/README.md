@@ -53,7 +53,12 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 - [Let agents on a Node go on without the caller](changes/2026-12-26-node_agent_jobs.md)
 - [See the state of all Nodes at once](changes/2026-12-26-node_health.md)
 - [Show Nodes that have ended in one line, and remove their records together](changes/2026-12-30-ended_nodes.md)
+- [Choose the harnesses and tools of a Node](changes/2026-12-30-node_harnesses.md)
+- [Languages and terminal tools for Nodes](changes/2026-12-30-node_tools.md)
+- [One login for each harness](changes/2026-12-30-harness_logins.md)
 - [Serve OMP and Kiro from a Library, and complete Antigravity](changes/2026-12-27-library_harnesses.md)
+- [Start the servers of a Library that get a secret outside the project, on Nodes too](changes/2026-12-30-library_server_directory.md)
+- [Update all of Kleya on a Node with one command](changes/2026-12-30-node_update_all.md)
 
 ### Merged
 

@@ -1,7 +1,8 @@
 //! Credentials for the MCP servers of the attached Library, in memory only.
 //!
 //! They end with their packet, with the Library that they are for, and with this daemon. Nothing
-//! here writes, logs or returns one of them, except into the environment of a program.
+//! here writes, logs or returns one of them, except into the environment of a program. When they
+//! have ended, the time of that is kept, so that `kleya status` can say it.
 
 use crate::now_unix;
 use kleya_core::Blake3Digest;
@@ -27,7 +28,22 @@ struct Kept {
 #[derive(Default)]
 struct State {
     kept: Option<Kept>,
+    /// The Library whose credentials have ended, and when. Never beside `kept`.
+    ended: Option<(Blake3Digest, u64)>,
     revocations: u64,
+}
+
+impl State {
+    /// Wipe credentials that have ended. They can end before their time if somebody sets the clock
+    /// back, and then they have ended now.
+    fn end(&mut self) {
+        let Some(kept) = self.kept.take() else {
+            return;
+        };
+        let expires = kept.packet.expires;
+        let at = now_unix().map_or(expires, |now| expires.min(now));
+        self.ended = Some((kept.library, at));
+    }
 }
 
 /// The one packet that the Node has, or none.
@@ -75,6 +91,7 @@ impl LibraryCredentials {
             packet,
             _wipe: AbortOnDropHandle::new(tokio::spawn(wipe)),
         });
+        state.ended = None;
         true
     }
 
@@ -83,17 +100,32 @@ impl LibraryCredentials {
         let mut state = lock(&self.0);
         state.revocations = state.revocations.wrapping_add(1);
         state.kept = None;
+        state.ended = None;
     }
 
     /// Wipe credentials that are not for the Library `attached`.
     pub fn keep_only(&self, attached: Option<&Blake3Digest>) {
-        let kept = &mut lock(&self.0).kept;
-        if kept
-            .as_ref()
-            .is_some_and(|it| Some(&it.library) != attached)
-        {
-            *kept = None;
-        }
+        let mut state = lock(&self.0);
+        let kept = state.kept.take();
+        state.kept = kept.filter(|it| Some(&it.library) == attached);
+        let ended = state.ended.take();
+        state.ended = ended.filter(|(library, _)| Some(library) == attached);
+    }
+
+    /// When the credentials end or have ended, in Unix seconds. `None` if there were none, or if
+    /// nobody needs them any more. An end that has been is never after `now`, also if somebody has
+    /// set the clock back since.
+    #[must_use]
+    pub fn expire_at(&self, now: Option<u64>) -> Option<u64> {
+        let state = lock(&self.0);
+        debug_assert!(state.kept.is_none() || state.ended.is_none());
+        let kept = state.kept.as_ref().map(|it| it.packet.expires);
+        kept.or_else(|| {
+            state
+                .ended
+                .as_ref()
+                .map(|(_, at)| now.map_or(*at, |now| now.min(*at)))
+        })
     }
 
     /// Whether there is nothing to give to a program.
@@ -106,11 +138,12 @@ impl LibraryCredentials {
     #[must_use]
     pub fn current(&self, attached: Option<&Blake3Digest>) -> LibrarySecrets {
         self.keep_only(attached);
-        let kept = &mut lock(&self.0).kept;
-        if kept.as_ref().is_some_and(|it| has_ended(it.packet.expires)) {
-            *kept = None;
+        let mut state = lock(&self.0);
+        let kept = state.kept.as_ref();
+        if kept.is_some_and(|it| has_ended(it.packet.expires)) {
+            state.end();
         }
-        kept.as_ref().map(|it| Arc::clone(&it.packet))
+        state.kept.as_ref().map(|it| Arc::clone(&it.packet))
     }
 
     /// Say in a report about `library` which credentials are here, and when they end.
@@ -145,11 +178,11 @@ async fn wipe_at_end(all: Weak<Mutex<State>>, own: Weak<LibraryPacket>, expires:
         tokio::time::sleep(left.min(LOOK)).await;
     }
     if let Some(all) = all.upgrade() {
-        let kept = &mut lock(&all).kept;
+        let mut state = lock(&all);
         // Another packet can have come in between.
         let is_own = |it: &Kept| std::ptr::eq(Arc::as_ptr(&it.packet), own.as_ptr());
-        if kept.as_ref().is_some_and(is_own) {
-            *kept = None;
+        if state.kept.as_ref().is_some_and(is_own) {
+            state.end();
         }
     }
 }
@@ -265,8 +298,40 @@ mod tests {
         ] {
             let kept = LibraryCredentials::default();
             keep(&kept, "1", packet(now_unix().unwrap() + 24 * 3600));
+            let begun = now_unix().unwrap();
             tokio::time::sleep(waited).await;
             assert_eq!(!kept.is_empty(), is_kept);
+            let end = kept.expire_at(None).unwrap();
+            if is_kept {
+                assert!(end >= begun + 24 * 3600);
+            } else {
+                // Only the time has passed and not the clock, as if that had been set back.
+                assert!((begun..begun + 60).contains(&end), "{end}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_time_of_the_end_is_kept_until_somebody_acts() {
+        type Act = fn(&LibraryCredentials);
+        let acts: [(Act, Option<u64>); 6] = [
+            (|_| {}, Some(1)),
+            (|kept| kept.keep_only(Some(&digest("1"))), Some(1)),
+            (|kept| kept.keep_only(Some(&digest("2"))), None),
+            (|kept| kept.keep_only(None), None),
+            (LibraryCredentials::wipe, None),
+            (|kept| keep(kept, "1", packet(u64::MAX)), Some(u64::MAX)),
+        ];
+        assert_eq!(LibraryCredentials::default().expire_at(None), None);
+        for (index, (act, expected)) in acts.into_iter().enumerate() {
+            let kept = LibraryCredentials::default();
+            keep(&kept, "1", packet(1));
+            assert_eq!(kept.expire_at(Some(0)), Some(1), "it has not ended");
+            assert!(kept.current(Some(&digest("1"))).is_none());
+            assert!(kept.is_empty(), "the values are gone");
+            assert_eq!(kept.expire_at(Some(0)), Some(0), "the clock was set back");
+            act(&kept);
+            assert_eq!(kept.expire_at(Some(5)), expected, "{index}");
         }
     }
 

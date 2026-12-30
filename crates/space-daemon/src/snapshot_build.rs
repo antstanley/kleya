@@ -19,6 +19,7 @@ use crate::{
     content::ContentStore,
     contributions::{reader::RepoReader, tools::RepoTools},
 };
+use kleya_ipc::ProgramPlace;
 use listings::{previous_linked, upload_listings, Linked};
 use space_core::{
     access::KnownAccess,
@@ -69,6 +70,8 @@ pub struct SnapshotJob<G> {
 /// What a snapshot needs to find its linked tree.
 #[derive(Clone)]
 pub struct LinkedJob {
+    /// Decides which `git` counts, also if there are no `tools`.
+    pub place: ProgramPlace,
     /// Git and `jj`, or `None` while the Space is not mounted.
     pub tools: Option<RepoTools>,
     /// What they have said before.

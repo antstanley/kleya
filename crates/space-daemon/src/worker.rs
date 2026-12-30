@@ -18,7 +18,7 @@ use crate::{
     service::{build_object_store, error_code},
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use kleya_ipc::spaces_state_dir_beside;
+use kleya_ipc::{spaces_state_dir_beside, ProgramPlace};
 use space_core::{
     crypto::{s3_keys, verify_space_manifest, AttachSubkeys, HybridSigningKeyPair},
     limits::{
@@ -409,7 +409,12 @@ async fn run_verify_commit(
     repo_path: &Path,
     rev: &str,
 ) -> Result<WorkerResponse> {
-    let raw = read_commit_object(repo_path, rev).await?;
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let place = ProgramPlace {
+        home,
+        mountpoint: None,
+    };
+    let raw = read_commit_object(&place, repo_path, rev).await?;
     let authority = opened.authority();
     let records = S3CommitRecords {
         store: opened.store.as_ref(),

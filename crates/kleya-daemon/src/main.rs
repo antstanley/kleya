@@ -88,6 +88,8 @@ fn main() -> ExitCode {
             show_error(format_args!("cannot hide the memory of kleyad: {e}"));
             return ExitCode::FAILURE;
         }
+        // The plugin of a provider can start a program that gives it a login.
+        kleya_ipc::keep_own_search_path(std::env::var_os("HOME").map(PathBuf::from));
     }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
