@@ -300,12 +300,43 @@ Programs on the Node can read and keep these secrets, and each works until its i
 Send them to node 'dev' (i-0123456789abcdef0) for these servers, until 2026-12-27 18:30 UTC? [y/N]
 ```
 
-- **You have to be at a terminal.** Without one, nothing is sent and the exit code is `10`. An [approval in advance](credentials.md#approving-secrets-in-advance) does not count here, because it is for programs and not for servers.
+- **You have to be at a terminal**, or have [approved the servers in advance](#approve-servers-in-advance). Otherwise nothing is sent and the exit code is `10`.
 - **Who gets the values:** what you start with `kleya node harness`, `kleya node terminal` or `kleya connect`. `kleya node exec` and jobs do not. Each value has a variable of its own, such as `KLEYA_MCP_DOCS__AUTHORIZATION`, so no other program takes it for its own login.
 - **For how long:** 24 hours, or 1 to 168 with `--ttl-hours`. If a credential such as `github` ends earlier, all of them go then. If a Library needs no stored secret, only credentials such as `github`, they stay until the first of them ends, unless you set `--ttl-hours`. `kleya library status` shows the time in the row `credentials-until`. The Node keeps them only in memory, so they are also gone after its daemon or the Node restarts.
 - **After another version of the Library is attached,** or after `detach`, they are gone too. Send them again. A server whose URL or command has changed never gets a secret that you allowed for the old one.
 - **What runs already does not change.** Start a harness again after `creds sync`. If a terminal multiplexer such as `tmux` runs, end it too. The background service of OpenCode 2 ends with `opencode service stop`, and for OMP see [below](#omp).
 - **To take them back:** `kleya library creds revoke --node dev`. Do this before `kleya node revoke`, which does not wipe them. Programs that run keep what they got. To be sure, end the secret where you got it.
+
+### Approve servers in advance
+
+If a script or an agent is to launch Nodes while you are away, allow it for some hours:
+
+```text
+$ kleya creds approve docs --library team --hours 12
+Programs on these Nodes can read and keep these secrets, and each works until its issuer ends it, also after this approval has ended:
+  docs  9c04e7a15d2b8f36  for docs (https://mcp.example.com/docs)
+Send them without asking to every Node that this machine has launched or launches, for these servers as they are now, for 12 hours, until 2026-12-27 06:30 UTC? [y/N] (60 s, then no) y
+approved docs until 2026-12-27 06:30 UTC for the server docs
+```
+
+Until then, this needs nobody at the terminal:
+
+```bash
+kleya launch --name dev-2 --library team
+kleya library creds sync team --node dev-2
+```
+
+- **Only for these servers as they are now.** If the URL, the command, an argument, a variable, a header, the directory, a credential or the harnesses of a server change, or any file of its plugin, `creds sync` asks again. So it does if another server gets the same secret. Without a terminal it sends nothing, exits `10`, and names the server and the command to approve again.
+- **More than the URL or command counts.** If a server also has variables, headers, a directory or files of a plugin, the question names them. Any of them can send your key elsewhere, so look at them with `kleya library check team` and in the Library before you say yes.
+- **The rest of the Library can change.** Other skills, or fewer servers, do not matter.
+- **Not if somebody has changed files on the Node.** If `kleya library status --node dev-2` shows `modified` or `missing`, a server there can be another one than in your Library. Then `creds sync` asks again, or exits `10` without a terminal.
+- **Not for programs.** A secret has one approval: with `--library` for servers, without it for `--preset` and Spaces. A new one replaces the old one. If you need both, or two Libraries, store the secret under two names.
+- **Only stored secrets.** If the Library also needs `github` or another credential that is issued anew, somebody has to be at the terminal.
+- [The other rules](credentials.md#approving-secrets-in-advance) are the same: only Nodes that this machine launched, only this value, and copies of up to 24 hours.
+
+An approval keeps a changed entry from sending your key elsewhere. It does not protect you from the author of a skill or server that you install: these run as your user on the Node and can read the keys of all servers there. It also does not notice a change in a program that a package registry delivers or that is on the Node already.
+
+### What to know about the values
 
 **Every program of your user on the Node can read these values**, also a skill or another MCP server. Use a token that can do only what the server needs.
 

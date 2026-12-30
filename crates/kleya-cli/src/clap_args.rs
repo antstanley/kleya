@@ -204,7 +204,8 @@ pub enum CredsCommand {
     ///
     /// Asks at the terminal, and no option answers that. Covers the Nodes that this machine has
     /// launched already too, but none that was enrolled by hand. Any program that runs as you on
-    /// this machine can use the approval.
+    /// this machine can use the approval. It is for programs, or with --library for the MCP servers
+    /// that the Library has now, and a new one replaces the one before.
     Approve {
         /// Names of the stored secrets
         #[arg(required_unless_present = "end")]
@@ -212,8 +213,12 @@ pub enum CredsCommand {
         /// Hours until Kleya asks again, 1 to 168 [default: 12]
         #[arg(long, value_name = "HOURS")]
         hours: Option<u64>,
+        /// Only for the MCP servers of this Library, as they are now: its name, or a path that
+        /// contains a '/'
+        #[arg(long, value_name = "LIBRARY")]
+        library: Option<String>,
         /// End the approvals of these secrets, or all without a name. Nodes keep what they got
-        #[arg(long, conflicts_with = "hours")]
+        #[arg(long, conflicts_with_all = ["hours", "library"])]
         end: bool,
     },
     /// List the stored secrets and the Nodes that got one, without any value
@@ -298,6 +303,7 @@ pub enum LibraryCommand {
 pub enum LibraryCredsCommand {
     /// Send the credentials that the servers of a Library name, after a question
     ///
+    /// `kleya creds approve --library` answers it in advance for stored secrets.
     /// The Node keeps them in memory only, and gives them to programs of `kleya node harness`,
     /// `kleya node terminal` and `kleya connect`.
     #[command(
@@ -892,6 +898,19 @@ pub struct SpaceInitArgs {
 }
 
 impl SpaceCommand {
+    /// Whether the daemon that the command asks is that of a Node.
+    #[must_use]
+    pub fn is_for_node(&self) -> bool {
+        match self {
+            Self::Attach { .. } => true,
+            Self::Creds { action } => match action {
+                SpaceCredsCommand::Sync(args) => args.node.is_some(),
+                SpaceCredsCommand::Revoke { node, .. } => node.is_some(),
+            },
+            _ => false,
+        }
+    }
+
     /// The Space that the command is about, if a daemon of this host could know it.
     #[must_use]
     pub fn space(&self) -> Option<&str> {

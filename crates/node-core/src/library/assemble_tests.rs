@@ -5,8 +5,9 @@ use crate::library::{
         LIBRARY_INDEX_BYTES_MAX, LIBRARY_MANIFEST_BYTES_MAX, LIBRARY_PLUGINS_MAX,
         LIBRARY_SERVERS_MAX, LIBRARY_SKILLS_MAX,
     },
-    HarnessId,
+    HarnessId, LibraryServerName,
 };
+use kleya_core::Blake3Digest;
 use serde_json::{json, Value};
 
 const PLUGIN: &str =
@@ -634,6 +635,124 @@ fn the_digest_of_fixed_contents_never_changes() {
          \"servers\":{{}},\"skills\":{{\"a\":\"skills/a\"}},\"version\":1}}"
     );
     assert_eq!(library.bundle(), bundle(&index, skill("a").as_bytes()));
+}
+
+fn digest_of(library: &Library, server: &str) -> Blake3Digest {
+    let name = LibraryServerName::new(server).unwrap();
+    library.server_digest(&name).unwrap().unwrap()
+}
+
+#[test]
+fn the_digest_of_a_server_covers_its_definition_and_nothing_else() {
+    let stdio = json!({"command": "sh", "args": ["-x"], "cwd": "work",
+        "env": {"MODE": "a", "KEY": {"credential": "docs"}}});
+    let http = json!({"url": "https://a.example", "headers": {"X-Mode": "a"},
+        "bearer": {"credential": "docs"}, "harnesses": ["codex"]});
+    let of = |server: &Value| {
+        let more = json!({"harnesses": ["codex", "grok"], "mcp": {"docs": server}});
+        digest_of(&build(&more, None, None).unwrap().0, "docs")
+    };
+    for (server, field, other) in [
+        (&stdio, "command", json!("bash")),
+        (&stdio, "args", json!(["-x", "-y"])),
+        (&stdio, "cwd", json!("other")),
+        (
+            &stdio,
+            "env",
+            json!({"MODE": "b", "KEY": {"credential": "docs"}}),
+        ),
+        (
+            &stdio,
+            "env",
+            json!({"MODE": "a", "KEY": {"credential": "npm"}}),
+        ),
+        (
+            &stdio,
+            "env",
+            json!({"MODE": "a", "KEX": {"credential": "docs"}}),
+        ),
+        (&stdio, "floating", json!(true)),
+        (&stdio, "harnesses", json!(["codex"])),
+        (&http, "url", json!("https://b.example")),
+        (&http, "headers", json!({"X-Mode": "b"})),
+        (&http, "bearer", json!({"credential": "npm"})),
+    ] {
+        let mut changed = server.clone();
+        changed[field] = other;
+        assert_eq!(of(server), of(server));
+        assert_ne!(of(&changed), of(server), "{changed}");
+    }
+    // Another name, skills and servers around it do not matter.
+    let more = json!({"name": "b", "harnesses": ["codex", "grok"],
+        "mcp": {"docs": stdio, "web": http}});
+    let around = build(&more, Some(tree(&[("SKILL.md", &skill("a"))])), None);
+    let around = around.unwrap().0;
+    assert_eq!(digest_of(&around, "docs"), of(&stdio));
+    assert_eq!(digest_of(&around, "web"), of(&http));
+    let unknown = LibraryServerName::new("gone").unwrap();
+    assert_eq!(around.server_digest(&unknown).unwrap(), None);
+}
+
+#[test]
+fn the_digest_of_a_server_of_a_plugin_covers_every_file_of_that_plugin() {
+    let servers = mcp(&json!({"api": {"type": "stdio", "command": "./api"}}));
+    let of_tree = |files: LibraryTree, label: &str, skills: &str| {
+        let own = [
+            ("mcp.json", &*servers),
+            ("api", "#!a"),
+            ("plugin.json", PLUGIN),
+        ];
+        let mut sources = LibrarySources::default();
+        let mut own = tree(&own);
+        own.extend(files);
+        sources
+            .plugins
+            .insert(LibraryLabel::new(label).unwrap(), own);
+        // Its directory begins with the name of the other one.
+        let other = tree(&[("plugin.json", PLUGIN), ("x", skills)]);
+        sources
+            .plugins
+            .insert(LibraryLabel::new("p-2").unwrap(), other);
+        sources.skills.insert(
+            LibraryLabel::new("s").unwrap(),
+            tree(&[("SKILL.md", &skill("a")), ("x", skills)]),
+        );
+        let manifest = json!({"version": 1, "name": "team", "skills": {"s": {"path": "s"}},
+            "plugins": {label: {"path": "p"}, "p-2": {"path": "q"}}});
+        let manifest = serde_json::from_value(manifest).unwrap();
+        digest_of(&assemble(&manifest, sources).unwrap().0, "api")
+    };
+    let of = |files: &[(&str, &str)], label, skills| of_tree(tree(files), label, skills);
+    let plain = of(&[("x", "12"), ("y", "3")], "p", "1");
+    assert_eq!(of(&[("x", "12"), ("y", "3")], "p", "2"), plain);
+    for (files, label) in [
+        (&[("x", "13"), ("y", "3")][..], "p"),
+        // The same bytes, divided in another way or under another path.
+        (&[("x", "1"), ("y", "23")], "p"),
+        (&[("x", "12"), ("z", "3")], "p"),
+        (&[("x", "123")], "p"),
+        (&[("x", "12")], "p"),
+        (&[("api", "#!b"), ("x", "12"), ("y", "3")], "p"),
+        (&[("x", "12"), ("y", "3")], "r"),
+    ] {
+        assert_ne!(of(files, label, "1"), plain, "{files:?}");
+    }
+    let mut executable = tree(&[("x", "12"), ("y", "3")]);
+    executable.get_mut("x").unwrap().executable = true;
+    assert_ne!(of_tree(executable, "p", "1"), plain);
+}
+
+#[test]
+fn the_digest_of_a_fixed_server_never_changes() {
+    let more = json!({"harnesses": ["codex"], "mcp": {"docs": {"command": "sh"}}});
+    let (library, _) = build(&more, None, None).unwrap();
+    // Otherwise a new version of Kleya would end every approval.
+    let definition = r#"{"entry":{"server":{"command":"sh","harnesses":["codex"]}},"files":[]}"#;
+    let expected = blake3::hash(&bundle(definition, b""));
+    assert_eq!(
+        digest_of(&library, "docs").as_str(),
+        expected.to_hex().as_str()
+    );
 }
 
 #[test]
