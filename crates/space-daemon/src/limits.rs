@@ -123,6 +123,10 @@ pub const JJ_SETTING_TIMEOUT: Duration = Duration::from_secs(5);
 /// with its entry, and reading it never waits for the bucket.
 pub const JJ_POINTER_BYTES_MAX: u64 = 1_024;
 
+/// How long to wait before a `jj` that has reported an error is asked once more. The kernel of a Mac
+/// can still go on for a moment by what was in a workspace before.
+pub const JJ_SETTING_PAUSE: Duration = Duration::from_millis(500);
+
 /// How long a repository in which that has failed is left alone.
 pub const JJ_SETTING_RETRY: Duration = Duration::from_secs(SHARED_POLL_SECONDS);
 
@@ -451,6 +455,7 @@ const _: () = assert!(2 * RESTORE_CHUNKS_AHEAD <= HYDRATION_PREFETCH_QUEUED_MAX)
 const _: () = assert!(4 * HYDRATION_PREFETCH_INFLIGHT_MAX <= RESTORE_CHUNKS_AHEAD);
 const _: () = assert!(RESTORE_FETCHES_MAX <= RESTORE_CHUNKS_AHEAD);
 const _: () = assert!(2 * ATTACH_RESTORE_WAIT.as_secs() < IPC_TIMEOUT.as_secs());
+const _: () = assert!(4 * JJ_SETTING_PAUSE.as_millis() < JJ_SETTING_TIMEOUT.as_millis());
 const _: () = assert!(
     2 * (JJ_SETTING_TIMEOUT.as_secs() + ATTACH_RESTORE_WAIT.as_secs()) < IPC_TIMEOUT.as_secs()
 );

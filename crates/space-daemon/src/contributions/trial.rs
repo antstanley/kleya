@@ -1,4 +1,4 @@
-//! Tries whether `jj` can merge concurrent operations, before a user's command has to.
+//! Tries whether `jj` can use operations of other hosts, before a user's command has to.
 //!
 //! `jj` merges the operations of several heads in whichever command comes next. If they rewrote
 //! commits in opposite ways, it stops with an internal error, and then no command works in the
@@ -98,9 +98,10 @@ impl<'a> Trial<'a> {
         }
     }
 
-    /// Have `jj` merge the heads. The inner error is what it says if it cannot.
+    /// Have `jj` load the heads, and merge them if there are several. The inner error is what it
+    /// says if it cannot.
     pub(crate) async fn run(self) -> Result<std::result::Result<(), String>> {
-        assert!(self.heads.len() > 1, "one head needs no merge");
+        assert!(!self.heads.is_empty(), "there is nothing to try");
         let Self {
             applier,
             view,
