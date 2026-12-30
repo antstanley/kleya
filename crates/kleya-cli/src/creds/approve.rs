@@ -59,7 +59,7 @@ enum Takers<'a> {
     Servers {
         library: &'a Library,
         /// The Library, as the operator named it.
-        named: &'a str,
+        argument: &'a str,
         needs: &'a [Need<'a>],
     },
 }
@@ -106,9 +106,9 @@ pub(super) async fn give(
         None => Vec::new(),
     };
     let takers = match (&read, library) {
-        (Some((library, _)), Some(named)) => Takers::Servers {
+        (Some((library, _)), Some(argument)) => Takers::Servers {
             library,
-            named,
+            argument,
             needs: &needs,
         },
         _ => Takers::Programs,
@@ -187,8 +187,11 @@ async fn ask(
     for line in lines {
         output::hint(line);
     }
-    if let Takers::Servers { needs, named, .. } = takers {
-        say_rest(&rest_of_servers(infos, needs), named);
+    if let Takers::Servers {
+        needs, argument, ..
+    } = takers
+    {
+        say_rest(&rest_of_servers(infos, needs), argument);
     }
     let unit = if hours == 1 { "hour" } else { "hours" };
     let until = utc_minutes(until);

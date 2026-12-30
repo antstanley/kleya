@@ -472,7 +472,7 @@ pub(super) mod tests {
         ];
         assert_eq!(rest_of_servers(&secrets, &needs), expected);
         needs.retain(|need| need.name.as_str() == "plain");
-        assert!(rest_of_servers(&secrets, &needs).is_empty());
+        assert_eq!(rest_of_servers(&secrets, &needs), Vec::<String>::new());
 
         let mut entry = library.index().servers.values().next().unwrap().clone();
         entry.plugin = Some(node_core::library::LibraryLabel::new("p").unwrap());
