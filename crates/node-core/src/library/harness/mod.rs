@@ -243,6 +243,15 @@ pub fn config_names(path: &str) -> Option<&'static [&'static str]> {
     all.into_iter().find(|files| files.contains(&path))
 }
 
+/// Whether an engine of the harness ignores all of the configuration file at `path` if it is not
+/// [strict JSON](super::config::is_strict_json), while another engine reads it.
+///
+/// Such a file is not refused, but it deserves a warning.
+#[must_use]
+pub fn may_ignore_loose_json(path: &str) -> bool {
+    kiro::FILES.contains(&path)
+}
+
 /// Keys of another table in the configuration file at `path` where its harness looks for servers.
 #[must_use]
 pub fn rival_keys(path: &str) -> Option<&'static [&'static str]> {

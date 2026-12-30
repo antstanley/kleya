@@ -1,7 +1,9 @@
 //! What tests need to mount a Space with the operating system's own NFS client.
 //!
 //! Linux needs passwordless `sudo` and `mount.nfs`. Without them tests fail in CI, and skip and
-//! say so elsewhere. On macOS nothing may be missing, and nothing is skipped.
+//! say so elsewhere. On macOS nothing is skipped: tests that act as another user need passwordless
+//! `sudo`, and those with a disk image a temporary directory on an internal volume. Without them
+//! they fail and say so.
 #![allow(clippy::panic, clippy::expect_used, clippy::print_stderr)]
 
 use super::calls::{self, status_name, told_ino, Log, Target, NO_STATUS};
@@ -90,7 +92,20 @@ pub async fn run(program: &str, args: &[&str]) -> Output {
     let Ok(output) = ended else {
         panic!("{program} {args:?} does not end");
     };
-    output.unwrap_or_else(|err| panic!("{program} cannot be run: {err}"))
+    let output = output.unwrap_or_else(|err| panic!("{program} cannot be run: {err}"));
+    assert!(
+        program != "sudo" || !is_password_wanted(&output.stderr),
+        "this test acts as another user, for which it needs `sudo` without a password on this \
+         machine, see CONTRIBUTING.md: {output:?}"
+    );
+    output
+}
+
+/// Whether `sudo -n` ran nothing, because it would have to ask for a password.
+pub fn is_password_wanted(stderr: &[u8]) -> bool {
+    text(stderr).lines().any(|line| {
+        line.starts_with("sudo: ") && line.contains("password") && line.contains("required")
+    })
 }
 
 /// Run a command that must succeed, and return its output.

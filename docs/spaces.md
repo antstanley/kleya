@@ -744,7 +744,7 @@ jj git push --bookmark search   # signs the commit, and then pushes it
 
 1. The `git` preset, if you have synced it (`kleya space creds sync work --preset git`).
 2. `author_template` in `~/.config/kleya/spaces/<name>.json`, which `space init` writes. `{workspace}` in it becomes the name of the workspace.
-3. An invented one, `kleya-space-<ws> <<ws>@<space>.kleya.invalid>`. `space exec` then says so on stderr.
+3. An invented one, `kleya-space-<ws> <<ws>@<space>.kleya.invalid>`. `space exec` then says so on stderr, for each program that it starts.
 
 To give a Space that you made earlier an author, add `author_template` to that file and mount or attach the Space again. `space init` cannot do this, because it refuses a Space that exists.
 
@@ -761,7 +761,7 @@ kleya space verify-commit work HEAD
 kleya space verify-commit work HEAD --json
 ```
 
-Exits `0` if verified, `1` if verification fails.
+Exits `0` if verified. If not, it exits `1` and prints `verified=false` with the reason, also for a commit that is not signed. Any other code means that the commit [could not be checked](cli-reference.md#kleya-space-verify-commit).
 
 Commits can be signed while the store is unreachable. Their attestations wait on the host and must reach the store within five minutes of the signing certificate's expiry, which is at most that of the grant. They are uploaded before the next flush. If the daemon stops first, they stay in the [local store](#what-stays-on-a-host) until the Space is mounted again, which can be too late for them to count. A commit without a stored attestation is not verified; sign it again under the current lease.
 

@@ -368,6 +368,20 @@ fn a_search_adds_no_operation_to_jj_and_records_nothing() {
 }
 
 #[test]
+fn a_file_that_kiro_can_ignore_is_named_with_the_path_of_the_project() {
+    let machine = Machine::new();
+    let root = machine.repository("project");
+    machine.install(&root, "team");
+    let file = root.join(".kiro/settings/mcp.json");
+    let text = fs::read_to_string(&file).unwrap();
+    fs::write(&file, format!("// mine\n{text}")).unwrap();
+    let (code, out, err) = machine.run(&root, &["status"]);
+    assert_eq!(code, 1, "{out}{err}");
+    let named = format!("warning: {} has a comment", file.display());
+    assert!(err.contains(&named) && !err.contains("~/"), "{err}");
+}
+
+#[test]
 fn json_describes_a_project() {
     let machine = Machine::new();
     let root = machine.repository("project");
