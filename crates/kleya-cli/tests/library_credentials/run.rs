@@ -17,6 +17,7 @@ for name in $(env | grep ^KLEYA_MCP_ | sed 's/=.*//' | sort); do
   echo "env:$name:$(printenv $name)"
 done
 grep -rl marker-value "$HOME/.config/kleya/in-use" && echo "in a file"
+grep -rq "https://example.com/mcp" "$HOME/.config/kleya/in-use/run" && echo "has web"
 for id in $(ls "$HOME/.config/kleya/in-use/run"); do
   echo "id:$id"
   for name in docs hub; do
@@ -108,6 +109,8 @@ async fn a_harness_and_its_servers_get_both_kinds_for_one_process() {
             assert!(!line.contains(MARKER), "{line}");
         }
         assert!(!out.contains("in a file"), "{out}");
+        assert!(!screen.contains("is left out"), "{screen}");
+        assert!(out.contains("\nhas web\n"), "{out}");
         assert!(
             part(&out, "docs").contains(&format!("key:{MARKER}:\n")),
             "{out}"

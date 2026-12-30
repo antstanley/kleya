@@ -215,3 +215,49 @@ fn a_server_whose_secret_cannot_be_read_at_each_start_is_left_out() {
     assert_eq!(code, 1, "{err}");
     assert!(err.contains("of KLEYA_SESSION_PROVIDER"), "{err}");
 }
+
+#[test]
+fn of_two_secrets_only_the_missing_one_is_named_as_the_reason() {
+    let key = "{ credential = \"docs\" }, OTHER = { credential = \"gone\" }";
+    let machine = Machine::new(&format!(
+        "[mcp.two]\ncommand = \"docs-mcp\"\nenv = {{ KEY = {key} }}\n"
+    ));
+    machine.store("docs");
+    let (code, _, err) = super::answer(&mut machine.using(&[]));
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        err.contains("'two' is left out: gone is not stored"),
+        "{err}"
+    );
+    assert!(!err.contains("not allowed to have"), "{err}");
+    // Now nothing is missing but the answer.
+    machine.store("gone");
+    let (_, _, err) = machine.run(&["library", "status", "--here"]);
+    for name in ["docs", "gone"] {
+        let part = format!("'two' is left out: it is not allowed to have {name} yet.");
+        assert!(err.contains(&part), "{part}: {err}");
+    }
+}
+
+#[tokio::test]
+async fn status_finds_nothing_wrong_with_a_server_that_gets_its_secret() {
+    let machine = Machine::new(DOCS);
+    machine.store("docs");
+    let (code, _, err) = machine.answered(&["--harness", "claude-code"], "y\n").await;
+    assert_eq!(code, 0, "{err}");
+    let team = machine.path("team");
+    let status = ["library", "status", team.to_str().unwrap(), "--here"];
+    let (code, out, err) = machine.run(&status);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(!err.contains("cannot start"), "{err}");
+    machine.only_in(&["docs"]);
+}
+
+#[test]
+fn nobody_is_asked_for_a_harness_that_does_not_get_the_server() {
+    let machine = Machine::new(&format!("{DOCS}harnesses = [\"codex\"]\n"));
+    machine.store("docs");
+    let (code, _, err) = super::answer(&mut machine.using(&["--harness", "claude-code"]));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(machine.entry("docs"), None);
+}

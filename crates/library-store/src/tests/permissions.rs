@@ -1,9 +1,11 @@
 //! Which servers may have a secret, and what starts them then.
 
 use super::{user::Machine, *};
-use crate::permissions::{allowed_start, permissions_in, Grants, Permission, SET_ID_DIGITS};
+use crate::permissions::{
+    allowed_start, needed, permissions_in, Grants, Permission, SET_ID_DIGITS,
+};
 use kleya_core::SecretName;
-use node_core::library::LibraryServerName;
+use node_core::library::{HarnessId, LibraryServerName};
 
 const KLEYA: &str = "/opt/bin/kleya";
 
@@ -204,4 +206,22 @@ fn only_the_name_of_a_set_leads_to_one() {
         let error = start(&machine, set, "docs").unwrap_err();
         assert!(error.to_string().contains(why), "{set}: {error}");
     }
+}
+
+#[test]
+fn a_header_needs_the_harness_to_have_the_secret() {
+    let key = json!({ "credential": "docs" });
+    let servers = json!({
+        "docs": { "command": "sh", "env": { "KEY": key } },
+        "remote": { "url": "https://mcp.example.com/", "headers": { "X-Key": key } },
+        "unwanted": { "command": "sh", "env": { "KEY": key } },
+    });
+    let library = library("team", &[], servers);
+    let wanted = |server: &LibraryServerName| server != &name("unwanted");
+    let all = needed(&library, &[HarnessId::ClaudeCode], wanted);
+    let found: Vec<_> = all
+        .iter()
+        .map(|one| (one.server.as_str(), one.in_header))
+        .collect();
+    assert_eq!(found, [("docs", false), ("remote", true)]);
 }

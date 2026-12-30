@@ -86,8 +86,11 @@ async fn a_project_has_no_say_in_what_gets_the_value() {
 
 #[tokio::test]
 async fn a_server_names_its_own_directory() {
-    let servers = format!("{DOCS}cwd = \"work\"\n");
-    let (machine, entry) = installed(&servers).await;
+    let machine = Machine::new(&format!("{DOCS}cwd = \"work\"\n"));
+    machine.store("docs");
+    let (_, _, screen) = machine.answered(&[], "y\n").await;
+    assert!(!screen.contains("in an empty directory"), "{screen}");
+    let entry = machine.entry("docs").unwrap();
     let (code, out, err) = machine.started(&entry, |_| {});
     assert_eq!((code, out.as_str()), (2, ""), "{err}");
     assert!(err.contains("/home/work"), "{err}");
