@@ -18,7 +18,7 @@ The records stay because only `kleya terminate NAME` removes one, for one Node a
 
 | Page | Change |
 |---|---|
-| [`02-cli-surface.md`](../02-cli-surface.md) | `kleya terminate --ended`; the hint of `kleya list` names it |
+| [`02-cli-surface.md`](../02-cli-surface.md) | `kleya terminate --ended`, also under SIGINT handling; the hint of `kleya list` names it |
 | [`06-launch-and-connect.md`](../06-launch-and-connect.md) | New section "All Nodes that have ended" |
 | [`cli/specs/01-command-tree.md`](../cli/specs/01-command-tree.md) | One line for the Nodes that did not answer |
 
@@ -48,11 +48,21 @@ Becomes:
 
 > 'kleya terminate --ended --provider aws' with the --region and --profile of the launch removes the records of those that have ended, and ends none`.
 
+### `.specs/02-cli-surface.md` → SIGINT handling (Modify)
+
+Current text:
+
+> SIGINT at the first question of `kleya terminate` declines it (`10`).
+
+Becomes:
+
+> SIGINT at the first question of `kleya terminate`, also with `--ended`, declines it (`10`). While `--ended` asks the provider or removes records, it ends the command with `130`, and what was removed by then is on stdout.
+
 ### `.specs/06-launch-and-connect.md` → All Nodes that have ended (Add, after "A machine that is gone")
 
 > ## All Nodes that have ended
 >
-> `kleya terminate --ended` looks at every paired record of the active provider and removes those of Nodes that will never run again:
+> `kleya terminate --ended` looks at every record of the active provider, also a `pending` or `revoked` one, and removes those of Nodes that will never run again:
 >
 > ```text
 > $ kleya terminate --ended
@@ -65,13 +75,13 @@ Becomes:
 > terminated: id=i-0fedcba9876543210 name=build-2
 > ```
 >
-> 1. **Look.** `kleya` sends `describe` for each record to the plugin, at most `ENDED_NODES_ASKED_AT_ONCE` (4) at a time. A Node has ended if the answer has the state `terminating` or `terminated`, or if the machine [is gone](../06-launch-and-connect.md#a-machine-that-is-gone) by all three rules there. A record whose scope is not the one in the answer stays.
-> 2. **Ask.** stderr has the list, and how many others stay and why. For another account or region it names the scope, so that the command can be repeated with that `--region` and `--profile`. The question gets a no by default and waits `TERMINATE_PROMPT_TIMEOUT_SECONDS` (60). `--yes` answers it. Without a terminal and without `--yes`, the command ends with `10` and changes nothing. If no Node has ended, nothing is asked and the exit code is `0`.
+> 1. **Look.** `kleya` sends `describe` for each record. It starts at most `ENDED_NODES_PLUGINS_MAX` (4) processes of the plugin, and each answers one request after another. A Node has ended if the answer has the state `terminating` or `terminated`, or if the machine [is gone](../06-launch-and-connect.md#a-machine-that-is-gone) by all three rules there. A record whose scope is not the one in the answer stays. If `--expected-account` is given, every record of another scope stays too.
+> 2. **Ask.** stderr has the list, and how many others stay and why. For another account or region it names the scope, so that the command can be repeated with that `--region` and `--profile`. The question is asked like the first one of `kleya terminate NAME`: it gets a no by default and has no time limit. `--yes` answers it. Without a terminal and without `--yes`, the command ends with `10` and changes nothing. If no Node has ended, nothing is asked and the exit code is `0`.
 > 3. **Remove.** Each Node gets step 4 of [Terminate](../06-launch-and-connect.md#terminate): for one that the provider still shows, the plugin is asked to terminate it, so that it settles what a machine leaves behind, such as a spot request that would start another one. That cannot end a running Node, because a machine in one of these two states never runs again. Then the record goes. For one that is gone, only the record goes. Each record is read again first, and one that has changed meanwhile stays.
 >
 > stdout has one line for each record that was removed, as for a single Node. Afterwards, stderr names once the [stored secrets](../11-credentials-and-sso.md#stored-secrets) that these Nodes had got.
 >
-> A Node that cannot be asked about, or whose removal fails, stays, and the others go on. stderr names it with the reason, and the exit code is that of the first such failure. SIGINT ends the command with `130`. What was removed by then is on stdout.
+> A Node that cannot be asked about, or whose removal fails, stays, and the others go on. stderr names it with the reason, and Nodes with the same reason, such as an expired login, share one line. The exit code is that of the first such failure. A Node that stays because it runs, is stopped, is in another account or region, or has a record that is too new is no failure.
 >
 > Edits of a Space that were on such a Node only are lost already, so nothing is asked about them. A Node that was enrolled by hand belongs to no provider and is not looked at.
 
@@ -83,13 +93,13 @@ Current text:
 
 Becomes:
 
-> **Nodes that did not answer.** If two or more Nodes of one provider gave no answer at all within the time, they share one `unknown` line and have no `host` line:
+> **Nodes that did not answer.** If two or more Nodes of one provider gave no answer at all, they share one `unknown` line and have no `host` line:
 >
 > ```text
-> unknown	-	4 Nodes did not answer within 15 s: build-1, build-2, build-3, dev-3. They may be starting, stopped or gone. 'kleya terminate --ended --provider aws' with the --region and --profile of their launch removes the records of those that have ended, and ends none
+> unknown	-	4 Nodes did not answer: build-1, build-2, build-3, dev-3. They may be starting, stopped or gone. 'kleya terminate --ended --provider aws' with the --region and --profile of their launch removes the records of those that have ended, and ends none
 > ```
 >
-> The line has at most `LIST_MISSING_NODES_MAX` (10) names and the number of the others. `--json` still has an item for each Node, and so has the text for a Node that was named as a `HANDLE`. A Node that answered in part, one that was enrolled by hand, and one that could not be asked for another reason keep their own lines.
+> The line has at most `LIST_MISSING_NODES_MAX` (10) names and the number of the others. `--json` still has an item for each Node, and so has the text for a Node that was named as a `HANDLE`. A Node that answered in part, one that was enrolled by hand, and one that could not be asked for another reason keep their own lines. The time is left out, because `kleyad` can give up on one Node before the 15 s are over.
 >
 > The first word of a line says what it is. All `problem` lines come first, then all `unknown` lines, then the hosts, then the Spaces.
 
@@ -105,19 +115,21 @@ None. The items of `kleya status --json`, `node-provider/v1` and the exit codes 
 
 ### What was looked at
 
-- [`terminate.rs`](../../crates/kleya-cli/src/terminate.rs) has the steps for one Node, with the check for one that has ended and the three rules for one that is gone. [`bindings.rs`](../../crates/kleya-cli/src/bindings.rs) has the age of a record.
+- [`terminate.rs`](../../crates/kleya-cli/src/terminate.rs) has the steps for one Node, with the check for one that has ended, and `gone.rs` beside it the three rules for one that is gone. [`bindings.rs`](../../crates/kleya-cli/src/bindings.rs) has the age of a record.
 - [`status/node.rs`](../../crates/kleya-cli/src/status/node.rs) makes the line for a silent Node, and knows the difference between one that never answered and one that answered in part.
-- A plugin is started for each request, so 24 records are 24 starts. Four at a time keep that short and do not reach the limits on requests of a provider.
+- `NodeProviderClient` in [`plugin.rs`](../../crates/kleya-cli/src/plugin.rs) keeps one process of the plugin for a whole command and sends one request after another. Four of them keep 24 requests short and do not reach the limits on requests of a provider.
+- [`gone.rs`](../../crates/kleya-cli/src/gone.rs) asks its question and removes the record in one function. The two are separated, so that both forms of the command use the same rules. The time from which the 600 seconds count is taken for each record, just before its `describe`.
+- `ENDED_NODES_PLUGINS_MAX` goes into `limits.rs` of `kleya-core`, beside `LIST_MISSING_NODES_MAX`.
 
 ### Pull requests
 
 1. **`kleya terminate --ended`.**
-2. **One line in `kleya status`**, and the hints there and in `kleya list`.
+2. **One line in `kleya status`**, and the hints there and in `kleya list`. They name the new command, so this comes second.
 
 ### Tests
 
 - A fake plugin with one Node in each state, one that is gone, one with another scope, one without a scope, a record of 599, 600 and 601 seconds, one that the plugin gives an error for, and a Node enrolled by hand. Only those that have ended lose their record, and no `terminate` is sent for any other.
-- A record that changes between the question and the removal; SIGINT during the look, at the question and between two removals; `--yes` with and without a terminal; no answer for 60 seconds.
+- A record that changes between the question and the removal; SIGINT during the look, at the question and between two removals; `--yes` with and without a terminal; a `pending` and a `revoked` record; `--expected-account` with another scope; a login that has expired: one line, `70`, and nothing removed.
 - A `persistent` spot Node that has ended: its request is cancelled.
 - `status` with none, one, two, ten and eleven Nodes that do not answer; two providers; a Node named as a `HANDLE`; one that answered in part. The same exit codes and the same `--json` as before.
 
@@ -128,7 +140,7 @@ None. The items of `kleya status --json`, `node-provider/v1` and the exit codes 
 1. Apply each block to its page, and set the date of that page to that of the merge.
 2. Set the status here to `Merged`, add the date, move this file to `merged/`, adjust its links, and move its entry in `.specs/README.md`.
 
-- **[See the state of all Nodes at once](2026-12-26-node_health.md)** changes the same section of the command tree. Whichever is merged second takes over the other's text.
+- **[See the state of all Nodes at once](2026-12-26-node_health.md)** and [Notice hosts of a Space with an older Kleya](https://github.com/antstanley/kleya/pull/162) change other parts of the same section of the command tree. The order does not matter.
 
 ---
 
