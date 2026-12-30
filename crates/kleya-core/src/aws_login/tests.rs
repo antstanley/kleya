@@ -7,6 +7,9 @@ const WHOLE: &str = r#"{"accessToken":"example-token","expiresAt":"2099-01-01T00
 const OTHER: &str = r#"{"accessToken":"other-token","expiresAt":"2098-01-01T00:00:00Z"}"#;
 const OVER: &str = r#"{"accessToken":"example-token","expiresAt":"2020-01-01T00:00:00Z"}"#;
 
+/// A login of `aws login`.
+const CONSOLE: &str = r#"{"accessToken":{"accessKeyId":"example-id","secretAccessKey":"example-word","sessionToken":"example-token","accountId":"111122223333","expiresAt":"2099-01-01T00:00:00Z"},"tokenType":"aws_sigv4","refreshToken":"example-refresh","clientId":"example-client","dpopKey":"example-key"}"#;
+
 struct Home {
     _dir: tempfile::TempDir,
     file: LoginFile,
@@ -16,8 +19,21 @@ impl Home {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let file = LoginFile::in_home(dir.path(), "corp");
+        Self::of(dir, file)
+    }
+
+    fn of(dir: tempfile::TempDir, file: LoginFile) -> Self {
         fs::create_dir_all(file.path().parent().unwrap()).unwrap();
         Self { _dir: dir, file }
+    }
+
+    /// With the file of `aws login`.
+    fn with_console(text: impl AsRef<[u8]>) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let file = LoginFile::console_in(&dir.path().join("cache"), "dev", "me");
+        let home = Self::of(dir, file);
+        home.write(text);
+        home
     }
 
     fn with(text: impl AsRef<[u8]>) -> Self {
@@ -80,36 +96,48 @@ fn the_file_is_the_one_of_the_aws_tools() {
     let file = LoginFile::in_home(Path::new("/h"), "corp");
     let expected = "/h/.aws/sso/cache/ee0bfd2552fbd840c02cc48b6e823320543c450f.json";
     assert_eq!(file.path(), Path::new(expected));
+
+    // The SDK takes spaces off the value, and the digest is another one.
+    let expected = "/c/2744ccd10c7533bd736ad890f9dd5cab2adb27b07d500b9493f29cdc420cb2e0.json";
+    for session in ["me", " me\t"] {
+        let file = LoginFile::console_in(Path::new("/c"), "dev", session);
+        assert_eq!(file.path(), Path::new(expected));
+    }
 }
 
 #[test]
 fn a_login_lasts_only_if_it_ends_after_the_limit() {
     let now = SystemTime::UNIX_EPOCH + Duration::from_hours(1_000_000);
-    let limit = Duration::from_secs(AWS_LOGIN_RENEW_SECONDS);
     let text = Text::default();
     let whole = |until| Look::Whole {
         until,
         text: text.clone(),
     };
     let second = Duration::from_secs(1);
-    for (left, lasts) in [
-        (Duration::ZERO, false),
-        (Duration::from_secs(AWS_LOGIN_RENEW_SECONDS - 1), false),
-        (limit, false),
-        (limit + second, true),
+    for (form, limit) in [
+        (Form::Session, AWS_LOGIN_RENEW_SECONDS),
+        (Form::Console, AWS_CONSOLE_RENEW_SECONDS),
     ] {
-        let until = Some(now + left);
-        assert_eq!(whole(until).lasts(now), lasts, "{left:?}");
+        let limit = Duration::from_secs(limit);
+        for (left, lasts) in [
+            (Duration::ZERO, false),
+            (limit - second, false),
+            (limit, false),
+            (limit + second, true),
+        ] {
+            let until = Some(now + left);
+            assert_eq!(whole(until).lasts(form, now), lasts, "{form:?} {left:?}");
+        }
+        let until = Some(now - second);
+        assert!(!whole(until).lasts(form, now));
+        assert!(!whole(None).lasts(form, now));
+        assert!(!Look::Nothing.lasts(form, now));
     }
-    let until = Some(now - second);
-    assert!(!whole(until).lasts(now));
-    assert!(!whole(None).lasts(now));
-    assert!(!Look::Nothing.lasts(now));
 }
 
 #[test]
 fn only_one_json_object_is_whole() {
-    let look = |text: &str| Look::of(Zeroizing::new(text.as_bytes().to_vec()));
+    let look = |text: &str| Look::of(Zeroizing::new(text.as_bytes().to_vec()), Form::Session);
     let spaced = format!(" \n\t{WHOLE}\r\n");
     for whole in [WHOLE, OVER, "{}", r#"{"a":[1,{"b":"}"}]}"#, &spaced] {
         assert!(matches!(look(whole), Look::Whole { .. }), "{whole}");
@@ -148,6 +176,44 @@ async fn a_whole_login_is_repaired_whatever_follows_it() {
         assert_eq!(said.len(), 1);
         assert!(said[0].contains(home.file.path().to_str().unwrap()));
         assert!(!said[0].contains("token") && !said[0].contains("2099"));
+    }
+}
+
+#[tokio::test]
+async fn a_console_login_is_repaired_if_everything_is_there() {
+    let home = Home::with_console(CONSOLE);
+    let Look::Whole { until, .. } = home.file.look().await else {
+        panic!("a whole login is whole");
+    };
+    assert_eq!(
+        until,
+        Some(SystemTime::UNIX_EPOCH + Duration::from_hours(1_130_808))
+    );
+    assert!(home.ask().await.0.is_ok());
+    assert!(!home.lock().exists());
+
+    home.write(format!("{CONSOLE}Z\"}}"));
+    let (answer, asked, said) = home.ask().await;
+    assert!(answer.is_ok());
+    assert_eq!((home.text().as_str(), asked, said.len()), (CONSOLE, 1, 1));
+    assert!(!said[0].contains("example-"));
+
+    // One that no program can use or renew does not take the place of what is there.
+    let without = |field: &str| CONSOLE.replace(field, "other");
+    for text in [
+        without("expiresAt"),
+        without("refreshToken"),
+        without("clientId"),
+        without("dpopKey"),
+        WHOLE.to_owned(),
+    ] {
+        let damaged = format!("{text}}}");
+        let home = Home::with_console(&damaged);
+        let (answer, asked, said) = home.ask().await;
+        let path = home.file.path().display();
+        let expected = format!("{DAMAGED}: {path}; run `aws login --profile dev`");
+        assert_eq!(answer.unwrap_err().to_string(), expected);
+        assert_eq!((home.text(), asked, said.len()), (damaged, 1, 0));
     }
 }
 
@@ -295,7 +361,7 @@ fn what_another_program_writes_during_the_repair_stays() {
     // `replace` was given what was there before.
     let home = Home::with(format!("{OTHER}}}"));
     let before = Zeroizing::new(format!("{WHOLE}}}").into_bytes());
-    assert!(!replace(home.file.path(), &before, None).unwrap());
+    assert!(!replace(&home.file, &before, None).unwrap());
     assert_eq!(home.text(), format!("{OTHER}}}"));
     assert_eq!(home.names().len(), 1);
 }
@@ -313,11 +379,11 @@ fn what_a_killed_program_has_left_is_removed_only_under_the_lock() {
     fs::write(&left, "left").unwrap();
     let text = Zeroizing::new(damaged.clone().into_bytes());
     // It does not stand in the way either.
-    assert!(replace(home.file.path(), &text, None).unwrap());
+    assert!(replace(&home.file, &text, None).unwrap());
     assert_eq!(fs::read_to_string(&left).unwrap(), "left");
     home.write(&damaged);
     let lock = Arc::new(open_lock(&home.lock()).unwrap());
-    assert!(replace(home.file.path(), &text, Some(&lock)).unwrap());
+    assert!(replace(&home.file, &text, Some(&lock)).unwrap());
     assert_eq!(home.text(), WHOLE);
     assert!(!left.exists());
     assert_eq!(home.names().len(), others.len() + 1);
@@ -482,7 +548,7 @@ fn two_repairs_at_once_never_show_a_part_of_a_login() {
                 scope.spawn(move || {
                     start.wait();
                     // One of the two can fail, and nothing is lost by that.
-                    let _ = replace(home.file.path(), text, lock);
+                    let _ = replace(&home.file, text, lock);
                 })
             });
             start.wait();

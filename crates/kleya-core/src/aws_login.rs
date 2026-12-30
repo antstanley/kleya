@@ -1,4 +1,5 @@
-//! The file in which the AWS tools keep a login of IAM Identity Center.
+//! The file in which the AWS tools keep a login: one of IAM Identity Center (`aws sso login`), or
+//! one of the AWS console (`aws login`).
 //!
 //! The AWS CLI and every SDK renew the login in place. If two of them do that at the same moment,
 //! the end of one text can stay behind the other, and then none of them can read the file.
@@ -7,18 +8,21 @@
 
 mod profile;
 
-pub use profile::{base_profile, has_environment_keys, session_of_profile, BaseProfile};
+pub use profile::{
+    base_profile, has_environment_keys, login_of_profile, BaseProfile, RenewedLogin,
+};
 
 use crate::{
     limits::{
-        AWS_LOGIN_BYTES_MAX, AWS_LOGIN_LOCK_POLL_MS, AWS_LOGIN_LOCK_SECONDS, AWS_LOGIN_RECHECK_MS,
-        AWS_LOGIN_RENEW_SECONDS,
+        AWS_CONSOLE_RENEW_SECONDS, AWS_LOGIN_BYTES_MAX, AWS_LOGIN_LOCK_POLL_MS,
+        AWS_LOGIN_LOCK_SECONDS, AWS_LOGIN_RECHECK_MS, AWS_LOGIN_RENEW_SECONDS,
     },
     util::shell_word,
 };
 use rustix::{fs::OFlags, process::geteuid};
 use serde::{de::IgnoredAny, Deserialize};
 use sha1::{Digest as _, Sha1};
+use sha2::Sha256;
 use std::{
     ffi::OsStr,
     fmt::{self, Write as _},
@@ -49,10 +53,31 @@ type Text = Zeroizing<Vec<u8>>;
 /// The lock among the programs of Kleya. It ends with the last copy of it, or with the program.
 type Lock = Arc<File>;
 
-/// The file with the login of one `[sso-session]`.
+/// Which command has made the file, and so what is in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Form {
+    /// `aws sso login`. Its login lasts for an hour, as a rule.
+    Session,
+    /// `aws login`. Its login lasts for 15 minutes.
+    Console,
+}
+
+impl Form {
+    /// A login that lasts for longer than this is not renewed now.
+    const fn renewal(self) -> Duration {
+        Duration::from_secs(match self {
+            Self::Session => AWS_LOGIN_RENEW_SECONDS,
+            Self::Console => AWS_CONSOLE_RENEW_SECONDS,
+        })
+    }
+}
+
+/// The file with one login.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoginFile {
-    session: String,
+    form: Form,
+    /// What the command that replaces the login has to name: the `[sso-session]` or the profile.
+    name: String,
     path: PathBuf,
 }
 
@@ -71,51 +96,84 @@ enum Look {
 }
 
 impl Look {
-    fn of(text: Text) -> Self {
+    fn of(text: Text, form: Form) -> Self {
         let Some(end) = first_object(&text) else {
             return Self::Damaged(text);
         };
         if !text[end..].iter().all(|byte| is_json_space(*byte)) {
             return Self::Damaged(text);
         }
-        let until = Fields::of(&text[..end]).and_then(|fields| fields.until());
+        let until = Fields::of(&text[..end], form).and_then(|fields| fields.until());
         Self::Whole { until, text }
     }
 
     /// Whether no program will renew the login soon.
-    fn lasts(&self, now: SystemTime) -> bool {
+    fn lasts(&self, form: Form, now: SystemTime) -> bool {
         let Self::Whole {
             until: Some(until), ..
         } = self
         else {
             return false;
         };
-        let left = until.duration_since(now).unwrap_or_default();
-        left > Duration::from_secs(AWS_LOGIN_RENEW_SECONDS)
+        until.duration_since(now).unwrap_or_default() > form.renewal()
     }
 }
 
-/// The two fields that every login has.
-#[derive(Deserialize)]
+/// What Kleya has to know of a login. Its secrets are not copied out of the text.
 struct Fields {
-    #[serde(rename = "accessToken")]
+    expires_at: Option<String>,
+    /// Whether everything is there without which no program can use or renew the login.
+    is_login: bool,
+}
+
+/// The login of `aws sso login`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionLogin {
     access_token: Option<IgnoredAny>,
-    #[serde(rename = "expiresAt")]
+    expires_at: Option<String>,
+}
+
+/// The login of `aws login`. Its requests are signed with the key.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConsoleLogin {
+    access_token: Option<ConsoleToken>,
+    refresh_token: Option<IgnoredAny>,
+    client_id: Option<IgnoredAny>,
+    dpop_key: Option<IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConsoleToken {
     expires_at: Option<String>,
 }
 
 impl Fields {
-    fn of(object: &[u8]) -> Option<Self> {
-        serde_json::from_slice(object).ok()
+    fn of(object: &[u8], form: Form) -> Option<Self> {
+        let (expires_at, has_rest) = match form {
+            Form::Session => {
+                let login: SessionLogin = serde_json::from_slice(object).ok()?;
+                (login.expires_at, login.access_token.is_some())
+            }
+            Form::Console => {
+                let login: ConsoleLogin = serde_json::from_slice(object).ok()?;
+                let rest = [login.refresh_token, login.client_id, login.dpop_key];
+                let expires_at = login.access_token.and_then(|token| token.expires_at);
+                (expires_at, rest.iter().all(Option::is_some))
+            }
+        };
+        let is_login = has_rest && expires_at.is_some();
+        Some(Self {
+            expires_at,
+            is_login,
+        })
     }
 
     fn until(&self) -> Option<SystemTime> {
         let until = OffsetDateTime::parse(self.expires_at.as_deref()?, &Rfc3339).ok()?;
         Some(until.into())
-    }
-
-    const fn is_login(&self) -> bool {
-        self.access_token.is_some() && self.expires_at.is_some()
     }
 }
 
@@ -139,10 +197,10 @@ fn first_object(text: &[u8]) -> Option<usize> {
 }
 
 /// The login at the start of a damaged `text`, if it is whole.
-fn salvage(text: &[u8]) -> Option<&[u8]> {
+fn salvage(text: &[u8], form: Form) -> Option<&[u8]> {
     let object = &text[..first_object(text)?];
-    Fields::of(object)
-        .is_some_and(|it| it.is_login())
+    Fields::of(object, form)
+        .is_some_and(|it| it.is_login)
         .then_some(object)
 }
 
@@ -164,10 +222,11 @@ impl fmt::Display for Repaired {
 
 /// The file is damaged, and what is in it does not allow a repair.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{DAMAGED}: {}; run `aws sso login --sso-session {}`", .path.display(), shell_word(.session))]
+#[error("{DAMAGED}: {}; run `{command}`", .path.display())]
 pub struct DamagedLogin {
     path: PathBuf,
-    session: String,
+    /// What replaces the file.
+    command: String,
 }
 
 /// Why nobody has given credentials for a login.
@@ -182,7 +241,16 @@ pub enum LoginError<E> {
 }
 
 impl LoginFile {
-    /// The file that the AWS tools use for `session`, unless this process has no home directory.
+    /// The file that the AWS tools use for `login`, unless this process has no home directory.
+    #[must_use]
+    pub fn of(login: RenewedLogin<'_>) -> Option<Self> {
+        match login {
+            RenewedLogin::Session(session) => Self::of_session(session),
+            RenewedLogin::Console { profile, session } => Self::of_console(profile, session),
+        }
+    }
+
+    /// The file of the `[sso-session]` with the name `session`, unless this process has no home directory.
     #[must_use]
     pub fn of_session(session: &str) -> Option<Self> {
         // The SDK asks for no other variable on Unix.
@@ -194,16 +262,52 @@ impl LoginFile {
     #[must_use]
     pub fn in_home(home: &Path, session: &str) -> Self {
         // AWS has chosen the digest. It names a file and protects nothing.
-        let mut name = String::with_capacity(45);
-        for byte in Sha1::digest(session.as_bytes()) {
+        let digest = Sha1::digest(session.as_bytes());
+        let dir = home.join(".aws/sso/cache");
+        Self::in_dir(Form::Session, &dir, session, &digest)
+    }
+
+    /// The file of the `login_session` with the name `session`, which the profile `profile` has.
+    #[must_use]
+    pub fn of_console(profile: &str, session: &str) -> Option<Self> {
+        // The SDK takes the value as it is, also an empty one.
+        let dir = if let Ok(dir) = std::env::var("AWS_LOGIN_CACHE_DIRECTORY") {
+            PathBuf::from(dir)
+        } else {
+            Path::new(&std::env::var("HOME").ok()?).join(".aws/login/cache")
+        };
+        Some(Self::console_in(&dir, profile, session))
+    }
+
+    /// The same in the directory `dir`.
+    #[must_use]
+    pub fn console_in(dir: &Path, profile: &str, session: &str) -> Self {
+        let digest = Sha256::digest(session.trim().as_bytes());
+        Self::in_dir(Form::Console, dir, profile, &digest)
+    }
+
+    fn in_dir(form: Form, dir: &Path, name: &str, digest: &[u8]) -> Self {
+        assert!(matches!(digest.len(), 20 | 32), "SHA-1 or SHA-256");
+        let mut file = String::with_capacity(digest.len() * 2 + 5);
+        for byte in digest {
             // Writing into a `String` cannot fail.
-            let _ = write!(name, "{byte:02x}");
+            let _ = write!(file, "{byte:02x}");
         }
-        assert_eq!(name.len(), 40, "a SHA-1 digest has 20 bytes");
-        name.push_str(".json");
-        let session = session.to_owned();
-        let path = home.join(".aws/sso/cache").join(name);
-        Self { session, path }
+        file.push_str(".json");
+        Self {
+            form,
+            name: name.to_owned(),
+            path: dir.join(file),
+        }
+    }
+
+    /// The command that writes the file anew.
+    fn command(&self) -> String {
+        let name = shell_word(&self.name);
+        match self.form {
+            Form::Session => format!("aws sso login --sso-session {name}"),
+            Form::Console => format!("aws login --profile {name}"),
+        }
     }
 
     /// Where the file is.
@@ -229,13 +333,13 @@ impl LoginFile {
         let mut turn = Turn::default();
         let before = match self.look().await {
             Look::Nothing => Look::Nothing,
-            found if found.lasts(SystemTime::now()) => found,
+            found if found.lasts(self.form, SystemTime::now()) => found,
             _ => {
                 self.take(&mut turn).await;
                 match self.look().await {
                     Look::Damaged(text) => self.mend(text, &turn, &on_repair).await,
                     // Another program has renewed the login meanwhile.
-                    found if found.lasts(SystemTime::now()) => turn.lock = None,
+                    found if found.lasts(self.form, SystemTime::now()) => turn.lock = None,
                     _ => {}
                 }
                 self.look().await
@@ -256,8 +360,8 @@ impl LoginFile {
             return answer.map_err(LoginError::Other);
         };
         if matches!(after, Look::Damaged(_)) {
-            let (path, session) = (self.path.clone(), self.session.clone());
-            return Err(DamagedLogin { path, session }.into());
+            let (path, command) = (self.path.clone(), self.command());
+            return Err(DamagedLogin { path, command }.into());
         }
         if was_damaged || after != before {
             // The SDK can have read what was there for a moment only.
@@ -267,10 +371,11 @@ impl LoginFile {
     }
 
     async fn look(&self) -> Look {
-        let path = self.path.clone();
+        let (path, form) = (self.path.clone(), self.form);
         // The home directory can be on a slow volume.
         let looked = spawn_blocking(move || read(&path)).await;
-        looked.map_or(Look::Nothing, |text| text.map_or(Look::Nothing, Look::of))
+        let text = looked.ok().flatten();
+        text.map_or(Look::Nothing, |text| Look::of(text, form))
     }
 
     /// Take the lock, or go on without it after a while. A lock must not stop everything.
@@ -304,9 +409,9 @@ impl LoginFile {
         if !matches!(self.look().await, Look::Damaged(now) if now == text) {
             return;
         }
-        let (path, lock) = (self.path.clone(), turn.lock.clone());
+        let (file, lock) = (self.clone(), turn.lock.clone());
         // The lock goes along, so that it lasts as long as the work if nobody waits any more.
-        let replaced = spawn_blocking(move || replace(&path, &text, lock.as_ref())).await;
+        let replaced = spawn_blocking(move || replace(&file, &text, lock.as_ref())).await;
         if matches!(replaced, Ok(Ok(true))) {
             let path = self.path.clone();
             on_repair(&Repaired { path });
@@ -359,8 +464,9 @@ fn open_lock(path: &Path) -> io::Result<File> {
 
 /// Put the login at the start of `text` in the place of the file, unless that has changed. Says
 /// whether it did.
-fn replace(path: &Path, text: &Text, lock: Option<&Lock>) -> io::Result<bool> {
-    let Some(login) = salvage(text) else {
+fn replace(file: &LoginFile, text: &Text, lock: Option<&Lock>) -> io::Result<bool> {
+    let path = file.path();
+    let Some(login) = salvage(text, file.form) else {
         return Ok(false);
     };
     assert!(login.len() < text.len(), "a whole file needs no repair");

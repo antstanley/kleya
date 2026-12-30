@@ -68,8 +68,8 @@ pub(crate) enum Login {
     SsoSession(String),
     /// `aws sso login` for a profile that names its start URL itself.
     SsoProfile(String),
-    /// `aws login` for this profile.
-    Console(String),
+    /// `aws login` for this profile, which names this `login_session`.
+    Console { profile: String, session: String },
     /// A profile that gets them in another way.
     Profile(String),
     /// Nothing is configured, so that at most the machine itself can have some.
@@ -108,8 +108,12 @@ impl Login {
         if key(&name, "sso_start_url").is_some() {
             return Self::SsoProfile(name);
         }
-        if key(&name, "login_session").is_some() {
-            return Self::Console(name);
+        if let Some(session) = key(&name, "login_session") {
+            let session = session.to_owned();
+            return Self::Console {
+                profile: name,
+                session,
+            };
         }
         Self::Profile(name)
     }
@@ -118,6 +122,7 @@ impl Login {
     pub(crate) fn file(&self) -> Option<LoginFile> {
         match self {
             Self::SsoSession(name) => LoginFile::of_session(name),
+            Self::Console { profile, session } => LoginFile::of_console(profile, session),
             _ => None,
         }
     }
@@ -133,7 +138,9 @@ impl Login {
                 format!("run `aws sso login --sso-session {}`", shell_word(name))
             }
             Self::SsoProfile(name) => format!("run `aws sso login --profile {}`", shell_word(name)),
-            Self::Console(name) => format!("run `aws login --profile {}`", shell_word(name)),
+            Self::Console { profile, .. } => {
+                format!("run `aws login --profile {}`", shell_word(profile))
+            }
             Self::Profile(name) => {
                 format!("renew those of the AWS profile {}", shell_word(name))
             }

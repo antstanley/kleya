@@ -15,7 +15,7 @@ use aws_types::{
     service_config::ServiceConfigKey,
 };
 use kleya_core::{
-    aws_login::{has_environment_keys, session_of_profile, LoginError, LoginFile},
+    aws_login::{has_environment_keys, login_of_profile, LoginError, LoginFile},
     limits::AWS_CREDENTIALS_SECONDS,
 };
 use std::time::Duration;
@@ -65,7 +65,7 @@ async fn login_file(profile: Option<&str>) -> Option<LoginFile> {
         .await
         .ok()?;
     let key = |name: &str, key: &str| profiles.get_profile(name)?.get(key);
-    LoginFile::of_session(session_of_profile(profiles.selected_profile(), key)?)
+    LoginFile::of(login_of_profile(profiles.selected_profile(), key)?)
 }
 
 /// `sdk` with care for the `file` of a login that the SDK renews.

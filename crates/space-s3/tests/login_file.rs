@@ -29,7 +29,12 @@ sso_start_url = https://login.example/start
 sso_session = corp
 sso_account_id = 111122223333
 sso_role_name = Dev
+[profile console]
+login_session = arn:aws:iam::111122223333:user/Dev
 ";
+const CONSOLE: &str = "arn:aws:iam::111122223333:user/Dev";
+/// A key for signatures that is no secret: each byte of it is 1.
+const KEY: &str = "MCUCAQEEIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB";
 const WORKERS: usize = 8;
 
 /// What stands for AWS.
@@ -75,11 +80,19 @@ impl Aws {
     }
 
     fn answer(&self, head: &str) -> (u16, String) {
-        if head.starts_with("post /token") {
+        let is_console = head.starts_with("post /v1/token");
+        if is_console || head.starts_with("post /token") {
             let count = self.renewals.fetch_add(1, Ordering::SeqCst);
             std::thread::sleep(Duration::from_millis(self.delay_ms.load(Ordering::SeqCst)));
             // Each login is longer than the next one, so that two at once damage the file.
             let token = "x".repeat(40 - count % WORKERS);
+            if is_console {
+                assert!(head.contains("dpop: "), "the request is signed");
+                let answer = format!(
+                    r#"{{"accessToken":{{"accessKeyId":"example-id","secretAccessKey":"example-key","sessionToken":"example-{token}"}},"expiresIn":900,"refreshToken":"example-refresh","tokenType":"aws_sigv4"}}"#
+                );
+                return (200, answer);
+            }
             let answer = format!(
                 r#"{{"accessToken":"example-{token}","expiresIn":3600,"tokenType":"Bearer"}}"#
             );
@@ -95,7 +108,27 @@ impl Aws {
     }
 }
 
+/// The command with which somebody has logged in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// `aws sso login`
+    Session,
+    /// `aws login`
+    Console,
+}
+
+impl Kind {
+    /// How long a new login lasts.
+    const fn life(self) -> Duration {
+        match self {
+            Self::Session => Duration::from_hours(1),
+            Self::Console => Duration::from_mins(15),
+        }
+    }
+}
+
 struct Host {
+    kind: Kind,
     home: tempfile::TempDir,
     aws: Arc<Aws>,
     url: String,
@@ -103,14 +136,21 @@ struct Host {
 }
 
 impl Host {
-    fn new() -> Self {
+    fn new(kind: Kind) -> Self {
         let home = tempfile::tempdir().unwrap();
-        let login = LoginFile::in_home(home.path(), "corp").path().to_owned();
+        let file = match kind {
+            Kind::Session => LoginFile::in_home(home.path(), "corp"),
+            Kind::Console => {
+                LoginFile::console_in(&home.path().join(".aws/login/cache"), "console", CONSOLE)
+            }
+        };
+        let login = file.path().to_owned();
         fs::create_dir_all(login.parent().unwrap()).unwrap();
         fs::write(home.path().join(".aws/config"), PROFILES).unwrap();
         let aws = Arc::new(Aws::default());
         let url = aws.start();
         Self {
+            kind,
             home,
             aws,
             url,
@@ -124,7 +164,7 @@ impl Host {
 
     /// Log in for `left` from now.
     fn log_in(&self, left: Duration) {
-        fs::write(&self.login, login("example-first", left)).unwrap();
+        fs::write(&self.login, login(self.kind, "example-first", left)).unwrap();
     }
 
     fn go(&self) -> PathBuf {
@@ -136,7 +176,11 @@ impl Host {
         let mut command = Command::new(std::env::current_exe().unwrap());
         command.args(["--exact", "worker", "--ignored", "--nocapture"]);
         command.env_clear().env("HOME", self.home.path());
-        command.env("AWS_PROFILE", "session");
+        let profile = match self.kind {
+            Kind::Session => "session",
+            Kind::Console => "console",
+        };
+        command.env("AWS_PROFILE", profile);
         command.env("AWS_EC2_METADATA_DISABLED", "true");
         command.env("AWS_MAX_ATTEMPTS", "1");
         command.env("AWS_ENDPOINT_URL", &self.url);
@@ -181,10 +225,16 @@ impl Host {
 }
 
 /// A login that the SDK can renew.
-fn login(token: &str, left: Duration) -> String {
+fn login(kind: Kind, token: &str, left: Duration) -> String {
     let until = OffsetDateTime::from(SystemTime::now() + left);
     let until = until.replace_nanosecond(0).unwrap();
     let until = until.format(&Rfc3339).unwrap();
+    if kind == Kind::Console {
+        let label = "EC PRIVATE KEY";
+        return format!(
+            r#"{{"accessToken":{{"accessKeyId":"example-id","secretAccessKey":"example-key","sessionToken":"{token}","accountId":"111122223333","expiresAt":"{until}"}},"tokenType":"aws_sigv4","refreshToken":"example-refresh","clientId":"example-client","dpopKey":"-----BEGIN {label}-----\n{KEY}\n-----END {label}-----\n"}}"#
+        );
+    }
     format!(
         r#"{{"accessToken":"{token}","expiresAt":"{until}","refreshToken":"example-refresh","clientId":"example-client","clientSecret":"example-word","registrationExpiresAt":"2099-01-01T00:00:00Z","region":"eu-west-1","startUrl":"https://login.example/start"}}"#
     )
@@ -219,18 +269,26 @@ fn worker() {
 /// About to be renewed by the SDK.
 const SOON: Duration = Duration::from_secs(AWS_SDK_RENEW_SECONDS / 2);
 
-#[test]
-fn programs_with_a_good_login_do_not_wait_for_each_other() {
-    let host = Host::new();
-    host.log_in(Duration::from_hours(1));
+fn programs_with_a_good_login_do_not_wait(kind: Kind) {
+    let host = Host::new(kind);
+    host.log_in(kind.life());
     host.round(20, || ());
     assert_eq!(host.renewals(), 0);
     assert!(!host.lock().exists());
 }
 
 #[test]
-fn several_programs_renew_a_login_once_and_leave_a_whole_file() {
-    let host = Host::new();
+fn programs_with_a_good_login_do_not_wait_for_each_other() {
+    programs_with_a_good_login_do_not_wait(Kind::Session);
+}
+
+#[test]
+fn programs_with_a_good_console_login_do_not_wait_for_each_other() {
+    programs_with_a_good_login_do_not_wait(Kind::Console);
+}
+
+fn several_programs_renew_a_login_once(kind: Kind) {
+    let host = Host::new(kind);
     host.aws.delay_ms.store(100, Ordering::SeqCst);
     for round in 0..5 {
         host.log_in(SOON);
@@ -241,30 +299,51 @@ fn several_programs_renew_a_login_once_and_leave_a_whole_file() {
     assert!(host.lock().exists());
 }
 
+#[test]
+fn several_programs_renew_a_login_once_and_leave_a_whole_file() {
+    several_programs_renew_a_login_once(Kind::Session);
+}
+
+#[test]
+fn several_programs_renew_a_console_login_once_and_leave_a_whole_file() {
+    several_programs_renew_a_login_once(Kind::Console);
+}
+
 /// Two programs empty the file, and then both write it, as the AWS CLI does. The longer text comes
 /// first, so that its end stays.
-fn write_in_place(path: &Path) {
+fn write_in_place(kind: Kind, path: &Path) {
     let open = || File::options().write(true).truncate(true).open(path);
     let (mut first, mut second) = (open().unwrap(), open().unwrap());
     let (long, short) = ("example-longer", "example-short");
-    let left = Duration::from_hours(1);
-    first.write_all(login(long, left).as_bytes()).unwrap();
-    second.write_all(login(short, left).as_bytes()).unwrap();
+    let left = kind.life();
+    first.write_all(login(kind, long, left).as_bytes()).unwrap();
+    second
+        .write_all(login(kind, short, left).as_bytes())
+        .unwrap();
 }
 
 #[test]
 fn a_file_that_others_damage_is_whole_again_after_the_next_program() {
-    let host = Host::new();
+    a_file_that_others_damage_is_whole_again(Kind::Session);
+}
+
+#[test]
+fn a_console_login_that_others_damage_is_whole_again_after_the_next_program() {
+    a_file_that_others_damage_is_whole_again(Kind::Console);
+}
+
+fn a_file_that_others_damage_is_whole_again(kind: Kind) {
+    let host = Host::new(kind);
     for round in 0..4 {
         host.log_in(SOON);
         // Programs that do not know the lock write while those of Kleya renew the login.
         host.round(WORKERS / 2, || {
             for _ in 0..20 {
-                fs::write(&host.login, login("example-other", SOON)).unwrap();
+                fs::write(&host.login, login(kind, "example-other", SOON)).unwrap();
                 std::thread::sleep(Duration::from_millis(5));
             }
         });
-        write_in_place(&host.login);
+        write_in_place(kind, &host.login);
         assert!(!host.is_whole(), "round {round}");
         host.round(1, || ());
         assert!(host.is_whole(), "round {round}");
@@ -276,7 +355,7 @@ fn a_file_that_others_damage_is_whole_again_after_the_next_program() {
 /// With one attempt, the SDK itself gives up after 6.2 s.
 #[test]
 fn a_program_that_has_waited_for_the_lock_still_gets_credentials() {
-    let host = Host::new();
+    let host = Host::new(Kind::Session);
     host.log_in(SOON);
     host.aws.delay_ms.store(3_000, Ordering::SeqCst);
     let lock = File::create(host.lock()).unwrap();
