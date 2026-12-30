@@ -8,6 +8,7 @@ use kleya_node_aws::{client::load_sdk_config, AwsPluginError};
 use std::{
     io::{BufRead as _, BufReader, Write as _},
     net::TcpListener,
+    path::Path,
 };
 
 const PROFILES: &str = "\
@@ -24,10 +25,17 @@ source_profile = session
 [profile keys]
 aws_access_key_id = example-id
 aws_secret_access_key = example-key
+[profile console]
+login_session = arn:aws:iam::111122223333:user/Dev
+[profile console-role]
+role_arn = arn:aws:iam::111122223333:role/Other
+source_profile = console
 [profile process]
 credential_process = echo {}
 ";
 const WHOLE: &str = r#"{"accessToken":"example-token","expiresAt":"2099-01-01T00:00:00Z"}"#;
+
+const CONSOLE: &str = r#"{"accessToken":{"accessKeyId":"example-id","secretAccessKey":"example-key","sessionToken":"example-token","accountId":"111122223333","expiresAt":"2099-01-01T00:00:00Z"},"refreshToken":"example-refresh","clientId":"example-client","dpopKey":"example-key"}"#;
 
 /// A server that gives credentials to whoever asks.
 fn aws() -> String {
@@ -78,6 +86,28 @@ async fn credentials(profile: Option<&str>) -> Result<String, String> {
         .map_err(|error| AwsPluginError::sdk(error).to_string())
 }
 
+/// The file of `aws login` in the directory `dir`.
+async fn a_console_login_is_repaired_or_named(dir: &Path) {
+    let session = "arn:aws:iam::111122223333:user/Dev";
+    let file = LoginFile::console_in(dir, "console", session);
+    std::fs::create_dir_all(dir).unwrap();
+    let text = || std::fs::read_to_string(file.path()).unwrap();
+    std::fs::write(file.path(), format!("{CONSOLE}0Z\"}}")).unwrap();
+    assert_eq!(credentials(Some("console")).await.unwrap(), "example-id");
+    assert_eq!(text(), CONSOLE);
+
+    let cut = &CONSOLE[..200];
+    std::fs::write(file.path(), cut).unwrap();
+    for profile in ["console", "console-role"] {
+        let error = credentials(Some(profile)).await.unwrap_err();
+        let path = file.path().display();
+        let named = format!("{DAMAGED}: {path}; run `aws login --profile console`");
+        assert!(error.contains(&named), "{error}");
+        assert!(!error.contains("example-"), "{error}");
+        assert_eq!(text(), cut);
+    }
+}
+
 /// Every case is in one test, because the SDK reads the environment of the process.
 #[tokio::test]
 async fn the_login_of_a_profile_is_repaired_or_named_as_damaged() {
@@ -112,6 +142,12 @@ async fn the_login_of_a_profile_is_repaired_or_named_as_damaged() {
         assert!(!error.contains("example-token"), "{error}");
         assert_eq!(text(), cut);
     }
+
+    a_console_login_is_repaired_or_named(&home.path().join(".aws/login/cache")).await;
+    // The variable of the AWS tools for another directory.
+    let elsewhere = home.path().join("elsewhere");
+    std::env::set_var("AWS_LOGIN_CACHE_DIRECTORY", &elsewhere);
+    a_console_login_is_repaired_or_named(&elsewhere).await;
 
     // Others do not depend on the file.
     write(&damaged);

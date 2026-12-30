@@ -52,14 +52,40 @@ pub fn base_profile<'a>(
     None
 }
 
-/// The `[sso-session]` whose login gives the credentials of the profile `selected`.
+/// A login in a file that the AWS SDK renews.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenewedLogin<'a> {
+    /// `aws sso login` for the `[sso-session]` with this name.
+    Session(&'a str),
+    /// `aws login`.
+    Console {
+        /// The profile that names the login.
+        profile: &'a str,
+        /// Its `login_session`.
+        session: &'a str,
+    },
+}
+
+/// The login that gives the credentials of the profile `selected`, if the SDK renews it.
 #[must_use]
-pub fn session_of_profile<'a>(
+pub fn login_of_profile<'a>(
     selected: &'a str,
     key: impl Fn(&str, &str) -> Option<&'a str>,
-) -> Option<&'a str> {
+) -> Option<RenewedLogin<'a>> {
     let base = base_profile(selected, &key)?;
-    key(base.name, "sso_session").filter(|_| !base.is_without_login)
+    if base.is_without_login {
+        return None;
+    }
+    if let Some(session) = key(base.name, "sso_session") {
+        return Some(RenewedLogin::Session(session));
+    }
+    // The SDK prefers this login, which nobody renews.
+    if key(base.name, "sso_start_url").is_some() {
+        return None;
+    }
+    let session = key(base.name, "login_session")?;
+    let profile = base.name;
+    Some(RenewedLogin::Console { profile, session })
 }
 
 #[cfg(test)]
@@ -68,7 +94,7 @@ mod tests {
 
     type Keys = &'static [(&'static str, &'static str)];
 
-    const PROFILES: [(&str, Keys); 12] = [
+    const PROFILES: [(&str, Keys); 17] = [
         ("session", &[("sso_session", "corp")]),
         ("role", &[("role_arn", "r"), ("source_profile", "session")]),
         ("far", &[("role_arn", "r"), ("source_profile", "role")]),
@@ -106,6 +132,17 @@ mod tests {
             ],
         ),
         ("process", &[("credential_process", "p")]),
+        ("console", &[("login_session", "me")]),
+        ("deep", &[("role_arn", "r"), ("source_profile", "console")]),
+        ("first", &[("login_session", "me"), ("sso_session", "corp")]),
+        ("legacy", &[("login_session", "me"), ("sso_start_url", "u")]),
+        (
+            "signed",
+            &[
+                ("login_session", "me"),
+                ("credential_source", "Environment"),
+            ],
+        ),
         (
             "machine",
             &[
@@ -122,12 +159,22 @@ mod tests {
     }
 
     #[test]
-    fn the_session_is_found_as_the_sdk_finds_it() {
-        for with in ["session", "role", "far", "both", "halfway", "own"] {
-            assert_eq!(session_of_profile(with, key), Some("corp"), "{with}");
+    fn the_login_is_found_as_the_sdk_finds_it() {
+        let corp = Some(RenewedLogin::Session("corp"));
+        for with in ["session", "role", "far", "both", "halfway", "own", "first"] {
+            assert_eq!(login_of_profile(with, key), corp, "{with}");
         }
-        for without in ["alone", "keys", "token", "process", "machine", "absent"] {
-            assert_eq!(session_of_profile(without, key), None, "{without}");
+        let console = Some(RenewedLogin::Console {
+            profile: "console",
+            session: "me",
+        });
+        for with in ["console", "deep"] {
+            assert_eq!(login_of_profile(with, key), console, "{with}");
+        }
+        for without in [
+            "alone", "keys", "token", "process", "machine", "legacy", "signed", "absent",
+        ] {
+            assert_eq!(login_of_profile(without, key), None, "{without}");
         }
         assert_eq!(base_profile("far", key).unwrap().name, "session");
         assert_eq!(base_profile("absent", key).unwrap().name, "absent");
@@ -174,8 +221,11 @@ mod tests {
                 _ => None,
             }
         };
-        assert_eq!(session_of_profile("1", chain), Some("corp"));
-        assert_eq!(session_of_profile("0", chain), None);
+        assert_eq!(
+            login_of_profile("1", chain),
+            Some(RenewedLogin::Session("corp"))
+        );
+        assert_eq!(login_of_profile("0", chain), None);
         // And one that never ends.
         let ring = |profile: &str, key: &str| match (profile, key) {
             (_, "role_arn") => Some("r"),
