@@ -255,6 +255,8 @@ const fn is_verdict(err: &SpaceError) -> bool {
             | SpaceError::Unauthorized { .. }
             | SpaceError::Validation { .. }
             | SpaceError::Crypto { .. }
+            // The store has answered, with a record that nobody can read.
+            | SpaceError::Serialization { .. }
     )
 }
 
@@ -331,6 +333,9 @@ async fn check_commit_object(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use space_core::{
+        crypto::HybridSigningKeyPair, fakes::first_access, model::KeyId, RecordTimeReason,
+    };
 
     #[test]
     fn split_signed_commit_restores_payload_and_signature() {
@@ -356,5 +361,94 @@ mod tests {
         assert_eq!(s, sig);
         let unsigned = split_signed_commit(payload).unwrap_err().to_string();
         assert!(unsigned.ends_with("the commit is not signed"), "{unsigned}");
+    }
+
+    type Answer = fn() -> Result<Option<(CommitAttestation, RecordTime)>>;
+
+    /// A store whose answer to every look-up of an attestation is this one.
+    struct Answers(Answer);
+
+    #[async_trait::async_trait]
+    impl CommitRecords for Answers {
+        async fn attestation(
+            &self,
+            _: &Blake3Digest,
+        ) -> Result<Option<(CommitAttestation, RecordTime)>> {
+            (self.0)()
+        }
+
+        async fn cert(&self, _: &Blake3Digest) -> Result<Option<(CommitSigningCert, RecordTime)>> {
+            Ok(None)
+        }
+    }
+
+    async fn judge(raw: &[u8], records: Answers) -> Result<CommitVerdict> {
+        let keys = SpaceDomainKeys::derive_from_master(&[7; 32], KeyId::FIRST);
+        let root = HybridSigningKeyPair::from_seeds([1; 32], [2; 32])?;
+        let id = SpaceId::from_digest(Blake3Digest::from_bytes([3; 32]));
+        let access = first_access(&keys);
+        verify_commit_object(raw, &id, root.public_key(), access.revocations(), &records).await
+    }
+
+    const SIGNED: &[u8] = b"tree 1\ngpgsig a\n b\n\nmessage\n";
+
+    #[tokio::test]
+    async fn a_commit_without_one_whole_signature_or_an_attestation_is_not_verified() {
+        for (raw, why) in [
+            (&b"tree 1\n\nmessage\n"[..], "the commit is not signed"),
+            (b"gpgsig a\ngpgsig-sha256 b\n\nm\n", "more than one gpgsig"),
+            (b"gpgsig \xff\n\nm\n", "not UTF-8"),
+            (SIGNED, "the Space has no attestation of this commit"),
+        ] {
+            let verdict = judge(raw, Answers(|| Ok(None))).await.unwrap();
+            let CommitVerdict::NotVerified { reason } = verdict else {
+                panic!("{why}: {verdict:?}");
+            };
+            assert!(reason.contains(why), "{reason}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_store_that_has_answered_gives_a_verdict() {
+        let refused: [fn() -> SpaceError; 8] = [
+            || SpaceError::IntegrityMismatch {
+                expected: "a".into(),
+                actual: "b".into(),
+            },
+            || SpaceError::RecordTimeRejected {
+                key: "a".into(),
+                reason: RecordTimeReason::Multipart,
+            },
+            || SpaceError::GrantExpired {
+                expires_at: 1,
+                now: 2,
+            },
+            || SpaceError::GrantRevoked { revoked_at: 1 },
+            || SpaceError::Unauthorized { reason: "a".into() },
+            || SpaceError::Validation { reason: "a".into() },
+            || SpaceError::Crypto { reason: "a".into() },
+            || SpaceError::Serialization { reason: "a".into() },
+        ];
+        for refusal in refused {
+            assert!(is_verdict(&refusal()), "{}", refusal());
+        }
+        let unknown: [Answer; 3] = [
+            || Err(SpaceError::storage("s3", "the store cannot be reached")),
+            || Err(std::io::Error::other("a").into()),
+            || {
+                Err(SpaceError::UnknownKeyId {
+                    key_id: KeyId::FIRST,
+                })
+            },
+        ];
+        for answer in unknown {
+            assert!(judge(SIGNED, Answers(answer)).await.is_err());
+        }
+        let damaged = Answers(|| Err(SpaceError::Serialization { reason: "a".into() }));
+        let verdict = judge(SIGNED, damaged).await.unwrap();
+        let expected = CommitVerdict::NotVerified {
+            reason: "serialization error: a".into(),
+        };
+        assert_eq!(verdict, expected);
     }
 }

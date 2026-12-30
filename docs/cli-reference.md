@@ -773,8 +773,9 @@ Checks who signed a commit of Git or `jj`. The Space need not be mounted. `--jso
 |---|---|
 | `0` | Verified: the commit was signed in this Space, under a grant that counted. `reason` is `null` |
 | `1` | Not verified. stdout has `verified=false reason=<why>`: the commit is not signed, was not signed in this Space, or its signature does not count, for example because its attestation reached the bucket too late. `cert_id` and `author` are `null` |
-| `3` | There is no such commit |
-| `74` | It could not be checked, for example because the bucket does not answer |
+| `2` | It could not be checked: `<REV>` or the settings of the Space are not valid, or this machine has no access any more |
+| `3` | There is no such commit in the repository of the mounted Space, or, if it is not mounted, in that of the current directory |
+| `74` | It could not be checked, for example because the bucket does not answer or does not exist |
 
 ### `kleya space sign-commit`
 
@@ -1041,7 +1042,7 @@ kleya library status [<LIBRARY>] [--here] [--node HANDLE...] [--json]
 
 Shows this machine, the project of the current directory if it has a Library, and every paired Node, or with `--here` only this machine and all its projects, or with `--node` only the named Nodes, as `current`, `outdated`, `drifted`, `unknown`, `none` or `unreachable`, with the rows of `attach` for what is wrong. See the [Library Guide](library.md#status). Exits `0` if all are `current` with nothing missing, `74` if one is `unreachable`, and otherwise `1`. A Node without a Library counts only if you name it, and this machine only with `--here`. Without a paired Node, no daemon is started.
 
-`--json` of `use`, `attach`, `detach` and `status` emits items with `place` (`machine`, `project` or `node`), `node` (null except for a Node), `path` (the home directory of this machine or the root of the project, null for a Node), `state` (null for a change that was not made), `report` (null if there is none) and `reason`. `report.loose_files` lists each `mcp.json` that a run of Kiro can ignore.
+`--json` of `use`, `attach`, `detach` and `status` emits items with `place` (`machine`, `project` or `node`), `node` (null except for a Node), `path` (the home directory of this machine or the root of the project, null for a Node), `state` (null for a change that was not made), `report` (null if there is none) and `reason`. `report.loose_files` lists each `mcp.json` that a run of Kiro can ignore, below the home directory or the root of the project, or as an absolute path.
 
 ---
 
