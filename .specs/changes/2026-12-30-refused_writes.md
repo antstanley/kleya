@@ -44,8 +44,8 @@ User documentation in the same delivery: [`docs/troubleshooting.md`](../../docs/
 
 ### `.specs/spaces/specs/01-domain-model.md` → Identifiers and named limits (Add)
 
-> | `REFUSED_WRITES_MAX` | `64` | Files with a refused write that a daemon remembers (`space-daemon`) |
-> | `REFUSED_WRITES_BYTES_MAX` | `8_192` | Length of all paths of refused writes in one answer. Those that do not fit are counted, so that `Status` stays below the size of a frame |
+> | `REFUSED_WRITES_MAX` | `64` | Files with a refused write that a daemon remembers (`space-core`) |
+> | `REFUSED_WRITES_BYTES_MAX` | `8_192` | Length of all paths of refused writes in one answer, as JSON writes them. Those that do not fit are counted, so that `Status` stays below the size of a frame |
 > | `REFUSED_WRITES_NAMED` | `3` | Files that one message names; the others are counted |
 > | `REFUSED_WRITE_LOG_SECONDS` | `60` | Shortest time between two log lines about refused writes to the same file |
 
@@ -59,7 +59,7 @@ User documentation in the same delivery: [`docs/troubleshooting.md`](../../docs/
 >
 > | `reason` | Answer | Cause |
 > |---|---|---|
-> | `read-only` | `NFS3ERR_ROFS` | The workspace is not held, is paused or was taken by another host, the grant does not permit the place, or the file is a published artifact |
+> | `read-only` | `NFS3ERR_ROFS`, `NFS3ERR_ACCES` | The workspace is not held, is paused or was taken by another host, the grant does not permit the place, or the file is a published artifact |
 > | `no-space` | `NFS3ERR_NOSPC` | The disk of the local store has no room |
 > | `too-large` | `NFS3ERR_FBIG` | The file would be larger than `FILE_BYTES_MAX` |
 > | `failed` | `NFS3ERR_IO` | The store or the content of the file could not be read or written |
@@ -70,9 +70,9 @@ User documentation in the same delivery: [`docs/troubleshooting.md`](../../docs/
 > - A write to a file that is deleted, or that has only a name beginning with `.nfs`, which a client gives a file that a program still has open. Nobody can read it any more.
 > - A write to `shared/claims/`. The program that makes a claim [waits for the answer](../spaces/specs/02-namespace-and-vcs.md#coordination-in-shared).
 > - Any write after the server is `Revoked`. `lost_writes` speaks of those.
-> - A sync of the local store that fails, also for a `COMMIT3`. It is not about one file, nothing can be changed after it until the Space is mounted again, and the workspaces are [`failing`](../spaces/specs/05-loopback-nfs-and-recovery.md#syncing-the-local-store). The commands below then name that reason.
+> - A sync of the local store that fails, also for a `COMMIT3`. It is not about one file, nothing can be changed after it until the Space is mounted again, so the writes that fail then do not count either. The workspaces are [`failing`](../spaces/specs/05-loopback-nfs-and-recovery.md#syncing-the-local-store). The commands below then name that reason.
 >
-> **What is kept.** One entry for each file, in the memory of the daemon: the path (the first one, if the file has several names), the workspace if it is below `ws/`, the reason of the last refusal, how many writes were refused, and the times of the first and the last. There are at most `REFUSED_WRITES_MAX` entries. Beyond that only their number is counted. An entry goes when the file is deleted or emptied, because the refused content is then no longer missing in it. Replacing a file, as most editors do, deletes the old one, and `cp` empties it first. A renamed file keeps its entry under the new name. The others stay until the daemon ends or the Space is no longer attached. A [local copy](../spaces/specs/08-local-copy.md) has no server in between and no entries.
+> **What is kept.** One entry for each file, in the memory of the daemon: the path (the first one, if the file has several names), the workspace if it is below `ws/`, the reason of the last refusal, how many writes were refused, and the times of the first and the last. There are at most `REFUSED_WRITES_MAX` entries. Beyond that only their number is known, and these make a command fail like the others. An entry goes when the file is deleted or emptied, because the refused content is then no longer missing in it. Replacing a file, as most editors do, deletes the old one, and `cp` empties it first. If the server has a file as empty already, because all of its content was refused, Linux empties it with a change of only the modification time, and that counts too. A renamed file keeps its entry under the new name. The others stay until the daemon ends or the Space is unmounted. If the grant ends, `status` shows them as they were then, until the Space is attached again. A [local copy](../spaces/specs/08-local-copy.md) has no server in between and no entries.
 >
 > **The log** gets a warning with the path, the workspace, the reason and the number at the first refusal, and then at most one in `REFUSED_WRITE_LOG_SECONDS` for each file.
 >
