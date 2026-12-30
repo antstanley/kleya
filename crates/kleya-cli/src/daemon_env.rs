@@ -12,7 +12,7 @@ use std::ffi::OsString;
 use tokio::process::Command;
 
 /// Variables by their whole name.
-const NAMES: [&str; 27] = [
+const NAMES: [&str; 28] = [
     // Where the state, the settings and the logins of the user are, and who that is.
     "HOME",
     "LOGNAME",
@@ -46,6 +46,8 @@ const NAMES: [&str; 27] = [
     "RUST_LOG",
     "KLEYA_ALLOW_REVISION_MISMATCH",
     "KLEYA_AWS_ENDPOINT_URL",
+    // The name of a keychain, with which `aws-vault` finds the logins as a `credential_process`.
+    "AWS_VAULT_KEYCHAIN_NAME",
     // The AWS SDK takes this for `AWS_SECRET_ACCESS_KEY`.
     "SECRET_ACCESS_KEY",
 ];
@@ -54,15 +56,17 @@ const NAMES: [&str; 27] = [
 const PREFIXES: [&str; 2] = ["AWS_", "LC_"];
 
 /// What the name of a secret has in it.
-const SECRET_WORDS: [&str; 4] = ["KEY", "PASSWORD", "SECRET", "TOKEN"];
+const SECRET_WORDS: [&str; 5] = ["KEY", "PASSPHRASE", "PASSWORD", "SECRET", "TOKEN"];
 
 /// Variables with `AWS_` that are named like a secret, and that the AWS SDK reads.
 ///
 /// `kleya-spaced` reaches the bucket of a Space with them, also if they came with `--preset aws`.
 /// Those are temporary, so AWS ends them, whoever still has them.
-const AWS_LOGIN: [&str; 5] = [
+const AWS_LOGIN: [&str; 6] = [
     "AWS_ACCESS_KEY_ID",
     "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+    // The path of a file, as in a pod of EKS.
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
     "AWS_SECRET_ACCESS_KEY",
     "AWS_SESSION_TOKEN",
     // The path of a file.
@@ -126,6 +130,7 @@ mod tests {
             // An API key of Bedrock, and what somebody has named like a variable of AWS.
             "AWS_BEARER_TOKEN_BEDROCK",
             "AWS_OTHER_PASSWORD",
+            "AWS_VAULT_FILE_PASSPHRASE",
         ];
         assert_eq!(passed(&secrets), [""; 0]);
         assert_eq!(passed(AGENT_VARIABLES), [""; 0]);
@@ -165,6 +170,8 @@ mod tests {
             "AWS_ROLE_SESSION_NAME",
             "AWS_CONTAINER_CREDENTIALS_FULL_URI",
             "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+            "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+            "AWS_VAULT_KEYCHAIN_NAME",
             "AWS_EC2_METADATA_DISABLED",
             "AWS_ENDPOINT_URL",
             "AWS_ENDPOINT_URL_S3",
