@@ -179,6 +179,7 @@ impl SliceJob {
         let edits = self.vfs().store().edits()?;
         let mut heads = self.stored_heads(&mut memory.heads).await?;
         if self.may_publish() && self.is_flushed_as_waiting(memory).await? {
+            self.check_format().await?;
             // This attempt reads newer ones, for which the workspaces have to be flushed again.
             self.merge_operations(memory).await?;
             heads = self.stored_heads(&mut memory.heads).await?;
@@ -186,6 +187,8 @@ impl SliceJob {
         // An older root must not come after one that a request has written.
         let turn = Arc::clone(&self.coord).lock_owned().await;
         let roots = self.roots().read_both().await?;
+        // After the heads and the roots, and before anything is done with them or for their sake.
+        self.check_format().await?;
         let seen = Seen {
             union: etag(&roots.union_cas),
             coord: etag(&roots.coord),

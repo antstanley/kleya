@@ -8,6 +8,7 @@ pub mod access;
 pub mod aead;
 pub mod attach;
 pub mod commit_sign;
+pub mod format;
 pub mod hybrid;
 pub mod kdf;
 pub mod records;
@@ -28,6 +29,7 @@ pub use commit_sign::{
     format_allowed_signers, format_openssh_ed25519_pubkey, sign_commit_sshsig_and_attest,
     verify_commit_chain, SignedCommitOutput,
 };
+pub use format::sign_space_format;
 pub use hybrid::{
     canonical_cbor, verify_hybrid_signature, DecodedKeyEnvelope, HybridSigningKeyPair,
 };

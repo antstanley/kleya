@@ -125,6 +125,7 @@ pub(super) async fn run_recover_check(
     let mut owner = Owner::open(cfg, name, cancel).await?;
     let build = |owner: &Owner, current| Ok(check_request(owner, current));
     let report = into_report(owner.ask(build, cancel).await?)?;
+    owner.read_format(cancel).await?;
     print_report(&report)
 }
 
@@ -172,6 +173,7 @@ async fn accept_copied(
     let question = format!("accept copied objects in space '{name}'?");
     confirm_on_terminal(question, cancel).await?;
 
+    owner.raise_own_format(cancel).await?;
     let request = WorkerRequest::RecoverCopied {
         config: Box::new(owner.config.clone()),
         subkeys: Box::new(current.subkeys),
@@ -278,6 +280,7 @@ async fn repair_lease(
     findings.iter().for_each(output::hint);
     confirm_on_terminal(describe_question(&plan, name), cancel).await?;
 
+    owner.raise_own_format(cancel).await?;
     let current = owner.current(cancel).await?;
     let confirmed = Some(plan.confirmed());
     let request = lease_request(owner, current, workspace, options, confirmed)?;

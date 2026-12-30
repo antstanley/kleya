@@ -5,7 +5,7 @@ use crate::{
     error::{Result, SpaceError},
     limits::{
         IPC_VERSION_V1, ML_KEM_768_CT_B64_LEN, ML_KEM_768_EK_B64_LEN, MOUNTPOINT_BYTES_MAX,
-        SIGN_PROGRAM_BYTES_MAX,
+        SIGN_PROGRAM_BYTES_MAX, SPACE_FORMAT_FIRST,
     },
     model::{
         checkouts::{RepositoryContent, WorkspaceCheckout},
@@ -494,6 +494,10 @@ pub enum SpaceIpcResponse {
         /// Whether the host can mount a Space. An earlier daemon does not say it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mount_support: Option<MountSupport>,
+        /// Newest format of shared data that the daemon knows. One from before format 2 does not
+        /// say it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        format: Option<u32>,
     },
     /// Current mounted Space status summary.
     Status {
@@ -708,9 +712,17 @@ impl SpaceIpcResponse {
                 mlkem768_encaps_key_b64,
                 member_public_key,
                 mount_support,
+                format,
                 ..
             } => {
                 let _ = member_public_key.decode_raw()?;
+                if format.is_some_and(|format| format <= SPACE_FORMAT_FIRST) {
+                    return Err(SpaceError::Validation {
+                        reason: format!(
+                            "a daemon that names a format has one above {SPACE_FORMAT_FIRST}"
+                        ),
+                    });
+                }
                 if let Some(support) = mount_support {
                     support.validate()?;
                 }

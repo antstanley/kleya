@@ -290,6 +290,7 @@ impl Bench {
             clock: Arc::clone(&self.lab.clock) as Arc<dyn Clock>,
             flushes_in_background: false,
             follows_contributions: false,
+            space_format: space_core::limits::SPACE_FORMAT,
             heartbeats_on_request: true,
         };
         let daemon = space_daemon::run::start(options, CancellationToken::new()).unwrap();

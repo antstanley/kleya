@@ -17,6 +17,7 @@ use space_core::{
         HybridSigningKeyPair, MlKem768KeyPair, SpaceDomainKeys,
     },
     fakes::{FakeClock, InMemoryObjectStore},
+    limits::SPACE_FORMAT,
     merkle::empty_workspace_digest,
     model::{
         worker::{WorkerRequest, WorkerResponse},
@@ -192,6 +193,7 @@ fn kind_of(request: &WorkerRequest) -> &'static str {
         WorkerRequest::AccessSearch { .. } => "access-search",
         WorkerRequest::Init { .. } => "init",
         WorkerRequest::InitCheck { .. } => "init-check",
+        WorkerRequest::RaiseFormat { .. } => "raise-format",
         _ => "other",
     }
 }
@@ -504,6 +506,8 @@ pub struct Member {
     workspaces: Vec<WorkspaceName>,
     /// What it says about its host. An earlier daemon says nothing.
     pub mount_support: Option<MountSupport>,
+    /// Newest format of the shared data that it knows, if it says so.
+    pub format: Option<u32>,
 }
 
 impl Member {
@@ -514,6 +518,7 @@ impl Member {
             member_public_key: self.signer.public_key().clone(),
             mlkem768_encaps_key_b64: self.kem.encapsulation_key_b64(),
             mount_support: self.mount_support.clone(),
+            format: self.format,
         }
     }
 }
@@ -758,6 +763,7 @@ impl Bench {
             grant: None,
             workspaces: vec![],
             mount_support: None,
+            format: Some(SPACE_FORMAT),
         };
         self.attach(&mut member).await;
         member

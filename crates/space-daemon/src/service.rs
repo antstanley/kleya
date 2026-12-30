@@ -9,6 +9,7 @@ use crate::{
     claims::Claims,
     content::ContentStore,
     contributions::reader::RepoReader,
+    format::{saved_format_path, FormatFollower},
     host_files::HostFiles,
     hydrate::PackletIndex,
     lease_watch::LeaseWatch,
@@ -42,6 +43,7 @@ use space_core::{
         MlKem768KeyPair, SnapshotRoots, SpaceDomainKeys,
     },
     leases::HeldLease,
+    limits::SPACE_FORMAT_FIRST,
     model::{
         worker::validate_rev, Blake3Digest, CommitAttestation, CommitSigningCert, CommitVcs,
         ControlFrame, HydrationStatus, IrohEndpointId, KeyId, LeaseMode, MountSupport,
@@ -82,6 +84,8 @@ pub const fn error_code(err: &SpaceError) -> SpaceIpcErrorCode {
         SpaceError::InvalidIdentifier { .. }
         | SpaceError::Validation { .. }
         | SpaceError::PayloadTooLarge { .. }
+        | SpaceError::Outdated(_)
+        | SpaceError::OutdatedCommand { .. }
         | SpaceError::AlreadyExists { .. }
         | SpaceError::Conflict { .. } => SpaceIpcErrorCode::Invalid,
         SpaceError::Crypto { .. }
@@ -208,6 +212,9 @@ pub struct DaemonOptions {
     /// and shared data is published. A test that decides about each look calls
     /// [`SpaceDaemon::publish_shared`] and [`SpaceDaemon::apply_contributions`].
     pub follows_contributions: bool,
+    /// Newest format of shared data that this daemon knows: `SPACE_FORMAT`, unless a test runs an
+    /// older or a newer daemon.
+    pub space_format: u32,
 }
 
 #[derive(Deserialize)]
@@ -348,6 +355,8 @@ pub struct SpaceDaemon {
     peers: PeerConnector,
     /// The access record as this host follows it. Survives re-attachment.
     access: Arc<AccessFollower>,
+    /// The format of the Space as this host follows it. Survives re-attachment as well.
+    format: Arc<FormatFollower>,
     /// The files in `shared/claims/`.
     claims: Arc<Claims>,
     /// The held leases as heartbeats and writes see them.
@@ -419,6 +428,8 @@ impl SpaceDaemon {
         ));
         let access = saved_access_path(&options.state_dir, &options.space);
         let access = Arc::new(AccessFollower::new(access));
+        let format = saved_format_path(&options.state_dir, &options.space);
+        let format = FormatFollower::new(format, options.space.clone(), options.space_format);
         let store_dir = StoreDir::new(&options.state_dir, &options.space);
         let home = options.home_dir.clone();
         let host_files = HostFiles::new(options.cache_home.clone(), store_dir.clone());
@@ -449,6 +460,7 @@ impl SpaceDaemon {
             packlet_index,
             hydrator,
             access,
+            format: Arc::new(format),
             store_clock,
             repo_reader: Arc::default(),
             contributions: Contributions::new(home),
@@ -577,11 +589,23 @@ impl SpaceDaemon {
             return (error_response(&e), false);
         }
         let is_unmount = matches!(req, SpaceIpcRequest::Unmount { .. });
-        match self.dispatch_ipc(req).await {
+        let answer = self.dispatch_ipc(req).await;
+        match self.with_what_waits(answer).await {
             Ok(resp) => (resp, is_unmount),
             Err(e) if is_unmount => (self.explain_failed_unmount(&e).await, false),
             Err(e) => (error_response(&e), false),
         }
+    }
+
+    /// Have a refusal because this host is outdated say whether shared changes wait here.
+    async fn with_what_waits(&self, answer: Result<SpaceIpcResponse>) -> Result<SpaceIpcResponse> {
+        let Err(SpaceError::Outdated(mut outdated)) = answer else {
+            return answer;
+        };
+        if let Ok(attached) = self.lock_attached().await {
+            outdated.changes_wait = attached.local.store().edits()?.has_held_back();
+        }
+        Err(SpaceError::Outdated(outdated))
     }
 
     /// Say what a failed unmount has left, because the Space may be unmounted already.
@@ -772,6 +796,7 @@ impl SpaceDaemon {
             mlkem768_encaps_key_b64: self
                 .with_encapsulation_key(MlKem768KeyPair::encapsulation_key_b64)?,
             mount_support,
+            format: Some(self.format.known()).filter(|known| *known > SPACE_FORMAT_FIRST),
         })
     }
 
@@ -1123,7 +1148,12 @@ impl SpaceDaemon {
         let grant = Some(attached.grant.clone());
         let holder = attached.host_endpoint;
         let signer = &self.member_signer;
-        if mgr.fetch(workspace).await?.is_some() {
+        let found = mgr.fetch(workspace).await;
+        if !matches!(found, Ok(None)) {
+            // Its record or its snapshot may be of a newer format.
+            attached.source.check_format().await?;
+        }
+        if found?.is_some() {
             return mgr
                 .attach(signer, grant, workspace, holder, mode, takeover)
                 .await;

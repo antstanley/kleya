@@ -20,8 +20,12 @@ use crate::{
 use space_core::{
     access::KnownAccess,
     crypto::AttachSubkeys,
+    format::Outdated,
     limits::{FLUSH_COMMIT_ATTEMPTS_MAX, SHARED_POLL_SECONDS},
-    model::{IrohEndpointId, SharedPublicationState, SpaceConfig, SpaceGrant, StoreCopyWindow},
+    model::{
+        IrohEndpointId, SharedPublicationState, SharedSlice, SpaceConfig, SpaceGrant,
+        StoreCopyWindow,
+    },
     shared::{RefName, SHOWN_REMOTE},
     slices::SpaceIgnore,
     Result, SpaceError,
@@ -195,13 +199,17 @@ impl Publications {
 pub(super) struct SharedReports {
     pub(super) applied: ApplyReport,
     pub(super) published: PublicationReport,
+    /// Why this host does neither, if it is outdated.
+    pub(super) outdated: Option<Outdated>,
 }
 
 impl SharedReports {
     /// The state of a host that has nothing to store. After a pass that failed, what is missing
     /// may be there by now.
     pub(super) fn stored_state(&self) -> SharedPublicationState {
-        let Self { applied, published } = self;
+        let Self {
+            applied, published, ..
+        } = self;
         // Contributions rely on shared commits, which come only with the first pass.
         let has_shared = published.last_applied_at.is_some() || published.lacks_commits;
         let lacks_commits = published.lacks_commits || has_shared && applied.lacks_commits();
@@ -219,18 +227,31 @@ impl AttachedSpace {
         self.grant.allows_shared_write()
     }
 
-    /// Have edits marked and refused as the grant says.
+    /// Whether what the shared slices are to get waits until Kleya is updated here. If that cannot
+    /// be read, nothing else can be stored either.
+    pub(super) fn holds_back(&self) -> bool {
+        let edits = self.local.store().edits();
+        edits.is_ok_and(|edits| edits.holds_back())
+    }
+
+    /// Have edits marked and refused as the grant and the format of the Space say.
     pub(super) fn use_scope(&self) -> Result<()> {
         let writes_shared = self.writes_shared();
+        let holds_back = writes_shared && self.source.format.outdated().is_some();
         let before = scope(self.local.store())?;
-        if before != Some(writes_shared) {
+        let held_back = self.local.store().edits()?.holds_back();
+        if before != Some(writes_shared) || held_back != holds_back {
+            let is_other_keeper = before.is_some_and(|before| before != writes_shared);
             self.save(|tx| {
-                if before.is_some() {
-                    tx.update_edits(|edits| {
+                tx.update_edits(|edits| {
+                    if is_other_keeper || held_back && !holds_back {
                         edits.change_keeper(writes_shared);
-                        true
-                    })?;
-                }
+                    }
+                    if holds_back {
+                        edits.hold_back();
+                    }
+                    true
+                })?;
                 for workspace in self.leases.keys() {
                     // Whoever may only contribute goes on with it as its own.
                     if !writes_shared && is_carried(self.local.store(), workspace)? {
@@ -248,7 +269,7 @@ impl AttachedSpace {
     /// When the shared slices are to be published. `None` if there is nothing to publish.
     fn publication_due(&self, pace: &FlushPace) -> Result<Option<Instant>> {
         let edits = self.local.store().edits()?;
-        if !self.writes_shared() || !edits.has_unpublished_changes() {
+        if !self.writes_shared() || edits.holds_back() || !edits.has_unpublished_changes() {
             return Ok(None);
         }
         let times = self.vfs.area_edit_times();
@@ -316,6 +337,11 @@ impl SpaceDaemon {
             () = stop.cancelled() => return Err(super::stopped("the publication")),
             passed = self.publish_steps(&mut memory, &keys) => passed,
         };
+        if matches!(passed, Err(SpaceError::Outdated(_))) {
+            // From now on the workspaces take the changes of this host with them.
+            self.lock_attached().await?.use_scope()?;
+            self.flushes.wanted.notify_one();
+        }
         let shown = match &passed {
             Ok(_) => self.show_in_copy(&keys, &stop).await,
             Err(_) => Ok(BTreeSet::new()),
@@ -348,6 +374,10 @@ impl SpaceDaemon {
         loop {
             let passed = async {
                 let job = self.slice_job(keys).await?;
+                if job.format.outdated().is_some() {
+                    // The store must not lose the record, and nothing else is to be done.
+                    job.check_format().await?;
+                }
                 let now = self.options.clock.now_unix();
                 Box::pin(job.run(memory, now)).await
             };
@@ -398,6 +428,7 @@ impl SpaceDaemon {
             store_copies: source.store_copies.clone(),
             marks: Arc::clone(&source.marks),
             store: Arc::clone(&source.access.store),
+            format: Arc::clone(&source.access.format),
             mesh: Arc::clone(&self.mesh),
             content: Arc::clone(&self.content),
             grant: source.grant.clone(),
@@ -454,6 +485,7 @@ impl SpaceDaemon {
         SharedReports {
             applied: self.contributions.report().clone(),
             published: self.publications.report(),
+            outdated: self.format.outdated(),
         }
     }
 
@@ -508,7 +540,18 @@ impl SpaceDaemon {
         if !self.wants_to_publish().await? {
             return Ok(());
         }
-        self.publish_shared().await
+        let mut outdated = match self.publish_shared().await {
+            Err(SpaceError::Outdated(outdated)) => outdated,
+            published => return published,
+        };
+        if !self.wants_to_publish().await? {
+            return Ok(());
+        }
+        outdated.changes_wait = true;
+        Err(SpaceError::PublicationIncomplete {
+            slice: SharedSlice::Coord,
+            reason: outdated.to_string(),
+        })
     }
 
     /// Whether this host has shared data that the bucket lacks.
@@ -516,7 +559,7 @@ impl SpaceDaemon {
         let attached = self.lock_attached().await?;
         let edits = attached.local.store().edits()?;
         let is_waiting = edits.has_unpublished_changes() || edits.operations_wait();
-        Ok(attached.writes_shared() && is_waiting)
+        Ok(attached.writes_shared() && (is_waiting || edits.has_held_back()))
     }
 }
 

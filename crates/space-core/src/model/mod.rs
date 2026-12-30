@@ -6,6 +6,7 @@ pub mod checkouts;
 pub mod copy_record;
 pub mod copy_status;
 pub mod durability;
+pub mod format;
 pub mod host_files;
 pub mod hydration;
 pub mod identifiers;
@@ -35,6 +36,7 @@ pub use durability::{
     SharedPublicationStatus, UnpublishedArea, WorkspaceDurability, WorkspaceFlushState,
     WorkspaceLeaseState, LOCAL_STORE_RECORD_FILE,
 };
+pub use format::SpaceFormat;
 pub use host_files::{HostFilesConfig, HostFilesPlace, HostFilesStatus, HostFilesTool};
 pub use hydration::{
     CacheStatus, ChunkSourceId, HydrationPolicy, HydrationReader, HydrationRule, HydrationSource,

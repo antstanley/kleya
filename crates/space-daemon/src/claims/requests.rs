@@ -299,6 +299,8 @@ impl Claims {
             let existing = self.existing(creation);
             return existing.ok_or_else(|| ClaimRefusal::Exists.into());
         }
+        // What is written over may be newer than this host, and not damaged or free.
+        judge.source.access.check_format().await?;
         let workspace = self.take_place(&judge, name)?;
         let draft = ClaimDraft {
             name,

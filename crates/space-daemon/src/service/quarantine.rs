@@ -459,8 +459,12 @@ impl SpaceDaemon {
             attached.check_held(&request.workspace)?;
             attached.quarantine_job(self, keys)
         };
-        let record = job.expected_record(&request.id, &request.snapshot).await?;
-        let tree = job.tree(&record).await?;
+        let record = job.expected_record(&request.id, &request.snapshot).await;
+        if !job.is_own(&request.id) {
+            let root = &job.subkeys.root_public_key;
+            self.format.check(job.store.as_ref(), root).await?;
+        }
+        let tree = job.tree(&record?).await?;
         let edits = tree.edits();
         let restore = Restore {
             vfs: &job.vfs,

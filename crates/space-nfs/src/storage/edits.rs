@@ -67,6 +67,11 @@ pub struct EditLedger {
     taken_over: BTreeMap<WorkspaceName, u64>,
     /// Whether operations of `jj` wait that are not published before the workspaces are flushed.
     operations_wait: bool,
+    /// Areas with changes that the shared roots get once this host is no longer outdated. Until
+    /// then the snapshots of its workspaces hold what they can of them. `None` unless the host is
+    /// outdated.
+    #[serde(default)]
+    held_back: Option<BTreeSet<UnpublishedArea>>,
 }
 
 /// Areas that a snapshot of a workspace holds.
@@ -92,7 +97,11 @@ impl EditLedger {
     /// Note a change by a client, and return whether that changes any mark.
     pub fn mark(&mut self, mark: &EditMark) -> bool {
         match mark {
-            EditMark::Area(area) => self.areas.insert(*area, None) != Some(None),
+            EditMark::Area(area) => {
+                let held_back = self.held_back.as_mut().filter(|_| SHARED.contains(area));
+                let is_held_back = held_back.is_some_and(|held| held.insert(*area));
+                (self.areas.insert(*area, None) != Some(None)) | is_held_back
+            }
             EditMark::Workspace(workspace) => {
                 let never_flushed = WorkspaceEdits {
                     state: EditState::Clean,
@@ -260,12 +269,46 @@ impl EditLedger {
         for captured in self.areas.values_mut() {
             *captured = None;
         }
+        for area in self.held_back.take().unwrap_or_default() {
+            self.areas.insert(area, None);
+        }
         let waited = std::mem::take(&mut self.operations_wait);
         for area in CONTRIBUTED {
             if writes_shared || waited && area == UnpublishedArea::Repo {
                 self.areas.insert(area, None);
             }
         }
+    }
+
+    /// Have the snapshots of a workspace hold the shared areas as well, because this host may not
+    /// write the shared roots until Kleya is updated here. Whatever these lack then, and all that
+    /// changes meanwhile, goes on waiting for them. Returns whether that is new.
+    ///
+    /// [`EditLedger::change_keeper`] ends it.
+    pub fn hold_back(&mut self) -> bool {
+        if self.held_back.is_some() {
+            return false;
+        }
+        let mut held: BTreeSet<UnpublishedArea> = self.areas.keys().copied().collect();
+        held.retain(|area| SHARED.contains(area));
+        if self.operations_wait {
+            held.insert(UnpublishedArea::Repo);
+        }
+        self.change_keeper(false);
+        self.held_back = Some(held);
+        true
+    }
+
+    /// Whether the shared roots have to wait until Kleya is updated here.
+    #[must_use]
+    pub const fn holds_back(&self) -> bool {
+        self.held_back.is_some()
+    }
+
+    /// Whether there is anything that waits for that.
+    #[must_use]
+    pub fn has_held_back(&self) -> bool {
+        self.held_back.as_ref().is_some_and(|held| !held.is_empty())
     }
 
     /// Note whether operations of `jj` wait for the workspaces. Returns whether that is new.
@@ -390,6 +433,7 @@ impl EditLedger {
         if self.operations_wait {
             areas.insert(UnpublishedArea::Repo);
         }
+        areas.extend(self.held_back.iter().flatten());
         areas
     }
 }

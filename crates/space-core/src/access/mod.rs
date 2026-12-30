@@ -14,7 +14,7 @@ mod heads;
 mod members;
 mod next;
 mod recovery;
-mod saved;
+pub(crate) mod saved;
 mod state;
 mod verified;
 

@@ -70,6 +70,8 @@ pub enum ClaimRefusal {
     Gone,
     /// The grant of this host does not allow it: `NFS3ERR_ACCES`.
     Denied,
+    /// This host is outdated, and may take no name any more: `NFS3ERR_ROFS`.
+    ReadOnly,
     /// This host holds `CLAIMS_PER_WORKSPACE_MAX` claims for its workspace: `NFS3ERR_DQUOT`.
     TooMany,
     /// The content would exceed `CLAIM_BYTES_MAX`: `NFS3ERR_FBIG`.

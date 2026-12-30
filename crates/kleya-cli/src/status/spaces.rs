@@ -223,6 +223,15 @@ impl Judge<'_> {
             );
             self.problem(ProblemKind::Edits, &text);
         }
+        if shared.state == SharedPublicationState::Outdated {
+            let text = format!(
+                "its Kleya is outdated. The Space is used with a newer one, so its shared \
+                 branches and files are neither published nor applied. Edits and commits are kept. \
+                 {}",
+                self.place.update(self.space, shared.is_pending())
+            );
+            self.problem(ProblemKind::Revision, &text);
+        }
     }
 
     /// What only the files of a local copy have.
@@ -302,6 +311,10 @@ impl Judge<'_> {
     /// Whether the host still hears from the bucket. It looks there every 30 s, and `state` of the
     /// shared data stays `clean` while it has nothing to store itself.
     fn bucket(&mut self, shared: &SharedPublicationStatus, issued_at: u64) {
+        if shared.state == SharedPublicationState::Outdated {
+            // It reaches the bucket, and applies nothing on purpose.
+            return;
+        }
         // Access that is new has not had the time.
         let since = shared.last_applied_at.unwrap_or(issued_at);
         if since > self.now.saturating_add(RECORD_TIME_SKEW_SECONDS) {

@@ -69,6 +69,7 @@ const fn status(refusal: ClaimRefusal) -> NfsStat3 {
         ClaimRefusal::NotFound => NfsStat3::NoEnt,
         ClaimRefusal::Gone => NfsStat3::Stale,
         ClaimRefusal::Denied => NfsStat3::Acces,
+        ClaimRefusal::ReadOnly => NfsStat3::RoFs,
         ClaimRefusal::TooMany => NfsStat3::DQuot,
         ClaimRefusal::TooLarge => NfsStat3::FBig,
         ClaimRefusal::NoSpace => NfsStat3::NoSpc,

@@ -37,6 +37,7 @@ pub mod content;
 pub mod contributions;
 pub mod discovery;
 mod flush_pace;
+pub mod format;
 mod gc;
 mod git_lock;
 mod host_files;

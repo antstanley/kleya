@@ -8,14 +8,18 @@ use space_core::{
     },
     authority::PEER_PRESENCE_AAD,
     crypto::{member_keys_digest, sign_peer_presence, MlKem768KeyPair},
-    limits::{ACCESS_ATTEMPTS_MAX, ACCESS_MEMBERS_MAX, ACCESS_POLL_SECONDS},
+    limits::{ACCESS_ATTEMPTS_MAX, ACCESS_MEMBERS_MAX, ACCESS_POLL_SECONDS, SPACE_FORMAT},
     model::{
         worker::UnreleasedLease, AccessFound, BranchKey, GenerationProof, PeerPresence,
         RemovedMember, SpaceAccess, SpaceGrant, StoredWriting, UndeliveredReason,
     },
     ports::LeaseMarkStore as _,
 };
-use space_daemon::access::{AccessFollower, AccessSource};
+use space_daemon::{
+    access::{AccessFollower, AccessSource},
+    format::FormatFollower,
+};
+use std::path::PathBuf;
 
 mod late;
 mod lost;
@@ -782,6 +786,11 @@ fn source_of(lab: &Lab, line: &Arc<Line>) -> AccessSource {
         space_id: lab.auth.config.space_id,
         root_public_key: lab.auth.root.public_key().clone(),
         keys: lab.auth.keys.clone(),
+        format: Arc::new(FormatFollower::new(
+            PathBuf::from("unused"),
+            lab.auth.config.space_name.clone(),
+            SPACE_FORMAT,
+        )),
     }
 }
 

@@ -3,6 +3,7 @@
 use crate::{
     crypto::random_bytes,
     error::{Result, SpaceError},
+    format::Outdated,
     limits::{AEAD_SALT_BYTES, LOCAL_STORE_RECORD_BYTES_MAX},
     model::{SpaceId, SpaceName, WorkspaceName},
 };
@@ -149,6 +150,8 @@ pub enum SharedPublicationState {
     /// This host has nothing to store, but it cannot show branches of others, because commits of
     /// them are missing here.
     Incomplete,
+    /// The Space has a newer format than this host knows. Nothing is published or applied.
+    Outdated,
 }
 
 impl std::fmt::Display for SharedPublicationState {
@@ -159,6 +162,7 @@ impl std::fmt::Display for SharedPublicationState {
             Self::Publishing => "publishing",
             Self::Failing => "failing",
             Self::Incomplete => "incomplete",
+            Self::Outdated => "outdated",
         })
     }
 }
@@ -203,14 +207,20 @@ pub struct SharedPublicationStatus {
 }
 
 impl SharedPublicationStatus {
-    /// Whether changes exist on this host only that it is about to store.
+    /// Whether changes exist on this host only that it is about to store, or that it stores once
+    /// Kleya is updated here.
     #[must_use]
-    pub const fn is_pending(&self) -> bool {
+    pub fn is_pending(&self) -> bool {
         match self.state {
             SharedPublicationState::Clean | SharedPublicationState::Incomplete => false,
             SharedPublicationState::Pending
             | SharedPublicationState::Publishing
             | SharedPublicationState::Failing => true,
+            // The message is all that says it.
+            SharedPublicationState::Outdated => self
+                .last_error
+                .as_deref()
+                .is_some_and(Outdated::says_that_changes_wait),
         }
     }
 
@@ -394,6 +404,32 @@ mod tests {
         let quarantine = UnpublishedArea::Quarantine;
         assert_eq!(serde_json::to_value(quarantine).unwrap(), "quarantine");
         assert_eq!(quarantine.dir(), "ws/.quarantine/");
+    }
+
+    #[test]
+    fn an_outdated_host_waits_only_with_changes_of_its_own() {
+        use SharedPublicationState::{Clean, Failing, Incomplete, Outdated as Old, Pending};
+        let status = |state, last_error: Option<String>| SharedPublicationStatus {
+            state,
+            last_error,
+            ..SharedPublicationStatus::default()
+        };
+        let outdated = |changes_wait| Outdated {
+            space: SpaceName::new("work").unwrap(),
+            format: 3,
+            known: 2,
+            changes_wait,
+        };
+        let said = |changes_wait| Some(outdated(changes_wait).to_string());
+        assert!(status(Old, said(true)).is_pending());
+        assert!(!status(Old, said(false)).is_pending());
+        assert!(!status(Old, None).is_pending());
+        // The text counts for this state only.
+        assert!(!status(Clean, said(true)).is_pending());
+        assert!(!status(Incomplete, said(true)).is_pending());
+        assert!(status(Pending, None).is_pending() && status(Failing, None).is_pending());
+        assert_eq!(serde_json::to_value(Old).unwrap(), "outdated");
+        assert_eq!(Old.to_string(), "outdated");
     }
 
     #[test]

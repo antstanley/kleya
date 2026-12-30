@@ -339,6 +339,10 @@ impl Claims {
             | SpaceError::KeysNotDelivered { .. } => {
                 debug!(error = %err, "a change in shared/claims is tried again");
             }
+            SpaceError::Outdated(_) => {
+                warn!(error = %err, "a new claim was refused");
+                return Err(ClaimRefusal::ReadOnly);
+            }
             _ => {
                 warn!(error = %err, "a change in shared/claims failed");
                 return Err(ClaimRefusal::Undecided);

@@ -315,6 +315,7 @@ impl SliceJob {
         uploads: &AsyncMutex<Progress>,
         now_unix: u64,
     ) -> Result<NameStep> {
+        self.format.check_known()?;
         let carry = {
             let turn = self.coord.lock().await;
             turn.cache.chunks().cloned().unwrap_or_default()
@@ -423,6 +424,11 @@ impl SliceJob {
         progress: &mut Progress,
     ) -> Result<NameStep> {
         let root = self.roots().read(SLICE).await?;
+        let etag = root.accepted().map(|root| root.etag().to_owned());
+        if etag.is_none() || etag != turn.etag() {
+            // It is not the root of the last pass, which has looked at the format.
+            self.check_format().await?;
+        }
         let standing = root.standing(SLICE, self.marks.root_mark(SLICE)?, false);
         let RootStanding::Merge(root) = standing else {
             return Ok(NameStep::NeedsRoots);

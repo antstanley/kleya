@@ -6,6 +6,7 @@ use super::{
 };
 use crate::{
     access::{AccessFollower, AccessSource, Followed},
+    format::FormatFollower,
     lease_watch::LeaseWatch,
     limits::{CLAIMS_SHOWN_MAX, CLAIM_RECORDS_MAX},
     store_time::StoreClock,
@@ -16,6 +17,7 @@ use space_core::{
         random_bytes, sign_claim_record, sign_space_grant, HybridSigningKeyPair, SpaceDomainKeys,
     },
     fakes::{first_access, FakeClock, InMemoryObjectStore},
+    limits::SPACE_FORMAT,
     model::{
         Blake3Digest, ClaimName, ClaimRecord, ClaimState, GrantRole, IrohEndpointId, KeyId,
         SpaceName, WorkspaceName,
@@ -376,6 +378,11 @@ impl Attachment {
             space_id: root.space_id(),
             root_public_key: root.public_key().clone(),
             keys: SpaceDomainKeys::derive_from_master(&[7; 32], KeyId::FIRST),
+            format: Arc::new(FormatFollower::new(
+                tmp.path().join("format"),
+                SpaceName::new("work").unwrap(),
+                SPACE_FORMAT,
+            )),
         });
         let follower = Arc::new(AccessFollower::new(tmp.path().join("access")));
         follower.load(&access).await.unwrap();

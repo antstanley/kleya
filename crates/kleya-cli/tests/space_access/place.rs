@@ -139,6 +139,7 @@ impl Site {
             heartbeats_on_request: false,
             flushes_in_background: false,
             follows_contributions: false,
+            space_format: space_core::limits::SPACE_FORMAT,
             cache_home: None,
         }
     }

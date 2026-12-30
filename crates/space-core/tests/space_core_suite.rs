@@ -18,7 +18,7 @@ use space_core::{
     leases::{
         CurrentLease, FlushOutcome, FlushStart, GitRefLockManager, HeldLease, WorkspaceLeaseManager,
     },
-    limits::{FILE_BYTES_MAX, GIT_LOCK_TTL_SECONDS, IPC_VERSION_V1},
+    limits::{FILE_BYTES_MAX, GIT_LOCK_TTL_SECONDS, IPC_VERSION_V1, SPACE_FORMAT},
     lost_files::SnapshotTree,
     merkle::{build_file_entry, decode_snapshot, encode_snapshot, hash_directory, SnapshotBundle},
     model::{
@@ -374,11 +374,26 @@ fn grants_credentials_kem_and_ipc_roundtrip() {
         member_public_key: member_signer.public_key().clone(),
         mlkem768_encaps_key_b64: kem.encapsulation_key_b64(),
         mount_support: None,
+        format: Some(SPACE_FORMAT),
     };
     ipc_resp.validate().unwrap();
     let resp_roundtrip: SpaceIpcResponse =
         serde_json::from_slice(&serde_json::to_vec(&ipc_resp).unwrap()).unwrap();
     assert_eq!(resp_roundtrip, ipc_resp);
+    // A daemon from before format 2 names none, and no other names the first one.
+    let mut json = serde_json::to_value(&ipc_resp).unwrap();
+    for (format, is_valid) in [(0, false), (1, false), (2, true), (u32::MAX, true)] {
+        json["format"] = format.into();
+        let read: SpaceIpcResponse = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(read.validate().is_ok(), is_valid, "{format}");
+    }
+    json.as_object_mut().unwrap().remove("format");
+    let read: SpaceIpcResponse = serde_json::from_value(json.clone()).unwrap();
+    assert!(matches!(
+        read,
+        SpaceIpcResponse::EnrollInfo { format: None, .. }
+    ));
+    assert_eq!(serde_json::to_value(&read).unwrap(), json);
 }
 
 #[test]

@@ -65,6 +65,31 @@ impl Place<'_> {
         }
     }
 
+    /// How the host gets a newer `kleya-spaced` for `space`. `changes_wait` says whether it has
+    /// shared changes, without which a plain unmount fails.
+    pub(super) fn update(&self, space: &SpaceName, changes_wait: bool) -> String {
+        let option = if changes_wait { " --offline" } else { "" };
+        match (self.node, self.is_configured) {
+            (Some(node), true) => {
+                let node = shell_word(node);
+                format!(
+                    "To update it, run {Kleya} cap update spaces --node {node}, then {Kleya} node \
+                     exec {node} -- kleya space unmount {space}{option}, then {}",
+                    self.renew(space).trim_start_matches("run ")
+                )
+            }
+            (None, true) => format!(
+                "To update it, run {Kleya} update, then {Kleya} space unmount {space}{option}, \
+                 then {}",
+                self.renew(space).trim_start_matches("run ")
+            ),
+            (_, false) => format!(
+                "To update it, {}, after an update of Kleya there",
+                self.renew(space)
+            ),
+        }
+    }
+
     /// Run `kleya space <what>` where the Space is, if this host may name the Space.
     pub(super) fn space_command(&self, what: &str, space: &SpaceName) -> Option<String> {
         match (self.node, self.is_configured) {

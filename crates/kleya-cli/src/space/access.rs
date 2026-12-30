@@ -109,6 +109,7 @@ pub(super) async fn run_members(
         revoked: None,
     };
     let (heads, reading) = owner.read(query, Some(cancel)).await?;
+    owner.read_format(cancel).await?;
     let current = owner.current_of(&heads)?.state.key_id();
     let member = |found: &AccessMember| SpaceMember {
         endpoint_id: found.endpoint_id,
@@ -519,6 +520,7 @@ impl<'a> Command<'a> {
         if cancel.is_cancelled() {
             return Ok(Attempt::Interrupted);
         }
+        self.owner.raise_own_format(cancel).await?;
         let request = self.replacement(heads, reading, &record)?;
         self.stage = Stage::Storing;
         // From here on the worker is not interrupted, because the write may already be on its way.

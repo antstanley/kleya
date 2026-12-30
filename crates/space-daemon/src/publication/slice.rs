@@ -13,6 +13,7 @@ use crate::{
         repository::{files_at, is_shared, SmallFiles},
         tools::RepoTools,
     },
+    format::FormatFollower,
     hydrate::PackletIndex,
     lease_marks::LeaseMarksFile,
     mesh::Mesh,
@@ -79,6 +80,8 @@ pub struct SliceJob {
     pub marks: Arc<LeaseMarksFile>,
     /// The bucket.
     pub store: Arc<dyn ObjectStore>,
+    /// The format of the Space.
+    pub format: Arc<FormatFollower>,
     /// Peers.
     pub mesh: Arc<Mesh>,
     /// Snapshots that this host keeps in memory.
@@ -384,6 +387,13 @@ impl SliceJob {
         self.applier.blocking(work).await
     }
 
+    /// Fail if other hosts store newer data than this one knows. Each root and list of heads is
+    /// read before this, and used only afterwards.
+    pub async fn check_format(&self) -> Result<()> {
+        let (store, root) = (self.store.as_ref(), &self.subkeys.root_public_key);
+        self.format.check(store, root).await
+    }
+
     /// Take the place that `standing` leaves to the next root, and make the bases belong to the
     /// root that it is merged with. The flag says that they were discarded, because the slice has
     /// another history than this host knew.
@@ -659,6 +669,8 @@ impl SliceJob {
     {
         let slice = T::SLICE;
         let root = self.roots().read(slice).await?;
+        // The host that was faster may have a newer format.
+        self.check_format().await?;
         let mark = self.marks.root_mark(slice)?;
         let is_creating = is_creating(self.vfs())?;
         let standing = root.standing(slice, mark, is_creating);

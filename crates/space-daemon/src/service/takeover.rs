@@ -470,6 +470,8 @@ impl SpaceDaemon {
         authority: &RecordAuthority<'_>,
         lease: &AcceptedLease,
     ) -> Result<Staged> {
+        // What a newer host has stored is not shown here.
+        self.format.check(store, authority.root_public_key).await?;
         let source = SnapshotSource::with_peers(&self.mesh, &self.content, store).await;
         let loaded = load_snapshot(&source, authority, lease).await;
         loaded.map(|loaded| loaded.tree)

@@ -216,8 +216,10 @@ impl AttachedSpace {
 
     /// The workspace whose snapshots carry the shared areas of this host: the first one that it
     /// can flush. A host that publishes in the shared slices needs none.
+    ///
+    /// One that is outdated may not publish there, and does as if its grant were limited.
     pub(super) fn contributor(&self) -> Option<&WorkspaceName> {
-        if self.writes_shared() {
+        if self.writes_shared() && !self.holds_back() {
             return None;
         }
         let mut leases = self

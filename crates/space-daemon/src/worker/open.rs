@@ -6,7 +6,7 @@ use crate::{
     lease_marks::{JointMarks, LeaseMarksFile},
     records::{read_manifest, StoredManifest},
     recover::RecoverContext,
-    service::build_object_store,
+    worker::format::FormatRule,
 };
 use async_trait::async_trait;
 use space_core::{
@@ -28,45 +28,100 @@ use std::{
 };
 use tracing::warn;
 
-/// Object store that notes whether the request has changed anything.
+/// Object store that notes whether the request has changed anything, and lets it do so only while
+/// this program knows the format of what it has read before.
 ///
 /// The Git lock does not count: the request takes and releases it itself.
 pub(super) struct WatchedStore {
     inner: Arc<dyn ObjectStore>,
     changed: AtomicBool,
+    format: FormatRule,
+    /// Whether something was read since the format was.
+    has_read: AtomicBool,
+    /// Held while the format is read.
+    checking: tokio::sync::Mutex<()>,
 }
 
 impl WatchedStore {
-    pub(super) fn new(inner: Arc<dyn ObjectStore>) -> Self {
+    pub(super) fn new(inner: Arc<dyn ObjectStore>, format: FormatRule) -> Self {
         Self {
             inner,
             changed: AtomicBool::new(false),
+            format,
+            has_read: AtomicBool::new(true),
+            checking: tokio::sync::Mutex::default(),
         }
+    }
+
+    /// Fail with `OutdatedCommand` if the Space has a newer format than this program knows.
+    pub(super) async fn check_format(&self) -> Result<()> {
+        self.format.check(self.inner.as_ref()).await
+    }
+
+    /// Put what a newer format explains in place of the outcome of a request that `may_harm`.
+    pub(super) async fn explain(&self, outcome: Result<WorkerResponse>) -> Result<WorkerResponse> {
+        if outcome.is_ok() && self.has_changed() {
+            // Each change came after a look at the format.
+            return outcome;
+        }
+        match self.check_format().await {
+            Err(SpaceError::OutdatedCommand { .. }) if self.has_changed() => {
+                Err(SpaceError::Io(std::io::Error::other(
+                    "the Space got a newer format while this command was running, which has \
+                     stopped before it was done; update this kleya with `kleya update`, and \
+                     repeat the command",
+                )))
+            }
+            Err(outdated @ SpaceError::OutdatedCommand { .. }) => Err(outdated),
+            // A plan stands without this look: the repair has one of its own.
+            Ok(()) | Err(_) => outcome,
+        }
+    }
+
+    fn note_read(&self, key: &str) {
+        if key != s3_keys::git_lock() {
+            self.has_read.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Fail if what the change of `key` is based on may be newer than this program.
+    async fn before_change(&self, key: &str) -> Result<()> {
+        if key == s3_keys::git_lock() {
+            return Ok(());
+        }
+        let _one = self.checking.lock().await;
+        if self.has_read.swap(false, Ordering::SeqCst) {
+            let checked = self.check_format().await;
+            if checked.is_err() {
+                self.has_read.store(true, Ordering::SeqCst);
+            }
+            checked?;
+        }
+        // Noted before the request, whose outcome may stay unknown.
+        self.changed.store(true, Ordering::SeqCst);
+        Ok(())
     }
 
     /// Whether anything was stored or deleted, or may have been.
     pub(super) fn has_changed(&self) -> bool {
         self.changed.load(Ordering::SeqCst)
     }
-
-    fn note(&self, key: &str) {
-        if key != s3_keys::git_lock() {
-            self.changed.store(true, Ordering::SeqCst);
-        }
-    }
 }
 
 #[async_trait]
 impl ObjectStore for WatchedStore {
     async fn get(&self, key: &str) -> Result<Option<ObjectData>> {
+        self.note_read(key);
         self.inner.get(key).await
     }
 
     async fn get_record(&self, key: &str) -> Result<Option<StoredRecord>> {
+        self.note_read(key);
         self.inner.get_record(key).await
     }
 
     async fn get_if_changed(&self, key: &str, etag: Option<&str>) -> Result<Conditional> {
+        self.note_read(key);
         self.inner.get_if_changed(key, etag).await
     }
 
@@ -76,6 +131,7 @@ impl ObjectStore for WatchedStore {
         start: u64,
         end_inclusive: u64,
     ) -> Result<Option<Vec<u8>>> {
+        self.note_read(key);
         self.inner.get_range(key, start, end_inclusive).await
     }
 
@@ -85,25 +141,27 @@ impl ObjectStore for WatchedStore {
         start: u64,
         end_inclusive: u64,
     ) -> Result<Option<Box<dyn RangeParts>>> {
+        self.note_read(key);
         self.inner.get_range_parts(key, start, end_inclusive).await
     }
 
     async fn put(&self, key: &str, body: Vec<u8>, condition: PutCondition) -> Result<String> {
-        // Noted first, because the outcome of a request may stay unknown.
-        self.note(key);
+        self.before_change(key).await?;
         self.inner.put(key, body, condition).await
     }
 
     async fn list(&self, prefix: &str) -> Result<Vec<ObjectMeta>> {
+        self.note_read(prefix);
         self.inner.list(prefix).await
     }
 
     async fn list_first(&self, prefix: &str, max: usize) -> Result<Vec<ObjectMeta>> {
+        self.note_read(prefix);
         self.inner.list_first(prefix, max).await
     }
 
     async fn delete(&self, key: &str) -> Result<()> {
-        self.note(key);
+        self.before_change(key).await?;
         self.inner.delete(key).await
     }
 }
@@ -117,7 +175,7 @@ pub(super) struct OpenedSpace<'a> {
     access: KnownAccess,
     /// Last good leases that the access record keeps.
     kept: Vec<AccessLease>,
-    pub(super) store: WatchedStore,
+    pub(super) store: Arc<WatchedStore>,
     manifest: Option<StoredManifest>,
 }
 
@@ -127,12 +185,10 @@ impl<'a> OpenedSpace<'a> {
     pub(super) async fn open(
         config: &'a SpaceConfig,
         subkeys: &'a AttachSubkeys,
-        store_override: Option<&Arc<dyn ObjectStore>>,
+        store: Arc<WatchedStore>,
     ) -> Result<std::result::Result<Self, WorkerResponse>> {
         check_root_key(config, subkeys)?;
-        let store = build_object_store(config, subkeys, store_override).await?;
-        let store = WatchedStore::new(store);
-        let stored = read_access(&store, config, subkeys).await?;
+        let stored = read_access(store.as_ref(), config, subkeys).await?;
         let current = stored.record().map_or(KeyId::FIRST, VerifiedAccess::key_id);
         if current != subkeys.domain_keys.key_id {
             return Ok(Err(changed_to(&stored)));
@@ -145,7 +201,7 @@ impl<'a> OpenedSpace<'a> {
         let access = heads.known(stored.etag().map(str::to_owned));
         let (keys, kept) = heads.open_details(keys)?;
         assert_eq!(keys.key_id, current);
-        let manifest = read_manifest(&store, &keys, &config.space_id).await?;
+        let manifest = read_manifest(store.as_ref(), &keys, &config.space_id).await?;
         Ok(Ok(Self {
             config,
             subkeys,
@@ -177,7 +233,7 @@ impl<'a> OpenedSpace<'a> {
 
     pub(super) fn recover_context(&self, state_dir: &Path) -> Result<RecoverContext<'_>> {
         Ok(RecoverContext {
-            store: &self.store,
+            store: self.store.as_ref(),
             authority: self.authority(),
             marks: self.marks(state_dir)?,
             manifest: self.manifest.as_ref(),
@@ -199,7 +255,7 @@ impl<'a> OpenedSpace<'a> {
         if !refused || self.store.has_changed() {
             return outcome;
         }
-        let read = read_access(&self.store, self.config, self.subkeys);
+        let read = read_access(self.store.as_ref(), self.config, self.subkeys);
         let Ok(stored) = in_time(read).await else {
             return outcome;
         };
