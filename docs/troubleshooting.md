@@ -143,6 +143,17 @@ Kleya refuses to execute `kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-*`
 | `compute provider plugin 'kleya-node-aws' is not installed` | Plugin missing from `bin_dir` | Run `kleya node provider enable aws` |
 | `kleya-spaced is not installed` | Spaces daemon missing from `bin_dir` | Run `kleya cap enable spaces` |
 
+### `the kleya-spaced worker was ended by SIGKILL` (exit `74`)
+
+`kleya` runs `kleya-spaced` for a short task, and something ended it. On a Mac, this happens if you copied a new `kleya-spaced` over the old one: macOS remembers the signature of the old file and ends the new program. Put it under a new name first, and then rename it:
+
+```bash
+cp ./target/release/kleya-spaced ~/.local/bin/kleya-spaced.new
+mv ~/.local/bin/kleya-spaced.new ~/.local/bin/kleya-spaced
+```
+
+`kleya update` does this by itself. On Linux, look for `Out of memory` in the kernel log (`journalctl -k`).
+
 ## Stored secrets
 
 ### `NAME is not stored on this machine` (exit `2`)

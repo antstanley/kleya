@@ -23,6 +23,7 @@
 - **`kleya space ws attach <NAME> <WS> --from <REVISION>`** checks out a branch or commit in an empty workspace, ready for `jj`. [Begin with `jj`](docs/spaces.md#begin-with-jj) shows every line from a new Space to the first commit. It never removes or replaces a file of yours, also if it fails.
 - **`kleya space status` warns about a workspace with a repository of its own**, whose commits no other host sees. [Bring them over](docs/troubleshooting.md#a-workspace-has-a-repository-of-its-own). `--json` has the new field `checkouts`.
 - **`kleya space verify-commit` says that a commit is not signed.** Before, it said `instance not found: name=not found: 'gpgsig header'`. It now exits `2` for such a commit, and no longer `3`.
+- **A `kleya-spaced` that a signal ended is named as such.** Before, `kleya` said that the worker had sent an invalid response. On a Mac, the message also says how to replace a program that was copied over an older one.
 
 ### Credentials
 
