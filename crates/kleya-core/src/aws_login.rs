@@ -2,9 +2,9 @@
 //! one of the AWS console (`aws login`).
 //!
 //! The AWS CLI and every SDK renew the login in place. If two of them do that at the same moment,
-//! the end of one text can stay behind the other, and then none of them can read the file.
-//! [`LoginFile::guard`] lets the programs of Kleya renew it one at a time, and repairs what others
-//! have done.
+//! the end of one text can stay behind the other, and then the AWS CLI and others cannot read the
+//! file. [`LoginFile::guard`] lets the programs of Kleya renew it one at a time, and repairs what
+//! others have done.
 
 mod profile;
 
@@ -144,10 +144,23 @@ struct ConsoleLogin {
     dpop_key: Option<IgnoredAny>,
 }
 
+/// Its credentials. The SDK reads no login in which one of them is missing.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ConsoleToken {
+    access_key_id: Option<IgnoredAny>,
+    secret_access_key: Option<IgnoredAny>,
+    session_token: Option<IgnoredAny>,
+    account_id: Option<IgnoredAny>,
     expires_at: Option<String>,
+}
+
+impl ConsoleToken {
+    fn is_whole(&self) -> bool {
+        let keys = [&self.access_key_id, &self.secret_access_key];
+        let rest = [&self.session_token, &self.account_id];
+        keys.into_iter().chain(rest).all(Option::is_some)
+    }
 }
 
 impl Fields {
@@ -160,8 +173,10 @@ impl Fields {
             Form::Console => {
                 let login: ConsoleLogin = serde_json::from_slice(object).ok()?;
                 let rest = [login.refresh_token, login.client_id, login.dpop_key];
+                let is_whole = login.access_token.as_ref();
+                let is_whole = is_whole.is_some_and(ConsoleToken::is_whole);
                 let expires_at = login.access_token.and_then(|token| token.expires_at);
-                (expires_at, rest.iter().all(Option::is_some))
+                (expires_at, is_whole && rest.iter().all(Option::is_some))
             }
         };
         let is_login = has_rest && expires_at.is_some();
@@ -381,7 +396,7 @@ impl LoginFile {
 
     /// Take the lock, or go on without it after a while. A lock must not stop everything.
     async fn take(&self, turn: &mut Turn) {
-        if std::mem::replace(&mut turn.has_waited, true) {
+        if turn.lock.is_some() {
             return;
         }
         let path = self.path.with_file_name("kleya.lock");
@@ -389,19 +404,20 @@ impl LoginFile {
         let Ok(Ok(file)) = opened else {
             return;
         };
-        let end = Instant::now() + Duration::from_secs(AWS_LOGIN_LOCK_SECONDS);
+        let end = Instant::now() + turn.patience;
         loop {
             match file.try_lock() {
                 Ok(()) => {
                     turn.lock = Some(Arc::new(file));
-                    return;
+                    break;
                 }
                 Err(std::fs::TryLockError::WouldBlock) if Instant::now() < end => {
                     sleep(Duration::from_millis(AWS_LOGIN_LOCK_POLL_MS)).await;
                 }
-                Err(_) => return,
+                Err(_) => break,
             }
         }
+        turn.patience = end.saturating_duration_since(Instant::now());
     }
 
     /// Repair the file, which held `text`, unless somebody is writing it.
@@ -421,11 +437,19 @@ impl LoginFile {
 }
 
 /// The turn of one program at the file.
-#[derive(Default)]
 struct Turn {
     lock: Option<Lock>,
-    /// Whether it has tried to take the lock. It does that once.
-    has_waited: bool,
+    /// How long it can still wait for the lock, if it needs it more than once.
+    patience: Duration,
+}
+
+impl Default for Turn {
+    fn default() -> Self {
+        Self {
+            lock: None,
+            patience: Duration::from_secs(AWS_LOGIN_LOCK_SECONDS),
+        }
+    }
 }
 
 /// Flags to open what may be something else than a file: never a link, and never wait.

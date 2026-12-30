@@ -246,6 +246,11 @@ async fn a_console_login_is_repaired_or_named(home: &Path, url: &str) {
     let running = store(url, false).await;
     assert!(running.get("manifest.sealed").await.unwrap().is_none());
     assert_eq!(std::fs::read_to_string(file.path()).unwrap(), whole);
+    // It has the credentials now, and shows none of them.
+    let shown = format!("{running:?}");
+    for private in ["token-new", "example-refresh", "example-key"] {
+        assert!(!shown.contains(private), "{private} is shown");
+    }
 
     std::fs::write(file.path(), &whole[..whole.len() - 9]).unwrap();
     let text = said(&store(url, false).await).await;

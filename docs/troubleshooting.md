@@ -534,11 +534,11 @@ If the line begins with `unknown` and says that no reason is known, the machine 
 
 ### `the file with the AWS login is damaged`
 
-The AWS CLI keeps your login in a file: in `~/.aws/sso/cache` after `aws sso login`, and in `~/.aws/login/cache` after `aws login`. All programs that use AWS share it and write it anew, about once an hour or every 10 minutes. If two of them do that at the same moment, the file can end up damaged, and then none of them can read it.
+The AWS CLI keeps your login in a file: in `~/.aws/sso/cache` after `aws sso login`, and in `~/.aws/login/cache` after `aws login`. All programs that use AWS share it and write it anew, about once an hour or every 10 minutes. If two of them do that at the same moment, the file can end up damaged, and then the AWS CLI and other programs cannot read it.
 
 Kleya's own programs take turns. If another program has damaged the file and your login is still in it, they repair the file, and say so in one line: `repaired the file with the AWS login, which other programs had damaged`. You need to do nothing.
 
-You see the error if too little is left in the file. Run the command that it names, for example `aws sso login --sso-session corp` or `aws login --profile dev`, which writes a new file. `kleya-spaced` then goes on by itself within a minute. Repeat any other command.
+You see the error if too little is left in the file. Run the command that it names, for example `aws sso login --sso-session corp` or `aws login --profile dev`, which writes a new file. If the message names a file outside `~/.aws`, set `AWS_LOGIN_CACHE_DIRECTORY` to its directory for this command. `kleya-spaced` then goes on by itself within a minute. Repeat any other command.
 
 The empty file `kleya.lock` in the same directory is how Kleya's programs take turns. Leave it there.
 

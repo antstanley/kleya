@@ -200,6 +200,10 @@ async fn a_console_login_is_repaired_if_everything_is_there() {
     // One that no program can use or renew does not take the place of what is there.
     let without = |field: &str| CONSOLE.replace(field, "other");
     for text in [
+        without("accessKeyId"),
+        without("secretAccessKey"),
+        without("sessionToken"),
+        without("accountId"),
         without("expiresAt"),
         without("refreshToken"),
         without("clientId"),
@@ -336,16 +340,10 @@ async fn what_another_program_writes_during_the_pause_stays() {
         let Look::Damaged(text) = home.file.look().await else {
             panic!("the file is damaged");
         };
-        let mending = home.file.mend(
-            text,
-            &Turn {
-                lock: None,
-                has_waited: true,
-            },
-            &|_: &Repaired| {
-                panic!("nothing is repaired");
-            },
-        );
+        let turn = Turn::default();
+        let mending = home.file.mend(text, &turn, &|_: &Repaired| {
+            panic!("nothing is repaired");
+        });
         let writing = async {
             sleep(Duration::from_millis(AWS_LOGIN_RECHECK_MS / 4)).await;
             home.write(&written);
@@ -472,6 +470,51 @@ async fn who_waited_for_a_renewal_does_not_keep_the_lock() {
     let (answer, ()) = tokio::join!(asking, renewing);
     answer.unwrap();
     assert!(is_free.get());
+}
+
+/// It has given the lock back, and takes it again for a repair.
+#[tokio::test]
+async fn who_waited_for_a_renewal_repairs_the_file_under_the_lock() {
+    let home = Home::with(OVER);
+    let renews = open_lock(&home.lock()).unwrap();
+    renews.lock().unwrap();
+    let is_free = Cell::new(None);
+    let ask = || {
+        home.write(format!("{WHOLE}}}"));
+        async { Ok::<_, &str>(()) }
+    };
+    let asking = home.file.guard(ask, |_| {
+        let lock = open_lock(&home.lock()).unwrap();
+        is_free.set(Some(lock.try_lock().is_ok()));
+    });
+    let renewing = async {
+        sleep(Duration::from_millis(AWS_LOGIN_LOCK_POLL_MS * 4)).await;
+        home.write(WHOLE);
+        drop(renews);
+    };
+    let (answer, ()) = tokio::join!(asking, renewing);
+    answer.unwrap();
+    assert_eq!((home.text().as_str(), is_free.get()), (WHOLE, Some(false)));
+}
+
+/// However often it needs the lock.
+#[tokio::test(start_paused = true)]
+async fn a_program_waits_for_the_lock_only_so_long_in_all() {
+    let home = Home::with(OVER);
+    let hangs = open_lock(&home.lock()).unwrap();
+    hangs.lock().unwrap();
+    let (mut turn, limit) = (Turn::default(), Duration::from_secs(AWS_LOGIN_LOCK_SECONDS));
+    let begin = Instant::now();
+    home.file.take(&mut turn).await;
+    assert!(turn.lock.is_none() && begin.elapsed() >= limit);
+    assert_eq!(turn.patience, Duration::ZERO);
+    let again = Instant::now();
+    home.file.take(&mut turn).await;
+    assert!(turn.lock.is_none() && again.elapsed() < limit / 10);
+    // One that is free costs no patience.
+    drop(hangs);
+    home.file.take(&mut turn).await;
+    assert!(turn.lock.is_some());
 }
 
 #[tokio::test]
