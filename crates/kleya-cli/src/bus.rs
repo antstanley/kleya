@@ -5,6 +5,7 @@
 use crate::{
     bindings::{is_manual, BindingStore},
     caller::Kleya,
+    daemon_env::pass_on,
     output,
     plugin::build_provider_config,
 };
@@ -786,7 +787,7 @@ fn spawn_detached_kleyad(kleyad: &Path, run_dir: &Path, bin_dir: &Path) -> Resul
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0);
-    crate::session::withhold_from(&mut cmd);
+    pass_on(&mut cmd, std::env::vars_os());
     cmd.spawn().map_err(|e| {
         Error::Io(std::io::Error::other(format!(
             "failed to auto-start {}: {e}",

@@ -64,6 +64,8 @@ pub(crate) enum Login {
     SsoProfile(String),
     /// `aws login` for this profile.
     Console(String),
+    /// The program that this profile names as its `credential_process`.
+    Process(String),
     /// A profile that gets them in another way.
     Profile(String),
     /// Nothing is configured, so that at most the machine itself can have some.
@@ -122,6 +124,9 @@ impl Login {
         if profile.get("login_session").is_some() {
             return Self::Console(name);
         }
+        if profile.get("credential_process").is_some() {
+            return Self::Process(name);
+        }
         Self::Profile(name)
     }
 
@@ -137,6 +142,11 @@ impl Login {
             }
             Self::SsoProfile(name) => format!("run `aws sso login --profile {}`", shell_word(name)),
             Self::Console(name) => format!("run `aws login --profile {}`", shell_word(name)),
+            Self::Process(name) => format!(
+                "check the credential_process of the AWS profile {}. A daemon runs it without \
+                 most variables of your shell",
+                shell_word(name)
+            ),
             Self::Profile(name) => {
                 format!("renew those of the AWS profile {}", shell_word(name))
             }
@@ -205,6 +215,9 @@ impl Login {
             || said.contains("failed to load the cached SSO token");
         if is_missing {
             return self.asks_for(StoreBarrier::NoCredentials);
+        }
+        if matches!(self, Self::Process(_)) {
+            return format!("{}: {said}", self.asks_for(StoreBarrier::NoCredentials));
         }
         if REFUSED.iter().any(|it| said.contains(it)) {
             let refused = StoreBarrier::Refused;
