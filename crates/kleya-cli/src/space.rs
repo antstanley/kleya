@@ -8,8 +8,8 @@ use crate::interrupt::in_thread;
 use crate::{
     bindings::{read_bounded_file, read_private_secret_file},
     bus::{
-        ask_space, invalid_reply, is_invalid_reply, resolve_bin_dir, resolve_runtime_paths,
-        KleyadBus,
+        ask_space, invalid_reply, is_invalid_reply, name_of_node, resolve_bin_dir,
+        resolve_runtime_paths, KleyadBus,
     },
     caller::Kleya,
     cap::{map_core_error, REMOTE_FAILURE, REMOTE_KLEYAD},
@@ -22,9 +22,7 @@ use crate::{
     output,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use kleya_core::{
-    remote::FRAME_MAX, util::shell_word, CapabilityName, Error, ParsedConfig, Result,
-};
+use kleya_core::{remote::FRAME_MAX, CapabilityName, Error, ParsedConfig, Result};
 use kleya_ipc::{
     capability_socket_path, ensure_private_dir, verify_trusted_bin_dir, verify_trusted_executable,
     BusErrorCode, CoreErrorCode, CoreFrame, HostBinding, HostBindingState, RemoteCoreOptions,
@@ -62,6 +60,7 @@ use zeroize::Zeroizing;
 mod access;
 mod artifact;
 mod author;
+mod builds;
 mod checkout;
 mod creds;
 pub(crate) mod enter;
@@ -975,7 +974,7 @@ fn check_can_copy(
             format!("`{Kleya} update` and `{Kleya} space unmount {space}`")
         }
         AttachHost::Node(binding) => {
-            format!("`{Kleya} node update {}`", shell_word(&binding.host_id))
+            builds::renewal_on_node(space, &name_of_node(&binding.host_id))
         }
     };
     Err(Error::ConfigInvalid {
