@@ -233,6 +233,9 @@ async fn a_file_is_looked_at_up_to_its_limit() {
         let mut text = WHOLE.to_owned();
         text.push_str(&"}".repeat(length - WHOLE.len()));
         let home = Home::with(&text);
+        // All of it is read, or nothing.
+        let read = read(home.file.path()).map(|read| read.len());
+        assert_eq!(read, is_repaired.then_some(length));
         let (answer, _, said) = home.ask().await;
         assert_eq!(answer.is_ok(), is_repaired, "{length}");
         assert_eq!(said.len(), usize::from(is_repaired));
@@ -483,7 +486,10 @@ fn two_repairs_at_once_never_show_a_part_of_a_login() {
                 })
             });
             start.wait();
-            while !repairs.iter().all(|repair| repair.is_finished()) {
+            while !repairs
+                .iter()
+                .all(std::thread::ScopedJoinHandle::is_finished)
+            {
                 let seen = home.text();
                 assert!(seen == damaged || seen == WHOLE, "round {round}: {seen:?}");
             }
