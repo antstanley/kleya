@@ -154,7 +154,8 @@ impl RefName {
     }
 
     /// Whether this is a mark with which `jj` protects a commit from `git gc`.
-    pub(super) fn is_mark_of_jj(&self) -> bool {
+    #[must_use]
+    pub fn is_mark_of_jj(&self) -> bool {
         self.0.starts_with(JJ_KEPT)
     }
 

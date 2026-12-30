@@ -21,20 +21,20 @@ const MOVE_MAIN: &str = "
 
 impl Host {
     /// Whether Git here has a ref that keeps `commit`.
-    async fn keeps(&self, commit: &str) -> bool {
+    pub(super) async fn keeps(&self, commit: &str) -> bool {
         let find = format!("git -C repo/.git rev-parse --verify -q refs/jj/keep/{commit}");
         self.try_sh(&find).await.0
     }
 
     /// Look at the shared data once, without a flush of the workspaces.
-    async fn pass(&self) {
+    pub(super) async fn pass(&self) {
         let daemon = self.daemon.daemon();
         Box::pin(daemon.publish_shared()).await.unwrap();
     }
 }
 
 /// Two hosts with full access and a workspace of `jj` each, `agent-1` on the first one.
-async fn two_publishers(lab: &Lab) -> (Host, Host) {
+pub(super) async fn two_publishers(lab: &Lab) -> (Host, Host) {
     let (a, b) = (lab.publisher().await, lab.publisher().await);
     a.attach("agent-1", false).await;
     a.attach("agent-2", false).await;
@@ -167,6 +167,47 @@ async fn operations_wait_for_refs_also_when_those_of_this_host_have_waited() {
     b.exchange().await;
     b.prints(topic, &moved).await;
     b.prints(HEADS, &both).await;
+    a.stop().await;
+    b.stop().await;
+}
+
+/// The commit of an operation that comes after the cleanup, and that Git here has no ref for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cleanup_before_an_operation_comes_does_not_cost_its_commit() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0x75);
+    let (a, b) = two_publishers(&lab).await;
+    b.sh("cd ws/agent-2; echo x > x.txt; jj describe --quiet -m work")
+        .await;
+    let current = "cd ws/agent-2; jj log --no-graph --ignore-working-copy -r @ -T commit_id";
+    let work = b.sh(current).await;
+    b.pass().await;
+    a.exchange().await;
+    a.sh("cd ws/agent-1; jj util gc --expire=now 2>&1").await;
+    assert!(!a.keeps(&work).await, "nothing here needs it yet");
+    b.exchange().await;
+    // The operation is not used before the ref is there. The one here waits for no files then.
+    a.flush("agent-1").await;
+    let (before, lock) = (a.sh(HEADS).await, format!("refs/jj/keep/{work}.lock"));
+    a.sh(&format!(
+        "mkdir -p repo/.git/refs/jj/keep; : > repo/.git/{lock}"
+    ))
+    .await;
+    a.pass().await;
+    let problem = a.shared().await.last_error.expect("a problem");
+    assert!(problem.contains(&lock), "{problem}");
+    a.prints(HEADS, &before).await;
+    a.sh(&format!("rm repo/.git/{lock}")).await;
+    a.exchange().await;
+
+    // Now an operation here names it.
+    a.sh("git -C repo/.git gc --quiet --prune=now").await;
+    let log = "cd ws/agent-1; jj log --no-graph -r 'all()' -T 'description.first_line() ++ \"\n\"'";
+    let log = a.sh(log).await;
+    assert!(log.lines().any(|line| line == "work"), "{log}");
+    assert!(a.keeps(&work).await);
     a.stop().await;
     b.stop().await;
 }

@@ -538,3 +538,81 @@ async fn operations_wait_for_the_commits_of_a_shared_ref() {
     owner.stop().await;
     limited.stop().await;
 }
+
+/// A cleanup has deleted a commit here before the operation came that names it, and the snapshot
+/// that lists the commit was read before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_that_a_cleanup_has_deleted_comes_back_for_an_operation() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0x76);
+    let (a, b) = super::marks::two_publishers(&lab).await;
+    b.sh("cd ws/agent-2; echo x > x.txt; jj describe --quiet -m work")
+        .await;
+    let current = "cd ws/agent-2; jj log --no-graph --ignore-working-copy -r @ -T commit_id";
+    let work = b.sh(current).await;
+    b.pass().await;
+    let object = format!(".git/objects/{}/{}", &work[..2], &work[2..]);
+    let (mut own, _) = lab.union_listing().await;
+    let part = take(&mut own, |path| path == object);
+    assert_eq!(part.repo.len(), 1);
+    lab.replace_union(own, vec![part]).await;
+    a.exchange().await;
+    a.sh("cd ws/agent-1; jj util gc --expire=now 2>&1").await;
+    let is_here = format!("git -C repo/.git cat-file -e {work}");
+    assert!(!a.try_sh(&is_here).await.0, "jj has deleted the commit");
+
+    // The next operation comes from the one that has made the commit.
+    b.sh("cd ws/agent-2; jj describe --quiet -m next").await;
+    b.exchange().await;
+    a.flush("agent-1").await;
+    let heads = "ls repo/.jj/repo/op_heads/heads | grep -v lock";
+    // The trial finds that something is missing, so all shared files are looked for again.
+    a.pass().await;
+    a.prints(heads, &b.sh(heads).await).await;
+    a.in_workspace("jj status").await;
+    a.exchange().await;
+    assert!(a.try_sh(&is_here).await.0 && a.keeps(&work).await);
+    let log = "jj log --no-graph -r 'all()' -T 'description.first_line() ++ \"\n\"'";
+    let log = a.in_workspace(log).await;
+    assert!(log.lines().any(|line| line == "next"), "{log}");
+    a.stop().await;
+    b.stop().await;
+}
+
+/// Nobody can delete a mark of `jj` from the shared data. So one without its commit does not keep
+/// operations waiting that do not need it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn operations_do_not_wait_for_a_mark_that_they_do_not_need() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0x77);
+    let heads = "ls repo/.jj/repo/op_heads/heads | grep -v lock";
+    let (owner, limited) = super::jj_files::owner_and_limited(&lab).await;
+    let mark = "cd repo/.git; commit=$(git commit-tree -m lost 'main^{tree}')
+                git update-ref refs/jj/keep/$commit $commit; echo $commit";
+    let lost = owner.sh(mark).await;
+    owner
+        .sh(
+            "cd ws/agent-2; echo more > more.txt; jj commit --quiet -m more
+             jj bookmark set --quiet main -r @-",
+        )
+        .await;
+    owner.exchange().await;
+    let (after, main) = (owner.sh(heads).await, owner.sh(MAIN).await);
+    let object = format!(".git/objects/{}/{}", &lost[..2], &lost[2..]);
+    let (mut own, _) = lab.union_listing().await;
+    assert_eq!(take(&mut own, |path| path == object).repo.len(), 1);
+    lab.replace_union(own, vec![]).await;
+
+    limited.pass().await;
+    let problem = limited.shared().await.last_error.expect("a problem");
+    assert!(problem.contains(&lost), "{problem}");
+    limited.prints(MAIN, &main).await;
+    limited.prints(heads, &after).await;
+    limited.in_workspace("jj status").await;
+    owner.stop().await;
+    limited.stop().await;
+}

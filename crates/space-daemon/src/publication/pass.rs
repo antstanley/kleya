@@ -14,7 +14,7 @@ use super::{
 };
 use crate::{
     contributions::{
-        apply::missing_commits,
+        apply::{locked_ref, missing_commits},
         reader::Tips,
         repository::{find, Repository},
         tools::config_entries,
@@ -215,7 +215,7 @@ impl SliceJob {
         };
         if let Some(waiting) = &mut memory.waiting {
             waiting.stored = heads;
-            waiting.lacks_refs = report.coord.lacks_refs();
+            waiting.note_refs(&report.coord);
         }
         let merged = self.merge_operations(memory).await?;
         report.problem = report.problem.or(merged.problem);
@@ -627,7 +627,9 @@ impl SliceJob {
         memory.waiting = None;
         if let Some(id) = merged.missing.first() {
             debug!(id, "an operation of jj is not here");
-            // It may have been here before. If not, looking again for each root is enough.
+        }
+        if !merged.missing.is_empty() || merged.lacks_commits {
+            // They may have been here before. If not, looking again for each root is enough.
             if memory.look_again() {
                 self.blocking(forget_adopted).await?;
             }
@@ -710,13 +712,7 @@ fn report_of(
         problem.or_else(|| stopped_at.map(|path| format!("'shared/{path}' has changed meanwhile")));
     let missing = names.incomplete.first().filter(|_| names.lacks_commits);
     let missing = missing.map(missing_commits);
-    let locked = names.locked.as_ref().map(|name| {
-        format!(
-            "the shared '{name}' is not applied, because a Git command has locked it, and new \
-             operations of jj wait for it. If no such command is running, delete \
-             'repo/.git/{name}.lock' and 'repo/.git/packed-refs.lock'"
-        )
-    });
+    let locked = names.locked.as_ref().map(locked_ref);
     let objects = memory.union.stored.as_ref();
     let objects = objects.and_then(|stored| stored.root.as_ref());
     PassReport {
