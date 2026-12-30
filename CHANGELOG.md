@@ -4,7 +4,7 @@
 
 ### Breaking changes
 
-- **`kleya library status` also shows this machine,** as its first row. In `--json`, each item now has `place` (`machine` or `node`) and `path`, and `node` is `null` for this machine. A script that expects a Node in every item has to look at `place`, or name its Nodes with `--node`.
+- **`kleya library status` also shows this machine,** as its first row. In `--json`, each item now has `place` (`machine`, `project` or `node`) and `path`, and `node` is `null` except for a Node. A script that expects a Node in every item has to look at `place`, or name its Nodes with `--node`.
 
 ### Nodes
 
@@ -12,12 +12,16 @@
 - **A spot Node that AWS took back is named as such.** If a command loses its connection to a Node, `kleya` asks the provider once what became of it, and the message says that the Node was stopped or terminated, and whether its spot capacity was taken back. Update `kleya` together with `kleya-node-aws`: an older `kleya` cannot read an answer about such a Node.
 - **The hint for a Node that does not answer names its provider**, as in `kleya list --provider aws`. Without `default_provider` in the configuration, the command as printed before did not work.
 - **A launch says `the Node is still booting`** while the Node has not connected yet. Before, it said `no connection with the Node was reached in time`, which looked like an error in each launch that worked. If the Node never connects, the message at the end still has the reason.
+- **New Nodes get `jj` 0.48.0**, the version that Kleya is tested with. Before, a Node had whatever was newest on the day of its launch. On your own machine, your package manager decides as before.
 
 ### Spaces
 
 - **The work of other hosts is at `refs/space/<ws>/<branch>`**, and no longer at `refs/remotes/space/`. Git still takes the short name, as in `git merge space/agent-1/feature`. List them with `git for-each-ref refs/space`, because `git branch -r` no longer does. `jj` does not import them any more, so they do not fill its operation log and make no commit immutable. For `jj`, make a branch first: `git branch <name> space/agent-1/feature`. The bookmarks `<ws>/<branch>@space` are gone, and scripts that name them have to change. Kleya moves the refs when a newer version mounts the Space, and `jj` hides no commit because of that. The old refs go once you have attached a workspace that uses `jj`, or at once in a Space without `jj`. If you have set `git.abandon-unreachable-commits` to `true` in a repository, they stay. Do not go back to an older version on a host with access to the whole Space: it would share `refs/space/` as your own work.
 - **A message that asks for `kleya space attach` no longer hides that it replaces the last grant.** After an attach that leaves out a workspace, the hint is the whole command, with the `--ws` of the last grant too, if Kleya could verify that grant. It never suggests `--shared-write`. Everywhere else it says that every `--ws` has to be repeated. Before, whoever typed the command as printed took the other workspaces away from the Node.
 - **`jj` signs your commits in `kleya space exec`**, with the key of the workspace, when you push them. Until then they are unsigned. A commit gets a new ID when it is signed, and `jj sign` signs work that is never pushed. Your own settings of `jj` stay, except those for signing. See [Signing with `jj`](docs/spaces.md#signing-with-jj).
+- **An empty workspace says how to begin.** A new workspace is an empty directory, in which `git` and `jj` find no repository. `kleya space mount --ws`, `ws attach`, `attach`, `launch --space` and `node harness --space` now say so on stderr, with the command that helps.
+- **`kleya space ws attach <NAME> <WS> --from <REVISION>`** checks out a branch or commit in an empty workspace, ready for `jj`. [Begin with `jj`](docs/spaces.md#begin-with-jj) shows every line from a new Space to the first commit. It never removes or replaces a file of yours, also if it fails.
+- **`kleya space status` warns about a workspace with a repository of its own**, whose commits no other host sees. [Bring them over](docs/troubleshooting.md#a-workspace-has-a-repository-of-its-own). `--json` has the new field `checkouts`.
 - **`kleya space verify-commit` says that a commit is not signed.** Before, it said `instance not found: name=not found: 'gpgsig header'`. It now exits `2` for such a commit, and no longer `3`.
 
 ### Credentials
@@ -27,6 +31,7 @@
 ### Library
 
 - **Use a Library on your own machine.** `kleya library use team` gives its skills and MCP servers to the coding agents on the machine where you run it, without a Node, a daemon or a cloud account. `kleya library use --none` takes them away and puts your configuration files back byte for byte. `--harness` picks some of the agents, `--follow-links` allows settings that are linked into a repository, and `kleya library status --here` shows what is in use. Servers that need a credential are left out for now. See [Use it on this machine](docs/library.md#use-it-on-this-machine).
+- **Use a Library in one project only.** `kleya library use data --project` gives the Library to the agents that you start in this project, in addition to the one of your machine, so two projects can have different tools. Kleya only adds files, hides each from Git and `jj` with a `.gitignore`, and refuses a place that a commit of the repository ever had. `kleya library use --none --project` takes them away. See [Use it in one project](docs/library.md#use-it-in-one-project).
 - **Kiro CLI is checked with a login.** Kiro CLI 3.14.0 on macOS, with both of its engines, reads the servers and skills of a Library, gets every value as you wrote it, and leaves your settings as they were. Nothing changes in what Kleya writes.
 - **A plugin may bring its entry for a marketplace.** A directory such as `.agents/` that only has a `marketplace.json` is left out of the package and no longer needs `omit = ["extensions"]`. If something else in it is refused, the message names the file.
 - **The Library Guide says what to look out for.** In a run without a terminal, Kiro also asks before it reads a skill, so allow the skills as well as the servers. Its V2 engine, which such a run uses by default, ignores all of `mcp.json` for one comment or trailing comma. `127.0.0.1` works in a `url` like `localhost`. See [Kiro](docs/library.md#kiro) and [Sessions without a terminal](docs/library.md#sessions-without-a-terminal).

@@ -95,6 +95,8 @@
 | `CLAIM_RETENTION_SECONDS` | `2_592_000` | Age (30 days) at which garbage collection deletes a claim that no longer counts |
 | `CLAIM_REUSE_LOCK_SECONDS` | `2_505_600` | Age (29 days) from which replacing a claim record needs the Git lock |
 | `SHARED_POLL_SECONDS` | `30` | Interval at which a host looks for changes of other hosts: claims, contributions and the shared slices |
+| `SHARED_READ_WAIT_SECONDS` | `60` | How long [`ws attach --from`](06-ipc-and-daemon.md#kleya-space-command-mapping) waits until the shared data was read for the first time, at least two intervals of `SHARED_POLL_SECONDS` |
+| `JJ_CHECKOUT_VERSION` | `0.48.0` | The oldest `jj` with which `ws attach --from` makes a checkout |
 | `SLICE_CAS_ATTEMPTS_MAX` | `8` | Attempts of one publication to replace the root of a shared slice before it fails and is repeated later |
 | `ROOT_HISTORY_MAX` | `64` | Earlier snapshots that a `SliceRoot` names |
 | `LISTING_PART_BYTES` | `4_194_304` | Size of the entries for `repo/` in a `union-cas` snapshot from which on they move into parts, and largest size of a part (4 MiB) |

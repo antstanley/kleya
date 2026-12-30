@@ -69,7 +69,7 @@ const SHARED: &str = "repo/.jj/repo";
 const SHARED_STORE: &str = "repo/.jj/repo/store/type";
 
 /// What is at a path.
-enum Entry {
+pub(super) enum Entry {
     Dir,
     File(Vec<u8>),
     /// A file that is too large to be one that `jj` finds a repository or settings by.
@@ -77,13 +77,13 @@ enum Entry {
 }
 
 /// Reads entries. It follows no symbolic links, which can lead out of the Space.
-enum Reader<'a> {
+pub(super) enum Reader<'a> {
     Store(&'a SpaceVfs, StoreView),
     Disk(&'a Path),
 }
 
 impl Reader<'_> {
-    fn entry(&self, path: &str) -> Result<Option<Entry>> {
+    pub(super) fn entry(&self, path: &str) -> Result<Option<Entry>> {
         match self {
             Self::Store(vfs, view) => {
                 let Some(inode) = find(view, path)? else {
@@ -146,7 +146,7 @@ fn entry_on_disk(root: &Path, path: &str) -> Result<Option<Entry>> {
 
 /// The path in the Space at `root` that `pointer` names, seen from the directory `from` there.
 /// `None` if it leads out of the Space.
-fn resolve(root: &Path, from: &str, pointer: &[u8]) -> Option<String> {
+pub(super) fn resolve(root: &Path, from: &str, pointer: &[u8]) -> Option<String> {
     let pointer = Path::new(std::str::from_utf8(pointer).ok()?);
     let (mut names, pointer): (Vec<&str>, &Path) = if pointer.is_absolute() {
         // An older `jj` writes such ones.

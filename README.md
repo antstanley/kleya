@@ -111,6 +111,7 @@ kleya --provider aws --region eu-west-1 launch --name worker --space work --ws a
 ```bash
 kleya library check team
 kleya library use team
+kleya library use data --project      # only in this project, and never in a commit
 kleya library attach team --node dev
 ```
 

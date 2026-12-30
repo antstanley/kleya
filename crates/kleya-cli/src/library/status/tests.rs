@@ -235,7 +235,8 @@ fn json_has_the_fields_of_the_schema() {
 fn this_machine_has_a_path_and_words_of_its_own() {
     let ours = library("team");
     let done = report(LibraryOutcome::Changed, Some(&ours));
-    let here = LibraryNodeStatus::changed(At::Machine("/home/me"), done.clone());
+    let here =
+        LibraryNodeStatus::changed(At::Machine(std::path::Path::new("/home/me")), done.clone());
     let json = serde_json::to_value(&here).unwrap();
     assert_eq!(
         (&json["place"], &json["path"]),
@@ -259,8 +260,21 @@ fn this_machine_has_a_path_and_words_of_its_own() {
         here.cause(LibraryCause::Exists),
         LibraryCause::Exists.reason()
     );
+    let project = At::Project(std::path::Path::new("/home/me/app"));
+    let project = LibraryNodeStatus::changed(project, report(LibraryOutcome::Changed, None));
+    let json = serde_json::to_value(&project).unwrap();
+    assert_eq!(json["place"], "project");
+    assert!(json["node"].is_null() && json["path"] == "/home/me/app");
+    assert_eq!(project.name(), "/home/me/app");
+    // A second hard link is no conflict there, and the bound is that of an ignore file.
+    for cause in [LibraryCause::Path, LibraryCause::Size] {
+        assert_ne!(project.cause(cause), here.cause(cause));
+    }
+    for cause in [LibraryCause::Tracked, LibraryCause::Hidden] {
+        assert_eq!(project.cause(cause), cause.reason());
+    }
     let without = LibraryNodeStatus::reported(
-        At::Machine("/home/me"),
+        At::Machine(std::path::Path::new("/home/me")),
         report(LibraryOutcome::Status, None),
         Here::Unknown,
     );

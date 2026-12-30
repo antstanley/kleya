@@ -7,6 +7,7 @@
 use crate::attributes;
 use kleya_core::{Error, Result};
 use node_core::library::{
+    harness::{IGNORE_FILE, TEMPORARY_FILE},
     limits::{LIBRARY_ENTRIES_MAX, LIBRARY_MERGE_ATTEMPTS_MAX},
     LibraryCause,
 };
@@ -27,8 +28,8 @@ use std::{
 };
 
 /// Name of a file that is not complete yet. Writes follow one another under a lock, so one name
-/// is enough, and what a stopped daemon has left behind is found again. No skill can have it.
-pub const TEMPORARY: &str = ".kleya-library.tmp";
+/// is enough, and what a stopped daemon has left behind is found again.
+pub const TEMPORARY: &str = TEMPORARY_FILE;
 
 /// What is at a path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +88,8 @@ const DIRECTORY: OFlags = OFlags::RDONLY
     .union(OFlags::CLOEXEC);
 const PRIVATE_DIRECTORY: Mode = Mode::RWXU;
 const PERMISSIONS: u32 = 0o777;
+/// A directory that gets its ignore file before it is moved into a project.
+const NEW_DIRECTORY: &str = ".kleya-library.new";
 /// Where Python keeps compiled modules, beside the script that imports them.
 const PYTHON_CACHE: &[u8] = b"__pycache__";
 
@@ -209,12 +212,13 @@ impl Tree {
     }
 
     /// Whether the directory `path` has something else than `__pycache__` directories, which a
-    /// script of a skill leaves behind. An empty one belongs to somebody too.
-    pub fn is_taken(&self, path: &str) -> Result<bool> {
+    /// script of a skill leaves behind. With `has_ignore_file`, the one in it is a rest of Kleya.
+    /// An empty directory belongs to somebody too.
+    pub fn is_taken(&self, path: &str, has_ignore_file: bool) -> Result<bool> {
         let Way::Parent(directory) = self.directory(path)? else {
             return Ok(false);
         };
-        let (mut open, mut has_cache) = (vec![directory], false);
+        let (mut open, mut is_rest, mut is_top) = (vec![directory], false, true);
         let mut left = LIBRARY_ENTRIES_MAX;
         while let Some(directory) = open.pop() {
             for entry in Dir::read_from(&directory).map_err(io)? {
@@ -224,15 +228,50 @@ impl Tree {
                     continue;
                 }
                 left = left.saturating_sub(1);
+                if is_top && has_ignore_file && name.to_bytes() == IGNORE_FILE.as_bytes() {
+                    is_rest = true;
+                    continue;
+                }
                 let below = openat(&directory, name, DIRECTORY, Mode::empty());
                 match below {
-                    Ok(_) if name.to_bytes() == PYTHON_CACHE => has_cache = true,
+                    Ok(_) if name.to_bytes() == PYTHON_CACHE => is_rest = true,
+                    Ok(below) if left > 0 => open.push(below),
+                    _ => return Ok(true),
+                }
+            }
+            is_top = false;
+        }
+        Ok(!is_rest)
+    }
+
+    /// Whether there is something else than directories at or below `path`. If there is too much to
+    /// look at, there is.
+    pub fn has_file(&self, path: &str) -> Result<bool> {
+        let (above, name) = split(path)?;
+        let Way::Parent(parent) = self.directory(above)? else {
+            return Ok(false);
+        };
+        let mut open = match openat(&parent, name, DIRECTORY, Mode::empty()) {
+            Ok(directory) => vec![directory],
+            Err(Errno::NOENT) => return Ok(false),
+            Err(_) => return Ok(true),
+        };
+        let mut left = LIBRARY_ENTRIES_MAX;
+        while let Some(directory) = open.pop() {
+            for entry in Dir::read_from(&directory).map_err(io)? {
+                let entry = entry.map_err(io)?;
+                let name = entry.file_name();
+                if matches!(name.to_bytes(), b"." | b"..") {
+                    continue;
+                }
+                left = left.saturating_sub(1);
+                match openat(&directory, name, DIRECTORY, Mode::empty()) {
                     Ok(below) if left > 0 => open.push(below),
                     _ => return Ok(true),
                 }
             }
         }
-        Ok(!has_cache)
+        Ok(false)
     }
 
     /// Create the directory `path` and those above it, for their owner only.
@@ -318,6 +357,101 @@ impl Tree {
             let _ = remove_temporary(&parent, TEMPORARY);
         }
         replaced
+    }
+
+    /// Create the file `path` for its owner, which appears with all of its contents at once. They
+    /// are written in the directory of `nursery` before, where no other program looks at them.
+    /// So does a new directory with its ignore file. Returns whether nothing was there.
+    pub fn create_from(&self, nursery: &Self, path: &str, bytes: &[u8]) -> Result<bool> {
+        let (above, name) = split(path)?;
+        let Way::Parent(from) = nursery.directory("")? else {
+            return Err(blocked());
+        };
+        if !self.has_directory(above)? {
+            if name == IGNORE_FILE && self.create_directory_with(&from, above, bytes)? {
+                return Ok(true);
+            }
+            self.create_directory(above)?;
+        }
+        let Way::Parent(parent) = self.directory(above)? else {
+            return Err(blocked());
+        };
+        self.step(Step::Prepare, path)?;
+        remove_temporary(&from, TEMPORARY)?;
+        let written = write_temporary(&from, bytes, 0o600);
+        let created = written.and_then(|()| {
+            self.step(Step::Replace, path)?;
+            self.unsynced.borrow_mut().insert(above.to_owned());
+            match linkat(&from, TEMPORARY, &parent, name, AtFlags::empty()) {
+                Ok(()) => Ok(true),
+                Err(Errno::EXIST) => Ok(false),
+                // Another file system, or one without a second name for a file.
+                Err(Errno::XDEV | Errno::PERM | Errno::MLINK) => {
+                    create_at_once(&parent, name, bytes)
+                }
+                Err(error) if is_unsupported(error) => create_at_once(&parent, name, bytes),
+                Err(error) => Err(io(error)),
+            }
+        });
+        let removed = remove_temporary(&from, TEMPORARY);
+        created.and_then(|is_created| removed.map(|()| is_created))
+    }
+
+    /// Create the directory `path` with an ignore file in it, both at once. `jj` looks for an
+    /// ignore file before it lists a directory, so it would record one that comes in between.
+    /// Returns whether it was done, which another program or the file system can prevent.
+    fn create_directory_with(&self, from: &OwnedFd, path: &str, bytes: &[u8]) -> Result<bool> {
+        let (above, own) = split(path)?;
+        if !above.is_empty() {
+            self.create_directory(above)?;
+        }
+        let Way::Parent(parent) = self.directory(above)? else {
+            return Err(blocked());
+        };
+        self.step(Step::CreateDirectory, path)?;
+        clear_nursery(from)?;
+        let created = prepare_directory(from, bytes).and_then(|()| {
+            self.step(Step::Replace, path)?;
+            self.unsynced.borrow_mut().insert(above.to_owned());
+            match renameat_with(from, NEW_DIRECTORY, &parent, own, RenameFlags::NOREPLACE) {
+                Ok(()) => Ok(true),
+                Err(Errno::EXIST | Errno::NOTEMPTY | Errno::XDEV) => Ok(false),
+                Err(error) if is_unsupported(error) => Ok(false),
+                Err(error) => Err(io(error)),
+            }
+        });
+        let cleared = clear_nursery(from);
+        created.and_then(|is_created| cleared.map(|()| is_created))
+    }
+
+    /// Remove what a stopped change has left in this directory, which is a nursery.
+    pub fn clear(&self) -> Result<()> {
+        match self.directory("")? {
+            Way::Parent(directory) => clear_nursery(&directory),
+            Way::Absent | Way::Refused(_) => Ok(()),
+        }
+    }
+
+    /// Add `bytes` to the end of the file `path` in one write if it still is as `before`. Returns
+    /// whether it was.
+    pub fn append(&self, path: &str, bytes: &[u8], (before, max): (&Found, usize)) -> Result<bool> {
+        let (above, name) = split(path)?;
+        let Way::Parent(parent) = self.directory(above)? else {
+            return Ok(false);
+        };
+        self.step(Step::Look, path)?;
+        if read_at(&parent, name, max)? != *before {
+            return Ok(false);
+        }
+        self.step(Step::Replace, path)?;
+        let flags = OFlags::WRONLY | OFlags::APPEND | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let file = File::from(openat(&parent, name, flags, Mode::empty()).map_err(io)?);
+        let length = file.metadata()?.len();
+        let written = write_once(&file, bytes);
+        if written.is_err() {
+            file.set_len(length)?;
+        }
+        written.and_then(|()| sync(&file)).map(|()| true)
     }
 
     /// Write new contents beside the file at `path`, with its mode, group, extended attributes and
@@ -648,6 +782,50 @@ fn write_temporary(parent: &OwnedFd, bytes: &[u8], mode: u32) -> Result<()> {
     sync(&file)
 }
 
+/// Create a directory with an ignore file in the nursery `from`.
+fn prepare_directory(from: &OwnedFd, bytes: &[u8]) -> Result<()> {
+    mkdirat(from, NEW_DIRECTORY, PRIVATE_DIRECTORY).map_err(io)?;
+    let directory = openat(from, NEW_DIRECTORY, DIRECTORY, Mode::empty()).map_err(io)?;
+    write_temporary(&directory, bytes, 0o600)?;
+    renameat(&directory, TEMPORARY, &directory, IGNORE_FILE).map_err(io)?;
+    sync(&File::from(directory))
+}
+
+fn clear_nursery(from: &OwnedFd) -> Result<()> {
+    remove_temporary(from, TEMPORARY)?;
+    let directory = match openat(from, NEW_DIRECTORY, DIRECTORY, Mode::empty()) {
+        Ok(directory) => directory,
+        Err(Errno::NOENT) => return Ok(()),
+        Err(error) => return Err(io(error)),
+    };
+    for name in [TEMPORARY, IGNORE_FILE] {
+        remove_temporary(&directory, name)?;
+    }
+    unlinkat(from, NEW_DIRECTORY, AtFlags::REMOVEDIR).map_err(io)
+}
+
+/// Write everything with one call, so that nobody sees a part of it.
+fn write_once(mut file: &File, bytes: &[u8]) -> Result<()> {
+    if file.write(bytes)? == bytes.len() {
+        return Ok(());
+    }
+    Err(Error::Io(std::io::ErrorKind::StorageFull.into()))
+}
+
+/// Create a file in its place. Only for a moment it is there without its contents.
+fn create_at_once(parent: &OwnedFd, name: &str, bytes: &[u8]) -> Result<bool> {
+    let file = match create_temporary(parent, name) {
+        Ok(file) => File::from(file),
+        Err(Errno::EXIST) => return Ok(false),
+        Err(error) => return Err(io(error)),
+    };
+    let written = write_once(&file, bytes);
+    if written.is_err() {
+        remove_temporary(parent, name)?;
+    }
+    written.and_then(|()| sync(&file)).map(|()| true)
+}
+
 fn remove_temporary(parent: &OwnedFd, name: &str) -> Result<()> {
     match unlinkat(parent, name, AtFlags::empty()) {
         Ok(()) | Err(Errno::NOENT) => Ok(()),
@@ -732,6 +910,57 @@ mod tests {
         let is_root = rustix::process::geteuid().is_root();
         let is_refused = found == Found::Refused(LibraryCause::Owner);
         assert_eq!(is_refused, !is_root, "{found:?}");
+    }
+
+    #[test]
+    fn a_file_appears_as_a_whole_or_not_at_all() {
+        let root = tempfile::tempdir().unwrap();
+        let nursery = tempfile::tempdir().unwrap();
+        let (tree, from) = (
+            Tree::open(root.path()).unwrap(),
+            Tree::open(nursery.path()).unwrap(),
+        );
+        let read = |name: &str| std::fs::read_to_string(root.path().join(name)).unwrap();
+        assert!(tree.create_from(&from, "a/b", b"x").unwrap());
+        assert!(!tree.create_from(&from, "a/b", b"y").unwrap());
+        assert_eq!(read("a/b"), "x");
+        // A stopped change has left something in the nursery.
+        let new = nursery.path().join(NEW_DIRECTORY);
+        for (path, left) in [("d/e/.gitignore", TEMPORARY), ("f/.gitignore", IGNORE_FILE)] {
+            std::fs::create_dir(&new).unwrap();
+            std::fs::write(new.join(left), "old").unwrap();
+            assert!(tree.create_from(&from, path, b"x").unwrap());
+            assert_eq!(read(path), "x");
+            let directory = root.path().join(path);
+            let directory = directory.parent().unwrap();
+            assert_eq!(std::fs::read_dir(directory).unwrap().count(), 1);
+        }
+        std::fs::create_dir(&new).unwrap();
+        from.clear().unwrap();
+        assert!(!new.exists());
+        // A directory that another program creates meanwhile is not replaced.
+        std::fs::create_dir(root.path().join("g")).unwrap();
+        for directory in ["a", "g"] {
+            let from = root_of(&from);
+            assert!(!tree.create_directory_with(from, directory, b"y").unwrap());
+            assert!(!root.path().join(directory).join(IGNORE_FILE).exists());
+        }
+        assert_eq!(std::fs::read_dir(nursery.path()).unwrap().count(), 0);
+        // The way for two file systems.
+        assert!(create_at_once(root_of(&tree), "c", b"x").unwrap());
+        assert!(!create_at_once(root_of(&tree), "c", b"y").unwrap());
+        assert_eq!(read("c"), "x");
+
+        let before = tree.read("c", 9).unwrap();
+        assert!(tree.append("c", b"y", (&before, 9)).unwrap());
+        assert!(!tree.append("c", b"z", (&before, 9)).unwrap());
+        assert!(!tree.append("absent/c", b"z", (&Found::Absent, 9)).unwrap());
+        assert_eq!(read("c"), "xy");
+        // Nothing can be written there.
+        let full = std::fs::OpenOptions::new().write(true).open("/dev/full");
+        if let Ok(full) = full {
+            write_once(&full, b"x").unwrap_err();
+        }
     }
 
     #[test]

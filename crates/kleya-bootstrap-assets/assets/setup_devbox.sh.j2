@@ -65,7 +65,7 @@ work=$(mktemp -d "${TMPDIR:-/var/tmp}/mise.XXXXXX") &&
 rm -rf "$work" || :
 
 curl -L --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash
-"$HOME/.cargo/bin/cargo" binstall -y --disable-telemetry --strategies crate-meta-data jj-cli
+"$HOME/.cargo/bin/cargo" binstall -y --disable-telemetry --strategies crate-meta-data jj-cli@0.48.0
 
 sudo dnf install -y python{{ python_version }} python{{ python_version }}-pip
 echo 'alias python=python{{ python_version }}' >> ~/.zshrc

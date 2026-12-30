@@ -199,6 +199,14 @@ async fn mount<F: std::future::Future<Output = ()>>(
     mount_with(bench, member, refusals, between, &refused()).await
 }
 
+/// What a daemon says that does not know the question about checkouts.
+fn before_checkouts() -> SpaceIpcResponse {
+    SpaceIpcResponse::Error {
+        code: SpaceIpcErrorCode::Invalid,
+        reason: "invalid SpaceIpcRequest JSON: unknown variant `checkouts`".into(),
+    }
+}
+
 /// The same with a daemon that gives `status` as its status.
 async fn mount_with<F: std::future::Future<Output = ()>>(
     bench: &Bench,
@@ -241,6 +249,7 @@ async fn mount_with<F: std::future::Future<Output = ()>>(
                     }
                 }
                 SpaceIpcRequest::Status { .. } => status.clone(),
+                SpaceIpcRequest::Checkouts { .. } => before_checkouts(),
                 other => panic!("unexpected request {other:?}"),
             };
             write_frame(&mut stream, &answer).await.unwrap();
@@ -526,6 +535,8 @@ pub struct FakeNode {
     pub gets_busy: bool,
     /// Its answers to the first requests that need a daemon which does not end.
     pub ending: Vec<BusResponse>,
+    /// Its answer about checkouts. An earlier daemon does not know the question.
+    pub checkouts: SpaceIpcResponse,
 }
 
 /// What a [`FakeNode`] was asked, in order, and what it was given.
@@ -535,6 +546,8 @@ pub struct Asked {
     pub grants: Vec<SpaceGrant>,
     /// The workspaces that it was to attach, and their modes.
     pub attached: Vec<(Option<WorkspaceName>, Option<LeaseMode>)>,
+    /// How often it was asked about checkouts, which is not in `requests`.
+    pub checkouts: usize,
 }
 
 impl FakeNode {
@@ -544,6 +557,7 @@ impl FakeNode {
             statuses: vec![status],
             gets_busy: false,
             ending: Vec::new(),
+            checkouts: before_checkouts(),
         }
     }
 
@@ -553,6 +567,10 @@ impl FakeNode {
         request: SpaceIpcRequest,
         asked: &mut Asked,
     ) -> BusResponse {
+        if matches!(request, SpaceIpcRequest::Checkouts { .. }) {
+            asked.checkouts += 1;
+            return said(&self.checkouts);
+        }
         let is_status = matches!(request, SpaceIpcRequest::Status { .. });
         if !is_status && !self.ending.is_empty() {
             asked.requests.push("ending");

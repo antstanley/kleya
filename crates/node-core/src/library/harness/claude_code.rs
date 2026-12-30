@@ -7,11 +7,11 @@ use std::collections::BTreeMap;
 
 pub(super) const SKILLS: &str = ".claude/skills";
 pub(super) const MCP_FILE: &str = ".claude/skills/kleya-library/.mcp.json";
-const PLUGIN_FILE: &str = ".claude/skills/kleya-library/.claude-plugin/plugin.json";
+pub(super) const PROJECT_MCP_FILE: &str = ".claude/skills/kleya-project/.mcp.json";
 
 pub(super) fn plugin(
     servers: &BTreeMap<LibraryServerName, Resolved>,
-    description: &str,
+    (name, description): (&str, &str),
     files: &mut BTreeMap<String, RenderedFile>,
 ) {
     let entries: Map<_, _> = servers
@@ -19,18 +19,18 @@ pub(super) fn plugin(
         .map(|(name, server)| (name.to_string(), entry(server)))
         .collect();
     let about = json!({
-        "name": "kleya-library",
+        "name": name,
         "description": description,
     });
     for (path, value) in [
-        (PLUGIN_FILE, about),
-        (MCP_FILE, json!({ "mcpServers": entries })),
+        (".claude-plugin/plugin.json", about),
+        (".mcp.json", json!({ "mcpServers": entries })),
     ] {
         let file = RenderedFile {
             source: FileSource::Generated(format!("{value:#}\n")),
             executable: false,
         };
-        let replaced = files.insert(path.to_owned(), file);
+        let replaced = files.insert(format!("{SKILLS}/{name}/{path}"), file);
         assert!(replaced.is_none(), "no skill has the reserved name");
     }
 }
