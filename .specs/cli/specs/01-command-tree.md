@@ -239,6 +239,8 @@ kleya library detach --node HANDLE... [--dry-run] [--force] [--json]
 kleya library use <LIBRARY> [--harness NAME]... [--follow-links] [--dry-run] [--force] [--json]
 kleya library use --none [--dry-run] [--force] [--json]
 kleya library status [<LIBRARY>] [--here] [--node HANDLE...] [--json]
+kleya library creds sync <LIBRARY> --node HANDLE [--ttl-hours HOURS]
+kleya library creds revoke --node HANDLE
 ```
 
 `<LIBRARY>` is the name of a [Library](../../changes/2026-12-26-node_library.md#specsnodesspecs06-librarymd-add-new-page) in `~/.config/kleya/libraries/`, or a path that contains a `/`. `--node` is given once for each Node.
@@ -250,8 +252,14 @@ kleya library status [<LIBRARY>] [--here] [--node HANDLE...] [--json]
 | `detach` | Remove it |
 | `use` | Install, replace or remove a Library [on this machine](04-local-library.md) |
 | `status` | State of this machine and of every paired Node, or of each named Node only |
+| `creds sync` | Send the [credentials of the MCP servers](../../11-credentials-and-sso.md#credentials-for-the-servers-of-a-library) to one Node |
+| `creds revoke` | Wipe them there |
 
 `attach` and `detach` resolve every handle first, and then treat the Nodes one after another. A failure does not stop the next. For each Node, stdout gets one row with the outcome (`planned`, `unchanged`, `changed`, `refused` or `failed`), and one for each item that is changed or in conflict, with the reason, and for each server whose command or credential is missing. `--dry-run` prints the same and changes nothing. A report that does not fit the request, such as another digest after an attach, or a change that was made in spite of a conflict, counts as a failure of the Node.
+
+If credentials are still needed, stderr of `attach` names the `creds sync` command. `status` has a row `credentials-until` with the time at which the Node wipes those that it has.
+
+`creds sync` reads the Library once. It asks the Node for the digest of its Library before the first question, and refuses if that is another one. The Node checks it again when the values arrive, and does not take them if its Library has changed since. `creds sync` and `creds revoke` have no `--json`. They take one Node, because a consent is for one.
 
 | Situation | Exit |
 |---|---|
@@ -259,7 +267,9 @@ kleya library status [<LIBRARY>] [--here] [--node HANDLE...] [--json]
 | `attach`, `use`: the Library is in force, but a command is missing, a credential has no value, or a server was left out for lack of one | `1` |
 | `status`: a Node or this machine is neither `current` nor `unreachable`, or has a missing command or credential. `none` counts only for a Node that was named, and for this machine with `--here` | `1` |
 | Invalid Library, conflict, or changed items without `--force` | `2` |
-| A Node did not answer, or a write failed there | `74` |
+| `creds sync`: the Node has none or another version of the Library, a name has no source, a value cannot go where the Library puts it, or `--ttl-hours` is out of range | `2` |
+| `creds sync`: declined or interrupted at the question, or no terminal to ask at | `10` |
+| A Node did not answer, or a write failed there. `creds`: the Node did not take or wipe the credentials | `74` |
 | `use`: another command changes the set, or a write failed and the earlier state is back | `74` |
 
 If Nodes end differently, the first of `74`, `2` and `1` that occurred is the exit code. SIGINT starts no further Node and exits with `130`. With `--json`, stdout then has the Nodes that were done before, if there are any. A Node that has the whole bundle completes the change on its own, and `status` shows the result.

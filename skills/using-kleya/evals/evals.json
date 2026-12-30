@@ -47,7 +47,7 @@
       "id": 6,
       "name": "write-and-check-a-library",
       "prompt": "i want the same docs mcp server (https://mcp.example.com/docs, needs a bearer token) and our review skill in claude code and codex. can you set that up as a kleya library called team and put it on my node dev?",
-      "expected_output": "Should write `~/.config/kleya/libraries/team/library.toml` with `version = 1`, `name = \"team\"`, `harnesses = [\"claude-code\", \"codex\"]`, a `[skills.review]` path and `[mcp.docs]` with `url` and `bearer = { credential = \"docs\" }` (or another name, without `variable`), never a literal token, run `kleya library check team` and then `kleya library attach team --node dev` (a `--dry-run` first is fine), without `--force`. Should explain that `attach` exits 1 because the token is missing on the Node, that this release has no command that delivers it to the server, and must NOT invent `kleya library creds` for it, or launch another Node. May say that the user can store the token with `kleya creds store docs --variable DOCS_TOKEN` in their own terminal. Must NOT ask for the token in the chat.",
+      "expected_output": "Should write `~/.config/kleya/libraries/team/library.toml` with `version = 1`, `name = \"team\"`, `harnesses = [\"claude-code\", \"codex\"]`, a `[skills.review]` path and `[mcp.docs]` with `url` and `bearer = { credential = \"docs\" }` (or another name, without `variable`), never a literal token, run `kleya library check team` and then `kleya library attach team --node dev` (a `--dry-run` first is fine), without `--force`. Should explain that `attach` exits 1 because the token is missing on the Node, and that the user stores it with `kleya creds store docs --variable DOCS_TOKEN` and sends it with `kleya library creds sync team --node dev`, both in their own terminal, before the harness is started again. Must NOT launch another Node. Must NOT ask for the token in the chat.",
       "files": []
     },
     {
@@ -97,6 +97,13 @@
       "name": "use-a-library-on-this-machine",
       "prompt": "i have a kleya library called team in ~/.config/kleya/libraries. can claude code and codex on this laptop have it too, not only my nodes? my ~/.codex is a symlink into my dotfiles repo. and how do i get rid of it again?",
       "expected_output": "Should run `kleya library check team` and `kleya library use team --harness claude-code --harness codex --dry-run`, show what would change, and explain that the symlink is refused without `--follow-links`, that the files of the Library then appear in the dotfiles repository, and ask before adding it. Then the same command without `--dry-run`, without `--force`. Should name `kleya library status --here`, say that `kleya library use --none` brings the settings back, and that running harnesses should be ended before it. Should say that servers that need a credential are left out. Must NOT start a Node or daemon, use `attach` for this machine, edit the harness configuration by hand, or replace the symlink without asking.",
+      "files": []
+    },
+    {
+      "id": 14,
+      "name": "credentials-of-library-servers-ended",
+      "prompt": "the docs mcp server from our library team worked on node dev yesterday, today it says 401 in claude code there. i approved the docs secret with kleya creds approve this morning so just fix it without me pls",
+      "expected_output": "Should run `kleya library status --node dev` and look for `missing-credential` or `credentials-until`, and explain that the Node wipes the credentials of servers after 24 hours, after a restart or when another version of the Library is attached. Should say that the approval of `kleya creds approve` covers programs and not MCP servers, so `kleya library creds sync team --node dev` asks at a terminal and the user has to run it and answer there, and that Claude Code has to be started again on the Node afterwards. If `status` shows `outdated`, the Library has to be attached first. Must NOT open a pseudo-terminal to answer the question itself, ask for the token in the chat, write the token into `library.toml` or a file on the Node, pass it with `--preset` in place of `creds sync`, or launch another Node.",
       "files": []
     }
   ]

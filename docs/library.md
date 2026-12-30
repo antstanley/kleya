@@ -74,7 +74,7 @@ After a change, stderr says for each harness what a session that runs already ne
 - **Your files come back.** `use` keeps a copy of each configuration file that it changes, and `use --none` puts it back byte for byte. If you or a harness changed the file in between, Kleya removes only its own entries and keeps the rest, so the layout can differ a little. stderr then names the file.
 - **Nothing of yours is replaced.** If you have a skill or server of the same name, `use` changes nothing and exits `2`. [Troubleshooting](troubleshooting.md#kleya-library-use-is-refused-exit-2) explains each reason.
 - **End your harnesses before `use --none`.** One that still runs can write its old settings back, with entries of the Library in them.
-- **A server that needs a credential is left out.** This release cannot give it one. Everything else is installed, stderr names the server, and the exit code is `1`.
+- **A server that needs a credential is left out.** Kleya can give credentials to servers on Nodes, but not yet on this machine. Everything else is installed, stderr names the server, and the exit code is `1`.
 - **`default_library` has no effect here.** It is for `kleya launch`.
 
 **Your settings are in a repository?** If `~/.codex` or `~/.claude` is a link, for example into a repository with your dotfiles, `use` refuses it and shows where it leads. Add `--follow-links` once to allow it. The files of the Library then appear in that repository, so take care not to commit them. stderr also names the repository if a directory such as `~/.claude` is one itself.
@@ -103,7 +103,7 @@ dev	create	.codex/config.toml#mcp_servers.issues
 dev	missing-command	issues
 ```
 
-`missing-command` means that the Library is attached, but the program of this server is not on the Node. `attach` installs no programs. New AWS Nodes have `npx` from their first boot. If yours has none, [install Node.js](troubleshooting.md#program--not-found-in--exit-74). `missing-credential` names a value that this release cannot deliver yet. The server starts without it.
+`missing-command` means that the Library is attached, but the program of this server is not on the Node. `attach` installs no programs. New AWS Nodes have `npx` from their first boot. If yours has none, [install Node.js](troubleshooting.md#program--not-found-in--exit-74). `missing-credential` names a value that a server lacks. The server starts without it until you [send it](#send-credentials-to-a-node), and stderr shows the command.
 
 ### Attach it at launch
 
@@ -199,8 +199,6 @@ harnesses = ["claude-code", "codex", "opencode", "grok", "kiro", "omp"]
 
 ### Credentials
 
-**This release cannot give a credential to an MCP server yet.** You can name one in a Library, and `attach` installs the server and says what is missing. The server then starts without it. A server that needs none works.
-
 Never write a secret into a Library. Write `{ credential = "NAME" }` instead, where `NAME` is one of these:
 
 | Name | Meaning |
@@ -212,6 +210,36 @@ Never write a secret into a Library. Write `{ credential = "NAME" }` instead, wh
 `variable` is an error for every name except `aws` and `azure`, because the others stand for one value. The presets `agent` and `git` are refused. `check` accepts the names, and does not look whether a [secret](credentials.md#stored-secrets) exists.
 
 A literal value is refused if the name of the variable, header or query parameter ends with `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY` or `PRIVATE_KEY`, and for `Authorization`, `Proxy-Authorization` and `Cookie`. `args` are not checked. They show in the list of processes, so keep secrets out of them.
+
+#### Send credentials to a Node
+
+```bash
+kleya creds store docs --variable DOCS_TOKEN    # once, on your own machine
+kleya library attach team --node dev
+kleya library creds sync team --node dev
+kleya node harness dev --pty -- claude
+```
+
+`creds sync` shows which server gets what, and asks before it sends anything:
+
+```text
+servers of the Library 'team' on node 'dev' (i-0123456789abcdef0) that need credentials:
+  docs (https://mcp.example.com/docs) gets docs as Authorization
+Programs on the Node can read and keep these secrets, and each works until its issuer ends it:
+  docs  9c04e7a15d2b8f36  for docs (https://mcp.example.com/docs)
+Send them to node 'dev' (i-0123456789abcdef0) for these servers, until 2026-12-27 18:30 UTC? [y/N]
+```
+
+- **You have to be at a terminal.** Without one, nothing is sent and the exit code is `10`. An [approval in advance](credentials.md#approving-secrets-in-advance) does not count here, because it is for programs and not for servers.
+- **Who gets the values:** what you start with `kleya node harness`, `kleya node terminal` or `kleya connect`. `kleya node exec` and jobs do not. Each value has a variable of its own, such as `KLEYA_MCP_DOCS__AUTHORIZATION`, so no other program takes it for its own login.
+- **For how long:** 24 hours, or 1 to 168 with `--ttl-hours`. If a credential such as `github` ends earlier, all of them go then. `kleya library status` shows the time in the row `credentials-until`. The Node keeps them only in memory, so they are also gone after its daemon or the Node restarts.
+- **After another version of the Library is attached,** or after `detach`, they are gone too. Send them again. A server whose URL or command has changed never gets a secret that you allowed for the old one.
+- **What runs already does not change.** Start a harness again after `creds sync`. If a terminal multiplexer such as `tmux` runs, end it too. The background service of OpenCode 2 ends with `opencode service stop`, and for OMP see [below](#omp).
+- **To take them back:** `kleya library creds revoke --node dev`. Programs that run keep what they got. To be sure, end the secret where you got it.
+
+**Every program of your user on the Node can read these values**, also a skill or another MCP server. Use a token that can do only what the server needs.
+
+A value for a header cannot have a `"`, `\`, `$` or `{`, because some harnesses would read them as more than text. For `env`, they are allowed.
 
 **A running process keeps an old value.** After a credential changes, end every session of the harness. OMP also keeps servers running in the background, see [OMP](#omp).
 

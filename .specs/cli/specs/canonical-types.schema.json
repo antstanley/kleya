@@ -246,7 +246,15 @@
           "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/SecretName"
         },
         "variable": {
-          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/SecretVariable"
+          "description": "Variable of a program, or that of an MCP server of a Library.",
+          "anyOf": [
+            {
+              "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/SecretVariable"
+            },
+            {
+              "$ref": "https://kleya.dev/schemas/nodes-canonical-types.schema.json#/$defs/LibraryVariable"
+            }
+          ]
         },
         "fingerprint": {
           "$ref": "#/$defs/SecretFingerprint"
