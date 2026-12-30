@@ -2,7 +2,9 @@
 
 use super::{kleya_bin, on_terminal::OnTerminal, setup_env_dir};
 use kleya_core::CapabilityName;
-use kleya_ipc::{capability_socket_path, read_frame, write_frame, PrivateUnixListener};
+use kleya_ipc::{
+    capability_socket_path, read_frame, write_frame, PrivateUnixListener, KLEYAD_SOCKET_NAME,
+};
 use nix::{
     sys::signal::{kill, Signal},
     unistd::Pid,
@@ -314,6 +316,8 @@ async fn a_daemon_from_before_host_files_still_starts_programs() {
     let mut host = Host::new(WorkspaceLeaseState::Held);
     host.is_before_host_files = true;
     let daemon = host.serve();
+    // Nobody may ask it for the build of the daemon, because nothing fails.
+    let kleyad = PrivateUnixListener::bind(host.run.join(KLEYAD_SOCKET_NAME)).unwrap();
     let script = "echo runs; test -z \"${KLEYA_HOST_DIR+set}\"";
     let (code, stdout, stderr) = output(host.exec(script)).await;
     assert_eq!((code, &*stdout), (Some(0), "runs\n"), "{stderr}");
@@ -332,6 +336,8 @@ async fn a_daemon_from_before_host_files_still_starts_programs() {
     ];
     let (code, _, stderr) = output(host.space(&args)).await;
     assert_eq!((code, &*stderr), (Some(0), ""));
+    let asked = timeout(Duration::from_millis(50), kleyad.accept()).await;
+    assert!(asked.is_err(), "the build was looked up");
     daemon.abort();
 }
 
