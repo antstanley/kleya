@@ -50,6 +50,8 @@ examine_globs = [
     "crates/kleya-cli/src/status/hosts.rs",
     "crates/kleya-cli/src/status/show.rs",
     "crates/kleya-cli/src/status/spaces.rs",
+    "crates/kleya-core/src/aws_login.rs",
+    "crates/kleya-core/src/aws_login/profile.rs",
     "crates/kleya-core/src/model/**/*.rs",
     "crates/kleya-core/src/parsed_config.rs",
     "crates/kleya-core/src/remote/memory.rs",

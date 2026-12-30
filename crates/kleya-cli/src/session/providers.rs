@@ -3,7 +3,11 @@ use super::{
     allowed, fingerprint, invalid, io, now, parse, source, stores, tool, Error, Grant, Identity,
     Result,
 };
-use kleya_core::sources::{Provider as P, SessionSource};
+use crate::output;
+use kleya_core::{
+    aws_login::DAMAGED,
+    sources::{Provider as P, SessionSource},
+};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -105,6 +109,10 @@ impl<'a> Choice<'a> {
                 "{context}: check helper installation and transport"
             )),
             Error::UserAborted => e,
+            // Its words are of `kleya-core`, and name a file and a command.
+            Error::ConfigInvalid { reason } if reason.starts_with(DAMAGED) => {
+                invalid(&format!("{context}: {reason}"))
+            }
             _ => invalid(&format!(
                 "{context}: check source, sign-in, identity and expiration"
             )),
@@ -218,7 +226,9 @@ fn aws(provider: P, selector: &str, identity: &str) -> Result<Grant> {
             expiry(&p.expiration)?,
         )
     } else {
-        let c = tool::run(kleya_auth_aws::sso(selector))?;
+        let c = tool::run(kleya_auth_aws::sso(selector, |repaired| {
+            output::hint(repaired);
+        }))?;
         (
             c.access_key_id().into(),
             c.secret_access_key().into(),
@@ -422,5 +432,22 @@ fn github_requires_one_authoritative_expiry_and_exact_login() {
         response.replace("200", "302"),
     ] {
         assert!(github_response(bad.as_bytes(), "synthetic".into(), "alice").is_err());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn of_the_reasons_of_a_provider_only_a_damaged_login_is_passed_on() {
+    let backend = Backend::Builtin(P::AwsSso, "dev", Some("111122223333/Dev"));
+    let choice = Choice {
+        preset: "aws",
+        backend,
+    };
+    let said = |reason: &str| choice.diagnostic(invalid(reason)).to_string();
+    let damaged = format!("{DAMAGED}: /f; run `aws sso login --sso-session corp`");
+    assert!(said(&damaged).ends_with(&format!("aws via aws-sso: {damaged}")));
+    for other in ["a secret", &format!("a secret, {DAMAGED}")] {
+        assert!(!said(other).contains("a secret"), "{other}");
+        assert!(said(other).contains("check source, sign-in"), "{other}");
     }
 }
