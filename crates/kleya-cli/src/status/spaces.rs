@@ -14,8 +14,8 @@ use kleya_core::limits::{
 use space_core::{
     limits::RECORD_TIME_SKEW_SECONDS,
     model::{
-        DurabilityStatus, LocalCopyState, SharedPublicationState, SharedPublicationStatus,
-        SpaceIpcResponse, SpaceName, WorkspaceFlushState,
+        count_files, DurabilityStatus, LocalCopyState, RefusedWrites, SharedPublicationState,
+        SharedPublicationStatus, SpaceIpcResponse, SpaceName, WorkspaceFlushState,
     },
     store_access::StoreBarrier,
 };
@@ -37,6 +37,8 @@ pub(super) struct SpaceFacts {
     pub(super) grant: Option<(u64, u64)>,
     pub(super) stuck_mount: Option<String>,
     pub(super) lost_writes: Option<String>,
+    /// Files that may lack a write that the Space has refused.
+    pub(super) refused: RefusedWrites,
     /// Whether edits are in quarantine that no restore has brought back.
     pub(super) has_quarantine: bool,
     pub(super) copy: Option<CopyFacts>,
@@ -84,6 +86,8 @@ impl SpaceFacts {
             grant,
             stuck_mount,
             lost_writes,
+            refused_writes,
+            refused_writes_left_out,
             copy,
             ..
         } = answer
@@ -103,6 +107,10 @@ impl SpaceFacts {
             grant: grant.map(|grant| (grant.issued_at, grant.expires_at)),
             stuck_mount,
             lost_writes,
+            refused: RefusedWrites {
+                writes: refused_writes,
+                left_out: refused_writes_left_out,
+            },
             has_quarantine,
             copy: copy.map(|copy| CopyFacts {
                 state: copy.state,
@@ -143,6 +151,7 @@ impl Judge<'_> {
         }
         self.quarantine(&facts);
         self.lost_writes(&facts);
+        self.refused_writes(&facts.refused);
         self.host.spaces.push(SpaceReport {
             running: Some(facts.is_running),
             mounted: Some(facts.is_mounted),
@@ -414,6 +423,26 @@ impl Judge<'_> {
         }
     }
 
+    /// Files that may lack something. The names in the answer of a Node are left out, because they
+    /// are a text of its own.
+    fn refused_writes(&mut self, refused: &RefusedWrites) {
+        if refused.is_empty() {
+            return;
+        }
+        let named = if self.place.node.is_none() {
+            let named = refused.named(|write| write.path.as_str());
+            format!(": {}", cut(&named))
+        } else {
+            String::new()
+        };
+        let text = format!(
+            "{} may lack something that programs have written, which was refused{named}{}",
+            count_files(refused.count()),
+            self.look("status")
+        );
+        self.problem(ProblemKind::Edits, &text);
+    }
+
     /// What a store has that no daemon can store at the moment.
     fn kept_store(&mut self, facts: &SpaceFacts) {
         // With a key, the daemon has listed the edits themselves.
@@ -460,7 +489,7 @@ impl Judge<'_> {
 mod tests {
     use super::*;
     use crate::status::report::HostState;
-    use space_core::model::{WorkspaceDurability, WorkspaceName};
+    use space_core::model::{RefusedWrite, RefusedWriteReason, WorkspaceDurability, WorkspaceName};
 
     const NOW: u64 = 1_760_000_000;
     const DAY: u64 = 24 * 3_600;
@@ -553,6 +582,39 @@ mod tests {
         );
         let without = text(None);
         assert!(without.starts_with(&format!("{what}. kleya")), "{without}");
+    }
+
+    #[test]
+    fn files_that_lack_a_refused_write_are_named_only_for_this_host() {
+        let write = |path: &str| RefusedWrite {
+            path: path.into(),
+            workspace: None,
+            reason: RefusedWriteReason::NoSpace,
+            count: 2,
+            first_at: NOW - 5,
+            last_at: NOW,
+        };
+        let facts = SpaceFacts {
+            refused: RefusedWrites {
+                writes: vec![write("ws/dev/a"), write("shared/b")],
+                left_out: 1,
+            },
+            ..well()
+        };
+        let here = report(facts.clone());
+        assert_eq!(kinds(&here), [ProblemKind::Edits]);
+        assert_eq!(
+            here.problems[0].text,
+            "space 'work': 3 files may lack something that programs have written, which was \
+             refused: 'ws/dev/a' (no room on the disk), 'shared/b' (no room on the disk) and 1 \
+             more. 'kleya space status work' shows more"
+        );
+        let node = report_at(Some("builder"), true, facts);
+        assert_eq!(kinds(&node), [ProblemKind::Edits]);
+        let text = &node.problems[0].text;
+        assert!(text.contains("3 files may lack"), "{text}");
+        assert!(!text.contains("ws/dev/a"), "{text}");
+        assert!(text.contains("kleya space status"), "{text}");
     }
 
     fn copied(state: LocalCopyState) -> SpaceFacts {
@@ -1019,6 +1081,8 @@ mod tests {
             grant: None,
             stuck_mount: None,
             lost_writes: None,
+            refused_writes: Vec::new(),
+            refused_writes_left_out: 0,
             copy: None,
             store_dir: None,
             quarantines: None,

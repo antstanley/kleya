@@ -275,7 +275,12 @@ async fn a_restore_names_each_file_and_asks_for_what_was_listed() {
             dry_run,
         }
     });
-    assert_eq!(host.asked(), expected);
+    let mut asked = host.asked();
+    // What else may lack something is asked after each of them.
+    let is_status = |request: &SpaceIpcRequest| matches!(request, SpaceIpcRequest::Status { .. });
+    assert_eq!(asked.iter().filter(|it| is_status(it)).count(), 2);
+    asked.retain(|request| !is_status(request));
+    assert_eq!(asked, expected);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -316,7 +321,8 @@ async fn a_restore_that_takes_long_says_how_far_it_is() {
     assert_eq!(code, 0, "{stderr}");
     assert!(stdout.contains("written\tnew"), "{stdout}");
     assert!(!stderr.contains("variant"), "{stderr}");
-    assert_eq!(host.asked().len(), 2);
+    // The restore, one question how far it is, and the status after it.
+    assert_eq!(host.asked().len(), 3);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

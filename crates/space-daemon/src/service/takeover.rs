@@ -293,14 +293,14 @@ impl SpaceDaemon {
     /// It needs no turn, so a long flush does not hold it up. Returns `false` if the workspace is
     /// no longer held by the lease that was taken.
     async fn make_read_only(&self, workspace: &WorkspaceName, winning_epoch: u64) -> Result<bool> {
-        let (mounted_at, is_superseded, epoch) = {
+        let (mount, is_superseded, epoch) = {
             let attached = self.lock_attached().await?;
             if !attached.is_taken_by(workspace, winning_epoch) {
                 return Ok(false);
             }
             let active = attached.active_lease(workspace)?;
             let epoch = active.held.lease().epoch;
-            (attached.mounted_at(), active.is_superseded, epoch)
+            (attached.mount(), active.is_superseded, epoch)
         };
         // Also if this was known before: a daemon that has just begun finds that out first.
         self.take_from_copy(workspace, epoch).await?;
@@ -311,8 +311,8 @@ impl SpaceDaemon {
         // A paused workspace was written back before, and accepts nothing now.
         if !self.leases.is_paused(workspace) {
             self.leases.let_write_back(workspace);
-            if let Some(mountpoint) = mounted_at {
-                self.try_write_back(&mountpoint).await?;
+            if let Some(mount) = mount {
+                self.try_write_back(&mount).await?;
             }
         }
         let mut attached = self.lock_attached().await?;

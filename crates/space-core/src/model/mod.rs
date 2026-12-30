@@ -16,6 +16,7 @@ pub mod lease_mark;
 pub mod mount_support;
 pub mod quarantine;
 pub mod records;
+pub mod refused_writes;
 pub mod root_mark;
 pub mod root_repair;
 pub mod worker;
@@ -66,5 +67,6 @@ pub use records::{
     SealedCredentials, SealedEnvelope, SliceRoot, SnapshotHeader, SpaceConfig, SpaceGrant,
     SpaceManifest, StoreCopyWindow, WorkspaceLease, HYBRID_ALG_MLDSA65_ED25519,
 };
+pub use refused_writes::{count_files, RefusedWrite, RefusedWriteReason, RefusedWrites};
 pub use root_mark::{NamedRootMark, RootMark, RootMarks, SharedSlice};
 pub use root_repair::{root_plans_digest, NewerRoot, RootFailureReason, RootPlan};

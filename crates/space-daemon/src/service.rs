@@ -155,6 +155,7 @@ mod narrow;
 mod place;
 mod publish;
 mod quarantine;
+pub(crate) mod refused;
 mod release;
 mod state;
 mod store_place;
@@ -170,6 +171,7 @@ use names::NameCalls;
 use place::Place;
 use publish::Publications;
 use quarantine::RestoreRequest;
+use refused::Asked;
 use state::{not_attached, AttachedSpace, DaemonState, SpaceState};
 use teardown::Teardown;
 use turns::Flushes;
@@ -398,8 +400,8 @@ pub struct SpaceDaemon {
     suspending: Mutex<()>,
     /// What programs have written before the end of a grant and could not be stored.
     lost_writes: std::sync::Mutex<Option<String>>,
-    /// Whether the server has refused some of it.
-    has_refused_writes: Arc<AtomicBool>,
+    /// Whether the system says that some of it was refused, and the server knows nothing of that.
+    has_unseen_refusal: Arc<AtomicBool>,
     /// What mounts that were removed by force have left, the oldest first.
     stuck_mounts: std::sync::Mutex<Vec<StuckMount>>,
     /// Whether this host can mount, once that is known for good. Locked during a trial, and with
@@ -471,7 +473,7 @@ impl SpaceDaemon {
             attaching: Mutex::new(()),
             suspending: Mutex::new(()),
             lost_writes: std::sync::Mutex::default(),
-            has_refused_writes: Arc::default(),
+            has_unseen_refusal: Arc::default(),
             stuck_mounts: std::sync::Mutex::default(),
             mount_support: Mutex::default(),
             state: Mutex::new(DaemonState::default()),
@@ -1008,6 +1010,7 @@ impl SpaceDaemon {
             // The grant has ended, or was never here.
             SpaceState::Suspended(_) | SpaceState::Detached => (None, None),
         };
+        let refused = state.space.refused_writes();
         let manifest_missing =
             matches!(&state.space, SpaceState::Attached(space) if space.manifest_missing);
         Ok(SpaceIpcResponse::Status {
@@ -1023,6 +1026,8 @@ impl SpaceDaemon {
             grant,
             stuck_mount: self.stuck_mount(),
             lost_writes: self.noted_lost_writes().clone(),
+            refused_writes: refused.writes,
+            refused_writes_left_out: refused.left_out,
             copy: copy.map(Box::new).or_else(|| self.left_copy_status()),
             store_dir: Some(self.shown_place()),
             quarantines,
@@ -1055,6 +1060,8 @@ impl SpaceDaemon {
             grant: None,
             stuck_mount: self.stuck_mount(),
             lost_writes: self.noted_lost_writes().clone(),
+            refused_writes: Vec::new(),
+            refused_writes_left_out: 0,
             copy: self.left_copy_status(),
             store_dir: Some(self.shown_place()),
             quarantines: None,
@@ -1113,13 +1120,15 @@ impl SpaceDaemon {
 
     /// Store every edit that programs have made in a workspace before this.
     async fn handle_ws_flush(&self, workspace: &WorkspaceName) -> Result<SpaceIpcResponse> {
-        let mounted_at = {
+        let mount = {
             let attached = self.lock_attached().await?;
             attached.active_lease(workspace)?;
-            attached.mounted_at()
+            attached.mount()
         };
-        self.write_back_mounted(mounted_at.as_deref()).await?;
-        self.flush_for_user(workspace).await
+        self.write_back(mount.as_ref()).await?;
+        let flushed = self.flush_for_user(workspace).await?;
+        self.report_refused(mount.as_ref(), Asked::Flush(workspace))?;
+        Ok(flushed)
     }
 
     /// Create the workspace if the bucket has none, else attach to its stored lease.

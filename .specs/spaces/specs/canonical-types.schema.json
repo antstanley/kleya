@@ -1810,6 +1810,20 @@
         "last_error": { "type": "string", "minLength": 1 }
       }
     },
+    "RefusedWrite": {
+      "description": "A file that may lack something that a program has written to it.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "workspace", "reason", "count", "first_at", "last_at"],
+      "properties": {
+        "path": { "type": "string", "minLength": 1, "description": "From the root of the Space." },
+        "workspace": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/WorkspaceName" }] },
+        "reason": { "enum": ["read-only", "no-space", "too-large", "failed"] },
+        "count": { "type": "integer", "minimum": 1, "description": "How many writes were refused." },
+        "first_at": { "type": "integer", "minimum": 0, "description": "Unix seconds." },
+        "last_at": { "type": "integer", "minimum": 0, "description": "Unix seconds." }
+      }
+    },
     "SharedPublicationStatus": {
       "description": "What is known about repo/, artifacts/ and shared/ on one host.",
       "type": "object",
@@ -1934,6 +1948,18 @@
               "minLength": 1,
               "description": "Says that not all that programs have written before the end of a grant could be stored. Kept until the daemon ends."
             },
+            "refused_writes": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 64,
+              "items": { "$ref": "#/$defs/RefusedWrite" },
+              "description": "Files that may lack something that programs have written, the one that was refused last first. Absent if there are none."
+            },
+            "refused_writes_left_out": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Number of further such files for which there was no room. Absent if there are none."
+            },
             "manifest_missing": {
               "type": "boolean",
               "description": "true if the Space was attached without manifest.sealed and so has the default settings. Absent otherwise."
@@ -1967,6 +1993,18 @@
               "type": "string",
               "minLength": 1,
               "description": "Says that not all that programs have written before the end of a grant could be stored. Kept until the daemon ends."
+            },
+            "refused_writes": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 64,
+              "items": { "$ref": "#/$defs/RefusedWrite" },
+              "description": "The same files when the Space ended. Absent if there are none."
+            },
+            "refused_writes_left_out": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Number of further such files for which there was no room. Absent if there are none."
             }
           }
         },

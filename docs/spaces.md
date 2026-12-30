@@ -444,7 +444,7 @@ An agent that only assigns or follows work does not need `--shared-write`. It ca
 
 - **A flush does not hold up your programs.** It stores the workspace as it was at one moment. What is written while it runs is stored by the next one.
 - **If the connection breaks**, the edits stay on the host. The flush is repeated, at least once a minute, and goes on with what is already uploaded. `kleya space status` shows the workspace as `failing` until then.
-- **If you need to know that everything is stored**, for example before you end a machine, run `kleya space ws flush work agent-1`. It also includes what the system has not written to the mount yet, and returns when all of it is in the bucket. You can interrupt the command; the flush goes on.
+- **If you need to know that everything is stored**, for example before you end a machine, run `kleya space ws flush work agent-1`. It also includes what the system has not written to the mount yet, and returns when all of it is in the bucket. If Kleya could not take something that a program wrote, for example because the disk was full, the command stores the rest, [names the files](troubleshooting.md#lack-something-that-programs-have-written-exit-74) and exits `74`. You can interrupt the command; the flush goes on.
 - **Losing the host** loses what was not stored yet: usually the last half minute of edits, and the time that uploading them takes. An application that keeps several files consistent, such as a database, finds them as after a power failure.
 
 A workspace can have about 250,000 files. Keep directories with many generated files in one of the [folders that are not uploaded](#spaceignore-and-local-scratch), such as `target/`.
@@ -1058,6 +1058,7 @@ If a stored record or snapshot cannot be read or accepted, `gc` stops with exit 
 `kleya space unmount` and `kleya space daemon stop` first unmount the directory, so that everything your programs wrote is included, and then flush every workspace.
 
 - **The mountpoint is busy.** The command exits `74` and nothing has changed: the Space is mounted and writable. End the programs that use the directory and repeat the command.
+- **Files lack something that programs have written.** The command exits `74` once, [names the files](troubleshooting.md#lack-something-that-programs-have-written-exit-74), and nothing has changed. Write them again and repeat the command.
 - **The flush fails.** The command exits `74`. The Space is no longer mounted, but keeps its leases and your edits. Fix the cause and repeat the command, or run `kleya space mount` again to reach the files.
 - **Another host has taken a workspace.** The command exits `75`. Your version of the workspace is in quarantine. Run `kleya space mount` again to reach it, as described in [recovery](troubleshooting.md#exit-code-75-leasefenced-recovery).
 

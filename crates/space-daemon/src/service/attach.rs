@@ -32,8 +32,9 @@ use space_core::{
     leases::{CurrentLease, HeldLease},
     limits::CLAIM_TIMEOUT_SECONDS,
     model::{
-        IrohEndpointId, LeaseMode, ReaderIdentity, SpaceConfig, SpaceGrant, SpaceIpcResponse,
-        SpaceName, StoreCopyWindow, VcsMode, WorkspaceName, DAEMON_STOPPING_REASON,
+        IrohEndpointId, LeaseMode, ReaderIdentity, RefusedWrites, SpaceConfig, SpaceGrant,
+        SpaceIpcResponse, SpaceName, StoreCopyWindow, VcsMode, WorkspaceName,
+        DAEMON_STOPPING_REASON,
     },
     ports::{Moment, ObjectStore},
     record_time::StoreTime,
@@ -682,6 +683,7 @@ impl SpaceDaemon {
             settled: BTreeSet::new(),
             copy: None,
             writes_until: Instant::now(),
+            refused: RefusedWrites::default(),
         })
     }
 

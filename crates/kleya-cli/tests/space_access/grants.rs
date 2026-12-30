@@ -42,6 +42,8 @@ fn suspended(bench: &Bench) -> BusResponse {
     said(&SpaceIpcResponse::Status {
         stuck_mount: None,
         lost_writes: None,
+        refused_writes: Vec::new(),
+        refused_writes_left_out: 0,
         copy: None,
         manifest_missing: false,
         space_name: SpaceName::new("alpha").unwrap(),
@@ -92,6 +94,8 @@ fn space_status(
     SpaceIpcResponse::Status {
         stuck_mount: None,
         lost_writes: None,
+        refused_writes: Vec::new(),
+        refused_writes_left_out: 0,
         copy: None,
         manifest_missing: false,
         space_name: SpaceName::new("alpha").unwrap(),
@@ -452,6 +456,8 @@ async fn a_harness_does_not_go_by_a_grant_that_gives_nothing() {
     let mut unmounted = SpaceIpcResponse::Status {
         stuck_mount: None,
         lost_writes: None,
+        refused_writes: Vec::new(),
+        refused_writes_left_out: 0,
         copy: None,
         manifest_missing: false,
         space_name: SpaceName::new("alpha").unwrap(),

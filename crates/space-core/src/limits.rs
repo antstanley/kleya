@@ -479,6 +479,15 @@ pub const QUARANTINE_PAGE_BYTES_MAX: usize = 32_768;
 pub const REFUSED_QUARANTINES_MAX: usize = 16;
 /// Quarantines that a status names of those that are not restored.
 pub const UNRESTORED_QUARANTINES_MAX: usize = 16;
+/// Files with a refused write that a daemon remembers.
+pub const REFUSED_WRITES_MAX: usize = 64;
+/// All paths of refused writes in one answer, in bytes of JSON (8 KiB), so that `Status` stays
+/// below the size of a frame.
+pub const REFUSED_WRITES_BYTES_MAX: usize = 8_192;
+/// Files with a refused write that one message names. The others are counted.
+pub const REFUSED_WRITES_NAMED: usize = 3;
+/// Shortest time between two log lines about refused writes to the same file, in seconds.
+pub const REFUSED_WRITE_LOG_SECONDS: u64 = 60;
 /// Longest reason in an answer about a quarantine, in characters.
 pub const QUARANTINE_REASON_CHARS_MAX: usize = 256;
 /// Longest reason why a host cannot mount a Space, in characters.
@@ -599,6 +608,7 @@ const _: () = assert!(
 // Next to the content there are a grant and signatures.
 const _: () = assert!(2 * (CLAIM_B64_MAX as u64) < CLAIM_RECORD_BYTES_MAX);
 const _: () = assert!(FILE_NAME_BYTES_MAX < ARTIFACT_KEY_BYTES_MAX);
+const _: () = assert!(0 < REFUSED_WRITES_NAMED && REFUSED_WRITES_NAMED < REFUSED_WRITES_MAX);
 // The longest key fits on a page even if JSON needs six bytes for each of its own, and a page fits
 // into a frame that a Node forwards as Base64.
 const _: () = assert!(6 * ARTIFACT_KEY_BYTES_MAX + 1_024 <= ARTIFACT_PAGE_BYTES_MAX);
