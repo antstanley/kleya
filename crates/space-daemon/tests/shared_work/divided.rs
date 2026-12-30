@@ -497,3 +497,44 @@ async fn an_incomplete_copy_holds_no_other_branch_back() {
     a.stop().await;
     b.stop().await;
 }
+
+/// Until the commits of a shared ref are here, the operations of `jj` that name them are not
+/// either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn operations_wait_for_the_commits_of_a_shared_ref() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0x74);
+    let heads = "ls repo/.jj/repo/op_heads/heads | grep -v lock";
+    let (owner, limited) = super::jj_files::owner_and_limited(&lab).await;
+    let before = limited.sh(heads).await;
+    owner
+        .sh(
+            "cd ws/agent-2; echo more > more.txt; jj commit --quiet -m more
+             jj bookmark set --quiet main -r @-",
+        )
+        .await;
+    owner.exchange().await;
+    let (after, main) = (owner.sh(heads).await, owner.sh(MAIN).await);
+    let object = format!(".git/objects/{}/{}", &main[..2], &main[2..]);
+    let (whole, _) = lab.union_listing().await;
+    let mut divided = whole.clone();
+    assert_eq!(take(&mut divided, |path| path == object).repo.len(), 1);
+    lab.replace_union(divided, vec![]).await;
+
+    let daemon = limited.daemon.daemon();
+    for _ in 0..2 {
+        Box::pin(daemon.publish_shared()).await.unwrap();
+        let problem = limited.shared().await.last_error.expect("a problem");
+        assert!(problem.contains("are missing here"), "{problem}");
+        limited.prints(heads, &before).await;
+    }
+    limited.in_workspace("jj status").await;
+    lab.replace_union(whole, vec![]).await;
+    limited.exchange_limited().await;
+    limited.prints(MAIN, &main).await;
+    limited.prints(heads, &after).await;
+    owner.stop().await;
+    limited.stop().await;
+}

@@ -101,6 +101,8 @@ pub struct CoordOutcome {
     pub kept: BTreeSet<RefName>,
     /// Refs that wait for the next pass, because they have changed or are locked.
     pub waiting: BTreeSet<RefName>,
+    /// The first of them that Git has locked.
+    pub locked: Option<RefName>,
     /// Paths in `shared/` that this host has changed and may not publish.
     pub unpublished: BTreeSet<String>,
     /// Refs whose commits are not here, or all that change if nobody can tell.
@@ -117,7 +119,13 @@ impl CoordOutcome {
     /// Whether another pass can apply more, although the store does not change.
     #[must_use]
     pub fn is_waiting(&self) -> bool {
-        !self.waiting.is_empty() || !self.incomplete.is_empty() || self.stopped_at.is_some()
+        self.lacks_refs() || self.stopped_at.is_some()
+    }
+
+    /// Whether refs are still to come that this pass could not apply. Operations of `jj` name them.
+    #[must_use]
+    pub fn lacks_refs(&self) -> bool {
+        !self.waiting.is_empty() || !self.incomplete.is_empty()
     }
 }
 
@@ -559,7 +567,8 @@ impl SliceJob {
             let mut outcome = merge.outcome();
             if let Some(repo) = local.repo.as_ref() {
                 outcome.unreadable.clone_from(&repo.refs.unreadable);
-                outcome.waiting = apply_refs(vfs, &merge.refs, &held, &incomplete, is_published)?;
+                (outcome.waiting, outcome.locked) =
+                    apply_refs(vfs, &merge.refs, &held, &incomplete, is_published)?;
                 outcome.lacks_commits = can_tell && !incomplete.is_empty();
                 if let Some(config) = config {
                     apply_config(vfs, &merge.config, &repo.config_file, &config)?;
@@ -609,15 +618,16 @@ fn complete_shown(merge: &RefMerge, incomplete: &BTreeSet<RefName>) -> BTreeMap<
     shown.map(|(name, oid)| (name.clone(), *oid)).collect()
 }
 
-/// Change the refs of this host in one transaction. Returns those that have to wait.
+/// Change the refs of this host in one transaction. Returns those that have to wait, and the first
+/// one that Git has locked.
 fn apply_refs(
     vfs: &SpaceVfs,
     merge: &RefMerge,
     workspaces: &BTreeSet<WorkspaceName>,
     incomplete: &BTreeSet<RefName>,
     is_published: bool,
-) -> Result<BTreeSet<RefName>> {
-    let mut waiting = BTreeSet::new();
+) -> Result<(BTreeSet<RefName>, Option<RefName>)> {
+    let (mut waiting, mut locked) = (BTreeSet::new(), None);
     vfs.change_shared(|change| {
         let mut now = local_refs(change)?.refs;
         let held = held_refs(change, workspaces)?;
@@ -632,15 +642,18 @@ fn apply_refs(
                 && !waits_for_copy(merge, name, &waiting)
                 && !held.0.contains(name)
                 && (item.to.is_some() || name.as_str() != "HEAD")
-                && !(item.to.is_some() && is_blocked(&now, name))
-                && !is_locked(change, [name.as_str()])?;
-            if is_ready {
+                && !(item.to.is_some() && is_blocked(&now, name));
+            let is_free = is_ready && !is_locked(change, [name.as_str()])?;
+            if is_free {
                 match &item.to {
                     Some(value) => now.insert(name.clone(), value.clone()),
                     None => now.remove(name),
                 };
                 done.push(item);
                 continue;
+            }
+            if is_ready {
+                locked.get_or_insert_with(|| name.clone());
             }
             waiting.insert(name.clone());
         }
@@ -671,7 +684,7 @@ fn apply_refs(
         .map(Some)
     })?;
     crash_point();
-    Ok(waiting)
+    Ok((waiting, locked))
 }
 
 /// Replace the config, unless somebody has changed it since it was read. It is then merged again

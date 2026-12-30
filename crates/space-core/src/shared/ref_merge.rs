@@ -4,6 +4,10 @@
 //! "neither" and lists the question in [`RefMerge::open`]. The caller asks Git, adds the answers to
 //! [`Ancestry`] and merges again. When it cannot ask, the refs count as diverged, which loses
 //! nothing.
+//!
+//! The marks of `jj` in `refs/jj/keep/` are only added, like objects: `jj util gc` deletes those that
+//! the operations on its host do not need, and those on another host may. One that was deleted here
+//! stays so, but neither the store nor another host loses it.
 
 use super::{
     copy_suffix, fit,
@@ -257,7 +261,23 @@ impl<'a> Pass<'a> {
         })
     }
 
-    /// Every ref with the side that changed it.
+    /// Whether `name` is a mark of `jj` that this host has had like the store, and has deleted.
+    fn is_mark_deleted_here(&self, name: &RefName) -> bool {
+        let RefMergeInput {
+            bases,
+            local,
+            stored,
+            ..
+        } = *self.input;
+        let there = stored.get(name);
+        name.is_mark_of_jj()
+            && !local.contains_key(name)
+            && there.is_some()
+            && bases.values.get(name, there) == there
+    }
+
+    /// Every ref with the side that changed it. A mark of `jj` that one side lacks is new on the
+    /// other one.
     fn changed(&self) -> Vec<(&'a RefName, Since)> {
         let RefMergeInput {
             bases,
@@ -271,7 +291,12 @@ impl<'a> Pass<'a> {
         names
             .map(|name| {
                 let there = stored.get(name);
-                let base = bases.values.get(name, there);
+                let is_whole = local.contains_key(name) && there.is_some();
+                let base = if name.is_mark_of_jj() && !is_whole {
+                    None
+                } else {
+                    bases.values.get(name, there)
+                };
                 (name, since(base, local.get(name), there))
             })
             .collect()
@@ -486,7 +511,9 @@ impl<'a> Pass<'a> {
         let differ = names
             .into_iter()
             .filter(|name| local.get(*name) != self.result.get(*name) && !skipped.contains(*name));
-        let differ: Vec<&RefName> = differ.filter(|name| !kept.contains(*name)).collect();
+        let differ: Vec<&RefName> = differ
+            .filter(|name| !kept.contains(*name) && !self.is_mark_deleted_here(name))
+            .collect();
         let mut withheld: BTreeSet<RefName> = BTreeSet::new();
         withheld.extend(
             differ
@@ -574,7 +601,8 @@ impl<'a> Pass<'a> {
         shown
     }
 
-    /// Names with one value here and in the result whose base is another one.
+    /// Names with one value here and in the result whose base is another one. A mark of `jj` that
+    /// only this host has left gets none, so that the host contributes it.
     fn agreed(&self, bases: &RefBases) -> Agreed<RefName, RefValue> {
         let RefMergeInput {
             local,
@@ -592,6 +620,10 @@ impl<'a> Pass<'a> {
         for name in names {
             let value = self.result.get(name);
             let is_news = !bases.values.is_settled(name, value);
+            let is_left = name.is_mark_of_jj() && value.is_none() && local.contains_key(name);
+            if is_news && is_left && !skipped.contains(name) {
+                agreed.insert(name.clone(), (None, true));
+            }
             if is_news && local.get(name) == value && !skipped.contains(name) {
                 agreed.insert(name.clone(), (value.cloned(), value == stored.get(name)));
             }
@@ -1173,6 +1205,55 @@ mod tests {
         assert!(!merge.publishes(), "the deletion stands");
         assert_eq!(merge.changes.len(), 1);
         assert_eq!(merge.changes[0].to, None);
+    }
+
+    #[test]
+    fn a_mark_of_jj_that_one_side_has_deleted_stays_on_the_other() {
+        let mark = "refs/jj/keep/0123";
+        let both: [(&str, fn(&Case) -> RefMerge); 2] =
+            [("full", Case::merged), ("limited", Case::limited)];
+        for (access, merge) in both {
+            // Deleted here: the store keeps it, and it does not come back.
+            let here = Case::new(&[(mark, 1)], &[], &[(mark, 1)]);
+            let merged = merge(&here);
+            assert_eq!(merged.stored, here.stored, "{access}");
+            assert!(!merged.publishes() && merged.changes.is_empty(), "{access}");
+            assert!(merged.diverged.is_empty() && merged.withheld.is_empty());
+            assert!(merged.agreed.is_empty(), "the next merge finds the same");
+
+            // A mark that this host has never had is new to it.
+            let new = merge(&Case::new(&[], &[], &[(mark, 1)]));
+            let to: Vec<_> = new.changes.iter().map(|change| &change.to).collect();
+            assert_eq!(to, [&Some(RefValue::Oid(oid(1)))], "{access}");
+            assert!(!new.publishes());
+
+            // Deleted in the store, as a host of an earlier version does.
+            let there = Case::new(&[(mark, 1)], &[(mark, 1)], &[]);
+            let merged = merge(&there);
+            assert!(merged.changes.is_empty(), "{access}: {:?}", merged.changes);
+            assert_eq!(merged.publishes(), access == "full");
+            // Whoever cannot publish it contributes it, because the store is known to lack it.
+            let mut bases = there.bases();
+            bases.record(&merged, merged.publishes());
+            let is_stored = bases.holds(&name(mark), &RefValue::Oid(oid(1)));
+            assert_eq!(is_stored, access == "full");
+        }
+        // Only marks are like that, also beside other refs of `jj`.
+        for other in ["refs/tags/v1", "refs/jj/other/0123", "refs/jj/keeper"] {
+            let deleted = Case::new(&[(other, 1)], &[], &[(other, 1)]).merged();
+            assert!(deleted.stored.is_empty(), "{other}");
+            let deleted = Case::new(&[(other, 1)], &[(other, 1)], &[]).merged();
+            assert_eq!(deleted.changes.len(), 1, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_skipped_mark_of_jj_is_left_alone() {
+        let mark = "refs/jj/keep/0123";
+        let mut case = Case::new(&[(mark, 1)], &[(mark, 1)], &[]);
+        case.skipped.insert(name(mark));
+        let merge = case.limited();
+        assert!(merge.changes.is_empty() && merge.agreed.is_empty());
     }
 
     #[test]

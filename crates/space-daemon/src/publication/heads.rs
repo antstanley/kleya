@@ -36,6 +36,20 @@ pub struct HeadsMemory {
     refused: BTreeMap<Ids, String>,
 }
 
+/// Heads that wait until the workspaces are flushed as they were when a pass read them.
+#[derive(Debug, Clone, Default)]
+pub struct WaitingHeads {
+    /// That time.
+    pub until_ns: u64,
+    /// The heads of this host.
+    pub local: Ids,
+    /// Those that the bucket had before the pass looked at the refs. The refs of later ones may
+    /// not be here.
+    pub stored: Ids,
+    /// Whether refs are still to come that the pass could not apply.
+    pub lacks_refs: bool,
+}
+
 /// How the heads were merged.
 #[derive(Debug, Clone, Default)]
 pub struct HeadsOutcome {
@@ -94,14 +108,16 @@ impl SliceJob {
         Ok(heads.filter_map(|(_, id)| id.clone().ok()).collect())
     }
 
-    /// Merge the heads of this host, which are `local`, with the `stored` ones.
+    /// Merge the heads of this host with the stored ones. Those of others wait while refs are
+    /// still to come: `jj` would take a bookmark whose ref is missing or old for one that was
+    /// deleted or moved back.
     pub(super) async fn merge_heads(
         &self,
         view: &StoreView,
-        local: &Ids,
-        stored: &Ids,
+        waiting: &WaitingHeads,
         memory: &mut HeadsMemory,
     ) -> Result<HeadsOutcome> {
+        let (local, stored) = (&waiting.local, &waiting.stored);
         let mut bases: HeadBases = read(self.vfs().store(), OPERATION_HEADS)?;
         for id in memory.refused_among(local, &self.domain_keys) {
             // Whoever replaces a head deletes its record. One that does not count says nothing.
@@ -128,6 +144,12 @@ impl SliceJob {
                 problem: None,
                 is_waiting: true,
                 missing,
+            });
+        }
+        if waiting.lacks_refs {
+            return Ok(HeadsOutcome {
+                is_waiting: true,
+                ..HeadsOutcome::default()
             });
         }
         if let Some(problem) = self.try_heads(view, local, &merge, memory).await? {
