@@ -171,8 +171,9 @@ After the paragraph on the states of the shared data:
 > kleya-spaced of space 'work' is of build 33804d0e7f58 and this kleya is 1191c52c2da1, and they do not understand each other in this. The Space stays mounted. To give it the new one: kleya space unmount work, then kleya space mount work
 > ```
 >
-> - On a Node it names the three commands that an outdated Space there needs.
-> - If only the answer could not be decoded, the daemon may have done what was asked, and the message says so.
+> - For a Node it names the three commands that a Space there needs, `kleya cap update spaces --node <node>`, `kleya node exec <node> -- kleya space unmount work` and `kleya space attach work --node <node>`, and says to repeat `--ws` or `--shared-write`. A `kleya` on a host that got the Space from its owner, such as a Node, cannot mount it. It gives the same commands for the machine of the owner.
+> - If only the answer could not be decoded, the daemon may have done what was asked, such as an unmount. The message says so, in place of `The Space stays mounted.`
+> - A command that goes on without the answer names both builds where it says why. That is `attach` for a Node that does not tell what it has, and the notice of `revoke`, `rotate-keys` and `recover --lost-record` to each host. `kleya status` and `kleya terminate` do not look the revision up: the first shows it already, and the second has room for a short reason only.
 > - Every other `invalid` answer keeps its text and its exit code, whatever the builds are. So does a command that already knows what to do with an earlier daemon, such as `exec`, `store move` and `mount`: these look at the same reason first. The daemon therefore goes on to send the reason as it is.
 > - If both are of the same build, or the revision cannot be found out, the message and the exit code are those of the failure.
 > - A build is a commit, so `kleya` cannot see which of the two is older. The user documentation says to update `kleya` if a new mount does not help.
