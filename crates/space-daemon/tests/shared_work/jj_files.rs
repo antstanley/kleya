@@ -13,9 +13,6 @@ use super::*;
 /// `rm` has `-f` because macOS deletes a file `._<name>` with its file, and `rm -r` then misses it.
 const TWO_WORKSPACES: &str = "
     git -C repo/.git worktree add -q --orphan -b start \"$PWD/ws/agent-2\"
-    # In a worktree, `jj` does not read the patterns of the whole repository, but only these.
-    mkdir repo/.git/worktrees/agent-2/info
-    cp repo/.git/info/exclude repo/.git/worktrees/agent-2/info/
     cd ws/agent-2
     jj git init --quiet --colocate 2> /dev/null
     cp -R .jj/repo/. ../../repo/.jj/repo/
