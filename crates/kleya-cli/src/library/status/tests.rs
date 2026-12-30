@@ -177,12 +177,12 @@ fn each_situation_has_its_exit_code() {
         (incomplete(Unchanged), Some(State::Current), 1),
         (incomplete(Refused), None, 2),
     ] {
-        let result = LibraryNodeStatus::changed("dev", report);
+        let result = LibraryNodeStatus::changed(At::Node("dev"), report);
         assert_eq!((result.state, result.code_of_change()), (state, code));
     }
     let here = Here::Is(&ours.index().name, ours.digest());
     let code = |report, here, is_named| {
-        LibraryNodeStatus::reported("dev", report, here).code_of_status(is_named)
+        LibraryNodeStatus::reported(At::Node("dev"), report, here).code_of_status(is_named)
     };
     assert_eq!(code(report(Status, Some(&ours)), here, true), 0);
     assert_eq!(code(incomplete(Status), here, false), 1);
@@ -190,7 +190,7 @@ fn each_situation_has_its_exit_code() {
     assert_eq!(code(report(Status, None), here, false), 0);
     assert_eq!(code(report(Status, None), here, true), 1);
     let lost = Error::Io(std::io::Error::other("a\u{1b}[2J\n".repeat(100)));
-    let lost = LibraryNodeStatus::failed("dev", Some(State::Unreachable), &lost);
+    let lost = LibraryNodeStatus::failed(At::Node("dev"), Some(State::Unreachable), &lost);
     assert_eq!(lost.code_of_status(false), 74);
     let reason = lost.reason.unwrap();
     assert!(reason.len() <= REMOTE_REASON_CHARS_MAX && !reason.contains(char::is_control));
@@ -216,7 +216,7 @@ fn each_situation_has_its_exit_code() {
 fn json_has_the_fields_of_the_schema() {
     let ours = library("team");
     let report = report(LibraryOutcome::Changed, Some(&ours));
-    let json = serde_json::to_value(LibraryNodeStatus::changed("dev", report)).unwrap();
+    let json = serde_json::to_value(LibraryNodeStatus::changed(At::Node("dev"), report)).unwrap();
     assert_eq!(json["node"], "dev");
     assert_eq!(json["state"], "current");
     assert_eq!(json["report"]["items"], json!([]));
@@ -229,6 +229,45 @@ fn json_has_the_fields_of_the_schema() {
     full.validate().unwrap();
     let item = &serde_json::to_value(&full).unwrap()["items"][0];
     assert_eq!(item["cause"], "syntax");
+}
+
+#[test]
+fn this_machine_has_a_path_and_words_of_its_own() {
+    let ours = library("team");
+    let done = report(LibraryOutcome::Changed, Some(&ours));
+    let here = LibraryNodeStatus::changed(At::Machine("/home/me"), done.clone());
+    let json = serde_json::to_value(&here).unwrap();
+    assert_eq!(
+        (&json["place"], &json["path"]),
+        (&json!("machine"), &json!("/home/me"))
+    );
+    assert!(json["node"].is_null());
+    let node = LibraryNodeStatus::changed(At::Node("dev"), done);
+    let json = serde_json::to_value(&node).unwrap();
+    assert_eq!(
+        (&json["place"], &json["node"]),
+        (&json!("node"), &json!("dev"))
+    );
+    assert!(json["path"].is_null());
+    assert_eq!((here.name(), node.name()), ("this machine", "dev"));
+    // The text for a Node would name its machine settings, which nobody has here.
+    for cause in [LibraryCause::Path, LibraryCause::Machine] {
+        assert_ne!(here.cause(cause), node.cause(cause));
+        assert_eq!(node.cause(cause), cause.reason());
+    }
+    assert_eq!(
+        here.cause(LibraryCause::Exists),
+        LibraryCause::Exists.reason()
+    );
+    let without = LibraryNodeStatus::reported(
+        At::Machine("/home/me"),
+        report(LibraryOutcome::Status, None),
+        Here::Unknown,
+    );
+    assert_eq!(
+        (without.code_of_status(false), without.code_of_status(true)),
+        (0, 1)
+    );
 }
 
 #[test]

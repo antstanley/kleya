@@ -37,7 +37,7 @@ Every line is optional. The lines that begin with `#` are examples that you may 
 default_provider = "aws"
 
 # Optional Library that `kleya launch` attaches unless you give --library or --no-library.
-# A directory in ~/.config/kleya/libraries/. Default: none. Existing Nodes are not changed.
+# A directory in ~/.config/kleya/libraries/. Default: none. Existing Nodes and this machine are not changed.
 # default_library = "team"
 
 [capabilities]

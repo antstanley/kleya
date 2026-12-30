@@ -93,7 +93,7 @@ Top-level `kleya-core::config::Config` enforces `#[serde(deny_unknown_fields)]` 
 | Path | Default | Notes |
 |---|---|---|
 | `default_provider` | `None` | Optional default `kleya-node-<name>` plugin for `launch` / `list` / `terminate` |
-| `default_library` | `None` | Optional Library for `kleya launch`. Existing Nodes are not changed by it |
+| `default_library` | `None` | Optional Library for `kleya launch`. Existing Nodes and this machine are not changed by it |
 | `capabilities.enabled` | `["nodes"]` | Default Tier 1 capabilities enabled on newly provisioned cloud Nodes; `spaces` activates on `kleya cap enable spaces` or `--space` |
 | `capabilities.auto_install` | `false` | Require explicit `kleya cap enable <cap>` or `kleya node provider enable <p>` before downloading binaries |
 | `capabilities.bin_dir` | directory of `current_exe` (fallback `~/.local/bin`) | Trusted search directory for `kleyad`, `kleya-<cap>d`, `kleya-node-<p>`, and `kleya-auth-<p>` binaries |

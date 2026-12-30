@@ -936,6 +936,29 @@ If a command exits `74` with `the earlier state is not back yet`, or every `kley
 
 If a command exits `74` with `another program is changing a Library in this home directory`, nothing was changed. The `kleya-noded` of the Node waited five seconds for the other program, which can also be another `kleya library` command for the same Node. Repeat the command.
 
+## `kleya library use` is refused (exit `2`)
+
+Nothing was changed on this machine. Each `conflict` row names the item and the reason. The reasons are those [of a Node](#kleya-library-attach-or-detach-is-refused-exit-2), and in addition:
+
+- **`exists already and was not written by Kleya`:** You have a skill, server or directory of this name. Rename or remove it, or rename it in the Library. To leave out the harness that is in the way, name the others with `--harness`. If a `kleya-noded` on this machine has the same Library from somebody else, use it only once.
+- **`leads through a symlink, is no regular file, has a second hard link or cannot be written`:** For a symlink, stderr shows where it leads. If Kleya may write there, add `--follow-links`. It never writes into a mounted Space or into a directory of another user. A file with a second hard link must become a file of its own, for example with `cp`.
+- **`moves the files of a harness to where Kleya cannot follow`:** The row names a variable. Set it to an absolute path, or unset it. For the variables of OMP, unset them or leave OMP out with `--harness`.
+
+`modified` and `missing` rows are items of Kleya that somebody has changed. Save what you need, and repeat the command with `--force`.
+
+If a command exits `74` with `another program is changing a Library in this home directory`, nothing was changed. Wait for the other `kleya` and repeat it. If the reason is `the file system of the home directory has no locks`, Kleya cannot work there, because two commands at once could damage your settings.
+
+If the reason is `... must be a directory of your own user with mode 0700`, somebody has changed the directory in which Kleya keeps its record. Look at who owns it, and take the rights of others away with `chmod 700`.
+
+## The record of `kleya library use` cannot be read (exit `74`)
+
+`kleya library use` keeps a record of what it wrote in `~/.config/kleya/in-use/user/`. If that record is damaged, Kleya changes nothing, because it no longer knows which entries are yours. If a newer `kleya` wrote it, use that version again. Otherwise clean up by hand:
+
+1. End your harnesses, and copy `~/.config/kleya/in-use/` to a safe place. It can hold secrets from your settings.
+2. Each file in its `originals/` is a configuration file as it was before the first `use`. The names say nothing, so look inside. If you changed nothing since, copy it back over the file of the harness. Otherwise remove the servers of the Library from that file.
+3. Delete the skills of the Library, and `kleya-library`, from the `skills` directories of your harnesses. `kleya library check` prints where each harness gets them.
+4. Delete `~/.config/kleya/in-use/`, and run `kleya library use` again.
+
 ## `kleya update` issues
 
 - **Exit `2` in non-interactive shells:** `kleya update` refuses to prompt when stdin is not a terminal; pass `kleya update --yes` (or `--check` to inspect only).

@@ -86,10 +86,17 @@
       "files": []
     },
     {
-      "id": 11,
+      "id": 12,
       "name": "aws-teardown-keeps-spaces",
       "prompt": "we're done with kleya in aws account 111122223333, eu-west-1. clean up everything it made there so it stops costing us money",
       "expected_output": "Should: (1) list the Nodes with `kleya --region eu-west-1 list`, and ask before terminating any; (2) run `kleya --region eu-west-1 node provider teardown aws --dry-run` and show what goes and what stays; (3) say that the KMS key goes on costing about 1 US dollar a month without `--delete-enrollment-key`, can be brought back for 30 days, and that the bucket costs what it stores; (4) ask whether anybody still needs the Spaces in the bucket before anything about it, and leave emptying it to the user; (5) apply only after the user agreed to the plan, with `--account 111122223333 --yes` or on their terminal. Should NOT empty or delete the bucket by itself, delete resources with raw `aws` commands, add `--delete-*` flags that the user did not agree to, or detach things of others from the role after a `conflict` without asking.",
+      "files": []
+    },
+    {
+      "id": 13,
+      "name": "use-a-library-on-this-machine",
+      "prompt": "i have a kleya library called team in ~/.config/kleya/libraries. can claude code and codex on this laptop have it too, not only my nodes? my ~/.codex is a symlink into my dotfiles repo. and how do i get rid of it again?",
+      "expected_output": "Should run `kleya library check team` and `kleya library use team --harness claude-code --harness codex --dry-run`, show what would change, and explain that the symlink is refused without `--follow-links`, that the files of the Library then appear in the dotfiles repository, and ask before adding it. Then the same command without `--dry-run`, without `--force`. Should name `kleya library status --here`, say that `kleya library use --none` brings the settings back, and that running harnesses should be ended before it. Should say that servers that need a credential are left out. Must NOT start a Node or daemon, use `attach` for this machine, edit the harness configuration by hand, or replace the symlink without asking.",
       "files": []
     }
   ]

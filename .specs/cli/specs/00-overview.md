@@ -14,7 +14,7 @@
 2. Keep `kleya` thin and fast to build and start: link only `kleya-auth-aws` (120 LOC SSO + STS) for AWS session auth, with zero `iroh`, zero `aws-sdk-ec2`/`ssm`/`iam`/`kms`, zero `space-nfs`, zero `redb`, and zero `aws-sdk-s3`.
 3. Enforce strict privilege separation: only short-lived interactive `kleya` invocations unlock operator keychains or run `stderr` consent prompts; root keys zeroize before `kleya` exits.
 4. Coordinate cross-capability workflows natively (`kleya launch --space`, `kleya terminate` Space lease release, `kleya node harness --space`) without coupling Spaces to compute provider plugins.
-5. Support provider-free workflows (`kleya space ...`, `kleya daemon ...`, `kleya cap ...`, bare-metal/macOS Nodes) without installing any `kleya-node-<provider>` plugin or cloud configuration.
+5. Support provider-free workflows (`kleya space ...`, `kleya daemon ...`, `kleya cap ...`, bare-metal/macOS Nodes) without installing any `kleya-node-<provider>` plugin or cloud configuration, and a [Library on this machine](04-local-library.md) without a daemon or a Node either.
 
 ## Non-goals
 

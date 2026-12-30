@@ -711,3 +711,85 @@ fn servers_that_omp_takes_for_one_are_named() {
     let three = serde_json::json!({ "a": http, "b": http, "c": http });
     assert_eq!(notes_on(&three, &omp).len(), 2);
 }
+
+#[test]
+fn the_machine_of_the_operator_gets_the_chosen_harnesses_without_credentials() {
+    let library = everything();
+    let paths = NodePaths::new("/home/dev", "/home/dev/.config/kleya/in-use/user").unwrap();
+    let here = |harnesses: &[HarnessId]| render_here(&library, &paths, harnesses).unwrap();
+    assert_eq!(here(&[]), Rendered::default());
+
+    let codex = here(&[HarnessId::Codex]);
+    let skills = |rendered: &Rendered, directory: &str| {
+        let mut files = rendered.files.keys();
+        files.any(|path| path.starts_with(&format!("{directory}/")))
+    };
+    assert!(skills(&codex, SHARED_SKILLS) && !skills(&codex, ".claude"));
+    assert_eq!(codex.tables.len(), 1);
+    let names: Vec<_> = codex.tables[0]
+        .entries
+        .keys()
+        .map(LibraryServerName::as_str)
+        .collect();
+    assert_eq!(names, ["deploy-log", "local", "notes", "plain"]);
+
+    // Claude Code has skills of its own, so nothing is in the shared directory.
+    let claude = here(&[HarnessId::ClaudeCode]);
+    assert!(skills(&claude, ".claude/skills") && !skills(&claude, SHARED_SKILLS));
+    assert_eq!(claude.tables.len(), 0);
+
+    // No value of a server that needs a credential is anywhere, and nothing asks for one.
+    let all = here(&HarnessId::ALL);
+    let text = format!("{all:?}");
+    assert!(!text.contains("KLEYA_MCP_"), "{text}");
+    for harness in HarnessId::ALL {
+        let needs_table = harness != HarnessId::ClaudeCode;
+        assert_eq!(here(&[harness]).tables.len(), usize::from(needs_table));
+    }
+}
+
+#[test]
+fn a_variable_moves_exactly_the_paths_below_its_directory() {
+    for (path, moved) in [
+        (".codex", Some(("CODEX_HOME", ".codex"))),
+        (".codex/config.toml", Some(("CODEX_HOME", ".codex"))),
+        (".codexx/config.toml", None),
+        (".claude/skills", Some(("CLAUDE_CONFIG_DIR", ".claude"))),
+        (".grok/config.toml", Some(("GROK_HOME", ".grok"))),
+        (".kiro/skills", Some(("KIRO_HOME", ".kiro"))),
+        (
+            ".config/opencode/opencode.json",
+            Some(("XDG_CONFIG_HOME", ".config")),
+        ),
+        (".agents/skills", None),
+        (".omp/agent/mcp.json", None),
+        ("", None),
+    ] {
+        assert_eq!(moving_variable(path), moved, "{path}");
+    }
+    // Every variable of an adapter moves something, except those of OMP.
+    for harness in HarnessId::ALL
+        .into_iter()
+        .filter(|id| *id != HarnessId::Omp)
+    {
+        for variable in harness.directory_variables() {
+            let mut paths = vec![harness.skills_directory()];
+            paths.extend(config_files(harness).0);
+            let mut found = paths.into_iter().filter_map(moving_variable);
+            assert!(found.any(|(name, _)| name == *variable), "{variable}");
+        }
+    }
+}
+
+#[test]
+fn every_configuration_file_is_known_by_all_its_names() {
+    for harness in HarnessId::ALL {
+        let (names, second) = config_files(harness);
+        assert_eq!(names.is_empty(), harness == HarnessId::ClaudeCode);
+        assert_eq!(second.is_some(), harness == HarnessId::Omp);
+        for name in names {
+            assert_eq!(config_names(name), Some(names));
+        }
+        assert!(second.is_none_or(|second| config_names(second).is_none()));
+    }
+}

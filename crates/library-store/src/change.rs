@@ -7,13 +7,16 @@
 use super::{
     contents::Contents,
     merge::Sides,
+    originals::{Originals, Whole},
     plan::follow_names,
-    record::{parse, ConfigRecord, FileRecord, Journal, Record, Seen, SeenFile, VERSION},
+    record::{
+        digest, parse, ConfigRecord, Exchange, FileRecord, Journal, Record, Seen, SeenFile, VERSION,
+    },
     tree::{Found, Tree},
     FILE_MODE,
 };
-use crate::{failure, invalid};
-use kleya_core::{Error, Result};
+use crate::{failure, home::Home, invalid};
+use kleya_core::{Blake3Digest, Error, Result};
 use node_core::library::{
     limits::{
         LIBRARY_BUNDLE_BYTES_MAX, LIBRARY_CONFIG_BYTES_MAX, LIBRARY_MERGE_ATTEMPTS_MAX,
@@ -27,10 +30,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const RECORD: &str = "library.json";
 const JOURNAL: &str = "pending-library.json";
+const EXCHANGE: &str = "pending-exchange.json";
 
 /// The files of the user and the state of the Library.
 pub struct Disk<'a> {
-    pub home: &'a Tree,
+    pub home: &'a Home,
     pub state: &'a Tree,
     pub contents: Contents<'a>,
 }
@@ -50,6 +54,8 @@ struct Way<'a> {
 struct Leftover {
     files: BTreeMap<String, FileRecord>,
     configs: BTreeMap<String, ConfigRecord>,
+    /// Configuration files that somebody else has changed, so that their original is out of date.
+    outdated: BTreeSet<String>,
 }
 
 impl Leftover {
@@ -67,7 +73,7 @@ impl Disk<'_> {
             .is_some_and(|record| record.version != VERSION)
         {
             return Err(failure(
-                "the Library was attached by another version of kleya-noded",
+                "the Library was attached by another version of Kleya",
             ));
         }
         Ok(record)
@@ -81,10 +87,17 @@ impl Disk<'_> {
             .is_some_and(|journal| journal.version != VERSION)
         {
             return Err(failure(
-                "a change of the Library was begun by another version of kleya-noded",
+                "a change of the Library was begun by another version of Kleya",
             ));
         }
         Ok(journal)
+    }
+
+    /// The configuration file whose exchange was stopped, if any.
+    pub fn exchanged(&self) -> Result<Option<String>> {
+        Ok(self
+            .load::<Exchange>(EXCHANGE)?
+            .map(|exchange| exchange.path))
     }
 
     /// Whether there is a journal, readable or not.
@@ -113,7 +126,7 @@ impl Disk<'_> {
         )?;
         if !is_written {
             return Err(failure(
-                "another program writes into the state directory of kleya-noded",
+                "another program writes into the state directory of Kleya",
             ));
         }
         self.state.sync()
@@ -128,8 +141,18 @@ impl Disk<'_> {
         self.state.sync()
     }
 
-    /// Change from one state to the other. If that fails, the state before is put back.
-    pub fn change(&self, old: Option<&Record>, next: Option<Record>, seen: Seen) -> Result<()> {
+    fn originals(&self) -> Originals<'_> {
+        Originals(self.state)
+    }
+
+    /// Change from one state to the other. If that fails, the state before is put back. Returns the
+    /// configuration files that did not get their original bytes, or will not.
+    pub fn change(
+        &self,
+        old: Option<&Record>,
+        next: Option<Record>,
+        seen: Seen,
+    ) -> Result<BTreeSet<String>> {
         let journal = Journal {
             version: VERSION,
             next,
@@ -148,9 +171,9 @@ impl Disk<'_> {
             is_strict: true,
         };
         match self.go(way) {
-            Ok(attached) => {
+            Ok((attached, outdated)) => {
                 self.finish(attached.as_ref());
-                Ok(())
+                Ok(outdated)
             }
             Err(error) => {
                 self.undo(old, journal.next.as_ref()).map_err(|undone| {
@@ -180,10 +203,11 @@ impl Disk<'_> {
         let mut old = self.record()?;
         // The user can have renamed a file before the change or since it stopped.
         for record in old.iter_mut().chain(&mut next) {
-            follow_names(self.home, &mut record.configs)?;
+            record.follow_names(self.home)?;
+            follow_names(self.home, &record.places(), &mut seen.entries)?;
         }
-        follow_names(self.home, &mut seen.entries)?;
-        for path in [RECORD, JOURNAL] {
+        self.settle_exchange()?;
+        for path in [RECORD, JOURNAL, EXCHANGE] {
             self.state.remove_leftover(path)?;
         }
         for path in old.iter().chain(&next).flat_map(Record::paths) {
@@ -196,7 +220,7 @@ impl Disk<'_> {
             is_strict: false,
         };
         match self.go(way) {
-            Ok(attached) => self.finish(attached.as_ref()),
+            Ok((attached, _)) => self.finish(attached.as_ref()),
             Err(error) => {
                 tracing::warn!(%error, "a change of the Library cannot be completed and is undone");
                 self.undo(old.as_ref(), next.as_ref())?;
@@ -208,14 +232,28 @@ impl Disk<'_> {
     /// The change is complete, and what is left is only in the way of nobody.
     fn finish(&self, attached: Option<&Record>) {
         // Without the journal gone, the next request finds that nothing is left to do.
-        let ended = self.forget(JOURNAL);
-        if let Err(error) = ended.and_then(|()| self.contents.clean(attached)) {
+        let ended = self.settle_exchange().and_then(|()| self.forget(JOURNAL));
+        if let Err(error) = ended.and_then(|()| self.clean(attached)) {
             tracing::warn!(%error, "old contents of a Library are not removed");
         }
     }
 
+    /// Remove copies and contents that belong to nothing any more.
+    pub fn clean(&self, attached: Option<&Record>) -> Result<()> {
+        self.state.remove_leftover(RECORD)?;
+        // Without a journal, no exchange is under way.
+        self.forget(EXCHANGE)?;
+        let copies = self.originals().clean(attached);
+        self.contents.clean(attached).and(copies)
+    }
+
     /// Put back what the record of the earlier state says.
     fn undo(&self, old: Option<&Record>, next: Option<&Record>) -> Result<()> {
+        self.settle_exchange()?;
+        for path in old.into_iter().chain(next).flat_map(|r| r.configs.keys()) {
+            // New contents that were not exchanged.
+            self.home.remove_leftover(path)?;
+        }
         // First, so that the journal still leads from this state to the other one.
         if self.record()?.as_ref() != old {
             self.save(old)?;
@@ -233,16 +271,25 @@ impl Disk<'_> {
         Ok(())
     }
 
-    fn save(&self, record: Option<&Record>) -> Result<()> {
+    pub fn save(&self, record: Option<&Record>) -> Result<()> {
         match record {
             Some(record) => self.store(RECORD, record),
             None => self.forget(RECORD),
         }
     }
 
-    /// Change every item, and write the record. Returns what is attached now.
-    fn go(&self, way: Way<'_>) -> Result<Option<Record>> {
-        let leftover = self.converge(way)?;
+    /// Change every item, and write the record. Returns what is attached now, and the files whose
+    /// original is out of date.
+    fn go(&self, way: Way<'_>) -> Result<(Option<Record>, BTreeSet<String>)> {
+        let mut leftover = self.converge(way)?;
+        if self.home.is_careful {
+            // A harness that runs can have written its old copy back since.
+            let again = Way {
+                is_strict: false,
+                ..way
+            };
+            self.merge_configs(again, &mut leftover)?;
+        }
         let mut attached = way.to.cloned();
         let mut kept = self.remove_directories(way)?;
         self.home.sync()?;
@@ -256,31 +303,40 @@ impl Disk<'_> {
                 });
                 now.entries.extend(config.entries);
             }
+            if let Some(set) = &mut record.set {
+                set.originals
+                    .retain(|path, _| !leftover.outdated.contains(path));
+            }
         } else if !leftover.is_empty() {
             return Err(failure("somebody has changed an item of the Library"));
         }
         self.save(attached.as_ref())?;
-        Ok(attached)
+        Ok((attached, leftover.outdated))
     }
 
     fn converge(&self, way: Way<'_>) -> Result<Leftover> {
         let mut leftover = Leftover::default();
         if let Some(to) = way.to {
             for (path, file) in &to.files {
-                self.write_file(path, file, to, way)?;
+                at(path, self.write_file(path, file, to, way))?;
             }
         }
-        let records = || way.from.into_iter().chain(way.to);
-        let configs: BTreeSet<_> = records().flat_map(|record| record.configs.keys()).collect();
-        for path in configs {
-            self.merge_config(path, way, &mut leftover)?;
-        }
+        self.merge_configs(way, &mut leftover)?;
         for (path, file) in way.from.iter().flat_map(|from| &from.files) {
             if way.to.is_none_or(|to| !to.files.contains_key(path)) {
-                self.remove_file(path, file, way, &mut leftover)?;
+                at(path, self.remove_file(path, file, way, &mut leftover))?;
             }
         }
         Ok(leftover)
+    }
+
+    fn merge_configs(&self, way: Way<'_>, leftover: &mut Leftover) -> Result<()> {
+        let records = way.from.into_iter().chain(way.to);
+        let configs: BTreeSet<_> = records.flat_map(|record| record.configs.keys()).collect();
+        for path in configs {
+            at(path, self.merge_config(path, way, leftover))?;
+        }
+        Ok(())
     }
 
     /// Whether a file is as it was when the change began.
@@ -343,13 +399,26 @@ impl Disk<'_> {
             seen: way.seen.entries.get(path),
         };
         for _ in 0..LIBRARY_MERGE_ATTEMPTS_MAX {
-            let before = self.home.read(path, LIBRARY_CONFIG_BYTES_MAX)?;
+            let before = self.home.read_config(path)?;
             let bytes = match &before {
                 Found::File { bytes, .. } => Some(bytes.as_slice()),
                 Found::Absent => None,
                 Found::Large { .. } => return Err(blocked(path, LibraryCause::Size)),
                 Found::Refused(cause) => return Err(blocked(path, *cause)),
             };
+            match self.originals().whole(path, (way.from, way.to), bytes)? {
+                Whole::Done => return Ok(()),
+                Whole::Next(next) => {
+                    if self.write_config(path, &before, Some(&next))? {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                Whole::Outdated => {
+                    leftover.outdated.insert(path.to_owned());
+                }
+                Whole::Unknown => {}
+            }
             let merged = sides.merge(bytes).map_err(|cause| blocked(path, cause))?;
             if !merged.strange.is_empty() && way.is_strict {
                 return Err(disturbed());
@@ -375,6 +444,9 @@ impl Disk<'_> {
     }
 
     fn write_config(&self, path: &str, before: &Found, bytes: Option<&[u8]>) -> Result<bool> {
+        if self.home.is_careful && *before != Found::Absent {
+            return self.exchange_config(path, before, bytes);
+        }
         let (max, mode) = match before {
             Found::File { mode, .. } => (LIBRARY_CONFIG_BYTES_MAX, *mode),
             _ => (LIBRARY_CONFIG_BYTES_MAX, FILE_MODE),
@@ -384,6 +456,46 @@ impl Disk<'_> {
             None if *before == Found::Absent => Ok(true),
             None => self.home.remove(path, (before, max)),
         }
+    }
+
+    /// Exchange a configuration file with the new one, or take it away, and keep what another
+    /// program writes at the same moment. Returns whether nobody did.
+    fn exchange_config(&self, path: &str, before: &Found, new: Option<&[u8]>) -> Result<bool> {
+        let Found::File { bytes: old, .. } = before else {
+            return Ok(false);
+        };
+        self.settle_exchange()?;
+        if let Some(new) = new {
+            if !self.home.prepare(path, new)? {
+                return Ok(false);
+            }
+        }
+        let exchange = Exchange {
+            path: path.to_owned(),
+            from: digest(old),
+            to: new.map(digest),
+        };
+        self.store(EXCHANGE, &exchange)?;
+        self.home.exchange(path, new, before)
+    }
+
+    /// End an exchange that was stopped or has failed.
+    fn settle_exchange(&self) -> Result<()> {
+        let Some(exchange) = self.load::<Exchange>(EXCHANGE)? else {
+            return Ok(());
+        };
+        let is = |found: &Found, wanted: &Blake3Digest| match found {
+            Found::File { bytes, .. } => digest(bytes) == *wanted,
+            _ => false,
+        };
+        let is_to = |found: &Found| match &exchange.to {
+            Some(to) => is(found, to),
+            None => *found == Found::Absent,
+        };
+        let is_from = |found: &Found| is(found, &exchange.from);
+        self.home.settle(&exchange.path, &is_from, &is_to)?;
+        self.home.sync()?;
+        self.forget(EXCHANGE)
     }
 
     /// Remove directories that Kleya created, if they are empty and not needed. Returns the rest.
@@ -409,7 +521,7 @@ impl Disk<'_> {
 fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     let bytes = serde_json::to_vec(value).map_err(|_| failure("a record cannot be written"))?;
     if bytes.len() > LIBRARY_RECORD_BYTES_MAX {
-        return Err(invalid("the Library needs too large a record on the Node"));
+        return Err(invalid("the Library needs too large a record"));
     }
     Ok(bytes)
 }
@@ -420,6 +532,17 @@ fn disturbed() -> Error {
 
 fn blocked(path: &str, cause: LibraryCause) -> Error {
     failure(&format!("{path} {}", cause.reason()))
+}
+
+/// Say at which file the system refused something. An error of Kleya names what it is about.
+fn at<T>(path: &str, result: Result<T>) -> Result<T> {
+    result.map_err(|error| match error {
+        Error::Io(error) if error.get_ref().is_none() => {
+            let text = format!("{path}: {error}");
+            Error::Io(std::io::Error::new(error.kind(), text))
+        }
+        other => other,
+    })
 }
 
 /// The words of an error without its category.
@@ -434,6 +557,15 @@ fn reason(error: &Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_error_of_the_system_gets_the_name_of_its_file() {
+        let system = Error::Io(std::io::Error::from_raw_os_error(13));
+        let text = at::<()>("a/b", Err(system)).unwrap_err().to_string();
+        assert!(text.contains("a/b: "), "{text}");
+        let own = at::<()>("a/b", Err(failure("mine"))).unwrap_err();
+        assert_eq!(own.to_string(), failure("mine").to_string());
+    }
 
     #[test]
     fn the_size_of_a_record_is_bounded() {

@@ -21,7 +21,10 @@ pub fn private_dir(dir: &Path) -> Result<()> {
         || meta.mode() & 0o077 != 0
         || meta.uid() != rustix::process::geteuid().as_raw()
     {
-        return Err(failure("expected a private Kleya state directory"));
+        return Err(failure(&format!(
+            "{} must be a directory of your own user with mode 0700, and no symlink",
+            dir.display()
+        )));
     }
     Ok(())
 }
