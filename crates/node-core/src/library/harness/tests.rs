@@ -756,6 +756,90 @@ fn the_machine_of_the_operator_gets_the_chosen_harnesses_without_credentials() {
     }
 }
 
+/// `kleya` starts these with their secret.
+fn started() -> Receivers {
+    let names = ["issues", "deploy-api"].map(|name| LibraryServerName::new(name).unwrap());
+    Receivers {
+        kleya: "/opt/bin/kleya".to_owned(),
+        set: "user".to_owned(),
+        started: names.into(),
+        ..Receivers::default()
+    }
+}
+
+#[test]
+fn a_harness_starts_kleya_in_place_of_a_server_with_a_secret() {
+    let library = everything();
+    let paths = NodePaths::new("/home/dev", "/home/dev/.config/kleya/in-use/user").unwrap();
+    for harness in HarnessId::ALL {
+        let user = render_here(&library, &paths, &[harness], &started()).unwrap();
+        let project = render_project(&library, &paths, &[harness], &started()).unwrap();
+        for text in [format!("{user:?}"), format!("{project:?}")] {
+            let text = text.replace('\\', "");
+            for name in ["issues", "deploy-api"] {
+                assert!(text.contains(name), "{harness}: {name}");
+            }
+            assert_eq!(
+                text.matches("/opt/bin/kleya").count(),
+                2,
+                "{harness}: {text}"
+            );
+            assert_eq!(text.matches("start-server").count(), 2, "{harness}: {text}");
+            // Neither the command, nor its variables, nor the names of the secrets.
+            for part in [
+                "issues-mcp",
+                "LOG_LEVEL",
+                "ISSUES_TOKEN",
+                "github",
+                "KLEYA_MCP_",
+            ] {
+                assert!(!text.contains(part), "{harness}: {part}");
+            }
+        }
+    }
+    let relative = Receivers {
+        kleya: "kleya".to_owned(),
+        ..started()
+    };
+    assert!(render_here(&library, &paths, &HarnessId::ALL, &relative).is_err());
+}
+
+#[test]
+fn a_program_with_secrets_is_the_one_of_the_library() {
+    let library = everything();
+    let paths = NodePaths::new("/home/dev", "/state").unwrap();
+    let of = |name: &str| {
+        let name = LibraryServerName::new(name).unwrap();
+        program_of(&library, &name, &paths).unwrap()
+    };
+    let issues = of("issues").unwrap();
+    assert_eq!((issues.command.as_str(), issues.args.len()), ("npx", 3));
+    assert_eq!(
+        issues.env,
+        BTreeMap::from([("LOG_LEVEL".into(), "warn".into())])
+    );
+    assert_eq!(issues.directory, None);
+    let [secret] = &issues.secrets[..] else {
+        panic!("{issues:?}");
+    };
+    assert_eq!(
+        (secret.name.as_str(), secret.secret.as_str()),
+        ("ISSUES_TOKEN", "github")
+    );
+    assert_eq!(secret.variable.as_str(), "KLEYA_MCP_ISSUES__ISSUES_TOKEN");
+
+    let contents = format!("/state/library/{}/plugins/deploy", library.digest());
+    let plugin = of("deploy-api").unwrap();
+    assert_eq!(plugin.command, format!("{contents}/bin/serve"));
+    assert_eq!(plugin.directory.unwrap(), "/state/library/data/deploy/work");
+    assert_eq!(of("deploy-log").unwrap().directory.unwrap(), contents);
+    assert_eq!(
+        of("notes").unwrap().directory.unwrap(),
+        "/home/dev/my notes"
+    );
+    assert_eq!((of("docs"), of("absent")), (None, None));
+}
+
 #[test]
 fn a_variable_moves_exactly_the_paths_below_its_directory() {
     for (path, moved) in [

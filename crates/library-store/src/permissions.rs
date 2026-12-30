@@ -257,20 +257,18 @@ pub fn allowed_start(
     })
 }
 
-/// The state directory of the set `set`.
+/// The state directory of the set `set`, which is there.
 fn state_of(all: &Path, set: &str) -> Result<PathBuf> {
-    if set == USER_SET {
-        return Ok(all.join(USER_SET));
-    }
-    let is_id = set.len() == SET_ID_DIGITS
-        && set
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
-    if !is_id {
+    let is_digit = |byte: u8| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
+    let parents: &[PathBuf] = if set == USER_SET {
+        &[all.to_path_buf()]
+    } else if set.len() == SET_ID_DIGITS && set.bytes().all(is_digit) {
+        &["projects", "run"].map(|kind| all.join(kind))
+    } else {
         return Err(invalid("this is no name of a set"));
-    }
-    for kind in ["projects", "run"] {
-        let state = all.join(kind).join(set);
+    };
+    for parent in parents {
+        let state = parent.join(set);
         if state.try_exists()? {
             return Ok(state);
         }

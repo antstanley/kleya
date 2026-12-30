@@ -42,6 +42,21 @@ python3 tools/library-harness-check/check.py \
 
 The servers get literals only, because `run` leaves out one that needs a credential, which is a point too. `keeps its files without kleya` kills `kleya` beside the harness: the harness must keep the lock of its files until it ends. This point fails if a new version of a harness closes what it inherits. `opencode-2` must be refused. Record the results in the [change](../../.specs/changes/2026-12-27-library_use.md#what-was-measured).
 
+## Check secrets on this machine
+
+`credentials.py` stores a secret in a home directory of its own and starts each harness three times: with a Library for the user, with one for a project, and with `kleya library run`. It answers the questions of `kleya` on a terminal, so nobody has to sit there. It takes `claude-code`, `codex` and `opencode-1`, needs no login, and runs only on Linux:
+
+```sh
+cargo build -p kleya-cli
+python3 tools/library-harness-check/credentials.py \
+  --kleya "${CARGO_TARGET_DIR:-target}/debug/kleya" \
+  --path "$(dirname "$(command -v node)")" \
+  --work "$CHECK/credentials" \
+  claude-code="$(command -v claude)" codex="$(command -v codex)"
+```
+
+The project has a program with the name of the server, also in `node_modules/.bin`, which stands first in `PATH`. It must not be started. At the end the script looks for the secret in every file and in the arguments of every process. Record the results in the [specification](../../.specs/cli/specs/04-local-library.md#check-with-real-harnesses).
+
 ## Pinned versions
 
 The adapters follow these versions. Check the digest before you start a program.
@@ -130,6 +145,7 @@ Every point must be `ok`: `omp read mcp://` lists the resources of all servers, 
 | `check.py` | Writes the Library, prepares one home directory for each harness, starts it and compares |
 | `kiro.py` | The points that only Kiro CLI has, and its sessions over ACP |
 | `one_process.py` | The points of `--run` |
+| `credentials.py` | Secrets for servers on this machine, with a script of its own |
 | `test_check.py` | Tests of the script itself with a stand-in for Kiro. Run `python3 tools/library-harness-check/test_check.py` after a change to it. CI does not |
 | `server.py` | MCP server over stdio and Streamable HTTP that records how it is started and called |
 | [`attach_library.rs`](../../crates/kleya-cli/examples/attach_library.rs) | Attaches a Library to a home directory with the store that `kleya-noded` uses, or removes it |
