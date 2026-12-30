@@ -59,6 +59,7 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 - [Serve OMP and Kiro from a Library, and complete Antigravity](changes/2026-12-27-library_harnesses.md)
 - [Use a Library on the operator's own machine and in one project](changes/2026-12-27-library_use.md)
 - [Notice hosts of a Space with an older Kleya, and keep them from harming the others](changes/2026-12-30-space_versions.md)
+- [Update all of Kleya on a Node with one command](changes/2026-12-30-node_update_all.md)
 
 ### Merged
 
