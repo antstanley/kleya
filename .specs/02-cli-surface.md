@@ -115,7 +115,7 @@ kleya completions <shell>
   kleya node apply HANDLE FILE [--preset NAME[=VARIABLE]]...
   kleya space creds sync NAME --preset NAME[=VARIABLE]... [--ttl-hours HOURS] [--persist-s3] [--node HANDLE]
   ```
-- `kleya library` checks a [Library](changes/2026-12-26-node_library.md#specsnodesspecs06-librarymd-add-new-page) of skills, MCP servers and plugins, uses it [on this machine](cli/specs/04-local-library.md), attaches it to paired Nodes, compares and removes it. See [Library](cli/specs/01-command-tree.md#library).
+- `kleya library` checks a [Library](changes/2026-12-26-node_library.md#specsnodesspecs06-librarymd-add-new-page) of skills, MCP servers and plugins, uses it [on this machine](cli/specs/04-local-library.md) or in one project, attaches it to paired Nodes, compares and removes it. See [Library](cli/specs/01-command-tree.md#library).
 - `kleya launch` attaches the Library of `--library`, or else `default_library`. `--no-library` attaches none. See [Library of a launch](06-launch-and-connect.md#library-of-a-launch).
 
 ### `kleya update` (alias `upgrade`)
@@ -173,7 +173,7 @@ SIGINT does not interrupt the local step of `kleya node revoke`. During the noti
 
 SIGINT during `kleya library attach` or `detach` ends the wait and exits `130`. No further Node is changed, and a Node that has received the whole request completes it. The same holds while `kleya launch` attaches a Library. stderr then names the commands that go on.
 
-SIGINT during `kleya library use` changes nothing if no file was written yet. Otherwise the change is completed first. Both exit `130`.
+SIGINT during `kleya library use` changes nothing if no file was written yet, and ends the search of a history. Otherwise the change is completed first. Both exit `130`.
 
 SIGINT at the first question of `kleya terminate` declines it (`10`). At the second question, or while the Spaces unmount, it ends the command with `130` and the Node is not terminated.
 

@@ -967,8 +967,9 @@ An invalid Library exits `2` and names the first rule that it breaks. A file tha
 ### `kleya library use`
 
 ```text
-kleya library use <LIBRARY> [--harness NAME]... [--follow-links] [--dry-run] [--force] [--json]
-kleya library use --none [--dry-run] [--force] [--json]
+kleya library use <LIBRARY> [--project[=DIR]] [--harness NAME]... [--follow-links]
+                  [--dry-run] [--force] [--json]
+kleya library use --none [--project[=DIR]] [--dry-run] [--force] [--json]
 ```
 
 [Gives a Library to the coding harnesses on this machine](library.md#use-it-on-this-machine), in place of the one in use. `--none` removes it and brings back what was there before. Needs no Node, starts no daemon and ignores `default_library`.
@@ -976,18 +977,19 @@ kleya library use --none [--dry-run] [--force] [--json]
 | Option | Effect |
 |---|---|
 | `--none` | Remove the Library in use. Without one, this is a success |
+| `--project[=DIR]` | Only for the [project](library.md#use-it-in-one-project) that `DIR` is in. Default: the current directory. Not with `--follow-links` |
 | `--harness <NAME>` | Only for this harness of the Library: `antigravity`, `claude-code`, `codex`, `grok`, `kiro`, `omp` or `opencode`. Repeat it for more. Default: all |
 | `--follow-links` | Write through your own symlinks, for example from `~/.codex` into a repository. Needed once for each link |
 | `--dry-run` | Print what would change, and change nothing |
 | `--force` | Also overwrite or remove what was changed since Kleya wrote it. Never replaces what Kleya did not write |
 
-The rows are those of `attach`, with `this machine` in place of the Node.
+The rows are those of `attach`, with `this machine` or the root of the project in place of the Node.
 
 | Exit | Meaning |
 |---|---|
 | `0` | Done, or a `--dry-run` without a conflict |
 | `1` | The Library is in use, but a program is missing, or a server that needs a credential was left out |
-| `2` | The Library is not valid, or something is [in the way](troubleshooting.md#kleya-library-use-is-refused-exit-2). Nothing was changed |
+| `2` | The Library is not valid, or something is [in the way](troubleshooting.md#kleya-library-use-is-refused-exit-2). With `--project`, also if the directory cannot be a project or its history cannot be searched. Nothing was changed |
 | `74` | Another command is changing the Library, or a write failed and the earlier state is back |
 | `130` | Interrupted. Before the first write nothing was changed, and after it the change was completed |
 
@@ -1025,9 +1027,9 @@ If Nodes end differently, the first of `74`, `2` and `1` is the exit code.
 kleya library status [<LIBRARY>] [--here] [--node HANDLE...] [--json]
 ```
 
-Shows this machine and every paired Node, or with `--here` only this machine, or with `--node` only the named Nodes, as `current`, `outdated`, `drifted`, `unknown`, `none` or `unreachable`, with the rows of `attach` for what is wrong. See the [Library Guide](library.md#status). Exits `0` if all are `current` with nothing missing, `74` if one is `unreachable`, and otherwise `1`. A Node without a Library counts only if you name it, and this machine only with `--here`. Without a paired Node, no daemon is started.
+Shows this machine, the project of the current directory if it has a Library, and every paired Node, or with `--here` only this machine and all its projects, or with `--node` only the named Nodes, as `current`, `outdated`, `drifted`, `unknown`, `none` or `unreachable`, with the rows of `attach` for what is wrong. See the [Library Guide](library.md#status). Exits `0` if all are `current` with nothing missing, `74` if one is `unreachable`, and otherwise `1`. A Node without a Library counts only if you name it, and this machine only with `--here`. Without a paired Node, no daemon is started.
 
-`--json` of `use`, `attach`, `detach` and `status` emits items with `place` (`machine` or `node`), `node` (null for this machine), `path` (the home directory of this machine, null for a Node), `state` (null for a change that was not made), `report` (null if there is none) and `reason`.
+`--json` of `use`, `attach`, `detach` and `status` emits items with `place` (`machine`, `project` or `node`), `node` (null except for a Node), `path` (the home directory of this machine or the root of the project, null for a Node), `state` (null for a change that was not made), `report` (null if there is none) and `reason`.
 
 ---
 

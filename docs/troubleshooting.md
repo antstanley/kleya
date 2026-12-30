@@ -946,13 +946,25 @@ Nothing was changed on this machine. Each `conflict` row names the item and the 
 
 `modified` and `missing` rows are items of Kleya that somebody has changed. Save what you need, and repeat the command with `--force`.
 
+With `--project`, there are more reasons:
+
+- **`exists already and was not written by Kleya`:** The project has this file, and Kleya never changes one there. Leave out its harness: name the others with `--harness`. If the project is a copy of one with a Library, the files can be from Kleya, and stderr says so. Delete them.
+- **`is or was in the repository of the project`:** A commit has a file in this place, perhaps on another branch or an old one. Kleya would hide or replace it. Name the other harnesses with `--harness`, or rename the skill in the Library.
+- **`is hidden by a skill of the user with the same name`:** Claude Code would use your own skill. Rename one of the two, or leave out `claude-code`.
+- **`the history of the repository ... cannot be searched`:** The message ends with the reason. A clone that was made with `--filter=tree:0` lacks what Kleya has to look at: run `git fetch --refetch --filter=blob:none`, or make a full clone. `takes longer than 60 seconds` means that the repository is too large.
+- **`is a repository of its own, such as a submodule`:** Kleya would have to put files into another repository, for example a submodule at `.agents`. Name the harnesses that do not use this directory with `--harness`. If the submodule is not checked out, the message is `is or was in the repository of the project`.
+- **`git is needed` or `jj is needed`:** The project is a repository, and the program is not in your `PATH`.
+- **`is your home directory or above it`,** **`is in the Space`** and **`is in the local copy`:** This directory cannot be a project. Go to another one, or name it with `--project=DIR`.
+
+If it exits `74` with `another program has added ... to the repository meanwhile`, a program such as `jj` has recorded a file while Kleya wrote it. The files are gone again. Do what the message says, and repeat your command. `jj` also keeps the files in its history of operations, and `use` refuses them as long as they are there. The two commands in the message delete that history, so you cannot `jj undo` anything from before. Your commits stay.
+
 If a command exits `74` with `another program is changing a Library in this home directory`, nothing was changed. Wait for the other `kleya` and repeat it. If the reason is `the file system of the home directory has no locks`, Kleya cannot work there, because two commands at once could damage your settings.
 
 If the reason is `... must be a directory of your own user with mode 0700`, somebody has changed the directory in which Kleya keeps its record. Look at who owns it, and take the rights of others away with `chmod 700`.
 
 ## The record of `kleya library use` cannot be read (exit `74`)
 
-`kleya library use` keeps a record of what it wrote in `~/.config/kleya/in-use/user/`. If that record is damaged, Kleya changes nothing, because it no longer knows which entries are yours. If a newer `kleya` wrote it, use that version again. Otherwise clean up by hand:
+`kleya library use` keeps a record of what it wrote in `~/.config/kleya/in-use/user/`, and for a project in `~/.config/kleya/in-use/projects/`. If that record is damaged, Kleya changes nothing, because it no longer knows which entries are yours. If a newer `kleya` wrote it, use that version again. Otherwise clean up by hand:
 
 1. End your harnesses, and copy `~/.config/kleya/in-use/` to a safe place. It can hold secrets from your settings.
 2. Each file in its `originals/` is a configuration file as it was before the first `use`. The names say nothing, so look inside. If you changed nothing since, copy it back over the file of the harness. Otherwise remove the servers of the Library from that file.

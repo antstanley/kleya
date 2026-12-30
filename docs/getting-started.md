@@ -293,7 +293,7 @@ kleya library attach team --node dev     # for the agents on the Node
 kleya library status
 ```
 
-Kleya writes the server into the settings of Claude Code, Codex, OpenCode, Grok Build, Antigravity CLI, Kiro CLI and OMP, and leaves your own settings there alone. Restart an agent that is already running. `kleya library use --none` brings back what you had on this machine.
+Kleya writes the server into the settings of Claude Code, Codex, OpenCode, Grok Build, Antigravity CLI, Kiro CLI and OMP, and leaves your own settings there alone. Restart an agent that is already running. `kleya library use --none` brings back what you had on this machine. With `--project`, only the project that you are in gets the Library.
 
 The [Library Guide](library.md) shows how to add skills, plugins and credentials.
 

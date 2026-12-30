@@ -262,10 +262,10 @@ pub enum LibraryCommand {
         /// Library to compare with. Default: the one that was used here, and for a Node the one
         /// here that has the name the Node reports
         library: Option<String>,
-        /// Only this machine. Asks no Node and starts no daemon
+        /// Only this machine, with every project. Asks no Node and starts no daemon
         #[arg(long, conflicts_with = "nodes")]
         here: bool,
-        /// Only this Node, repeatable. Default: this machine and every paired Node
+        /// Only this Node, repeatable. Default: this machine, the project here and every paired Node
         #[arg(long = "node", value_name = "HANDLE")]
         nodes: Vec<String>,
         /// Print a versioned JSON envelope instead of text
@@ -283,6 +283,10 @@ pub struct LibraryUseArgs {
     /// Remove the Library in use and bring back what was there before
     #[arg(long)]
     pub none: bool,
+    /// For one project only: the one that DIR is in. Default: the current directory
+    #[arg(long, value_name = "DIR", num_args = 0..=1, require_equals = true)]
+    #[arg(default_missing_value = ".", conflicts_with = "follow_links")]
+    pub project: Option<PathBuf>,
     /// Only for this harness of the Library, repeatable. Default: all of them
     #[arg(long = "harness", value_name = "NAME", conflicts_with = "none", value_parser = harness)]
     pub harnesses: Vec<HarnessId>,

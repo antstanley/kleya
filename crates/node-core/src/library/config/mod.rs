@@ -248,6 +248,19 @@ impl<'a> ConfigFile<'a> {
     }
 }
 
+/// Names of the servers in the table at `keys` of a file that is only read, whatever its layout.
+///
+/// # Errors
+///
+/// Returns [`LibraryCause::Syntax`] if the file cannot be parsed or has duplicate keys.
+pub fn server_names(bytes: &[u8], format: ConfigFormat, keys: &[&str]) -> Edited<BTreeSet<String>> {
+    let text = std::str::from_utf8(bytes).map_err(|_| LibraryCause::Syntax)?;
+    let text = text.strip_prefix(BYTE_ORDER_MARK).unwrap_or(text);
+    let value = parse(text, format)?.value()?;
+    let table = table_at(&value, keys).into_iter();
+    Ok(table.flat_map(|table| table.keys().cloned()).collect())
+}
+
 /// Whether every JSON parser takes the file: it has neither a comment nor a trailing comma nor a
 /// byte order mark. A file without a value is a new one.
 #[must_use]
