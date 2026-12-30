@@ -71,7 +71,7 @@ A record can hold an error of any length and content, so `<why>`, `<stage>` and 
 - one that has ended, or is larger than `RUN_CREDENTIALS_BYTES_MAX`
 - one under an identifier that waits already, and one more than `RUN_CREDENTIALS_MAX`
 
-A request takes its packet when `Start` arrives, after the checks for replay and readiness, so a repeated operation ID takes nothing. The packet is then gone, whatever becomes of the program. If there is none under the identifier, the request fails with `credentials of this run are gone` once its streams are open, and starts nothing. A packet that no request has named after `RUN_CREDENTIALS_SECONDS` is wiped.
+A request takes its packet when `Start` arrives, after the checks for replay and readiness, so a repeated operation ID takes nothing. The packet is then gone, whatever becomes of the program. If there is none under the identifier, the request fails with `credentials of this run are gone` once its streams are open, and starts nothing. A packet that no request has named after `RUN_CREDENTIALS_SECONDS` is wiped. The allocator of `kleya-noded` wipes all memory of its heap when it is freed, so the copies that it makes to read a packet or to start a program are wiped too.
 
 `library-credentials` stores the values for the MCP servers of the attached [Library](../../changes/2026-12-26-node_library.md#specsnodesspecs06-librarymd-add-new-page) and replaces all earlier ones. `kleya-noded` refuses:
 

@@ -147,7 +147,7 @@ If stdin or stderr is not a terminal and an approval does not cover every secret
 
 `kleya launch` delivers to the job and to the shell separately, with steps 2 to 4 for each, and gets the values anew for each. If a session of another program or an approval has ended by then, the session with the Node cannot be opened, or a delivery fails, the job or shell and everything after it is left out. The Node keeps running, and stderr has the commands that do the rest. `kleya-noded` wipes a packet that no request has named within `RUN_CREDENTIALS_SECONDS`, and holds at most `RUN_CREDENTIALS_MAX`. A packet of a run is at most `RUN_CREDENTIALS_BYTES_MAX`, less than the 48 KiB of others, because it has to fit one IPC frame after base64. A packet that is too many, too large, expired or under an identifier in use is refused.
 
-**What a variable does not protect.** The program and everything that it starts inherit the values. Every other program of the same user on the Node can read them from the running process. It lasts as long as the last of these processes, also after the session has ended. A program can print or store them, and files in the directory where it runs can make it send them elsewhere: an `.npmrc` in a repository decides which registry gets the token of `npm`. Kleya cannot take them back, also not with `kleya node revoke`. Kleya itself never puts a value into the arguments of a program, a log, an error message, the output of `status`, a shell profile or any file on a Node. `kleya` overwrites its packet when it is sent, and `kleya-noded` when the program, or the last step of a job, has the values. Other copies are not overwritten: those in the frames that pass through `kleya` and `kleyad` on both machines, and those that `kleya-noded` makes to read a packet and to start a program. They can stay in freed memory of these processes until it is used again. On Linux no other program of the user can read that of `kleyad` and `kleya-noded` (see **Core dumps** above).
+**What a variable does not protect.** The program and everything that it starts inherit the values. Every other program of the same user on the Node can read them from the running process. It lasts as long as the last of these processes, also after the session has ended. A program can print or store them, and files in the directory where it runs can make it send them elsewhere: an `.npmrc` in a repository decides which registry gets the token of `npm`. Kleya cannot take them back, also not with `kleya node revoke`. Kleya itself never puts a value into the arguments of a program, a log, an error message, the output of `status`, a shell profile or any file on a Node. `kleya` overwrites its packet when it is sent, and `kleya-noded` when the program, or the last step of a job, has the values. The heap of `kleya-noded` is wiped wherever it is freed, so this covers the copies that it makes to read a packet and to start a program too. Other copies are not overwritten: those in the frames that pass through `kleya` and `kleyad` on both machines, and in `kleya-noded` what is left on a stack, or for a moment in the new process before it becomes the program. They can stay in memory of these processes until it is used again. On Linux no other program of the user can read that of `kleyad` and `kleya-noded` (see **Core dumps** above). The kernel has the environment of the program for as long as this runs.
 
 ## Approval in advance
 
@@ -242,7 +242,29 @@ The last column of a delivery to one command is `one program`, also for a job or
 
 `kleya library creds revoke --node HANDLE` wipes them earlier. Programs that run keep what they got. `kleya node revoke` does not wipe them, and afterwards this host cannot do it either.
 
-A daemon outlives the harness or shell in which somebody runs `kleya`. If `kleya` starts `kleyad` or `kleya-spaced`, it therefore leaves every `KLEYA_MCP_` variable out of their environment.
+No daemon that `kleya` starts gets a `KLEYA_MCP_` variable (see [Environment of a daemon](#environment-of-a-daemon)).
+
+## Environment of a daemon
+
+A daemon outlives the shell, script or harness in which somebody runs `kleya`, and also the end of a secret that this program has from `--preset`. So `kleya` starts `kleyad` and `kleya-spaced serve` with an empty environment and only these of its own variables:
+
+| Variables | What needs them |
+|---|---|
+| `HOME`, `USER`, `LOGNAME`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_RUNTIME_DIR`, `XDG_STATE_HOME`, `TMPDIR` | State, sockets, caches, the settings of `jj`, the files of the AWS login, and the program of a `credential_process` |
+| `PATH` | `git`, `jj`, `sudo` and `mount` on Linux, and a `credential_process`. The daemon [cleans it](core/specs/04-supervision-and-updates.md#programs-that-a-daemon-starts-by-name) |
+| `DBUS_SESSION_BUS_ADDRESS` | `systemctl --user` of `kleyad`, and a `credential_process` that asks a key store |
+| `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, also in lower case, `SSL_CERT_FILE`, `SSL_CERT_DIR` | Relays, the bucket and downloads |
+| `LANG`, and all that begin with `LC_` | Text of the programs that a daemon starts |
+| `RUST_LOG`, `MALLOC_ARENA_MAX`, `KLEYA_ALLOW_REVISION_MISMATCH` | How the daemon runs |
+| `KLEYA_AWS_ENDPOINT_URL` | `kleya-node-aws`, which `kleyad` starts for [`enrollment-seal`](nodes/specs/05-compute-provider-plugins.md#wire-protocol-node-providerv1) |
+| All that begin with `AWS_`, without those whose names have `KEY`, `PASSWORD`, `SECRET` or `TOKEN` in them | The AWS SDK in `kleya-spaced` and in `kleya-node-aws`. It gets new settings with new versions, so this is no list of names |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and its other name `SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_CONTAINER_AUTHORIZATION_TOKEN`, `AWS_WEB_IDENTITY_TOKEN_FILE` | The login of the AWS SDK. `AWS_BEARER_TOKEN_BEDROCK`, for example, is not in the list |
+
+- **Credentials of AWS are passed on, also those from `--preset aws`.** `kleya-spaced` reaches the bucket with them. Without them it would say that it has no login, or silently use another one, such as that of the instance. Those of the preset are always temporary, so AWS ends them, whoever still has them. The error of the store then says that they come from the environment in which `kleya-spaced` was started, and what to do.
+- **A `credential_process` that needs another variable**, such as an address of a vault, gives no credentials. The error of the store names the profile and says that a daemon runs it without most variables of the shell.
+- **`kleya-spaced worker`** gets the whole environment of `kleya`. It ends with the command.
+- **On a Node**, systemd starts all daemons, each with the few variables of its unit. `kleya` in a program there can still start a `kleya-spaced` for a Space that is mounted by hand, by the same rule.
+- **A restart keeps the environment.** `kleyad` replaces itself in an update by `exec`, with the environment that it was started with. A daemon that an earlier `kleya` has started therefore keeps what it got until it is stopped.
 
 ## Limits and exit codes of stored secrets
 

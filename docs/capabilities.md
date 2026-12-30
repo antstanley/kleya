@@ -241,6 +241,7 @@ A plugin is a program in [`bin_dir`](#trusted-bin_dir-security-policy) that does
 
 - **Protocol:** `node-provider/v1`, line-delimited UTF-8 JSON on stdin/stdout (`<= 65_536` bytes per line).
 - **Name rule:** `kleya-node-<provider>` where `<provider>` matches `^[a-z][a-z0-9-]{0,31}$`.
+- **Environment:** a plugin has the variables of your shell, except for `enrollment-seal`. `kleyad` asks for that one, and has only [some of them](configuration.md#what-the-daemons-get).
 - **Methods:** `describe-provider`, `setup-plan`, `setup-step`, `enrollment-preflight`, `launch`, `wait-running`, `list`, `describe`, `find-by-nonce`, `terminate`, `enrollment-seal`, and `cancel` (on `SIGINT`, `kleya` sends `cancel` and waits up to 2 seconds before closing stdin).
 - **Full wire contract & error codes:** See [Nodes Guide — Building a custom compute provider plugin](nodes.md#building-a-custom-compute-provider-plugin-node-providerv1) and [`crates/kleya-node-aws/`](../crates/kleya-node-aws/).
 

@@ -32,6 +32,21 @@ A restart, and the two steps of enabling or disabling a unit together, are limit
 
 ---
 
+### Programs that a daemon starts by name
+
+`kleyad`, `kleya-noded` and `kleya-spaced` run for a long time with the `PATH` of whoever has started them. `npm run` and `direnv` put directories of a project there, and everybody who can push to the project decides what is in them.
+
+**`PATH`.** When `serve` begins, a daemon leaves in its `PATH` only absolute directories that are there and that count. It looks at the first `SEARCH_PATH_DIRS_MAX` (256), all at once, and leaves out one that has not answered after `SEARCH_PATH_LOOK_MILLIS` (1,000), such as one on a mount whose server is gone. If none is left, it takes `/usr/bin:/bin:/usr/sbin:/sbin`. This also decides what a library starts, such as the `sh` with which the AWS SDK runs a `credential_process`.
+
+**What counts.** A directory, or a program in it, counts if both of these hold:
+
+- **Nobody but the user and root can replace it**, by the rules for [`bin_dir`](03-capability-bus-ipc.md). A program may be a link. It is followed at most `PROGRAM_LINKS_MAX` (8) times, and the same holds for the directory of each link and for the file. Two groups may write: on macOS `admin`, because Homebrew lets it write to its directories and its members can become root, and elsewhere the group of the user alone, which has the name of the user and no other member.
+- **It is in no project.** A directory is in one if it is below a `node_modules`, or if it or one above it has `.git`, `.jj`, `.hg`, `.envrc`, `package.json` or `repo/.git`, the last of which is the root of a Space. These are never taken for a project: the home directory, a hidden directory directly in it, such as `~/.asdf`, and `/`, `/usr`, `/usr/local`, `/opt/homebrew` and `/home/linuxbrew/.linuxbrew`. Only the path itself is judged, and not where a link leads: a `~/.local/bin` that is a link into a repository of dotfiles is the choice of the user.
+
+`kleya-spaced` looks up `git` and `jj` by these rules each time that it needs one, and [passes over the Space itself](../../spaces/specs/02-namespace-and-vcs.md) as well. If none counts, the error names the first one that was passed over and why, as in `/home/me/site/node_modules/.bin/git is not used, because it is in the project /home/me/site`.
+
+---
+
 ## Atomic updates and capability push (`kleya/core/1`)
 
 - **Receiving a pushed binary.** `CoreFrame::InstallCore` and `CoreFrame::InstallCapability` share one receiver. It takes the next unidirectional stream of the session within `BINARY_PUSH_ACCEPT_SECONDS_MAX` (30), then reads exactly `size` bytes (1 to `CAPABILITY_BINARY_BYTES_MAX`, 268,435,456) and the end of the stream within `BINARY_PUSH_BODY_SECONDS_MAX` (900). It writes 64 KiB at a time to an owner-only file beside the destination and hashes as it writes. The controller reads its file in the same steps, so apart from the connection's flow-control windows neither end needs memory for a whole binary. The directory must pass the trusted `bin_dir` check. The `BLAKE3` digest is compared before the file is run or renamed. An operation that is not done when its limit is reached has failed. A body that is short, long, late or has another digest is deleted, changes nothing and is answered with `CoreFrame::Error`.

@@ -249,3 +249,23 @@ New rules take effect on a host the next time you mount or attach the Space ther
 | `DBUS_SESSION_BUS_ADDRESS` | `kleyad`, `kleya` | Passed to `systemctl --user` supervision and Linux keyring helpers |
 | `TERM` | `kleya connect`, `node harness --pty` | Forwarded as the remote PTY `TERM` value |
 | `USER` | `kleya-noded` | Default username in remote process environments (fallback `ec2-user`) |
+
+### What the daemons get
+
+`kleya` starts `kleyad` and `kleya-spaced` for you, and they go on running after your shell is closed. So they do not get a secret that you happen to have in a variable, such as `NPM_TOKEN` or `GH_TOKEN`. They get only these variables:
+
+| Variables | What for |
+|---|---|
+| `HOME`, `USER`, `LOGNAME`, `TMPDIR`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_RUNTIME_DIR`, `XDG_STATE_HOME` | Your files, settings and logins |
+| `PATH` | To find `git` and `jj`. Directories of a project, and those that other users can write to, [are left out](troubleshooting.md#git-is-not-used-or-git-is-not-installed) |
+| `DBUS_SESSION_BUS_ADDRESS` | Services and key stores on Linux |
+| `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, also in lower case, `SSL_CERT_FILE`, `SSL_CERT_DIR` | The network |
+| `LANG`, and all that begin with `LC_` | Your language |
+| `RUST_LOG`, `MALLOC_ARENA_MAX`, `KLEYA_ALLOW_REVISION_MISMATCH`, `KLEYA_AWS_ENDPOINT_URL` | Settings of the daemons |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_CONTAINER_AUTHORIZATION_TOKEN`, `AWS_WEB_IDENTITY_TOKEN_FILE` | Your login at AWS, for the bucket of a Space |
+| All others that begin with `AWS_`, such as `AWS_PROFILE`, unless the name has `KEY`, `PASSWORD`, `SECRET` or `TOKEN` in it | Settings for AWS |
+
+- **To change one**, end the daemon and start it again: `kleya daemon stop` for `kleyad`, and `kleya space unmount <SPACE>` and `kleya space mount <SPACE>` for a Space.
+- **After an update to this version**, do the same once. A daemon that an earlier version started keeps all variables that it got.
+- **Does your AWS profile have a `credential_process`?** The program gets only the variables above. If it needs another one, [give it the value in another way](troubleshooting.md#nothing-complete-from-its-bucket-since-).
+- **On a Node**, the system starts the daemons, and they get nothing from your shell.

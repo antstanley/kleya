@@ -524,7 +524,7 @@ A program that had a file of the Space open may get `Stale file handle`, or hang
 
 `kleya status` says this about a Space that has not heard from its bucket for five minutes or longer. Until that is over, edits stay on this host, and nothing arrives from other hosts. `kleya space status` can show `state=clean` meanwhile, because there is nothing to store.
 
-- **On your own machine**, the usual cause is a login that has expired. The line then says `the AWS login has expired` and names the command that renews it, for example `aws sso login --sso-session corp`. `kleya-spaced` tries again by itself within a minute. `there are no AWS credentials` means that nobody has logged in, or that `kleya-spaced` was started without the `AWS_PROFILE` that you use. `the clock of this host is wrong` means that its time is too far from that of the bucket. Set the clock; no login helps.
+- **On your own machine**, the usual cause is a login that has expired. The line then says `the AWS login has expired` and names the command that renews it, for example `aws sso login --sso-session corp`. `kleya-spaced` tries again by itself within a minute. `there are no AWS credentials` means that nobody has logged in, or that `kleya-spaced` was started without the `AWS_PROFILE` that you use. `the clock of this host is wrong` means that its time is too far from that of the bucket. Set the clock; no login helps. `check the credential_process of the AWS profile ...` means that the program in this profile gave no login. What it said follows. `kleya-spaced` runs it with only [some of your variables](configuration.md#what-the-daemons-get). If it needs another one, have it read the value from a file of yours, or name a script as `credential_process` that sets the variable and then runs the program. After a change, wait a minute.
 - **Otherwise** check the network, and whether the bucket and its access keys still exist.
 - **On a Node**, its network may be gone, or its credentials have expired. Run `kleya space attach <NAME> --node <HANDLE>` again, with the `--ws` or `--shared-write` that it had.
 - **If the error is not about the network or the login**, the bucket may be reached all the same. A host whose access is limited to workspaces is also named here if it cannot apply what another host has contributed. The error says why, for example a lock file that Git has left, or `large objects are still being fetched`, which ends by itself.
@@ -677,13 +677,23 @@ kleya space ws attach work agent-1 --from rescued
 - **Other branches** come over in the same way, each with its name in place of `rescued`.
 - Delete `~/agent-1-old` once you have everything. It also has the files that Git ignores.
 
+### `.../git is not used`, or `git is not installed`
+
+`kleya-spaced` runs `git` and `jj` by itself, for as long as the Space is mounted. So it passes over a program that somebody else could have put there. If none is left, work with commits does not reach other hosts, and `last_error` in the `shared` line of `kleya space status <SPACE>` says why:
+
+- **`it is in the project <directory>`:** you have mounted the Space from `npm run`, or with `direnv`, and the `PATH` had a directory of that project. Everybody who can push to the project could replace the program. Install `git` for your user or for the machine, for example with your package manager. Then unmount the Space and mount it again.
+- **`other users can change it or a directory it is in`:** if you trust the program, take the right away, for example with `chmod go-w ~/.local/bin ~/.local/bin/git`. Then unmount the Space and mount it again. A directory that Homebrew has made on a Mac is fine as it is.
+- **`git is not installed`:** there is none in the `PATH` with which the Space was mounted.
+
+A `git` from your system, Homebrew, mise or nix, or in `~/.local/bin`, is used as before. A directory counts as part of a project if it is below `node_modules`, or if it or a directory above it has `.git`, `.jj`, `.hg`, `.envrc` or `package.json`. Your home directory and hidden directories in it, such as `~/.asdf`, never do.
+
 ### `jj may hide commits`, or files disappeared after a `jj` command
 
 `kleya-spaced` sets `git.abandon-unreachable-commits = false` in each `jj` repository of a Space. Without that, `jj` prints `Abandoned <n> commits that are no longer reachable` when a branch is gone, and removes the files of these commits. If `last_error` in the `shared` line of `kleya space status <SPACE>` says `jj may hide commits in ws/<ws>`, the setting is missing there. The reason follows:
 
 - **`Permission denied` or `Read-only file system`:** `kleya-spaced` cannot write to `~/.config/jj/`, or to `$XDG_CONFIG_HOME/jj/`. Correct the permissions.
 - **`jj is not installed`:** `kleya-spaced` looks on its own `PATH`, but not in the Space itself, and in `~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. Install `jj` in one of them. If nobody uses `jj` on this host, you can ignore the line.
-- **`<path>/jj is not used`:** other users can write to the program, to its directory, or to one that a link on the way is in, so one of them could have put it there. If you trust it, take the right away, for example with `chmod go-w ~/.local/bin ~/.local/bin/jj`. The next flush looks again. A directory that Homebrew has made on a Mac is fine as it is.
+- **`<path>/jj is not used`:** other users can change the program, or it is in a project. [The same rules](#git-is-not-used-or-git-is-not-installed) hold as for `git`.
 - **`Configuration cannot be parsed`:** correct the file that the message names.
 - **`jj has not answered within 5 seconds`:** the host is busy, or your home directory is slow. If the line stays, run `jj config list --repo` in the workspace to see what `jj` waits for.
 
