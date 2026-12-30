@@ -61,7 +61,7 @@ Send them to node 'dev' (i-0123456789abcdef0) for one program? [y/N]
 - **You have to agree at a terminal**, once for each command, whatever the number of stored secrets, or [in advance](#approving-secrets-in-advance). Otherwise nothing is sent, and the exit code is `10`. A session preset such as `github` has a question of its own.
 - **`kleya launch` asks first.** If you decline or a secret is missing, nothing is launched. If a session or an approval ends before the Node is ready, the job and the shell are left out, the Node keeps running, and stderr has the commands to go on.
 - **Your secret wins** over a variable of the same name in the machine settings, the job or the credentials of a Space. If it is a login of an agent, the other logins are removed. Start files of a shell on the Node, such as `~/.zshrc`, can still replace it.
-- **A Node with another version of Kleya gets nothing** (exit `74`). Run `kleya node update dev`. With `--space`, the Node also needs a `kleya` of this version, and an older one has to be launched again.
+- **A Node with another version of Kleya gets nothing** (exit `74`). Run `kleya node update dev`. With `--space`, the Node also needs a `kleya` of this version, which it [fetches itself](getting-started.md#6-update-kleya).
 
 ### What a Node can do with a secret
 
