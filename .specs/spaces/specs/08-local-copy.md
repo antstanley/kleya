@@ -133,7 +133,7 @@ A file is read if its inode number, size, mode, modification time or **change ti
 
 ### From the disk to the store
 
-What a pass finds goes into the store as if a client of the mount had changed it: under the same checks, with the same edit marks and names, and with the state of the file on the disk in the same transaction. A crash therefore never leaves a file that counts as stored although its content is not. A file that is read again and has the same content is no edit, and only its noted state changes.
+What a pass finds goes into the store as if a client of the mount had changed it: under the same checks, with the same edit marks and names, and with the state of the file on the disk in the same transaction. A crash therefore never leaves a file that counts as stored although its content is not. A file that is read again and has the same content is no edit, and only its noted state changes. If the store cannot read its own version of a file, the one on the disk replaces it. If the daemon has no file descriptor or memory left for the comparison, nothing is known, so the pass fails and the next one tries again.
 
 The transaction is durable a moment later and not at once, as for a client that has not asked for `fsync`. A power failure can undo the latest ones, content and noted states together, and the next pass finds the changes again. So the store is synced before a file is deleted from the disk because the store has it.
 
