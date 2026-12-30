@@ -17,7 +17,7 @@ pub use store::{SecretInfo, SecretStore};
 pub use value::{Salt, SecretFingerprint, SecretValue};
 
 #[cfg(test)]
-pub(crate) use store::tests as store_tests;
+pub(crate) use {keychain::tests::Fake as KeychainFake, store::tests as store_tests};
 
 use crate::{
     bus::resolve_bin_dir,

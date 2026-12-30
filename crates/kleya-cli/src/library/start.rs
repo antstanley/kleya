@@ -63,7 +63,7 @@ fn prepare(set: &str, server: &str) -> Result<Command> {
         let value = if start.from_environment {
             from_environment(one)?
         } else {
-            stored(&one.secret)?
+            stored(&SecretStore::open_default()?, &one.secret)?
         };
         command.env(&one.name, value.as_str());
     }
@@ -82,8 +82,7 @@ fn from_environment(one: &ProgramSecret) -> Result<Zeroizing<String>> {
     })
 }
 
-fn stored(name: &SecretName) -> Result<Zeroizing<String>> {
-    let store = SecretStore::open_default()?;
+fn stored(store: &SecretStore, name: &SecretName) -> Result<Zeroizing<String>> {
     let info = store
         .info(name)?
         .ok_or_else(|| invalid(format!("{name} is not stored on this machine any more")))?;
@@ -155,6 +154,26 @@ fn find(program: &Program, search_path: &OsStr) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::creds::{
+        store_tests::{name, value, variable},
+        KeychainFake,
+    };
+
+    #[test]
+    fn a_keychain_that_would_ask_gives_nothing_and_does_not_ask() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = KeychainFake::default();
+        let store = SecretStore::at(tmp.path().join("creds"), Some(Box::new(fake.clone())));
+        let refused = stored(&store, &name("docs")).unwrap_err();
+        assert!(matches!(refused, Error::ConfigInvalid { .. }), "{refused}");
+        let (variable, value) = (variable("DOCS_TOKEN"), value("marker-value-0815"));
+        store.store(&name("docs"), variable, value, 7).unwrap();
+        let given = stored(&store, &name("docs")).unwrap();
+        assert_eq!(given.as_str(), "marker-value-0815");
+        *fake.asks.borrow_mut() = true;
+        let refused = stored(&store, &name("docs")).unwrap_err();
+        assert!(matches!(refused, Error::UserAborted), "{refused}");
+    }
 
     #[test]
     fn a_server_gets_nothing_that_a_project_has_set_through_npm() {

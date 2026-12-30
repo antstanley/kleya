@@ -1024,6 +1024,27 @@ Nothing was started. If the reason is about the Library itself, see [`kleya libr
 - **`nobody can tell whether it has a server of the same name`:** The file or variable that is named cannot be read. Repair it.
 - **`is no program in PATH`:** Install the harness, or write its path. Kleya skips relative directories in `PATH`.
 
+## A server on this machine does not get its credential
+
+**`kleya library use` leaves the server out** and exits `1`. stderr has the reason:
+
+- **It is not stored:** Store it with the command in the message, and run `use` again.
+- **`a harness would have to keep the value of ... for a header`:** `use` gives secrets only to servers with a `command`. Start `claude` or `opencode` 1 with [`kleya library run`](library.md#credentials-on-this-machine).
+- **Another source comes first:** A preset such as `github`, a plugin or a line in `[credentials]` supplies this name anew each time, and that needs you. Use `kleya library run`, or store the secret under another name.
+
+**`use` or `run` exits `10`.** You did not allow it, or there is no terminal. Only a person at a terminal can. No option does, and an approval for Nodes does not count here.
+
+**`use` exits `74` with `nobody was asked whether the server ... may get a secret`.** Another command changed the Library while you were asked. Repeat your command.
+
+**The harness says that the server did not start.** Run `kleya library status --here`, which names the reason:
+
+- **`macOS has to ask whether this version of kleya may read ...`:** This can happen after an update. Run `kleya library status --here` in a terminal window on the Mac, and allow it.
+- **`is not stored on this machine any more`:** Store it again under the same name. You need no `use` for that.
+- **`missing-command`:** If it names a server that you have allowed, `kleya` may have moved. Run `kleya library use` again with the same Library.
+- **`drifted`:** Files of the Library were changed. Run `kleya library use` with `--force`.
+
+**The server starts, but does not find your project, or a program.** A server with a secret starts in an empty directory. Give it the project with an argument or a `cwd`, if it does not ask the harness. Its `PATH` lacks relative entries and `node_modules/.bin`, so install the program elsewhere.
+
 ## The record of `kleya library use` cannot be read (exit `74`)
 
 `kleya library use` keeps a record of what it wrote in `~/.config/kleya/in-use/user/`, and for a project in `~/.config/kleya/in-use/projects/`. If that record is damaged, Kleya changes nothing, because it no longer knows which entries are yours. If a newer `kleya` wrote it, use that version again. Otherwise clean up by hand:

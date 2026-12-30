@@ -1,5 +1,10 @@
 //! Secrets for the MCP servers on this machine: the question of `kleya library use`, what
 //! `start-server` gives to whom, and `kleya library run`. The value must be nowhere else.
+//!
+//! Not on macOS, for the reason that `creds.rs` has: these tests store secrets, and there they
+//! would do so in the Keychain of whoever runs them.
+
+#![cfg(not(target_os = "macos"))]
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 mod asked;
