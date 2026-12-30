@@ -78,7 +78,7 @@ async fn a_node_measures_itself_and_counts_its_programs() {
     wait_for_sessions(&host, 0).await;
     // One that cannot be started, and a job, are no sessions.
     host.run(&["/none/program"]).await;
-    let job = host.apply(&[&["/bin/true"]], None).await;
+    let job = host.apply(&[&["/bin/sh", "-c", "exit 0"]], None).await;
     assert_eq!(job, NodeFrame::finished(0));
     assert_eq!(health(&host).await.sessions, Some(0));
 }
