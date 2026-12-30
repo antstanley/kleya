@@ -4,7 +4,8 @@
 //! itself, and [`with_shim_command`] adds the name of this command.
 
 use super::{
-    ask_local_space, map_space_ipc_error, parse_space_name, parse_ws_name, read_bounded_file,
+    ask_local_space, builds, map_space_ipc_error, parse_space_name, parse_ws_name,
+    read_bounded_file,
 };
 use crate::{clap_args::SignCommitArgs, output};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -98,7 +99,8 @@ async fn sign(args: &SignCommitArgs, cancel: &CancellationToken) -> Result<i32> 
         },
         payload_b64: B64.encode(&payload),
     };
-    match ask_local_space(&space, &request, cancel).await? {
+    let answer = ask_local_space(&space, &request, cancel).await;
+    match builds::explained_answer(&space, None, answer, cancel).await? {
         SpaceIpcResponse::CommitSigned { sshsig_pem, .. } => {
             match signature_file {
                 Some(path) => fs::write(path, &sshsig_pem)?,

@@ -53,6 +53,7 @@
 | `INIT_RECORDS_READ_MAX` | `8` | Records under each of `roots/`, `leases/` and `peers/` that `init` opens to find out whether a prefix without a manifest is of its Space |
 | `EXEC_LEASE_POLL_SECONDS` | `2` | Interval at which `kleya space exec` checks its workspace |
 | `EXEC_STUCK_LOOK_SECONDS` | `10` | Interval at which it looks for a [build that waits for itself](09-host-files.md#a-build-that-waits-for-itself) |
+| `REVISION_ASKED_SECONDS` | `2` | Limit on asking `kleyad` for the build of a `kleya-spaced` after a [failed request](06-ipc-and-daemon.md#kleya-space-command-mapping) (`kleya-cli`) |
 | `EXEC_STOP_GRACE_SECONDS` | `10` | Time between `SIGTERM` and `SIGKILL` for the child of a paused or fenced workspace |
 | `EXEC_JJ_TIMEOUT_SECONDS` | `5` | Longest wait of `kleya space exec` for an answer of `jj` about its version or paths |
 | `CONTRIBUTION_PASS_GAP` | `1 s` | Least time between two such looks, however many peers announce one (`space-daemon`) |

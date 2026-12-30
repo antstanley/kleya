@@ -209,7 +209,9 @@ The value contains a control character or a bidirectional control, and `kleya` s
 
 If the text came from a Node, treat it as a warning sign. `kleyad` and `kleya-noded` remove control characters from their messages, so look at what else that Node does before you trust it.
 
-An `invalid NodeFrame`, `CoreFrame` or `SpaceIpcResponse` (exit `74`) means that the other side broke the protocol. The message names it: update the local binary with `kleya update`, or a Node with [`kleya node update`](nodes.md#updating-revoking-and-terminating-nodes). If a current Node still sends one, do not trust it.
+An `invalid SpaceIpcResponse` (exit `74`) means that `kleya` cannot read what the `kleya-spaced` of a Space has sent. If the two are of [different builds](#kleya-spaced-of-space--is-of-build--exit-74), the message says so instead.
+
+An `invalid NodeFrame` or `CoreFrame` (exit `74`) means that the other side broke the protocol. The message names it: update the local binary with `kleya update`, or a Node with [`kleya node update`](nodes.md#updating-revoking-and-terminating-nodes). If a current Node still sends one, do not trust it.
 
 An `invalid NodeProviderResponse` comes from the provider plugin on your own host, such as `kleya-node-aws`. It is probably newer than your `kleya`, which then cannot read all of its answers. Run `kleya update`, which brings both to one version. Until then `kleya list` and `kleya terminate` can fail although the Nodes run.
 
@@ -933,6 +935,15 @@ Your edits are not yet safely in the bucket. They are kept on this host. In a mo
 ### `the kleya-spaced that serves space '...' is older than this kleya`
 
 `kleya update` replaced `kleya` while the Space was mounted, and the mount keeps the `kleya-spaced` that it was started with. `kleya space exec` needs both of the same release. End the programs that use the mount, run `kleya space unmount <NAME>`, and mount the Space again with the same `--mountpoint`.
+
+### `kleya-spaced of space '...' is of build ...` (exit `74`)
+
+`kleya` and the `kleya-spaced` of the Space are of different versions, and one of them does not know what the other has sent. Most often you have run `kleya update` while the Space was mounted: the mount goes on with the program that it was started with. Most commands work all the same, and only this one does not. Your edits are safe.
+
+- **On your machine,** end the programs that use the mount, run `kleya space unmount <NAME>`, and mount the Space again with the options that you used before.
+- **For a Node,** run the three commands of the message on your machine. They send the new program to the Node, unmount the Space there and attach it again. The new attach replaces the last grant, so repeat each `--ws`, or `--shared-write`. The program has to be built for the Node, so the first command fails from a Mac to a Node with Linux. [Launch such a Node again](getting-started.md#6-update-kleya) instead.
+- **If the message says that what was asked may have been done,** look before you repeat the command, for example with `kleya space status <NAME>`.
+- **If it still fails after a new mount,** your `kleya` is the older one. Run `kleya update`.
 
 ### `the local store at '...' cannot be used`
 

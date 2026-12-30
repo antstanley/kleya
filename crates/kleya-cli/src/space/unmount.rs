@@ -1,10 +1,10 @@
 //! `kleya space unmount`, and what an unmounted Space has left on its host.
 
 use super::{
-    ask_local_space, confirm_on_terminal,
+    ask_local_space, builds, confirm_on_terminal,
     host_files::left_note,
     local_copy::left_copy,
-    map_space_ipc_error,
+    map_space_err, map_space_ipc_error,
     place::{explain, hint_counting, may_have_store, missing_place},
     refused, send_local_space_ipc,
     start::start_local_space,
@@ -237,7 +237,9 @@ pub(crate) async fn unmount_at(
         offline: false,
     };
     let request = options.request(false);
-    let answer = unless_interrupted(ask_space(socket, &request), goes_on(space), cancel).await?;
+    let answer = unless_interrupted(ask_space(socket, &request), goes_on(space), cancel).await;
+    let name = SpaceName::new(space).map_err(map_space_err)?;
+    let answer = builds::explained_answer(&name, None, answer, cancel).await?;
     let kept = read_answer(space, answer)?;
     hint_kept(space, kept.as_ref());
     Ok(())

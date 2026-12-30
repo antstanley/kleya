@@ -8,8 +8,8 @@ use crate::interrupt::in_thread;
 use crate::{
     bindings::{read_bounded_file, read_private_secret_file},
     bus::{
-        ask_space, invalid_reply, is_invalid_reply, resolve_bin_dir, resolve_runtime_paths,
-        KleyadBus,
+        ask_space, invalid_reply, is_invalid_reply, name_of_node, resolve_bin_dir,
+        resolve_runtime_paths, KleyadBus, NODE_SPACED, SPACE_REPLY,
     },
     caller::Kleya,
     cap::{map_core_error, REMOTE_FAILURE, REMOTE_KLEYAD},
@@ -62,6 +62,7 @@ use zeroize::Zeroizing;
 mod access;
 mod artifact;
 mod author;
+mod builds;
 mod checkout;
 mod creds;
 pub(crate) mod enter;
@@ -127,6 +128,8 @@ pub async fn run_space(
         action,
         SpaceCommand::Creds { .. } | SpaceCommand::Attach { .. }
     );
+    // What a Node has not understood is explained where the Node is asked.
+    let asks_here = !action.is_for_node();
     let mut ran = Box::pin(run_command(action, cfg, cancel)).await;
     if !is_declined {
         let what = space.as_ref().map_or_else(
@@ -135,10 +138,17 @@ pub async fn run_space(
         );
         ran = ran.map_err(|err| told_apart(err, &what, cancel));
     }
-    if let (Err(err), Some(space)) = (&ran, space) {
-        silence::hint_after(&space, err, cancel).await;
+    match (ran, space) {
+        (Err(err), Some(space)) => {
+            silence::hint_after(&space, &err, cancel).await;
+            Err(if asks_here {
+                builds::explained(&space, err, cancel).await
+            } else {
+                err
+            })
+        }
+        (ran, _) => ran,
     }
-    ran
 }
 
 #[allow(clippy::too_many_lines)]
@@ -984,7 +994,7 @@ fn check_can_copy(
             format!("`{Kleya} update` and `{Kleya} space unmount {space}`")
         }
         AttachHost::Node(binding) => {
-            format!("`{Kleya} node update {}`", shell_word(&binding.host_id))
+            builds::replacement_on_node(space, &name_of_node(&binding.host_id))
         }
     };
     Err(Error::ConfigInvalid {
@@ -1015,16 +1025,22 @@ fn build_attach_grant_request(
     enrolled: SpaceIpcResponse,
     options: &AttachOptions,
 ) -> Result<(SpaceGrant, SpaceIpcRequest)> {
-    let SpaceIpcResponse::EnrollInfo {
-        endpoint_id,
-        member_public_key,
-        mlkem768_encaps_key_b64,
-        ..
-    } = enrolled
-    else {
-        return Err(Error::Io(io::Error::other(
-            "expected EnrollInfo response from kleya-spaced",
-        )));
+    let (endpoint_id, member_public_key, mlkem768_encaps_key_b64) = match enrolled {
+        SpaceIpcResponse::EnrollInfo {
+            endpoint_id,
+            member_public_key,
+            mlkem768_encaps_key_b64,
+            ..
+        } => (endpoint_id, member_public_key, mlkem768_encaps_key_b64),
+        SpaceIpcResponse::Error { code, reason } => {
+            let space = owner.config.space_name.as_str();
+            return Err(map_space_ipc_error(code, space, None, reason));
+        }
+        _ => {
+            return Err(Error::Io(io::Error::other(
+                "expected EnrollInfo response from kleya-spaced",
+            )))
+        }
     };
     let now = now_unix()?;
     let ttl_secs = options
@@ -1138,11 +1154,16 @@ pub(crate) async fn unmount_remote_space(
     })
 }
 
+/// What is said of an answer that breaks the protocol.
+const UNREADABLE: &str = "the answer cannot be read";
+
 /// What a Node said to a request for one of its Spaces.
 #[derive(Debug, Clone, PartialEq)]
 enum NodeAnswer {
     /// The Space itself answered.
     Space(Box<SpaceIpcResponse>),
+    /// The Space has answered with something that this `kleya` does not know.
+    Unreadable,
     /// The Node does not run this Space.
     NotAttached,
     Failed {
@@ -1184,14 +1205,14 @@ fn read_node_answer(frame: CoreFrame) -> NodeAnswer {
     let reason = match frame {
         CoreFrame::CapabilityControlReply { payload_b64 } => match read_space_reply(&payload_b64) {
             Ok(answer) => return NodeAnswer::Space(Box::new(answer)),
-            Err(_) => "the answer cannot be read".to_owned(),
+            Err(_) => return NodeAnswer::Unreadable,
         },
         CoreFrame::Error {
             code: CoreErrorCode::NotFound,
             ..
         } => return NodeAnswer::NotAttached,
         CoreFrame::Error { reason, .. } => reason,
-        _ => "the answer cannot be read".to_owned(),
+        _ => UNREADABLE.to_owned(),
     };
     NodeAnswer::Failed {
         reason,
@@ -1231,8 +1252,9 @@ fn read_unmount_answer(space: &SpaceName, answer: NodeAnswer) -> RemoteUnmount {
                 }
             }
             SpaceIpcResponse::Error { reason, .. } => reason,
-            _ => "the answer cannot be read".to_owned(),
+            _ => UNREADABLE.to_owned(),
         },
+        NodeAnswer::Unreadable => UNREADABLE.to_owned(),
         NodeAnswer::NotAttached => return RemoteUnmount::NotAttached,
         NodeAnswer::Failed { reason, reachable } => {
             return RemoteUnmount::Unconfirmed { reason, reachable };
@@ -1246,7 +1268,7 @@ fn read_unmount_answer(space: &SpaceName, answer: NodeAnswer) -> RemoteUnmount {
 
 /// Decode and validate the reply of a Space on a Node.
 pub(crate) fn read_space_reply(payload_b64: &str) -> Result<SpaceIpcResponse> {
-    let invalid = || invalid_reply("the Node's kleya-spaced", "SpaceIpcResponse");
+    let invalid = || invalid_reply(NODE_SPACED, SPACE_REPLY);
     let raw = B64.decode(payload_b64).map_err(|_| invalid())?;
     let reply: SpaceIpcResponse = serde_json::from_slice(&raw).map_err(|_| invalid())?;
     reply.validate().map_err(|_| invalid())?;
@@ -1446,7 +1468,13 @@ async fn send_remote_space_ipc(
         payload_b64: B64.encode(payload),
     };
     match ask_node(cfg, binding, frame, cancel).await? {
-        CoreFrame::CapabilityControlReply { payload_b64 } => read_space_reply(&payload_b64),
+        CoreFrame::CapabilityControlReply { payload_b64 } => {
+            let (space, answer) = (
+                parse_space_name(space_name)?,
+                read_space_reply(&payload_b64),
+            );
+            builds::explained_answer(&space, Some(binding), answer, cancel).await
+        }
         CoreFrame::Error { code, reason } => Err(map_core_error(code, &reason)),
         _ => Err(Error::Io(io::Error::other(
             "unexpected CoreFrame reply to CapabilityControl",
