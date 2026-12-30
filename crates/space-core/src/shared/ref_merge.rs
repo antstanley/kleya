@@ -1228,6 +1228,7 @@ mod tests {
             let to: Vec<_> = new.changes.iter().map(|change| &change.to).collect();
             assert_eq!(to, [&Some(RefValue::Oid(oid(1)))], "{access}");
             assert!(!new.publishes());
+            assert!(new.agreed.is_empty(), "it is not here before it is applied");
 
             // Deleted in the store, as a host of an earlier version does.
             let there = Case::new(&[(mark, 1)], &[(mark, 1)], &[]);
@@ -1246,6 +1247,8 @@ mod tests {
             assert!(deleted.stored.is_empty(), "{other}");
             let deleted = Case::new(&[(other, 1)], &[(other, 1)], &[]).merged();
             assert_eq!(deleted.changes.len(), 1, "{other}");
+            // Without its base it would look like a new one until the deletion is applied.
+            assert!(deleted.agreed.is_empty(), "{other}");
         }
     }
 
