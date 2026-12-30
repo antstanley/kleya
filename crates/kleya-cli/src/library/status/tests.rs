@@ -294,3 +294,29 @@ fn a_reason_is_bounded_and_visible() {
         assert_eq!(text.chars().count(), shown);
     }
 }
+
+#[test]
+fn a_node_without_credentials_gets_the_command_that_sends_them() {
+    use LibraryOutcome::{Changed, Planned, Refused, Status, Unchanged};
+    let ours = library("team");
+    let variable = LibraryVariable::new("KLEYA_MCP_DOCS__AUTHORIZATION").unwrap();
+    for (outcome, when) in [
+        (Changed, Some("to send them")),
+        (Unchanged, Some("to send them")),
+        (Planned, Some("once the Library is attached")),
+        (Refused, None),
+        (Status, None),
+    ] {
+        let mut report = report(outcome, Some(&ours));
+        assert_eq!(advice_on_credentials(&report, "dev", "team"), None);
+        report.credentials_needed.push(variable.clone());
+        let advice = advice_on_credentials(&report, "dev box", "-odd/a b");
+        let expected = when.map(|when| {
+            format!(
+                "servers of node 'dev box' start without 1 credential; {when}, run: kleya library \
+                 creds sync './-odd/a b' --node 'dev box'"
+            )
+        });
+        assert_eq!(advice, expected);
+    }
+}

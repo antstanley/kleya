@@ -11,7 +11,7 @@ mod store;
 mod value;
 
 pub use approvals::{SecretApproval, Standing};
-pub use deliveries::{Deliveries, SecretDelivery};
+pub use deliveries::{DeliveredAs, Deliveries, SecretDelivery};
 pub use keychain::Keychain;
 pub use store::{SecretInfo, SecretStore};
 pub use value::{Salt, SecretFingerprint, SecretValue};
@@ -431,7 +431,7 @@ mod tests {
             node: "dev".into(),
             host_id: "box".into(),
             name: name("npm"),
-            variable: store_tests::variable("NPM_TOKEN"),
+            variable: DeliveredAs::Secret(store_tests::variable("NPM_TOKEN")),
             fingerprint: SecretFingerprint::try_from("0".repeat(16)).unwrap(),
             approved: false,
             copy_until: None,

@@ -1,5 +1,7 @@
 //! `kleya library attach`, `detach` and `status` over a real `kleyad` and `kleya-noded`.
 
+pub mod credentials;
+
 use super::{kleya_bin, save_paired_binding, UPDATED_NODE};
 use nix::{
     sys::signal::{kill, Signal},

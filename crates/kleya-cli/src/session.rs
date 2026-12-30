@@ -8,15 +8,23 @@ mod consent;
 mod delivery;
 mod plan;
 mod providers;
+mod servers;
 mod stores;
 mod tool;
 
 pub use consent::{AtTerminal, Consent};
-pub(crate) use delivery::{check_fits, prepare_to_send, say_how_to_go_on, ForRun, Named};
+pub(crate) use delivery::{
+    ask_noded, check_fits, check_takes_secrets, prepare_to_send, say_how_to_go_on, ForRun, Named,
+};
 pub use kleya_core::secrets::SessionPacket;
-pub use plan::{Authorized, Consented, Plan, Purpose, Receiver, Sources, StoredUse, Terms};
+pub use plan::{
+    Authorized, Consented, Outgoing, Plan, Purpose, Receiver, Sources, StoredUse, Terms,
+};
+pub use servers::Need;
+pub(crate) use servers::{needs_of, ForServers, Taken};
 
 use kleya_core::{
+    limits::SECRET_COPY_HOURS_MAX,
     secrets::{SecretVariable, AGENT_VARIABLES},
     Error, Result,
 };
@@ -68,6 +76,16 @@ fn invalid(reason: &str) -> Error {
 
 fn io(reason: &str) -> Error {
     Error::Io(std::io::Error::other(reason.to_owned()))
+}
+
+/// Refuse a life of the copy that is outside the range.
+pub(crate) fn check_ttl(hours: Option<u64>) -> Result<()> {
+    if hours.is_some_and(|hours| !(1..=SECRET_COPY_HOURS_MAX).contains(&hours)) {
+        return Err(invalid(&format!(
+            "--ttl-hours takes 1 to {SECRET_COPY_HOURS_MAX} hours"
+        )));
+    }
+    Ok(())
 }
 
 /// Variables that a grant of `preset` can have. `None` if its name is not a preset, and its one
