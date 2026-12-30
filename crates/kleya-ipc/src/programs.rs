@@ -19,15 +19,6 @@ const LOOK_LIMIT: Duration = Duration::from_millis(SEARCH_PATH_LOOK_MILLIS);
 const _: () = assert!(0 < SEARCH_PATH_LOOK_MILLIS && SEARCH_PATH_LOOK_MILLIS < 5_000);
 const _: () = assert!(SEARCH_PATH_DIRS_MAX > 0 && PROGRAM_LINKS_MAX > 0);
 
-/// Where users have programs, below their home directory or not. A service manager starts a daemon
-/// without most of these in its `PATH`.
-const USUAL_DIRS: [&str; 5] = [
-    ".local/bin",
-    ".cargo/bin",
-    "/opt/homebrew/bin",
-    "/usr/local/bin",
-    "/usr/bin",
-];
 /// The `PATH` of a daemon that was started without a directory that counts.
 const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 /// What the root of a project has, or that of a Space.
@@ -168,20 +159,21 @@ fn judge_dir(dir: &Path, place: &ProgramPlace) -> Option<Result<(), Refusal>> {
     })
 }
 
-/// The program `name` in the `PATH` of this process, or else where users usually have programs.
+/// The program `name` in the `PATH` of this process, or else in one of the `usual` directories,
+/// which are relative to the home directory of the user or absolute.
 ///
 /// This may wait for a disk, or for a mount that this process serves.
 ///
 /// # Errors
 ///
 /// Returns why there is none that counts.
-pub fn find_program(name: &str, place: &ProgramPlace) -> Result<PathBuf, NotUsed> {
+pub fn find_program(name: &str, usual: &[&str], place: &ProgramPlace) -> Result<PathBuf, NotUsed> {
     assert!(!name.is_empty() && !name.contains('/'));
     let path = std::env::var_os("PATH").unwrap_or_default();
     let on_path = std::env::split_paths(&path).filter(|dir| dir.is_absolute());
     let home = place.home.as_deref().unwrap_or(Path::new("/nonexistent"));
     // This leaves an absolute directory as it is.
-    let usual = USUAL_DIRS.iter().map(|dir| home.join(dir));
+    let usual = usual.iter().map(|dir| home.join(dir));
     let mut refused = None;
     for dir in on_path.chain(usual) {
         let program = dir.join(name);

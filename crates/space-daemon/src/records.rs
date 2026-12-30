@@ -130,7 +130,7 @@ pub fn split_signed_commit(raw: &[u8]) -> Result<(Vec<u8>, String)> {
 /// The `git` is one that counts at this `place`.
 pub async fn read_commit_object(place: &ProgramPlace, repo: &Path, rev: &str) -> Result<Vec<u8>> {
     validate_rev(rev)?;
-    let git = space_nfs::beside_tasks(|| find_program("git", place));
+    let git = space_nfs::beside_tasks(|| find_program("git", &[], place));
     let mut cmd = Command::new(git.map_err(std::io::Error::from)?);
     cmd.arg("-C")
         .arg(repo)

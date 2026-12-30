@@ -66,6 +66,14 @@ const SETTING_ATTEMPTS: usize = 2;
 /// Names under which the two programs are looked up.
 const GIT: &str = "git";
 const JJ: &str = "jj";
+/// Where users have `jj`, below their home directory or not. A service manager starts this daemon
+/// without these in its `PATH`. The `git` of the system is in every `PATH`.
+const JJ_DIRS: [&str; 4] = [
+    ".local/bin",
+    ".cargo/bin",
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+];
 
 /// Where the user who runs this daemon has the settings of programs.
 #[derive(Debug, Clone, Default)]
@@ -260,7 +268,7 @@ fn plain_command(program: impl AsRef<OsStr>) -> Command {
 
 /// The `jj` to use at this `place`. The error says why there is none.
 fn find_jj(place: &ProgramPlace) -> std::result::Result<PathBuf, String> {
-    beside_tasks(|| find_program(JJ, place)).map_err(|reason| reason.to_string())
+    beside_tasks(|| find_program(JJ, &JJ_DIRS, place)).map_err(|reason| reason.to_string())
 }
 
 /// The errors in what `jj` has printed, on one line and without the warnings before them.
@@ -277,7 +285,7 @@ fn errors_of(stderr: &str) -> String {
 
 /// The command `git`. Fails with the reason if there is none to use at this `place`.
 fn git_command(place: &ProgramPlace) -> Result<Command> {
-    let git = beside_tasks(|| find_program(GIT, place)).map_err(std::io::Error::from)?;
+    let git = beside_tasks(|| find_program(GIT, &[], place)).map_err(std::io::Error::from)?;
     let mut command = plain_command(git);
     command
         .args(["-c", "core.fsmonitor=false"])
@@ -1212,7 +1220,7 @@ mod tests {
 
     #[test]
     fn a_jj_that_does_not_count_is_not_run_and_the_reason_is_told() {
-        let elsewhere = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"];
+        let elsewhere = &JJ_DIRS[2..];
         if elsewhere.iter().any(|at| Path::new(at).join(JJ).exists()) {
             return;
         }

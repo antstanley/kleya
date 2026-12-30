@@ -21,7 +21,7 @@ fn mark(root: &Path, mark: &str) {
     fs::write(mark, "").unwrap();
 }
 
-/// A home directory in a temporary one. No directory of the system has the program `git-of-test`.
+/// A home directory in a temporary one.
 struct Home {
     _dir: tempfile::TempDir,
     at: PathBuf,
@@ -156,19 +156,13 @@ fn a_link_into_the_space_does_not_count() {
 
 #[test]
 fn the_path_comes_before_the_usual_places_and_a_refusal_is_told() {
-    if ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
-        .iter()
-        .any(|dir| Path::new(dir).join("git-of-test").exists())
-    {
-        return;
-    }
     let home = Home::new();
     let rename = |git: PathBuf| {
         let renamed = git.with_file_name("git-of-test");
         fs::rename(git, &renamed).unwrap();
         renamed
     };
-    let find = || find_program("git-of-test", &home.place);
+    let find = || find_program("git-of-test", &[".local/bin"], &home.place);
     let set = |dirs: &[&Path]| std::env::set_var("PATH", std::env::join_paths(dirs).unwrap());
     // Nextest runs each test in a process of its own.
     std::env::set_var("PATH", "");
@@ -221,9 +215,9 @@ fn a_daemon_keeps_only_directories_that_count_and_tells_what_it_left_out() {
     keep_own_search_path(home.place.home.clone());
     assert_eq!(std::env::var_os("PATH").unwrap(), dirs[2].as_os_str());
     // `git` is found where it counts, and then nobody is told of the others.
-    assert_eq!(find_program("git", &home.place), Ok(own));
+    assert_eq!(find_program("git", &[], &home.place), Ok(own));
     fs::rename(&project, project.with_file_name("git-of-test")).unwrap();
-    let refused = find_program("git-of-test", &home.place).unwrap_err();
+    let refused = find_program("git-of-test", &[], &home.place).unwrap_err();
     assert!(refused.to_string().contains("in the project"), "{refused}");
 }
 
