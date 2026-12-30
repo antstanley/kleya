@@ -220,10 +220,7 @@ async fn a_damaged_file_is_repaired_or_named(aws: &Aws, home: &Path, url: &str) 
     assert_eq!(StoreBarrier::named_in(&text), damaged, "{text}");
     let (path, words) = (path.display(), StoreBarrier::LoginDamaged);
     let help = "run `aws sso login --sso-session corp`";
-    assert_eq!(
-        text,
-        format!("storage adapter s3: {words}; {help}, which replaces {path}")
-    );
+    assert_eq!(text, format!("storage adapter s3: {words}: {path}; {help}"));
     log_in(home, CORP, "token-new", LONG);
 }
 

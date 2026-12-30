@@ -84,10 +84,7 @@ async fn a_damaged_login_is_repaired_or_named() {
     std::fs::write(file.path(), &WHOLE[..40]).unwrap();
     let error = ask("session").await.unwrap_err().to_string();
     let help = "run `aws sso login --sso-session corp`";
-    let named = format!(
-        "{DAMAGED}; {help}, which replaces {}",
-        file.path().display()
-    );
+    let named = format!("{DAMAGED}: {}; {help}", file.path().display());
     assert!(error.contains(&named), "{error}");
     assert!(!error.contains("example-token"), "{error}");
 

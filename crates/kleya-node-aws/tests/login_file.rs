@@ -107,8 +107,7 @@ async fn the_login_of_a_profile_is_repaired_or_named_as_damaged() {
     for profile in ["session", "role"] {
         let error = credentials(Some(profile)).await.unwrap_err();
         let path = file.path().display();
-        let named =
-            format!("{DAMAGED}; run `aws sso login --sso-session corp`, which replaces {path}");
+        let named = format!("{DAMAGED}: {path}; run `aws sso login --sso-session corp`");
         assert!(error.contains(&named), "{error}");
         assert!(!error.contains("example-token"), "{error}");
         assert_eq!(text(), cut);

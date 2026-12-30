@@ -444,7 +444,7 @@ fn of_the_reasons_of_a_provider_only_a_damaged_login_is_passed_on() {
         backend,
     };
     let said = |reason: &str| choice.diagnostic(invalid(reason)).to_string();
-    let damaged = format!("{DAMAGED}; run `aws sso login --sso-session corp`, which replaces /f");
+    let damaged = format!("{DAMAGED}: /f; run `aws sso login --sso-session corp`");
     assert!(said(&damaged).ends_with(&format!("aws via aws-sso: {damaged}")));
     for other in ["a secret", &format!("a secret, {DAMAGED}")] {
         assert!(!said(other).contains("a secret"), "{other}");

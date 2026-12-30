@@ -749,13 +749,10 @@ mod tests {
         let there = text(expired, Some("dev"));
         assert!(there.contains(": the AWS login has expired. To"), "{there}");
         assert!(!there.contains("aws sso"), "{there}");
-        // The path is last, so that the command is there however long it is.
+        // The command is last, so that it is there however long the path is.
         let command = "run `aws sso login --sso-session corp`";
         let path = "/long".repeat(60);
-        let damaged = format!(
-            "{}; {command}, which replaces {path}",
-            StoreBarrier::LoginDamaged
-        );
+        let damaged = format!("{}: {path}; {command}", StoreBarrier::LoginDamaged);
         let here = text(&damaged, None);
         assert!(here.contains(command) && !here.contains("Check"), "{here}");
         let there = text(&damaged, Some("dev"));
