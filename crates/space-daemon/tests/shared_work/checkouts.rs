@@ -17,7 +17,8 @@ async fn asked(host: &Host) -> (RepositoryContent, Option<String>, Option<Checko
     else {
         panic!("expected checkouts, got {answer:?}");
     };
-    assert_eq!(Path::new(&mountpoint), host.mount);
+    // `/tmp` is a link on macOS.
+    assert_eq!(Path::new(&mountpoint), host.mount.canonicalize().unwrap());
     let mut named = workspaces.into_iter();
     let state = named.find(|found| found.workspace == name("agent-1"));
     (repository, branch, state.map(|found| found.state))

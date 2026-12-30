@@ -254,7 +254,9 @@ async fn a_checkout_for_git_is_on_a_branch_and_refuses_what_it_cannot_do() {
         &first[..12]
     );
     assert_eq!((out.code, &out.stdout), (Some(0), &said), "{out:#?}");
-    let state = "cd ws/agent-2; git symbolic-ref HEAD; git status --porcelain; ls -A";
+    // macOS puts attributes of `.git` in a file `._.git`, which Git does not show.
+    let state = "cd ws/agent-2; git symbolic-ref HEAD; git status --porcelain
+                 ls -A | grep -v '^[.]_'";
     assert_eq!(host.prints(state).await, "refs/heads/agent-2\n.git");
     let out = host.from("main").await;
     assert_eq!(out.code, Some(2));
