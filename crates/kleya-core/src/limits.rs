@@ -32,7 +32,9 @@ pub const AWS_RETRY_BACKOFF_BASE_MS: u32 = 200;
 pub const AWS_RETRY_BACKOFF_CAP_MS: u32 = 5_000;
 /// A login of IAM Identity Center that lasts for longer than this is not renewed now, in seconds.
 pub const AWS_LOGIN_RENEW_SECONDS: u64 = 600;
-/// How long before its end the AWS SDK renews such a login, in seconds.
+/// The same for a login of `aws login`. It lasts for 15 minutes in all, so the reserve is smaller.
+pub const AWS_CONSOLE_RENEW_SECONDS: u64 = 360;
+/// How long before its end the AWS SDK renews a login of either kind, in seconds.
 pub const AWS_SDK_RENEW_SECONDS: u64 = 300;
 /// Longest wait for the program that renews an AWS login now, in seconds.
 pub const AWS_LOGIN_LOCK_SECONDS: u64 = 5;
@@ -48,6 +50,7 @@ pub const AWS_SDK_CREDENTIALS_SECONDS: u64 = 22;
 pub const AWS_CREDENTIALS_SECONDS: u64 = 30;
 
 const _: () = assert!(AWS_LOGIN_RENEW_SECONDS > AWS_SDK_RENEW_SECONDS);
+const _: () = assert!(AWS_CONSOLE_RENEW_SECONDS > AWS_SDK_RENEW_SECONDS);
 const _: () = assert!(AWS_LOGIN_LOCK_POLL_MS > 0);
 const _: () = assert!(AWS_LOGIN_LOCK_POLL_MS < AWS_LOGIN_LOCK_SECONDS * 1_000);
 const _: () = assert!(

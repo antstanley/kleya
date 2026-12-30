@@ -135,7 +135,7 @@ kleya terminate <handle>   # interactive confirm on stderr; unmounts its Spaces 
 
 - `access ends in ...`: edits written after that are not stored. Have the access renewed before a long run. On a Node, only the user's machine can do that, so ask the user. `kleya space attach` replaces the last grant: give the `--ws` or `--shared-write` that the Node should have, and do not choose more than the user agreed to.
 - `disk of ... free`: disk, memory and load are those of the machine that runs the command. To see your own on a Node, run it there. Delete only what you have made yourself, such as old build output.
-- `nothing complete from its bucket since ...`: on the user's machine, usually a login that has expired. The line names the command that renews it, such as `aws sso login --sso-session corp`: ask the user to run it. The same helps with `the file with the AWS login is damaged`, from any command: do not edit or delete that file yourself. `repaired the file with the AWS login` needs nothing.
+- `nothing complete from its bucket since ...`: on the user's machine, usually a login that has expired. The line names the command that renews it, such as `aws sso login --sso-session corp` or `aws login --profile dev`: ask the user to run it. The same helps with `the file with the AWS login is damaged`, from any command: do not edit or delete that file yourself. `repaired the file with the AWS login` needs nothing.
 - `did not answer`: do not run `kleya terminate` or `kleya node revoke` without asking. The Node may only be stopped.
 
 `kleya list` shows one region of one account. If stderr says `paired, but not in this answer`, those Nodes can still run and cost money: tell the user, and list their region with `--region`.

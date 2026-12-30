@@ -111,7 +111,7 @@ None. `StoreBarrier` is a text in an error and not a wire type.
 
 1. **The lock, the check and the repair**, and the three providers.
 2. **The reason `the file with the AWS login is damaged`** in `kleya-spaced`, and the same words in `kleya` and `kleya-node-aws`. `kleya-auth-aws` has one fixed message for every failure today, and gets a second one. `kleya` replaces every message of a session provider by a fixed one too, and lets this one through. No exit code changes.
-3. **The same for the cache of `aws login`.** Not built yet.
+3. **The same for the cache of `aws login`**, in `kleya-node-aws` and `kleya-spaced`. `kleya` has no session provider that uses such a login. What differs is in the table of [the canonical page](../../11-credentials-and-sso.md#the-file-with-the-aws-login).
 
 A report to the maintainers of both AWS projects, with the trial above, goes beside pull request 1. The operator decides whether it is sent.
 
@@ -153,7 +153,7 @@ A report to the maintainers of both AWS projects, with the trial above, goes bes
 - *No cache of its own.* **The file of the AWS tools stays the only one.** A second copy would have to be kept secret and up to date too.
 - *A lock only for a login that ends soon.* **A command that starts takes no lock as long as the login is good.** `kleya` and `kleya-node-aws` run once per command, so a lock for each would put the launches of many Nodes in a row for nothing.
 - *Go on without the lock after five seconds.* **A lock must not become a new way to stop everything.** The worst case is then what happens today.
-- *The same for `aws login`.* **Yes: the lock, the check and the repair will also cover its cache, as a third pull request after these two.** Its file, in `~/.aws/login/cache`, is written in place by the SDK too, and `kleya-node-aws` can use it. `kleya-spaced` can as well once pull request 149 is built. Its file has another form (`accessToken` is an object), and nobody has reported a damaged one.
+- *The same for `aws login`.* **Yes: the lock, the check and the repair also cover its cache, as a third pull request after the first two.** Its file, in `~/.aws/login/cache`, is written in place by the SDK (`src/login/cache.rs` of `aws-config` 1.14.0) and by the AWS CLI (2.38.0) too. `kleya-node-aws` can use it, and `kleya-spaced` if it was built together with that program or once pull request 149 is built. The file has another form (`accessToken` is an object), and nobody has reported a damaged one. The model of the service calls the renewal idempotent, so a `refreshToken` can be used more than once.
 
 **Open questions**
 

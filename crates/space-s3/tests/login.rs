@@ -2,6 +2,7 @@
 //! directory of its own and a loopback server in place of AWS.
 #![allow(clippy::unwrap_used)]
 
+use kleya_core::aws_login::LoginFile;
 use space_core::{ports::ObjectStore as _, store_access::StoreBarrier};
 use space_s3::{S3ObjectStore, S3StoreConfig, StaticS3Credentials};
 use std::{
@@ -40,6 +41,8 @@ sso_region = eu-west-1
 sso_start_url = https://login.example/start
 sso_account_id = 111122223333
 sso_role_name = Dev
+[profile console]
+login_session = arn:aws:iam::111122223333:user/Dev
 ";
 /// Where the login of `[sso-session corp]` is kept: the SHA-1 of its name.
 const CORP: &str = "ee0bfd2552fbd840c02cc48b6e823320543c450f";
@@ -240,6 +243,37 @@ async fn a_damaged_file_is_repaired_or_named(aws: &Aws, home: &Path, url: &str) 
     log_in(home, CORP, "token-new", LONG);
 }
 
+/// The same for a login of `aws login`, which has a file of another form.
+async fn a_console_login_is_repaired_or_named(home: &Path, url: &str) {
+    std::env::set_var("AWS_PROFILE", "console");
+    let help = "run `aws login --profile console`";
+    let missing = StoreBarrier::NoCredentials;
+    assert_eq!(
+        said(&store(url, false).await).await,
+        format!("storage adapter s3: {missing}; {help}")
+    );
+    let dir = home.join(".aws/login/cache");
+    let file = LoginFile::console_in(&dir, "console", "arn:aws:iam::111122223333:user/Dev");
+    std::fs::create_dir_all(&dir).unwrap();
+    let whole = format!(
+        r#"{{"accessToken":{{"accessKeyId":"example-id","secretAccessKey":"example-key","sessionToken":"token-new","accountId":"111122223333","expiresAt":"{LONG}"}},"refreshToken":"example-refresh","clientId":"example-client","dpopKey":"example-key"}}"#
+    );
+    std::fs::write(file.path(), format!("{whole}0Z\"}}")).unwrap();
+    let running = store(url, false).await;
+    assert!(running.get("manifest.sealed").await.unwrap().is_none());
+    assert_eq!(std::fs::read_to_string(file.path()).unwrap(), whole);
+    // It has the credentials now, and shows none of them.
+    let shown = format!("{running:?}");
+    for private in ["token-new", "example-refresh", "example-key"] {
+        assert!(!shown.contains(private), "{private} is shown");
+    }
+
+    std::fs::write(file.path(), &whole[..whole.len() - 9]).unwrap();
+    let text = said(&store(url, false).await).await;
+    let (path, words) = (file.path().display(), StoreBarrier::LoginDamaged);
+    assert_eq!(text, format!("storage adapter s3: {words}: {path}; {help}"));
+}
+
 /// Every case is in one test, because the SDK reads the environment of the process.
 #[tokio::test]
 async fn a_store_without_good_credentials_says_what_is_wrong_and_what_helps() {
@@ -323,6 +357,7 @@ async fn a_store_without_good_credentials_says_what_is_wrong_and_what_helps() {
     }
 
     a_damaged_file_is_repaired_or_named(&aws, home, &url).await;
+    a_console_login_is_repaired_or_named(home, &url).await;
     keys_and_buckets_are_no_login(&aws, &url).await;
     a_program_that_gives_no_credentials_is_named(&url).await;
 
