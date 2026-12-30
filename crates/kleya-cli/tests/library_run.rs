@@ -168,6 +168,14 @@ fn wait_until(mut is_done: impl FnMut() -> bool) {
     }
 }
 
+/// Whether this process, and so every one that it starts, ignores `kind`.
+fn is_ignored(kind: Signal) -> bool {
+    let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let mask = status.lines().find_map(|line| line.strip_prefix("SigIgn:"));
+    let mask = mask.map_or(0, |mask| u64::from_str_radix(mask.trim(), 16).unwrap());
+    mask >> (kind as i32 - 1) & 1 == 1
+}
+
 fn is_empty(directory: &Path) -> bool {
     fs::read_dir(directory).unwrap().next().is_none()
 }
@@ -227,6 +235,10 @@ fn a_signal_for_kleya_reaches_the_harness_once() {
         (Signal::SIGUSR1, "USR1"),
         (Signal::SIGUSR2, "USR2"),
     ] {
+        if is_ignored(kind) {
+            // The harness ignores it too, for example if these tests run with `nohup`.
+            continue;
+        }
         let trap = format!("trap 'echo got; touch \"$HOME/end\"' {name}\n{WAIT}exit 5\n");
         let machine = Machine::new(&trap);
         let (child, _) = machine.begin();
