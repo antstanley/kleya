@@ -53,6 +53,7 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 - [Keep a lack of memory inside one session](changes/2026-12-26-node_session_limits.md)
 - [Let agents on a Node go on without the caller](changes/2026-12-26-node_agent_jobs.md)
 - [See the state of all Nodes at once](changes/2026-12-26-node_health.md)
+- [Show Nodes that have ended in one line, and remove their records together](changes/2026-12-30-ended_nodes.md)
 - [Serve OMP and Kiro from a Library, and complete Antigravity](changes/2026-12-27-library_harnesses.md)
 - [Use a Library on the operator's own machine and in one project](changes/2026-12-27-library_use.md)
 - [Make `jj` safe and complete in a Space](changes/2026-12-27-jj_first_class.md)
