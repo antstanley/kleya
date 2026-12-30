@@ -43,7 +43,7 @@ kleya/
 │   ├── library-harness-check/      # runs the Library adapters in real coding harnesses, by hand
 │   └── windows-session/            # signed WSL PowerShell bridge for Windows Credential Manager
 ├── .github/workflows/
-│   ├── ci.yml                      # Rust: fmt, clippy, nextest with llvm-cov, deny, macOS mounts, floci
+│   ├── ci.yml                      # Rust: fmt, clippy, nextest with llvm-cov, deny, macOS tests, floci
 │   ├── downloads-ci.yml            # CDK lint/format/typecheck/test/synth, install.sh tests, actions-lock
 │   ├── skill-package.yml           # packages the agent skill, tests its installer
 │   ├── windows-session.yml         # exercises the Windows session bridge
@@ -227,7 +227,7 @@ After a merge, `ci.yml` skips each job that passed on the PR if `main` now has e
 | `dist manifest` (lists what a release would publish; fails on a broken `[workspace.metadata.dist]`) | Yes |
 | `cargo llvm-cov nextest --workspace --fail-under-lines 50` (the tests, run once, with coverage) | Yes |
 | `cargo deny check` | Yes |
-| Mount, terminal and Library tests on macOS 26 (`macos` job; a push to `main` also runs them on macOS 15 and 27) | Yes |
+| Mount, terminal, Library and `kleyad` tests on macOS 26 (`macos` job; a push to `main` also runs them on macOS 15 and 27) | Yes |
 | Floci integration test (`floci` job) | **No** (continue-on-error; see above) |
 
 Commit `Cargo.lock` with every change to a manifest. If the first step fails, run `cargo update --workspace`, review any third-party version that changed, and commit the file.
