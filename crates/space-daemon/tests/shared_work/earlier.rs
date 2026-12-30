@@ -75,6 +75,7 @@ async fn refs_move_and_jj_hides_nothing_of_what_it_had_imported() {
     limited.work(&["one", "two"]).await;
     limited.publish("agent-1").await;
     owner.follow().await;
+    forget_attributes().await;
     let refs = owner.sh(REFS).await;
     assert_eq!(
         refs,
@@ -120,6 +121,7 @@ async fn the_earlier_refs_stay_while_jj_would_hide_their_commits() {
     limited.work(&["one"]).await;
     limited.publish("agent-1").await;
     owner.follow().await;
+    forget_attributes().await;
     let refs = owner.sh(REFS).await;
     owner.as_before().await;
     owner
@@ -184,11 +186,13 @@ async fn what_an_earlier_version_has_shown_meanwhile_is_not_lost() {
     a.sh(GIT_REPOSITORY).await;
     a.publish("agent-1").await;
     b.follow().await;
+    forget_attributes().await;
     let old = b.sh(REFS).await;
     a.sh("cd ws/agent-1; echo two > two.txt; git add .; git commit -qm two")
         .await;
     a.publish("agent-1").await;
     b.follow().await;
+    forget_attributes().await;
     let new = b.sh(REFS).await;
     assert_ne!(old, new);
     // It has shown the new commit there, and left the new place alone.
@@ -235,6 +239,7 @@ async fn older_refs_do_not_replace_newer_ones_if_the_first_copy_has_failed() {
         .await;
     a.publish("agent-1").await;
     b.follow().await;
+    forget_attributes().await;
     let new = b.sh(REFS).await;
     b.sh(&format!(
         "cd repo/.git; for name in agent-1/main agent-1/head agent-1@epoch-3/topic; do
@@ -395,6 +400,7 @@ async fn a_local_copy_moves_the_refs_on_the_disk() {
     a.publish("agent-1").await;
     let b = Copied::new(&lab, "agent-2").await;
     b.follow().await;
+    forget_attributes().await;
     let refs = b.sh(REFS).await;
     assert_eq!(refs.lines().count(), 2, "{refs}");
     // The store has them at the earlier place, as well as one of a quarantine.
