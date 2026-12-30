@@ -52,9 +52,11 @@ Current text:
 Becomes:
 
 > ```text
-> host	dev	problem	disk 61%	memory 71%	load 14.2/16	3 sessions, 2 tasks
+> host	dev	problem	disk 61%	memory 71%	load 14.2/16	3 sessions
 > host	dev-2	ok	disk 22%	memory 12%	load 0.1/8	idle
 > ```
+
+With pull request 5, the last column of `dev` becomes `3 sessions, 2 tasks`.
 
 Current text:
 
@@ -64,7 +66,7 @@ Becomes:
 
 > The last column has the running work of a Node, and is `-` for this host.
 
-### `.specs/cli/specs/01-command-tree.md` → What is a problem (Modify) [3 and 4]
+### `.specs/cli/specs/01-command-tree.md` → What is a problem (Modify) [3, 4 and 6]
 
 Current text:
 
@@ -74,9 +76,13 @@ Becomes [4]:
 
 > | `disk` | Of a volume, also that of the local store of a Space, less than
 
-After the row `access-ends` [4]:
+After the row `access-ends` [6]:
 
-> | `credentials-end` | The credentials [synced to a Space](../11-credentials-and-sso.md) end in less than `STATUS_END_SECONDS`, and before its grant. Or they have ended, and nobody has synced or revoked any since |
+> | `credentials-end` | The [credentials for the MCP servers of a Library](../11-credentials-and-sso.md#credentials-for-the-servers-of-a-library) on a Node end in less than `STATUS_END_SECONDS`. Or they have ended, and nobody has sent or revoked any since, or changed the Library |
+
+The same row, with this added [4]:
+
+> The credentials [synced to a Space](../11-credentials-and-sso.md) end in less than `STATUS_END_SECONDS`, and before its grant. Or they have ended, and nobody has synced or revoked any since
 
 After the row `revision` [3]:
 
@@ -92,9 +98,9 @@ Becomes [3]:
 
 ### `.specs/cli/specs/01-command-tree.md` → Asking (Modify) [3 and 4]
 
-A new item after `ListCapabilities` [3]:
+A new item at the end [3]:
 
-> 3. `health` to `kleya-noded`, if it is registered.
+> 4. `health` to `kleya-noded`, if it is registered and of the same build. This comes last: `kleyad` cannot know whether a request to a capability only asks, so it finishes one even if the asker has left, and serves nobody else for this Node meanwhile. A `kleya-noded` that hangs would hide the Spaces.
 
 Current text:
 
@@ -138,11 +144,13 @@ Becomes:
 
 > disk, memory, load, the number of programs, builds and the names of Nodes are never sent
 
-### `.specs/cli/specs/01-command-tree.md` → Assumptions and open questions (Add) [3]
+### `.specs/cli/specs/01-command-tree.md` → Assumptions and open questions (Add) [3 and 5]
 
-Under Decisions:
+Under Decisions [3]:
 
-> - *Counts of sessions and tasks.* **No names of programs.** `kleya task list` has those of tasks, and an argument can contain a secret.
+> - *Count of sessions.* **No names of programs.** An argument can contain a secret.
+
+With pull request 5, it is about sessions and tasks, and adds that `kleya task list` has the names of tasks.
 
 ### `.specs/02-cli-surface.md` → `kleya launch`, `kleya list`, `kleya status`, `kleya connect`, `kleya terminate` (Modify) [3]
 
@@ -164,13 +172,13 @@ Becomes:
 
 > `health` returns the revision and the state of the Node, as described in [Health](../nodes/specs/01-protocol-and-readiness.md).
 
-### `.specs/nodes/specs/01-protocol-and-readiness.md` → Health (Add) [3]
+### `.specs/nodes/specs/01-protocol-and-readiness.md` → Health (Add) [3, 4, 5 and 6]
 
 A new section after "Control socket":
 
 > ## Health
 >
-> `kleya-noded` measures when it is asked, and keeps nothing. It takes at most `HEALTH_MEASURE_SECONDS` (3), and a value that it does not have by then, or cannot read, is absent from the answer.
+> `kleya-noded` measures when it is asked, and keeps nothing. It takes at most `HEALTH_MEASURE_SECONDS` (3), and a value that it does not have by then, or cannot read, is absent from the answer. `volumes` is an empty list then, because every host has a volume.
 >
 > | Value | Linux | macOS |
 > |---|---|---|
@@ -178,11 +186,20 @@ A new section after "Control socket":
 > | Memory | The tightest of these: `MemTotal` and `MemAvailable` of `/proc/meminfo`, and each control group from that of the measuring process upwards that has a `memory.max` | Total and available memory of the system |
 > | Load | The first number of `/proc/loadavg`, and the number of processors | The same from the system |
 > | Readiness | The result of the [probe](../nodes/specs/01-protocol-and-readiness.md), with its reason | The same |
-> | Work | The number of programs that `kleya node exec`, `kleya node harness` and `kleya connect` have started and that still run (`sessions`), and of running tasks | The same |
+> | Work | The number of programs that `kleya node exec`, `kleya node harness` and `kleya connect` have started and that still run (`sessions`) | The same |
 >
 > - **Memory of a control group.** Used is `memory.current` without `active_file`, `inactive_file` and `slab_reclaimable` of `memory.stat`, because the kernel gives these up before it ends a process. What is in a `tmpfs` counts as used. For `kleya-noded` on a launched Node this finds the limit of `kleya.slice`. `kleya status` that runs in a session there finds that of [its session](../nodes/specs/03-process-io-and-terminals.md). In a container it finds that of the container, where `/proc/meminfo` shows the whole machine.
 > - **Readiness.** The probe is that of `Check`, and it can start the readiness command of the Node. If it takes longer than the limit, the answer has no `readiness`, and `kleya` shows an `unknown` line.
-> - **A volume that hangs.** `statvfs` runs on a thread of its own. If one from an earlier request still waits, no further one is started, and the volumes are absent. No path below the mount of a Space is measured. `kleya-spaced` reports the volume of its local store itself.
+> - **A volume that hangs.** `statvfs` runs on a thread of its own, and there is never more than one. A request waits for that of an earlier one, and if it does not end in time, the volumes are absent. No path below the mount of a Space is measured.
+> - **Used above the limit.** A control group can use more than its limit for a moment, for example after somebody has lowered it. It then counts as full. A machine cannot, so `kleya` treats such an answer as not known.
+
+Added to it [4]: `kleya-spaced` reports the volume of its local store itself. Added to "Work" [5]: the number of running tasks.
+
+A row and an item for the credentials of a Library [6]:
+
+> | Credentials of the Library | When those for its [MCP servers](../11-credentials-and-sso.md#credentials-for-the-servers-of-a-library) end, or have ended (`library_credentials_expire_at`). Absent if the Node has got none | The same |
+
+> - **Credentials that have ended.** `kleya-noded` wipes them and keeps only the time. `kleya library creds revoke`, new credentials, another Library or none, and the end of the daemon drop it. `kleya library status` finds a Library that was changed by other means. If the clock was set back, the time is that of the wiping.
 
 ### `.specs/spaces/specs/06-ipc-and-daemon.md` → `kleya space` command mapping (Modify) [4]
 
@@ -206,11 +223,11 @@ The item on `kleya status` also names a Node that is not ready, that has a full 
 
 In [`cli/specs/canonical-types.schema.json`](../cli/specs/canonical-types.schema.json), for `HostStatus`:
 
-- `kind` of a problem gets `not-ready` (pull request 3) and `credentials-end` (4).
+- `kind` of a problem gets `not-ready` (pull request 3) and `credentials-end` (6, also used by 4).
 - `health` loses the description "Only of this host." (3).
 - An item of `spaces` gets two optional properties (4): `credentials_expire_at` (an integer, at least 0) and `store_volume` (a `VolumeSpace` of the global schema).
 
-In [`nodes/specs/canonical-types.schema.json`](../nodes/specs/canonical-types.schema.json), the variant `health` of `NodeControlReply` gets `NodeHealth` as the required property `health`, and `NodeHealth` gets three optional ones. `sessions` and `readiness` come with pull request 3, and `tasks` with 5. `kleya` leaves them out for this host:
+In [`nodes/specs/canonical-types.schema.json`](../nodes/specs/canonical-types.schema.json), the variant `health` of `NodeControlReply` gets `NodeHealth` as the required property `health`, and `NodeHealth` gets four optional ones. `sessions` and `readiness` come with pull request 3, `tasks` with 5, and `library_credentials_expire_at` with 6. `kleya` leaves them out for this host:
 
 ```json
 {
@@ -224,7 +241,8 @@ In [`nodes/specs/canonical-types.schema.json`](../nodes/specs/canonical-types.sc
     }
   },
   "sessions": { "type": "integer", "minimum": 0 },
-  "tasks": { "type": "integer", "minimum": 0 }
+  "tasks": { "type": "integer", "minimum": 0 },
+  "library_credentials_expire_at": { "type": "integer", "minimum": 0 }
 }
 ```
 
@@ -248,7 +266,7 @@ In [`spaces/specs/canonical-types.schema.json`](../spaces/specs/canonical-types.
 6. **`library_credentials_expire_at`** in `NodeHealth`, for the credentials of the MCP servers of a Library. After pull request 3.
 
 - The constants are in `limits.rs` of `kleya-core` already. A compile-time assertion is added: `HEALTH_MEASURE_SECONDS` is less than the time limit of a control request in `kleya-noded`.
-- A Node of another build is not asked for `health`, so the new required property needs no fallback.
+- `kleya status` does not ask a Node of another build for `health`. A command that sends secrets does, if `KLEYA_ALLOW_REVISION_MISMATCH=1` admits that build, to learn whether it can take them ([Secrets for programs](../11-credentials-and-sso.md#secrets-for-programs)). v0.1.0-rc.9 can, and its answer lacks the new required property. So this check looks only at `kind`.
 
 ### Tests
 
