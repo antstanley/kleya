@@ -48,6 +48,7 @@ fn complete_tree_before_setup() {
             "connect",
             "terminate",
             "node",
+            "task",
             "space",
             "creds",
             "library",

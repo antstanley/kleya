@@ -244,6 +244,11 @@ async fn each_outcome_has_its_lines_exit_code_and_stored_binding() {
         for part in case.stderr.iter().chain([&HINT]) {
             assert!(stderr.contains(part), "no '{part}' in {stderr}");
         }
+        // Only a Node that was not told lets them go on.
+        assert_eq!(
+            stderr.contains("may go on with the secrets"),
+            case.code == 76
+        );
         assert_eq!(user.stored(), case.stored);
     }
 }

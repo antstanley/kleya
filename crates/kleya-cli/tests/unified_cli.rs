@@ -903,6 +903,79 @@ impl kleya_daemon::supervision::UnitController for NoUnits {
     }
 }
 
+/// Tells this test program which task it supervises.
+const SUPERVISOR_ARGUMENTS: &str = "KLEYA_TEST_SUPERVISOR";
+
+/// Not a test: `kleya-noded task` for the test of all programs together.
+#[tokio::test]
+#[ignore = "only the supervisor of a task runs this"]
+async fn supervisor_of_a_task() {
+    let Ok(arguments) = std::env::var(SUPERVISOR_ARGUMENTS) else {
+        return;
+    };
+    let arguments: Vec<&str> = arguments.split(' ').collect();
+    let ["task", "--run-dir", run_dir, id] = arguments[..] else {
+        panic!("{arguments:?}");
+    };
+    let options = node_daemon::task::SupervisorOptions {
+        id: id.parse().unwrap(),
+        run_dir: run_dir.into(),
+        helper: None,
+    };
+    let token = tokio_util::sync::CancellationToken::new();
+    node_daemon::task::supervise(options, token).await.unwrap();
+}
+
+/// Runs `kleya` with arguments and what it gets on stdin.
+type RunCli<'a> = dyn Fn(&[&str], Option<&[u8]>) -> std::process::Output + 'a;
+
+/// Start, list, follow, stop and remove tasks on the Node `studio`. Returns the program of one that
+/// still runs.
+fn check_tasks(kleya: &RunCli<'_>) -> rustix::process::Pid {
+    let ok = |args: &[&str], input: Option<&[u8]>| {
+        let done = kleya(args, input);
+        let said = String::from_utf8_lossy(&done.stderr).into_owned();
+        assert_eq!(done.status.code(), Some(0), "{args:?}: {said}");
+        (String::from_utf8(done.stdout).unwrap(), said)
+    };
+    let start = |script: &str, input: Option<&[u8]>| {
+        let args = [
+            "node", "exec", "studio", "--detach", "--", "sh", "-c", script,
+        ];
+        ok(&args, input).0.trim_end().to_owned()
+    };
+    let id = start("cat; echo late >&2; exit 3", Some(b"a prompt\n"));
+    let followed = ok(&["task", "log", "studio", &id, "--follow"], None);
+    assert_eq!(followed.0, "a prompt\n");
+    let end = format!("late\ntask {id} ended with status 3\n");
+    assert!(followed.1.ends_with(&end), "{}", followed.1);
+    let running = start("echo $$; exec sleep 300", None);
+    let (listed, _) = ok(&["task", "list", "studio"], None);
+    for (id, state) in [(&id, "ended 3"), (&running, "running")] {
+        let row = format!("studio\t{id}\t{state}\tstarted ");
+        assert!(listed.contains(&row), "{listed}");
+    }
+    let refused = kleya(&["task", "remove", "studio", &running], None);
+    assert_eq!(refused.status.code(), Some(2));
+    ok(&["task", "stop", "studio", &running], None);
+    for id in [&id, &running] {
+        ok(&["task", "remove", "studio", id], None);
+        let gone = kleya(&["task", "log", "studio", id], None);
+        assert_eq!(gone.status.code(), Some(3));
+    }
+    assert_eq!(ok(&["task", "list"], None).0, "");
+
+    let left = start("echo $$; exec sleep 300", None);
+    let begun = std::time::Instant::now();
+    loop {
+        let (output, _) = ok(&["task", "log", "studio", &left], None);
+        if let Ok(process) = output.trim_end().parse() {
+            return rustix::process::Pid::from_raw(process).unwrap();
+        }
+        assert!(begun.elapsed() < std::time::Duration::from_secs(10));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::too_many_lines)]
 async fn full_cli_to_kleyad_to_noded_loopback_e2e() {
@@ -1003,6 +1076,15 @@ async fn full_cli_to_kleyad_to_noded_loopback_e2e() {
     let ctrl_srv_task = tokio::spawn(ctrl_server.run(cancel.clone()));
     let node_srv_task = tokio::spawn(node_server.run(cancel.clone()));
 
+    // The supervisor of a task has a process of its own, which is this test program.
+    let supervisor = tmp.path().join("supervisor");
+    let own = std::env::current_exe().unwrap();
+    let supervise = format!(
+        "{SUPERVISOR_ARGUMENTS}=\"$*\" exec '{}' --exact supervisor_of_a_task --ignored",
+        own.display()
+    );
+    write_exec(&supervisor, &supervise);
+
     // Spawn real `kleya-noded` registered on Node `kleyad`.
     let noded_opts = NodeDaemonOptions {
         readiness: NodeReadinessProbe::Immediate,
@@ -1012,7 +1094,7 @@ async fn full_cli_to_kleyad_to_noded_loopback_e2e() {
         run_dir: Some(node_run.clone()),
         system_node: false,
         helper: None,
-        task_starter: node_daemon::tasks::launch::TaskStarter::Process("/nonexistent".into()),
+        task_starter: node_daemon::tasks::launch::TaskStarter::Process(supervisor),
     };
     let noded_task = tokio::spawn(run_node_daemon(noded_opts, cancel.clone()));
     for _ in 0..60 {
@@ -1363,6 +1445,9 @@ async fn full_cli_to_kleyad_to_noded_loopback_e2e() {
             tokio::runtime::Handle::current().block_on(credentials);
         }
 
+        // 9b. A task goes on without `kleya`, and is listed, read, stopped and removed.
+        let running = check_tasks(&|args, input| run_cli(&[], args, input));
+
         // 10. `kleya node revoke` revokes the binding here and then on the Node. Once the Node
         // has acknowledged, repeating the command tells it nothing.
         let mut lines = String::from("revoked node 'studio' (closed 1 sessions)\n");
@@ -1374,6 +1459,12 @@ async fn full_cli_to_kleyad_to_noded_loopback_e2e() {
             lines.push_str("node acknowledged the revocation\n");
             assert_eq!(String::from_utf8_lossy(&rev.stdout), lines);
             lines = "revoked node 'studio' (closed 0 sessions)\n".into();
+        }
+        // The Node ends its tasks after it has acknowledged that.
+        let revoked = std::time::Instant::now();
+        while rustix::process::test_kill_process(running).is_ok() {
+            assert!(revoked.elapsed() < Duration::from_secs(10), "the task goes on");
+            std::thread::sleep(Duration::from_millis(25));
         }
         let blocked: [&[&str]; 2] = [
             &["node", "exec", "studio", "--", "/bin/echo", "blocked"],
