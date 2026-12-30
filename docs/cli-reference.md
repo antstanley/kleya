@@ -611,7 +611,7 @@ If there is something to say about `repo/`, `artifacts/` and `shared/`, a line s
 | `state` | `clean`, `pending`, `publishing` or `failing`: whether [shared data](spaces.md#branches-that-all-hosts-share) waits to be stored, or on a host limited to workspaces its [commits and artifacts](spaces.md#commits-of-other-hosts). `incomplete`: nothing waits, but [commits of other hosts are missing](troubleshooting.md#commits-of--are-missing-here-and-in-the-shared-data) |
 | `last_published`, `last_applied` | When this host last stored its own, and last had everything of the others, both their shared data and their contributions |
 | `diverged_refs`, `conflict_paths` | Copies of branches and files that this host and another one had changed differently. A copy of a branch disappears once you have merged it. Delete the others when you no longer need them |
-| `local_only` | What stays on this host, such as `refs/tags/v1`, `config remote.origin.url` or `artifacts/report.txt`, if that file was not renamed into place |
+| `local_only` | What stays on this host, such as `refs/stash`, `config remote.origin.url` or `artifacts/report.txt`, if that file was not renamed into place |
 | `last_error` | Why something is not stored, or shared data or a contribution of another host not shown. `jj may hide commits in ws/<ws>: …` says that a [setting of `jj`](spaces.md#using-jj-in-a-space) could not be made |
 
 If the daemon runs, a line for each connected host and for S3 shows how file contents are read from it: `source`, `site`, `strategy`, `inflight`, `hits`, `misses`, `failures`, `hedge_wins`, and `p50_ms` and `p95_ms` once 8 recent requests have been measured. The last line has the `site` of this host, `policy_blocked_reads`, and the use, limit, evictions and uncached chunks of the chunk cache.
@@ -727,7 +727,7 @@ Works on edits that a host made to a workspace which another one had taken over.
 - Exits `74`, after printing the result, if a file is `missing`, if the restored files are not stored in the bucket yet, or if not all commits and artifacts are shown. Keep the quarantine until `kleya space ws flush` succeeds, or until another `restore` shows the commits.
 - Exits `3` if this host does not hold the workspace. Attach it first with `kleya space ws attach`.
 
-`delete` deletes one quarantine on this host and in the bucket, and asks first. Without `--yes` and a terminal it exits `10`. With `--yes`, it exits `2` and deletes nothing if the quarantine has commits, branches or artifacts that this host has nowhere else, or if that cannot be told. Merge the branches and copy the artifacts that `restore` shows, or add `--discard-commits`. That of another host needs `--host` and a grant for the whole Space.
+`delete` deletes one quarantine on this host and in the bucket, and asks first. Without `--yes` and a terminal it exits `10`. With `--yes`, it exits `2` and deletes nothing if the quarantine has commits, branches, tags or artifacts that this host has nowhere else, or if that cannot be told. Merge the branches and copy the artifacts that `restore` shows, make the tags that the message names, or add `--discard-commits`. That of another host needs `--host` and a grant for the whole Space.
 
 `--host` takes the ID of a host or its first 8 or more characters. `list --json` prints whole IDs. Ctrl-C ends the wait with status `130`, but the daemon can still finish.
 

@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     crypto::{sign_snapshot_header, HybridSigningKeyPair, SnapshotContent, SnapshotRoots},
+    limits::REF_COMPONENT_BYTES_MAX,
     merkle::hash_directory,
     model::{IrohEndpointId, SliceKind},
     shared::read_refs,
@@ -278,6 +279,12 @@ fn branches_are_contributed_and_what_stays_is_named() {
     let links = [
         ("refs/heads/alias", &b"ref: refs/heads/main\n"[..]),
         ("refs/heads/unborn", b"ref: refs/heads/none\n"),
+        (
+            "refs/remotes/origin/HEAD",
+            b"ref: refs/remotes/origin/main\n",
+        ),
+        ("refs/tags/latest", b"ref: refs/tags/v1\n"),
+        ("refs/tags/nothing", b"ref: refs/tags/none\n"),
     ];
     let files = read_refs(Some(packed.as_bytes()), links).unwrap();
     let found = contributed_branches(&files);
@@ -290,19 +297,59 @@ fn branches_are_contributed_and_what_stays_is_named() {
         "refs/heads/unborn",
         "refs/notes/a",
         "refs/stash",
-        "refs/tags/v1",
+        "refs/tags/nothing",
     ];
     assert_eq!(found.left_out, left_out.map(String::from).into());
     // A mark of `jj` has the name of its commit.
     let mark = RefName::new(format!("refs/jj/keep/{}", oid(9))).unwrap();
     assert_eq!(found.kept, BTreeMap::from([(mark, oid(9))]));
+    // The one of the remote is not a copy of a link, which a fetch makes again.
+    let passed_on = [
+        ("refs/remotes/origin/main", oid(6)),
+        ("refs/tags/latest", oid(8)),
+        ("refs/tags/v1", oid(8)),
+    ];
+    let passed_on = passed_on.map(|(name, oid)| (RefName::new(name).unwrap(), oid));
+    assert_eq!(found.passed_on, BTreeMap::from(passed_on));
 
     let mut all = found.branches.clone();
-    all.extend(found.kept.clone());
+    all.extend(found.for_next_holder());
     let encoded = encode_branches(&all).unwrap();
     let read = read_refs(Some(encoded.as_bytes()), []).unwrap();
     let read = contributed_branches(&read);
-    assert_eq!((read.branches, read.kept), (found.branches, found.kept));
+    let read = (read.branches, read.kept, read.passed_on);
+    let found = (found.branches, found.kept, found.passed_on);
+    assert_eq!(read, found);
+}
+
+#[test]
+fn what_cannot_be_contributed_is_left_out_and_only_a_tag_is_named() {
+    let name = |text: &str| RefName::new(text).unwrap();
+    let passed_on = BTreeMap::from([
+        (name("refs/remotes/origin/gone"), oid(1)),
+        (name("refs/remotes/origin/main"), oid(2)),
+        (name("refs/tags/gone"), oid(1)),
+        (name("refs/tags/v1"), oid(2)),
+    ]);
+    let mut found = ContributedBranches {
+        passed_on,
+        ..ContributedBranches::default()
+    };
+    found.leave_out_missing(&[oid(1)].into());
+    let there: Vec<&str> = found.passed_on.keys().map(RefName::as_str).collect();
+    assert_eq!(there, ["refs/remotes/origin/main", "refs/tags/v1"]);
+    assert_eq!(found.left_out, ["refs/tags/gone".to_owned()].into());
+    assert_eq!(
+        found.tags().collect::<Vec<_>>(),
+        [(&name("refs/tags/v1"), oid(2))]
+    );
+    // A name that no host could hold as a file is not contributed either.
+    let long = format!("refs/tags/{}", "t".repeat(REF_COMPONENT_BYTES_MAX + 1));
+    let fits = format!("refs/tags/{}", "t".repeat(REF_COMPONENT_BYTES_MAX));
+    let packed = format!("{} {fits}\n{} {long}\n", oid(3), oid(3));
+    let found = contributed_branches(&read_refs(Some(packed.as_bytes()), []).unwrap());
+    assert_eq!(found.passed_on, BTreeMap::from([(name(&fits), oid(3))]));
+    assert_eq!(found.left_out, [long].into());
 }
 
 #[test]

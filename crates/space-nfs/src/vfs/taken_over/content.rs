@@ -9,6 +9,7 @@ use crate::{
     volume::is_out_of_space,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use nix::errno::Errno;
 use space_core::{
     limits::{CHUNK_MAX_BYTES, FILE_BYTES_MAX, LOCAL_EXTENT_BYTES},
     local_copy::DiskState,
@@ -158,7 +159,7 @@ impl SpaceVfs {
         let there = self.stored_file(&full)?;
         let (held, read) = if size <= TAKEN_MEMORY_BYTES_MAX {
             self.read_small(&full, size, there.as_ref(), source)?
-        } else if self.is_stored(there.as_ref(), size, source) {
+        } else if self.is_stored(there.as_ref(), size, source)? {
             (same(there.as_ref()), size)
         } else {
             source.rewind()?;
@@ -185,7 +186,7 @@ impl SpaceVfs {
         let full = checked_path(tree, &self.current_ignore(), path)?;
         let there = self.stored_file(&self.stored_path(tree, full.clone())?)?;
         if size > TAKEN_MEMORY_BYTES_MAX {
-            return Ok(self.is_stored(there.as_ref(), size, source));
+            return self.is_stored(there.as_ref(), size, source);
         }
         let (held, read) = self.read_small(&full, size, there.as_ref(), source)?;
         Ok(read == size && matches!(held, Held::Same { .. }))
@@ -210,7 +211,7 @@ impl SpaceVfs {
         // As on a mount, the links between a worktree and the repository do not name this host.
         let data = self.maybe_normalize_git_worktree_bytes(full, 0, &data);
         let stored = data.len() as u64;
-        let is_same = self.is_stored(there, stored, &mut Cursor::new(&data));
+        let is_same = self.is_stored(there, stored, &mut Cursor::new(&data))?;
         let held = if is_same {
             same(there)
         } else {
@@ -221,19 +222,21 @@ impl SpaceVfs {
 
     /// Whether the store has the content of `source`, which has `size` bytes, in `there`. Content
     /// that cannot be read from the store is not the same, so that the disk replaces it.
-    fn is_stored(&self, there: Option<&StoredInode>, size: u64, source: &mut impl Read) -> bool {
+    fn is_stored(
+        &self,
+        there: Option<&StoredInode>,
+        size: u64,
+        source: &mut impl Read,
+    ) -> Result<bool> {
         let Some(inode) = there.filter(|inode| inode.size == size) else {
-            return false;
+            return Ok(false);
         };
         let compared = if inode.is_remote() {
             Self::has_remote_content(inode, source)
         } else {
             self.has_local_content(inode, source)
         };
-        compared.unwrap_or_else(|error| {
-            warn!(ino = inode.ino, %error, "a file could not be compared with the store");
-            false
-        })
+        unless_unreadable(compared, inode.ino)
     }
 
     fn has_remote_content(inode: &StoredInode, source: &mut impl Read) -> Result<bool> {
@@ -331,10 +334,61 @@ impl SpaceVfs {
     }
 }
 
+/// Whether an error says that the daemon has no room for another file or for memory, and so nothing
+/// about the file.
+fn is_of_the_daemon(error: &SpaceError) -> bool {
+    let SpaceError::Io(error) = error else {
+        return false;
+    };
+    let errno = error.raw_os_error().map(Errno::from_raw);
+    matches!(errno, Some(Errno::EMFILE | Errno::ENFILE | Errno::ENOMEM))
+}
+
+/// What the comparison with the file `ino` of the store has found. If the store cannot read it, it
+/// is not the same. A daemon that could not even try says nothing: every file would count as an
+/// edit that nobody has made.
+fn unless_unreadable(compared: Result<bool>, ino: u64) -> Result<bool> {
+    match compared {
+        Err(error) if !is_of_the_daemon(&error) => {
+            warn!(ino, %error, "a file could not be compared with the store");
+            Ok(false)
+        }
+        compared => compared,
+    }
+}
+
 /// The version of the file that was compared.
 fn same(there: Option<&StoredInode>) -> Held {
     there.map_or(Held::Memory(Vec::new()), |inode| Held::Same {
         ino: inode.ino,
         content_ns: inode.content_ns,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_daemon_without_room_for_another_file_finds_no_edit() {
+        for (errno, is_known) in [
+            (Errno::EMFILE, false),
+            (Errno::ENFILE, false),
+            (Errno::ENOMEM, false),
+            (Errno::EIO, true),
+            (Errno::ENOENT, true),
+        ] {
+            let failed = Err(std::io::Error::from(errno).into());
+            let compared = unless_unreadable(failed, 7);
+            assert_eq!(compared.is_ok(), is_known, "{errno}");
+            assert!(!compared.unwrap_or(false));
+        }
+        let damaged = SpaceError::Validation {
+            reason: "damaged".into(),
+        };
+        assert!(!unless_unreadable(Err(damaged), 7).unwrap());
+        for is_same in [true, false] {
+            assert_eq!(unless_unreadable(Ok(is_same), 7).unwrap(), is_same);
+        }
+    }
 }

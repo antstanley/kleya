@@ -12,6 +12,63 @@ fn repository_in(workspace: &str, branch: &str) -> String {
         .replace("one", branch)
 }
 
+/// Refs of which many disks could only have every second one: they differ in case, in the form of
+/// a letter with an accent, or have the name of a directory of the other one but for its case.
+pub(super) const REFS_OF_ONE_FILE: [&str; 12] = [
+    "refs/heads/Dir/a",
+    "refs/heads/Foo",
+    "refs/heads/Fox/x",
+    "refs/heads/cafe\u{301}",
+    "refs/heads/caf\u{e9}",
+    "refs/heads/dir/b",
+    "refs/heads/foo",
+    "refs/heads/fox",
+    "refs/remotes/origin/A",
+    "refs/remotes/origin/a",
+    "refs/tags/V1",
+    "refs/tags/v1",
+];
+
+/// Refs that are not from other hosts, with their commits.
+pub(super) const OWN_REFS: &str = "git -C repo/.git for-each-ref \
+    --format='%(objectname) %(refname)' refs/heads refs/remotes/origin refs/space-diverged refs/tags";
+
+impl Host {
+    /// Make [`REFS_OF_ONE_FILE`], each with a commit of its own. Returns all refs.
+    pub(super) async fn make_refs_of_one_file(&self) -> String {
+        for name in REFS_OF_ONE_FILE {
+            self.sh(&format!(
+                "cd repo/.git; commit=$(git commit-tree -p main -m '{name}' 'main^{{tree}}')
+                 git update-ref '{name}' $commit"
+            ))
+            .await;
+        }
+        let refs = self.sh(OWN_REFS).await;
+        assert_eq!(refs.lines().count(), REFS_OF_ONE_FILE.len() + 1, "{refs}");
+        refs
+    }
+}
+
+/// The server of a mount tells all names apart, whatever the disk below it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refs_whose_names_differ_only_in_case_move_between_mounts() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0xE8);
+    let (a, b) = (lab.host().await, lab.host().await);
+    a.attach("agent-1", false).await;
+    a.sh(GIT_REPOSITORY).await;
+    let refs = a.make_refs_of_one_file().await;
+    a.release("agent-1").await;
+    b.attach("agent-1", false).await;
+    b.prints(OWN_REFS, &refs).await;
+    let shared = b.shared().await;
+    assert_eq!((shared.last_error, shared.diverged_refs), (None, vec![]));
+    a.stop().await;
+    b.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn branches_stay_when_a_workspace_that_did_not_carry_them_comes_back() {
     if !can_mount() {
@@ -524,4 +581,39 @@ async fn commits_without_a_name_move_on_with_the_operations_that_know_them() {
         .await;
     a.stop().await;
     c.stop().await;
+}
+
+/// No copy has a place below a branch of that name. It is kept beside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_branch_in_the_place_of_the_copies_holds_nothing_up() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0x9B);
+    let (a, b) = (lab.host().await, lab.host().await);
+    a.attach("agent-1", false).await;
+    a.sh(GIT_REPOSITORY).await;
+    a.sh("cd repo/.git; git tag v1 main; git branch side main")
+        .await;
+    a.publish("agent-1").await;
+    b.sh("git init -q --bare repo/.git; cd repo/.git
+          other=$(git commit-tree -m other $(git mktree < /dev/null))
+          git branch space-diverged $other; git branch side $other; git tag v1 $other
+          git update-ref refs/space-diverged $other")
+        .await;
+    a.release("agent-1").await;
+    b.attach("agent-1", false).await;
+    assert_eq!(b.shared().await.last_error, None);
+    let side = a.sh("git -C repo/.git rev-parse side").await;
+    let shared = b.shared().await;
+    assert_eq!(shared.diverged_refs.len(), 2, "{shared:?}");
+    for copy in &shared.diverged_refs {
+        b.prints(
+            &format!("git -C repo/.git rev-parse --verify {copy}"),
+            &side,
+        )
+        .await;
+    }
+    a.stop().await;
+    b.stop().await;
 }
