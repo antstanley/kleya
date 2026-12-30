@@ -9,6 +9,7 @@ use super::invalid;
 use kleya_core::{Error, Result};
 use library_store::Repository;
 use node_core::library::limits::LIBRARY_HISTORY_SEARCH_SECONDS;
+pub(super) use program::is_program;
 use program::{Limits, Program};
 use std::{
     collections::BTreeSet,

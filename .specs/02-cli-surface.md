@@ -65,7 +65,7 @@ kleya node provider teardown <provider> [--space-access BUCKET/PREFIX]... [--del
              [--delete-enrollment-key] [--account ID] [--dry-run] [--yes] [--json]
 kleya node <configure|apply|exec|harness|terminal|copy|enroll|update> HANDLE ...
 kleya node revoke HANDLE [--spaces] [--json]
-kleya library <check|use|attach|detach|status> ...
+kleya library <check|use|run|attach|detach|status> ...
 kleya space <init|mount|unmount|status|store|ws|attach|quarantine|scratch|artifact|creds|verify-commit|sign-commit|exec|gc|recover|members|revoke|rotate-keys|daemon> ...
 kleya creds <store|remove|approve|status> ...
 kleya update [--check] [--yes|-y] [--version <V>] [--pre] [--json]
@@ -150,7 +150,7 @@ Any clap parse error exits 2 before `code_for` is reached. `kleya` prints clap's
 - Every result line, prompt and diagnostic is escaped as described in [Text from other hosts](design-guidelines.md#text-from-other-hosts). List columns are separated by single tabs, and a value never contains a raw tab or line feed.
 - Results, diagnostics, help and usage errors carry no color. Redirected and interactive output have the same bytes, except that help wraps at the terminal's width.
 - If a result, prompt, help text or usage error cannot be written, for example because the reader of a pipe has exited, the command returns `Io` (74). The error says that the output was lost. A question that cannot be shown is never taken as answered. A command that changes several things completes them all before it returns that status, and a failure of the action itself takes precedence over it. A log line or progress hint on stderr that cannot be written is dropped and changes nothing else.
-- Foreground `kleya node exec`, `kleya node harness`, and `kleya space exec` reserve stdout for child bytes and return child exit status (or `128 + signal`) directly. The first two return `77` in place of a status other than `0` and `75` if [memory ran out](nodes/specs/03-process-io-and-terminals.md#control-groups-and-memory) in the session.
+- Foreground `kleya node exec`, `kleya node harness`, `kleya library run`, and `kleya space exec` reserve stdout for child bytes and return child exit status (or `128 + signal`) directly. The first two return `77` in place of a status other than `0` and `75` if [memory ran out](nodes/specs/03-process-io-and-terminals.md#control-groups-and-memory) in the session.
 - All structured `--json` subcommands emit versioned `{ "version": "1", ... }` JSON envelopes (`JsonList` or `JsonData`, matching `CliEnvelope`) on stdout while writing prompts, consent summaries, progress, and `tracing` diagnostics exclusively to stderr. `kleya creds status --json` emits one `CredsStatus` as `data`. `kleya list --json` emits `ProviderNode` items; `kleya status --json` emits `HostStatus` items, also when it exits `1` or `74`; `kleya cap list --json`, `kleya node provider list --json`, `kleya space ws list --json`, `kleya space artifact list --json`, `kleya space quarantine list --json`, `kleya space members --json`, and `kleya library attach --json`, `detach --json`, `use --json` and `status --json` emit `CliEnvelope` list items; and `kleya node revoke --json`, `kleya space status --json`, `kleya space store move --json`, `kleya space quarantine restore --json`, `kleya space verify-commit --json`, `kleya library check --json`, and `kleya update --json` emit `CliEnvelope` single-record `data` payloads.
 
 ---

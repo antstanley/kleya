@@ -26,10 +26,13 @@ import time
 
 sys.dont_write_bytecode = True  # Keeps the repository clean.
 import kiro as kiro_cli  # noqa: E402
+import one_process  # noqa: E402
 import server  # noqa: E402
 
 HERE = pathlib.Path(__file__).resolve().parent
 SECRET = "a 'b' \"c\" $(touch pwned) `touch pwned` $HOME ${HOME} \\ *"
+# The same without what a Library refuses in a literal, because some harnesses replace it.
+LITERAL_HOSTILE = "a 'b' \"c\" $(touch pwned) `touch pwned` \\ *"
 # Without the characters `"`, `\`, `$` and `{`: Claude Code expands `${HOME}` in the value of a
 # variable once more, and OpenCode 1 puts the value into the text of its JSON file.
 # It begins with `!`, because OMP runs such a value if it stands in the wrong place.
@@ -101,9 +104,14 @@ def inline_table(values):
     return ", ".join(f"{name} = {json.dumps(value)}" for name, value in values.items())
 
 
-def write_library(root, log, port, late=False):
-    """A Library with skills, a neutral plugin and servers of every kind. `late` adds a server."""
-    token = '{ credential = "check" }'
+def write_library(root, log, port, late=False, literal=False):
+    """A Library with skills, a neutral plugin and servers of every kind. `late` adds a server.
+
+    With `literal`, only check-http has a credential, and the others have only literals."""
+    credential = '{ credential = "check" }'
+    # The name of a variable with a literal must not say that it is secret.
+    hostile = f"CHECK_LITERAL_HOSTILE = {json.dumps(LITERAL_HOSTILE)}" if literal \
+        else f"CHECK_TOKEN = {credential}"
     script = json.dumps(str(HERE / "server.py"))
     python = json.dumps(sys.executable)
     write(root / "library.toml", f"""
@@ -116,13 +124,13 @@ path = "skills/check-skill"
 [mcp.check-stdio]
 command = {python}
 args = [{script}, {json.dumps(str(log))}, "check-stdio", {json.dumps(ARGUMENT)}]
-env = {{ {inline_table(LITERALS)}, CHECK_TOKEN = {token} }}
+env = {{ {inline_table(LITERALS)}, {hostile} }}
 cwd = "my work"
 
 [mcp.check-http]
 url = "http://127.0.0.1:{port}/credential"
-headers = {{ X-Check-Literal = "literal", X-Check-Key = {token} }}
-bearer = {token}
+headers = {{ X-Check-Literal = "literal", X-Check-Key = {credential} }}
+bearer = {credential}
 harnesses = ["claude-code", "codex", "opencode", "grok", "kiro", "omp"]
 
 [mcp.check-literal]
@@ -136,13 +144,14 @@ harnesses = ["kiro"]
 [plugins.check]
 path = "plugins/check"
 
+""" + ("" if literal else f"""
 [plugins.check.mcp.check-plugin]
-env = {{ CHECK_TOKEN = {token} }}
-""" + (f"""
+env = {{ CHECK_TOKEN = {credential} }}
+""") + (f"""
 [mcp.check-late]
 command = {python}
 args = [{script}, {json.dumps(str(log))}, "check-late"]
-env = {{ CHECK_TOKEN = {token}, CHECK_LATER = {token} }}
+env = {{ CHECK_TOKEN = {credential}, CHECK_LATER = {credential} }}
 """ if late else ""))
     skill = (
         "---\nname: {0}\ndescription: Checks that a harness finds {0}.\n---\n\n"
@@ -234,6 +243,7 @@ class Run:
         self.words = SKILL_WORDS
         self.secret = SECRET
         self.python = sys.executable
+        self.literal = bool(options.run)
         self.http = server.http_server(self.log)
         threading.Thread(target=self.http.serve_forever, daemon=True).start()
         self.write_library("library")
@@ -246,7 +256,10 @@ class Run:
         if self.stored:
             write(self.home / kiro_cli.OPTIONS, json.dumps(QUIET_KIRO))
         self.program = options.attach
-        self.attach(self.home, self.state, "library")
+        self.kleya = options.run
+        self.before_binary = one_process.command(self, options.run) if options.run else []
+        if not options.run:
+            self.attach(self.home, self.state, "library")
         # A later Library of the run has contents of its own beside these.
         self.contents = next(self.state.glob("library/*/plugins/check"), None)
         path = [str(pathlib.Path(self.binary).parent), options.path, "/usr/bin", "/bin"]
@@ -259,7 +272,7 @@ class Run:
             "DISABLE_AUTOUPDATER": "1",
             "OPENCODE_DISABLE_AUTOUPDATE": "1",
             MARK: str(self.root),
-            **VARIABLES,
+            **({} if options.run else VARIABLES),
         }
         if self.stored:
             # Kiro finds its login by the real home directory, and all else by KIRO_HOME.
@@ -271,7 +284,8 @@ class Run:
             self.env[LOGIN_VARIABLES[name]] = self.login
 
     def write_library(self, directory, late=False):
-        write_library(self.root / directory, self.log, self.http.server_address[1], late)
+        write_library(self.root / directory, self.log, self.http.server_address[1], late,
+                      self.literal)
 
     def attach(self, home, state, library=None):
         """Attach the Library in this directory of the run, or remove the attached one."""
@@ -293,7 +307,7 @@ class Run:
         if self.stop.is_set():
             raise Stopped
         process = subprocess.Popen(
-            [self.binary, *args], cwd=self.project, start_new_session=True,
+            [*self.before_binary, self.binary, *args], cwd=self.project, start_new_session=True,
             **{"env": self.env, "stdout": subprocess.PIPE, **options},
         )
         self.processes.append(process)
@@ -354,7 +368,9 @@ def claude_code(run):
     # Print mode starts the servers and lists the skills, and then stops: nobody is logged in.
     text = run.call("-p", "hello", "--output-format", "stream-json", "--verbose")
     run.call("mcp", "list")
-    return " ".join(json.loads(text.splitlines()[0]).get("skills", []))
+    # Kleya can say something first.
+    first = next((line for line in text.splitlines() if line.startswith("{")), "{}")
+    return " ".join(json.loads(first).get("skills", []))
 
 
 def codex(run):
@@ -483,6 +499,15 @@ def detach(run):
 
 def verify(run, skills):
     """The outcome of each point: ok, FAIL with a reason, or 'not seen'."""
+    if run.kleya:
+        return one_process.verify(run, skills, {
+            "stdio": {
+                "args": [ARGUMENT],
+                "cwd": str(run.home / "my work"),
+                "env": {"CHECK_LITERAL_HOSTILE": LITERAL_HOSTILE, **LITERALS},
+            },
+            "http": {"headers": LITERAL_HEADERS},
+        })
     records = run.records()[:run.compared]
     logged_in = run.login or run.stored
 
@@ -530,7 +555,9 @@ def check(name, binary, options):
     run = Run(name, binary, options)
     try:
         version = run.call("--version").strip().splitlines()
-        skills = HARNESSES[name](run)
+        # `kleya library run` has just refused it.
+        is_refused = run.kleya and name == "opencode-2"
+        skills = [] if is_refused else HARNESSES[name](run)
         version = version[-1] if version else "?"
         if run.questions:
             version += f", {run.questions} questions to a model, {run.credits:.2f} credits shown"
@@ -572,7 +599,9 @@ def report(runs):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--attach", required=True, help="the built example attach_library")
+    how = parser.add_mutually_exclusive_group(required=True)
+    how.add_argument("--attach", help="the built example attach_library")
+    how.add_argument("--run", metavar="KLEYA", help="the built kleya, for `kleya library run`")
     parser.add_argument("--work", required=True, help="new directory for homes, logs and output")
     parser.add_argument("--path", default="", help="directory of node, if needed")
     parser.add_argument("--login", action="append", default=[], choices=LOGIN_VARIABLES,
@@ -584,12 +613,18 @@ def main():
     parser.add_argument("--model", default="auto", help="the model of Kiro for the questions")
     parser.add_argument("harness", nargs="+", metavar="NAME=BINARY", help=", ".join(HARNESSES))
     options = parser.parse_args()
-    options.attach = shutil.which(options.attach) or parser.error("--attach is not executable")
+    for option in ("attach", "run"):
+        value = getattr(options, option)
+        if value:
+            found = shutil.which(value) or parser.error(f"--{option} is not executable")
+            setattr(options, option, str(pathlib.Path(found).absolute()))
     options.work = str(pathlib.Path(options.work).absolute())
     chosen = dict(item.split("=", 1) for item in options.harness)
     unknown = chosen.keys() - HARNESSES.keys()
     if unknown:
         parser.error(f"unknown: {', '.join(unknown)}")
+    if options.run and chosen.keys() - set(one_process.NAMES):
+        parser.error(f"--run is for {', '.join(one_process.NAMES)}")
     for name in options.login + options.stored_login:
         if name not in chosen:
             parser.error(f"a login for {name} needs {name}=BINARY")

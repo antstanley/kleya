@@ -64,7 +64,7 @@ const fn json(path: &'static str) -> RivalFile {
     }
 }
 
-const fn opencode(path: &'static str) -> RivalFile {
+pub(super) const fn opencode(path: &'static str) -> RivalFile {
     RivalFile {
         path,
         format: JSON,
@@ -161,8 +161,8 @@ fn ignore_lines(directory: &str, name: &str) -> String {
 }
 
 /// A configuration file with nothing but the servers of a table.
-fn whole_file(table: &ConfigTable) -> Result<String> {
-    let refused = |_| config_invalid("a server cannot be written for a project");
+pub(super) fn whole_file(table: &ConfigTable) -> Result<String> {
+    let refused = |_| config_invalid("a server cannot be written");
     if table.format == JSON {
         // Not through the editor, which knows no value outside of the table.
         let mut value = Value::Object(serde_json::Map::new());

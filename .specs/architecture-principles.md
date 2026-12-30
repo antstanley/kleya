@@ -58,7 +58,7 @@ kleya/
 │       ├── src/node_revoke/         # then the offer to end its access to Spaces
 │       ├── src/space.rs             # space init / attach / mount / unmount / status / ws / scratch / artifact / creds / verify-commit / sign-commit / exec / gc / recover / members / revoke / rotate-keys / daemon flows
 │       ├── src/cap.rs               # cap enable / disable / list / status / update flows
-│       ├── src/library.rs           # library check / use / attach / detach / status flows
+│       ├── src/library.rs           # library check / use / run / attach / detach / status flows
 │       ├── src/session.rs           # session consent, kleya-auth-aws + kleya-auth-<name> plugins
 │       ├── src/envelope.rs          # versioned CLI JSON envelopes
 │       ├── src/output.rs            # the only module that prints
