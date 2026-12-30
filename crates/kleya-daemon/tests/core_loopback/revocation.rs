@@ -594,3 +594,88 @@ fn kleyad_does_not_start_with_an_unreadable_record() -> Result<()> {
     assert!(!tmp.path().join("run").join(KLEYAD_SOCKET_NAME).exists());
     Ok(())
 }
+
+/// A capability that is registered with the `kleyad` of a Node.
+struct Capability(BusClient);
+
+impl Capability {
+    async fn register(node: &Daemon, name: &str, policy: CapabilityAuthPolicy) -> Result<Self> {
+        let hello = BusHello {
+            ipc_version: IpcVersion::V1,
+            client_kind: BusClientKind::Capability,
+            revision: LOCAL_REVISION.to_owned(),
+        };
+        let of_node = policy == CapabilityAuthPolicy::PairedControllerOnly;
+        let descriptor = CapabilityDescriptor {
+            capability: CapabilityName::new(name)?,
+            instance: if of_node { "default" } else { "work" }.into(),
+            alpn: if of_node {
+                AlpnName::node_v1()
+            } else {
+                AlpnName::new("kleya/space/1")?
+            },
+            route_key: (!of_node).then(|| Blake3Digest::from_bytes(&[7; 32])),
+            auth_policy: policy,
+            control_socket: "/tmp/unused.sock".into(),
+            revision: LOCAL_REVISION.to_owned(),
+            ipc_version: IpcVersion::V1,
+        };
+        let mut client = BusClient::connect(&node.socket, &hello).await?;
+        let request = BusRequest::RegisterCapability { descriptor };
+        assert_eq!(client.request(&request).await?, BusResponse::Ok);
+        Ok(Self(client))
+    }
+
+    /// The next notice, or none if there is none for a while.
+    async fn notice(&mut self) -> Option<BusResponse> {
+        let limit = Duration::from_millis(500);
+        let notice = tokio::time::timeout(limit, self.0.recv()).await;
+        notice.ok().map(|notice| notice.unwrap())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revoked_node_tells_the_capability_of_its_controller_and_no_other() -> Result<()> {
+    const NODES: CapabilityAuthPolicy = CapabilityAuthPolicy::PairedControllerOnly;
+    const SPACES: CapabilityAuthPolicy = CapabilityAuthPolicy::CapabilityE2e;
+    let lab = Lab::new()?;
+    let ctrl = lab.controller().await?;
+    let node = lab.node("rev-new").await?;
+    let mut nodes = Capability::register(&node, "nodes", NODES).await?;
+    let mut spaces = Capability::register(&node, "spaces", SPACES).await?;
+    assert_eq!(nodes.notice().await, None);
+
+    let revoked = ctrl.revoke_host(&lab.binding).await.unwrap().binding;
+    let options = RemoteCoreOptions::default();
+    let told = ctrl.ask(Some(&node), &revoked, CoreFrame::Revoke, options);
+    assert_eq!(told.await.unwrap().frame, CoreFrame::Ok);
+    assert_eq!(nodes.notice().await, Some(BusResponse::ControllerRevoked));
+    assert_eq!((nodes.notice().await, spaces.notice().await), (None, None));
+
+    // One that was stopped at the time learns it when it comes back.
+    drop((nodes, spaces));
+    let gone = async {
+        while !node.router.list_capabilities().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(LOCAL_LIMIT, gone).await.unwrap();
+    let mut nodes = Capability::register(&node, "nodes", NODES).await?;
+    let mut spaces = Capability::register(&node, "spaces", SPACES).await?;
+    assert_eq!(nodes.notice().await, Some(BusResponse::ControllerRevoked));
+    assert_eq!((nodes.notice().await, spaces.notice().await), (None, None));
+    // Until the Node has a controller again.
+    save_host_binding(&lab.binding, &lab.node_binding_path())?;
+    drop(nodes);
+    let gone = async {
+        while node.router.list_capabilities().len() > 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(LOCAL_LIMIT, gone).await.unwrap();
+    let mut nodes = Capability::register(&node, "nodes", NODES).await?;
+    assert_eq!(nodes.notice().await, None);
+    node.stop().await;
+    ctrl.stop().await;
+    Ok(())
+}

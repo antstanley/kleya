@@ -110,6 +110,7 @@ pub async fn serve_core_session<
                     if let Ok(ep) = parse_endpoint_id(&binding.controller) {
                         services.router.revoke_controller(&ep, services.conn);
                     }
+                    services.router.tell_controller_revoked();
                     let _ = ch.send(&CoreFrame::Ok).await;
                     // The controller closes once it has the reply. Closing before that could
                     // drop a reply that is still on its way.
@@ -1082,6 +1083,11 @@ async fn dial_node(
 
 #[async_trait]
 impl CoreSessionHandler for DaemonCoreHandler {
+    fn is_controller_revoked(&self) -> bool {
+        let binding = load_host_binding(&self.state_dir.join("binding.json"));
+        matches!(binding, Ok(Some(binding)) if binding.state == HostBindingState::Revoked)
+    }
+
     async fn handle_incoming_core(&self, source: Source, conn: Connection, router: Arc<BusRouter>) {
         if self.update_ready() {
             conn.close(0u32.into(), b"restarting");

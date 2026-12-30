@@ -394,6 +394,7 @@
             }
           }
         },
+        { "type": "object", "additionalProperties": false, "required": ["kind"], "properties": { "kind": { "const": "controller-revoked", "description": "Sent only to a registered capability with the policy paired-controller-only, and not answered." } } },
         {
           "type": "object",
           "additionalProperties": false,

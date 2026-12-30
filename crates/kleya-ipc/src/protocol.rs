@@ -721,6 +721,9 @@ pub enum BusResponse {
         /// Connections to the Node that the request closed.
         closed_sessions: u64,
     },
+    /// The controller of this host has revoked it. Only a registered capability with the policy
+    /// `paired-controller-only` gets this, and nobody answers it.
+    ControllerRevoked,
     /// Error response on the bus.
     Error {
         /// Machine-readable category.
@@ -966,7 +969,7 @@ impl BusResponse {
             }
             Self::HostRevoked { binding, .. } => binding.validate(),
             // The code of an error says what failed, also without a reason.
-            Self::Ok | Self::Error { .. } => Ok(()),
+            Self::Ok | Self::ControllerRevoked | Self::Error { .. } => Ok(()),
         }
     }
 }
@@ -1230,6 +1233,8 @@ mod tests {
         assert_eq!(wire["kind"], "host-revoked");
         assert_eq!(wire["closed_sessions"], 2);
         assert_eq!(serde_json::from_value::<BusResponse>(wire).unwrap(), done);
+        let notice = serde_json::to_string(&BusResponse::ControllerRevoked).unwrap();
+        assert_eq!(notice, r#"{"kind":"controller-revoked"}"#);
     }
 
     #[test]

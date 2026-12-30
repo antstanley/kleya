@@ -86,6 +86,12 @@ pub trait CoreSessionHandler: Send + Sync {
     /// Handle an incoming QUIC connection on ALPN `kleya/core/1` with its classified [`Source`].
     async fn handle_incoming_core(&self, source: Source, conn: Connection, router: Arc<BusRouter>);
 
+    /// Whether this host is a Node whose controller has revoked it. A capability that registers is
+    /// told so.
+    fn is_controller_revoked(&self) -> bool {
+        false
+    }
+
     /// Close the unauthenticated `kleya/core/1` connections that are past their age limit at
     /// `now`. [`BusServer::run`] calls it every second.
     fn prune_incoming_core(&self, now: tokio::time::Instant);
@@ -333,6 +339,19 @@ impl BusRouter {
         let mut conns = self.peers.lock().take_peer(*peer);
         conns.retain(|conn| keep.is_none_or(|kept| kept.stable_id() != conn.stable_id()));
         close_revoked(conns)
+    }
+
+    /// Tell every capability that serves only the paired controller that this has revoked the
+    /// host. Other capabilities may not know the notice, and do not need it.
+    pub fn tell_controller_revoked(&self) {
+        let map = self
+            .capabilities
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for registered in map.values().filter(|it| serves_controller(&it.descriptor)) {
+            // One that has left learns it when it registers again.
+            let _ = registered.notify_tx.send(BusResponse::ControllerRevoked);
+        }
     }
 
     /// Return all currently registered [`CapabilityDescriptor`]s.
@@ -1174,6 +1193,11 @@ impl BusServer {
     }
 }
 
+/// Whether only the paired controller of this host reaches the capability.
+fn serves_controller(descriptor: &CapabilityDescriptor) -> bool {
+    descriptor.auth_policy == CapabilityAuthPolicy::PairedControllerOnly
+}
+
 fn handle_register_request(
     descriptor: CapabilityDescriptor,
     client_kind: BusClientKind,
@@ -1345,6 +1369,10 @@ impl BusClientPeer {
             let Ok(req) = req else {
                 break;
             };
+            let registers_for_controller = matches!(
+                &req,
+                BusRequest::RegisterCapability { descriptor } if serves_controller(descriptor)
+            );
             let commitments = Commitments::default();
             let request = self.dispatch(req, owned, &commitments);
             // What the client sent before it left can still be a revocation, so its requests are
@@ -1358,8 +1386,15 @@ impl BusClientPeer {
                 }
                 Attended::Unheard(_) | Attended::Dropped => continue,
             };
+            let is_registered = registers_for_controller && reply == BusResponse::Ok;
             if self.notify_tx.send(reply).is_err() {
                 break;
+            }
+            // Behind the reply, for which the client waits. It can have been stopped when the
+            // revocation came.
+            let handler = self.core_handler.as_ref();
+            if is_registered && handler.is_some_and(|it| it.is_controller_revoked()) {
+                let _ = self.notify_tx.send(BusResponse::ControllerRevoked);
             }
         }
     }
