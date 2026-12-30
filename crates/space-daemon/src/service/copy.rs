@@ -8,6 +8,7 @@ use super::{state::AttachedSpace, teardown::Teardown, ActiveLease, SpaceDaemon, 
 use crate::{
     contributions::{
         apply::{correct_config, create_repository},
+        earlier::copy_earlier_refs,
         tools::MountUse,
     },
     limits::{HAND_BACK_TIMEOUT, SHARED_FIRST_TIMEOUT},
@@ -130,6 +131,9 @@ impl AttachedSpace {
         self.vfs.set_mount_root(Some(path.display().to_string()));
         if let Err(error) = correct_config(&self.vfs) {
             warn!(%error, "the managed settings in repo/.git/config were not checked");
+        }
+        if let Err(error) = copy_earlier_refs(&self.vfs) {
+            warn!(%error, "the work of other hosts is not at refs/space/ yet");
         }
         Ok(())
     }

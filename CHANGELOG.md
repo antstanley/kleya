@@ -16,6 +16,7 @@
 
 ### Spaces
 
+- **The work of other hosts is at `refs/space/<ws>/<branch>`**, and no longer at `refs/remotes/space/`. Git still takes the short name, as in `git merge space/agent-1/feature`. List them with `git for-each-ref refs/space`, because `git branch -r` no longer does. `jj` does not import them any more, so they do not fill its operation log and make no commit immutable. For `jj`, make a branch first: `git branch <name> space/agent-1/feature`. The bookmarks `<ws>/<branch>@space` are gone, and scripts that name them have to change. Kleya moves the refs when a newer version mounts the Space, and `jj` hides no commit because of that. The old refs go once you have attached a workspace that uses `jj`, or at once in a Space without `jj`. If you have set `git.abandon-unreachable-commits` to `true` in a repository, they stay. Do not go back to an older version on a host with access to the whole Space: it would share `refs/space/` as your own work.
 - **A message that asks for `kleya space attach` no longer hides that it replaces the last grant.** After an attach that leaves out a workspace, the hint is the whole command, with the `--ws` of the last grant too, if Kleya could verify that grant. It never suggests `--shared-write`. Everywhere else it says that every `--ws` has to be repeated. Before, whoever typed the command as printed took the other workspaces away from the Node.
 - **`jj` signs your commits in `kleya space exec`**, with the key of the workspace, when you push them. Until then they are unsigned. A commit gets a new ID when it is signed, and `jj sign` signs work that is never pushed. Your own settings of `jj` stay, except those for signing. See [Signing with `jj`](docs/spaces.md#signing-with-jj).
 - **An empty workspace says how to begin.** A new workspace is an empty directory, in which `git` and `jj` find no repository. `kleya space mount --ws`, `ws attach`, `attach`, `launch --space` and `node harness --space` now say so on stderr, with the command that helps.
@@ -40,6 +41,7 @@
 
 ### Fixed: Spaces
 
+- A branch of another host that waits for a large file stays where it was. Before, it disappeared until the file was there if `git gc` or `git pack-refs` had run in the Space.
 - **Tags and remote-tracking refs such as `origin/main` follow a workspace to its next host.** Before, a bookmark that you had pushed with `jj`, or a tag, was deleted in `jj` after the move. No other host sees them. If the next host has another tag of the same name, both are kept. **Update all hosts of a Space:** one with an earlier version still leaves them behind. See [Commits of other hosts](docs/spaces.md#commits-of-other-hosts).
 - The operations of `jj` arrive together with the branches and tags that they name, also if `kleya-spaced` is killed meanwhile.
 - Commits are stored after `jj bookmark delete` of a bookmark that was pushed. Before, a host that is limited to workspaces stored none until the bookmark was deleted on the remote too, and `ws release` failed with `jj printed no bookmark`.

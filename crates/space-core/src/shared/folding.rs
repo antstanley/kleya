@@ -5,7 +5,7 @@
 //! place of the other. A disk can also take the ways in which Unicode writes one letter for equal.
 
 use super::{
-    refs::{COPIES_OF_OTHERS, MANAGED_REMOTE, SHOWN_REMOTE},
+    refs::{CONTRIBUTED_REFS, COPIES_OF_OTHERS, EARLIER_CONTRIBUTED_REFS, SHOWN_REMOTE},
     RefName,
 };
 use icu_normalizer::DecomposingNormalizerBorrowed;
@@ -91,11 +91,12 @@ impl Folding {
 }
 
 /// Directories that have their spelling whatever the refs of a host are called.
-const DIRS: [&str; 6] = [
+const DIRS: [&str; 7] = [
     "refs/heads",
     "refs/tags",
     "refs/remotes",
-    MANAGED_REMOTE,
+    CONTRIBUTED_REFS,
+    EARLIER_CONTRIBUTED_REFS,
     SHOWN_REMOTE,
     COPIES_OF_OTHERS,
 ];
@@ -266,6 +267,8 @@ mod tests {
             ("refs/tags/V1", false),
             ("refs/tags/foo", true),
             // Directories of the daemon and of Git, also without a ref in them.
+            ("refs/Space/main", false),
+            ("refs/space/main", true),
             ("refs/remotes/Space/main", false),
             ("refs/remotes/space/main", true),
             ("refs/Tags/x", false),

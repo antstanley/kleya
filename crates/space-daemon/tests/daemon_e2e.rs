@@ -287,8 +287,11 @@ impl SpaceAuthority {
     }
 }
 
+/// A directory with a path that is short enough for sockets in it. Programs in the mounts sync a lot
+/// of files, so `KLEYA_SHORT_TEST_DIR` can name a directory on a faster disk than that of `/tmp`.
 fn short_tmp() -> TempDir {
-    tempfile::tempdir_in("/tmp").unwrap()
+    let other = std::env::var_os("KLEYA_SHORT_TEST_DIR").map(PathBuf::from);
+    tempfile::tempdir_in(other.unwrap_or_else(|| "/tmp".into())).unwrap()
 }
 
 fn spawn_daemon(

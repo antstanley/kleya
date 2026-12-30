@@ -12,10 +12,15 @@ use std::{
     ops::Bound,
 };
 
-/// Refs of contributions, `refs/remotes/space/<ws>/<branch>`.
-pub const MANAGED_REMOTE: &str = "refs/remotes/space";
+/// Refs of contributions, `refs/space/<ws>/<branch>`. `jj` imports nothing from there, so the work
+/// of other hosts fills no operation log, and none of its commits becomes immutable.
+pub const CONTRIBUTED_REFS: &str = "refs/space";
+/// Where contributions were shown before. `jj` takes the refs there for bookmarks of a remote.
+pub const EARLIER_CONTRIBUTED_REFS: &str = "refs/remotes/space";
 /// Stored values that this host does not apply, `refs/remotes/space-shared/<branch>`.
 pub const SHOWN_REMOTE: &str = "refs/remotes/space-shared";
+/// Directories of refs that only `kleya-spaced` writes. None of them is ever published.
+pub const MANAGED_REFS: [&str; 3] = [CONTRIBUTED_REFS, EARLIER_CONTRIBUTED_REFS, SHOWN_REMOTE];
 /// Where local commits of diverged branches are kept.
 pub(super) const COPIES_OF_BRANCHES: &str = "refs/heads/space-diverged";
 /// Where local values of other diverged refs are kept.
@@ -32,6 +37,19 @@ fn invalid(kind: &'static str, reason: impl Into<String>) -> SpaceError {
         kind,
         reason: reason.into(),
     }
+}
+
+/// Whether `path` is `dir` or below it.
+fn is_at(path: &str, dir: &str) -> bool {
+    let rest = path.strip_prefix(dir);
+    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Whether `path`, a path below `.git/` that need not be the name of a ref, is at or below one of
+/// [`MANAGED_REFS`].
+#[must_use]
+pub fn is_managed(path: &str) -> bool {
+    MANAGED_REFS.iter().any(|dir| is_at(path, dir))
 }
 
 /// Whether this is the lock that Git takes before it writes the file without the ending.
@@ -136,11 +154,8 @@ impl RefName {
     /// Who the ref belongs to.
     #[must_use]
     pub fn class(&self) -> RefClass {
-        let is_in = |dir: &str| {
-            let rest = self.0.strip_prefix(dir);
-            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-        };
-        if is_in(MANAGED_REMOTE) || is_in(SHOWN_REMOTE) {
+        let is_in = |dir: &str| is_at(&self.0, dir);
+        if is_managed(&self.0) {
             return RefClass::Managed;
         }
         // Git keeps the last three separately for each worktree. A ref that has the name of the
@@ -300,11 +315,15 @@ pub fn read_refs<'a>(
 
 impl RefFiles {
     fn put(&mut self, path: &str, value: Option<RefValue>) {
+        if is_managed(path) {
+            return;
+        }
         let Ok(name) = RefName::new(path) else {
             self.unreadable.insert(path.to_owned());
             return;
         };
         match (name.class(), value) {
+            // It is not one of them, as was asked above.
             (RefClass::Managed, _) => {}
             (RefClass::HostLocal, _) => {
                 self.skipped.insert(name);
@@ -534,6 +553,13 @@ mod tests {
             ("refs/bisect/bad", HostLocal),
             ("refs/worktree/x", HostLocal),
             ("refs/rewritten/x", HostLocal),
+            ("refs/space", Managed),
+            ("refs/space/ws/main", Managed),
+            ("refs/space/space/main", Managed),
+            ("refs/spaces/main", Shared),
+            ("refs/heads/space", Shared),
+            ("refs/heads/space/ws/main", Shared),
+            ("refs/tags/space/ws/main", Shared),
             ("refs/remotes/space", Managed),
             ("refs/remotes/space/ws/main", Managed),
             ("refs/remotes/space-shared/main", Managed),
@@ -561,6 +587,8 @@ mod tests {
                 ("refs/heads/old", b""),
                 ("refs/heads/bad name", main.as_bytes()),
                 ("refs/remotes/space/ws/main", main.as_bytes()),
+                ("refs/space/ws/main", main.as_bytes()),
+                ("refs/space/ws/bad name", main.as_bytes()),
             ],
         )
         .unwrap();

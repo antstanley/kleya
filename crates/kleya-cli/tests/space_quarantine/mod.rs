@@ -87,7 +87,7 @@ fn report() -> RestoreReport {
     report.knows_base = true;
     report.snapshot = Some(Blake3Digest::hash(b"after"));
     report.commits = Some(ShownCommits {
-        refs: format!("refs/remotes/space/{OWN}/"),
+        refs: format!("refs/space/{OWN}/"),
         problem: None,
     });
     report
@@ -243,7 +243,7 @@ async fn a_restore_names_each_file_and_asks_for_what_was_listed() {
     assert!(lines[3].starts_with("restored quarantine main@epoch-3 of host 01010101"));
     assert!(lines[3].contains("workspace 'main': 1 written, 1 beside"));
     assert!(!stdout.contains('\u{1b}'), "{stdout}");
-    assert!(stderr.contains("refs/remotes/space/main@epoch-3/"));
+    assert!(stderr.contains("refs/space/main@epoch-3/"));
 
     let args = [
         "restore",

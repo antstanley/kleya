@@ -58,7 +58,7 @@ async fn commits_in_parts_reach_other_hosts_before_and_after_git_packs_them() {
     let (a, b, c) = (lab.host().await, lab.host().await, lab.host().await);
     a.attach("agent-1", false).await;
     a.sh(GIT_REPOSITORY).await;
-    let shown = "git -C repo/.git rev-parse refs/remotes/space/agent-1/main";
+    let shown = "git -C repo/.git rev-parse refs/space/agent-1/main";
     let intact =
         "git -C repo/.git fsck --connectivity-only 2>&1 | grep -vE '^(dangling|notice)' || true";
     let mut parts = BTreeSet::new();
@@ -119,7 +119,7 @@ async fn a_lost_contribution_is_not_taken_for_one_without_branches() {
     a.sh(&commits("first")).await;
     a.publish("agent-1").await;
     b.follow().await;
-    let shown = "git -C repo/.git rev-parse refs/remotes/space/agent-1/main";
+    let shown = "git -C repo/.git rev-parse refs/space/agent-1/main";
     let first = a.sh("git -C ws/agent-1 rev-parse HEAD").await;
     b.prints(shown, &first).await;
 
