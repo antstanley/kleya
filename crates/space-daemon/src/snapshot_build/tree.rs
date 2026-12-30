@@ -12,6 +12,7 @@ use space_core::{
     model::{Blake3Digest, ChunkRef, InodeEntry, InodePayload, WorkspaceName},
     shared::{classify_repo_path, RepoPath},
     slices::{route_path, SliceRoute, SpaceIgnore},
+    vcs::is_worktree_exclude_link,
     Result, SpaceError,
 };
 use space_nfs::{
@@ -311,7 +312,8 @@ impl<'a> Walk<'a> {
             slots.extend(match inode.ftype {
                 FType3::Dir => {
                     let dir = self.dir(ino, &path, depth + 1)?;
-                    if is_artifact && self.tree.drop_empty_dir(dir) {
+                    let is_worktree = path.starts_with("repo/");
+                    if (is_artifact || is_worktree) && self.tree.drop_empty_dir(dir) {
                         continue;
                     }
                     Some(Slot::Dir {
@@ -323,6 +325,8 @@ impl<'a> Walk<'a> {
                 }
                 FType3::Lnk => {
                     let target = inode.symlink_target.clone().filter(|t| !t.is_empty());
+                    // Each host has its own.
+                    let target = target.filter(|t| !is_worktree_exclude_link(&path, t));
                     target.map(|target| {
                         let size = target.len() as u64;
                         let payload = InodePayload::Symlink { target };

@@ -345,7 +345,13 @@ impl Placing<'_> {
                     });
                     compared.map_err(|err| at("read", &path, &err))??
                 }
-                DiskKind::Symlink | DiskKind::Special => false,
+                // The one for `jj` is in every worktree. One that cannot be read is another.
+                DiskKind::Symlink => {
+                    let target = file.inode.symlink_target.as_ref();
+                    let read = self.disk.read_link(&path);
+                    read.is_ok_and(|read| Some(&read) == target)
+                }
+                DiskKind::Special => false,
             };
             if !is_same {
                 return Ok(false);
