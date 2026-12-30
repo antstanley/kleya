@@ -135,6 +135,24 @@ async fn a_task_outlives_its_controller_and_both_daemons() {
     assert!(status.note.unwrap().input && status.output_seconds_ago.is_some());
 }
 
+/// The end of a terminal or of a login session ends everything in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_supervisor_of_a_task_leaves_the_group_of_the_daemon() {
+    let noded = Noded::start().await;
+    let own = rustix::process::getpgrp().as_raw_nonzero().to_string();
+    assert_eq!(
+        noded.host.sh("ps -o pgid= -p $PPID").await.stdout.trim(),
+        own
+    );
+    let script = "echo $PPID; ps -o pgid= -p $PPID";
+    let id = noded.host.task(&["sh", "-c", script], b"").await;
+    let log = noded.host.task_log(&id, TaskUntil::Follow).await;
+    let shown = String::from_utf8(log.stdout).unwrap();
+    let shown: Vec<_> = shown.split_whitespace().collect();
+    assert_eq!(shown.len(), 2, "{shown:?}");
+    assert_eq!(shown[0], shown[1], "it leads its group");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_task_has_the_status_of_its_program() {
     let noded = Noded::start().await;
