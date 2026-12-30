@@ -30,7 +30,7 @@ The cause is known only at one place, the server that answers the write, and not
 
 | Page | Change |
 |---|---|
-| [`spaces/specs/01-domain-model.md`](../spaces/specs/01-domain-model.md) | Three named limits |
+| [`spaces/specs/01-domain-model.md`](../spaces/specs/01-domain-model.md) | Four named limits |
 | [`spaces/specs/05-loopback-nfs-and-recovery.md`](../spaces/specs/05-loopback-nfs-and-recovery.md) | New section "Refused writes". The release of a workspace and "What is lost" refer to it |
 | [`spaces/specs/06-ipc-and-daemon.md`](../spaces/specs/06-ipc-and-daemon.md) | `ws flush` names the files. `refused_writes` in `status` and `unmount` |
 | [`cli/specs/01-command-tree.md`](../cli/specs/01-command-tree.md) | A refused write counts as the problem `edits` in `kleya status` |
@@ -45,6 +45,7 @@ User documentation in the same delivery: [`docs/troubleshooting.md`](../../docs/
 ### `.specs/spaces/specs/01-domain-model.md` → Identifiers and named limits (Add)
 
 > | `REFUSED_WRITES_MAX` | `64` | Files with a refused write that a daemon remembers (`space-daemon`) |
+> | `REFUSED_WRITES_BYTES_MAX` | `8_192` | Length of all paths of refused writes in one answer. Those that do not fit are counted, so that `Status` stays below the size of a frame |
 > | `REFUSED_WRITES_NAMED` | `3` | Files that one message names; the others are counted |
 > | `REFUSED_WRITE_LOG_SECONDS` | `60` | Shortest time between two log lines about refused writes to the same file |
 
@@ -63,18 +64,26 @@ User documentation in the same delivery: [`docs/troubleshooting.md`](../../docs/
 > | `too-large` | `NFS3ERR_FBIG` | The file would be larger than `FILE_BYTES_MAX` |
 > | `failed` | `NFS3ERR_IO` | The store or the content of the file could not be read or written |
 >
-> `NFS3ERR_JUKEBOX` does not count, because the system sends the data again. A write to a file that is deleted does not count either: nobody can read it any more.
+> These do not count:
 >
-> **What is kept.** One entry for each file, in the memory of the daemon: the path, the workspace if it is below `ws/`, the reason of the last refusal, how many writes were refused, and the times of the first and the last. There are at most `REFUSED_WRITES_MAX` entries. Beyond that only their number is counted. An entry goes when the file is deleted or emptied, because the refused content is then no longer missing in it. Replacing a file, as most editors do, deletes the old one. The others stay until the daemon ends.
+> - `NFS3ERR_JUKEBOX`, because the system sends the data again.
+> - A write to a file that is deleted, or that has only a name beginning with `.nfs`, which a client gives a file that a program still has open. Nobody can read it any more.
+> - A write to `shared/claims/`. The program that makes a claim [waits for the answer](../spaces/specs/02-namespace-and-vcs.md#coordination-in-shared).
+> - Any write after the server is `Revoked`. `lost_writes` speaks of those.
+> - A sync of the local store that fails, also for a `COMMIT3`. It is not about one file, nothing can be changed after it until the Space is mounted again, and the workspaces are [`failing`](../spaces/specs/05-loopback-nfs-and-recovery.md#syncing-the-local-store). The commands below then name that reason.
+>
+> **What is kept.** One entry for each file, in the memory of the daemon: the path (the first one, if the file has several names), the workspace if it is below `ws/`, the reason of the last refusal, how many writes were refused, and the times of the first and the last. There are at most `REFUSED_WRITES_MAX` entries. Beyond that only their number is counted. An entry goes when the file is deleted or emptied, because the refused content is then no longer missing in it. Replacing a file, as most editors do, deletes the old one, and `cp` empties it first. A renamed file keeps its entry under the new name. The others stay until the daemon ends or the Space is no longer attached. A [local copy](../spaces/specs/08-local-copy.md) has no server in between and no entries.
 >
 > **The log** gets a warning with the path, the workspace, the reason and the number at the first refusal, and then at most one in `REFUSED_WRITE_LOG_SECONDS` for each file.
 >
 > **Who is told.** A command that has the system write back first asks the server afterwards what it has refused. By then every write of that round is answered. Each entry with a refusal that no command has reported yet makes the command fail once with `Io` (74):
 >
-> - `ws flush` and `ws release` fail for files of their workspace and for files outside `ws/`, which can be part of its repository. For a file of another workspace they go on and name it on stderr. It stays unreported for a command about that workspace.
-> - `unmount` and `daemon stop` fail for every file.
+> - `ws flush`, `ws release` and `quarantine restore` fail for files of their workspace and for files outside `ws/`, which can be part of its repository. For a file of another workspace they go on and name it on stderr. It stays unreported for a command about that workspace. `ws flush` stores everything else first. The other two fail before they release or restore anything.
+> - `unmount` and `daemon stop` fail for every file, in step 1 of the [teardown](../spaces/specs/05-loopback-nfs-and-recovery.md#teardown-and-grant-expiry), so nothing has changed. With `--force`, `--offline` or `--discard` they go on and name the files.
 >
-> The answer of the system is asked for too. If it says that something was refused and the server has only refused writes to deleted files since the last such answer, nothing is missing and the command goes on. If the server has refused nothing at all, the command fails as before, and the message says that the system reports a write that `kleya-spaced` has not seen. macOS never says that a write was refused. There the entries of the server are the only source.
+> What the daemon writes back by itself, for example before a takeover, reports nothing and leaves the entries as they are.
+>
+> The answer of the system is asked for too. If it says that something was refused and the server has only refused writes that do not count since the last such answer, nothing is missing and the command goes on. If the server has refused nothing at all, the command fails as before, and the message says that the system reports a write that `kleya-spaced` has not seen. macOS never says that a write was refused. There the entries of the server are the only source.
 
 ### `.specs/spaces/specs/05-loopback-nfs-and-recovery.md` → Teardown and grant expiry (Modify)
 
@@ -104,7 +113,9 @@ Becomes:
 
 ### `.specs/spaces/specs/06-ipc-and-daemon.md` → kleya space command mapping (Add, after the paragraph on `ws flush`)
 
-> **`refused_writes`** in `status --json` and in the answer to `unmount` lists the files that [lack a refused write](../spaces/specs/05-loopback-nfs-and-recovery.md#refused-writes), at most `REFUSED_WRITES_MAX`, and `refused_writes_left_out` has the number of the others. Without `--json`, both commands name up to `REFUSED_WRITES_NAMED` files on stderr, with the workspace, the reason and what to do: write the file again, or delete it. A program that has synced the file was told, and may have repaired it by writing the same place again. `kleya-spaced` cannot know that, so the message says "may lack".
+> **`refused_writes`** in `status --json` and in the answer to `unmount` lists the files that [lack a refused write](../spaces/specs/05-loopback-nfs-and-recovery.md#refused-writes), the latest first, at most `REFUSED_WRITES_MAX` and `REFUSED_WRITES_BYTES_MAX`, and `refused_writes_left_out` has the number of the others. Without `--json`, both commands, and `kleya terminate` for a Node, name up to `REFUSED_WRITES_NAMED` files on stderr, with the workspace, the reason and what to do: write the file again, or delete it. A program that has synced the file was told, and may have repaired it by writing the same place again. `kleya-spaced` cannot know that, so the message says "may lack".
+>
+> An earlier `kleya` cannot read an answer with these fields. They are left out while there is nothing to say.
 
 ### `.specs/cli/specs/01-command-tree.md` → What is a problem (Modify)
 
@@ -115,6 +126,8 @@ Current text:
 Becomes:
 
 > or lacks a workspace that could not be copied in; `lost_writes` is set; or `refused_writes` is not empty |
+
+The line for a Node has only the number of the files and names `kleya space status`, because the names are a text from the Node.
 
 ---
 
@@ -151,7 +164,7 @@ The variants `status` and `unmounted` of `SpaceIpcResponse` get two optional pro
 
 ### What was looked at
 
-- `WRITE3` is answered in one place, `nfs_proc::WRITE` in [`server.rs`](../../crates/space-nfs/src/server.rs), from the result of `write` in [`vfs.rs`](../../crates/space-nfs/src/vfs.rs). `check_write` there has the path already. `change_failed` logs only what becomes `NFS3ERR_IO`, without the path.
+- `WRITE3` is answered in one place, `nfs_proc::WRITE` in [`server.rs`](../../crates/space-nfs/src/server.rs), from the result of `write` in [`vfs.rs`](../../crates/space-nfs/src/vfs.rs). `check_write` there has the path already. The entry is made from that result, before the sync that a stable write waits for. `change_failed` logs only what becomes `NFS3ERR_IO`, without the path.
 - `write_back` in [`teardown.rs`](../../crates/space-daemon/src/service/teardown.rs) makes the message, and `sync_file_system` in [`os_mount.rs`](../../crates/space-daemon/src/os_mount.rs) gets the answer of the system. On macOS it always answers `Stored`.
 - Linux mounts with `hard`, so a slow server does not make a write fail. A refusal was therefore an answer of the server.
 - v0.1.0-rc.9 writes one line without details into its log when this message is made. The operator searched the journal of the Node and found none. Why is not known, and the Node is gone. Pull request 1 therefore includes a check on a launched Node that a warning of `kleya-spaced` can be read with `journalctl`.
@@ -164,10 +177,13 @@ The variants `status` and `unmounted` of `SpaceIpcResponse` get two optional pro
 ### Tests
 
 - Each reason through a real mount: a workspace that another host has taken over while a file is written, a store without room, a file at, one byte below and one byte above `FILE_BYTES_MAX`, a store that fails.
-- A program that writes without a sync and ends. Then `ws flush` of its workspace names the file and exits `74`, a second one exits `0`, and `status` still has the entry. The same with the flush of another workspace in between, which exits `0` and names the file.
+- A program that writes without a sync and ends. Then `ws flush` of its workspace names the file and exits `74`, a second one exits `0`, and `status` still has the entry. The same with the flush of another workspace in between, which exits `0` and names the file, and with a takeover in between, which reports nothing.
 - The file is deleted, emptied, replaced or renamed after the refusal. Only after a rename does the entry stay, with the new path.
 - A refused write to a deleted file, alone and beside another one.
-- `REFUSED_WRITES_MAX` files, one fewer and one more. A path with control characters, in the log, in the message and in `--json`.
+- `REFUSED_WRITES_MAX` files, one fewer and one more. 64 files with paths of 1,000 bytes: `Status` still answers, also through `kleyad`, and counts those that it leaves out.
+- A claim that is too large, and a sync that fails: no entry.
+- A refused write, then `unmount --offline` and `--force`: both end the Space and name the file.
+- A path with control characters, in the log, in the message and in `--json`.
 - The end of a grant with a refused write: `lost_writes` names the file.
 - Linux and macOS each.
 
@@ -179,7 +195,7 @@ The variants `status` and `unmounted` of `SpaceIpcResponse` get two optional pro
 2. Fold the Type changes into the schema of the spaces.
 3. Set the status here to `Merged`, add the date, move this file to `merged/`, adjust its links, and move its entry in `.specs/README.md`.
 
-- **[See the state of all Nodes at once](2026-12-26-node_health.md)** changes the table of problems too. Whichever is merged second takes over the other's row `edits`.
+- **[See the state of all Nodes at once](2026-12-26-node_health.md)** and [Notice hosts of a Space with an older Kleya](https://github.com/antstanley/kleya/pull/162) change other rows of the table of problems. The order does not matter.
 
 ---
 
@@ -200,4 +216,4 @@ The variants `status` and `unmounted` of `SpaceIpcResponse` get two optional pro
 
 **Open questions**
 
-- None.
+- *Should the log have the path?* The local store is encrypted, names included, and the log of the system is not. Without the path, the log cannot answer the question of the operator once the daemon has ended. **Recommendation:** yes. It is written only when something was refused, and builds and agents write the same names into logs anyway.
