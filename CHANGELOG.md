@@ -5,6 +5,7 @@
 ### Breaking changes
 
 - **`kleya library status` also shows this machine,** as its first row. In `--json`, each item now has `place` (`machine`, `project` or `node`) and `path`, and `node` is `null` except for a Node. A script that expects a Node in every item has to look at `place`, or name its Nodes with `--node`.
+- **Update all hosts of a Space together, and the machine with the root key first.** This version stores shared data of format 2. Once a host with it was mounted or attached, a `kleya-spaced` of `v0.1.0-rc.9` or older gets no new access to the Space, and `kleya` says how to update it. One that is still mounted does not notice the change and can damage shared branches. An older `kleya` cannot read the answers of a new `kleya-spaced`. [Update the hosts of a Space](docs/spaces.md#update-the-hosts-of-a-space)
 
 ### Nodes
 
@@ -18,6 +19,7 @@
 
 ### Spaces
 
+- **A host that is too old for a Space stops before it damages shared data.** A Space now records the format of what its hosts share. From this version on, a host with an older Kleya notices that, keeps your edits and commits, goes on with its own workspaces, and names the commands that update it. `kleya space status` says `state=outdated`, `kleya status` shows one problem, and `gc`, `recover`, `revoke` and `rotate-keys` of an outdated `kleya` change nothing.
 - **The work of other hosts is at `refs/space/<ws>/<branch>`**, and no longer at `refs/remotes/space/`. Git still takes the short name, as in `git merge space/agent-1/feature`. List them with `git for-each-ref refs/space`, because `git branch -r` no longer does. `jj` does not import them any more, so they do not fill its operation log and make no commit immutable. For `jj`, make a branch first: `git branch <name> space/agent-1/feature`. The bookmarks `<ws>/<branch>@space` are gone, and scripts that name them have to change. Kleya moves the refs when a newer version mounts the Space, and `jj` hides no commit because of that. The old refs go once you have attached a workspace that uses `jj`, or at once in a Space without `jj`. If you have set `git.abandon-unreachable-commits` to `true` in a repository, they stay. Do not go back to an older version on a host with access to the whole Space: it would share `refs/space/` as your own work.
 - **A message that asks for `kleya space attach` no longer hides that it replaces the last grant.** After an attach that leaves out a workspace, the hint is the whole command, with the `--ws` of the last grant too, if Kleya could verify that grant. It never suggests `--shared-write`. Everywhere else it says that every `--ws` has to be repeated. Before, whoever typed the command as printed took the other workspaces away from the Node.
 - **`jj` signs your commits in `kleya space exec`**, with the key of the workspace, when you push them. Until then they are unsigned. A commit gets a new ID when it is signed, and `jj sign` signs work that is never pushed. Your own settings of `jj` stay, except those for signing. See [Signing with `jj`](docs/spaces.md#signing-with-jj).

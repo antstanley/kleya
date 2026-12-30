@@ -186,7 +186,7 @@ Shows how this host and all paired Nodes are now, or only the Nodes named. It ne
 | `problem` | Host, and what needs attention with the command that helps |
 | `unknown` | Host, and what could not be asked and why |
 | `host` | Host, `ok`, `problem` or `unknown`, disk used, memory used, load and processors, and `-`. Disk, memory and load are those of this host only |
-| `space` | Host, Space, how long the access lasts, and the workspaces with their state. `ended` means that the access has ended and edits may still be on the host, `stopped` that only a local store is there and no daemon |
+| `space` | Host, Space, how long the access lasts, and the workspaces with their state. `ended` means that the access has ended and edits may still be on the host, `stopped` that only a local store is there and no daemon. `shared data outdated` at the end means that [Kleya has to be updated there](spaces.md#update-the-hosts-of-a-space) |
 
 `-` is a value that is not known or does not apply. The lines come in this order, with this host first.
 
@@ -200,7 +200,7 @@ These are problems:
 | `bucket` | A Space has heard nothing complete from its bucket for five minutes, and reports an error or misses commits |
 | `edits` | Edits are not stored: a workspace is `failing`, `paused`, `fenced` or `suspended`, shared data is `failing`, edits are in quarantine and not restored, or a Space without access may have some |
 | `mount` | A Space is not mounted where it was, or a mount hangs |
-| `revision` | `kleyad` or `kleya-noded` is of another build than this `kleya` and refuses commands |
+| `revision` | `kleyad` or `kleya-noded` is of another build than this `kleya` and refuses commands, or the Kleya of a host is [too old for a Space](spaces.md#update-the-hosts-of-a-space) |
 | `nodes-stopped` | `kleya-noded` does not run on the Node |
 
 | Exit code | Meaning |
@@ -1196,7 +1196,7 @@ kleya-spaced revision
 ```
 
 - `serve`: Serves one Space over loopback `NFSv3`, `kleyad` capability routing (`kleya/space/1`), and local `<run_dir>/caps/spaces/<space>.sock`. Default `state_dir`: `/var/lib/kleya/spaces` (`--system-node`), or `$HOME/.config/kleya/spaces`. The encrypted local store is in `<state_dir>/<space>/store/`, or where `<state_dir>/<space>/store-location.json` says. Exits `1` if it ends and [keeps the store](spaces.md#what-stays-on-a-host), so that systemd starts it again on a Node.
-- `worker`: Executes one unmounted S3 operation (`init-check`, `init`, `gc`, `recover`, `verify-commit`, or what `members`, `revoke`, `rotate-keys` and `recover --lost-record` need: `access-read`, `access-search` and `access-replace`) over stdin/stdout JSON.
+- `worker`: Executes one unmounted S3 operation (`init-check`, `init`, `gc`, `recover`, `verify-commit`, or what `members`, `revoke`, `rotate-keys` and `recover --lost-record` need: `access-read`, `access-search`, `access-replace` and `raise-format`) over stdin/stdout JSON.
 - `revision`: Prints the daemon build revision.
 
 ### `kleya-node-aws` (AWS EC2 compute provider plugin)

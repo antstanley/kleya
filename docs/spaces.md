@@ -996,6 +996,32 @@ Copying objects gives them a new modification time, so hosts refuse them until y
 
 All objects must have been copied within seven days. S3 replication keeps the original times and needs no recovery.
 
+## Update the hosts of a Space
+
+A Space records which **format** its shared data has: the branches, `jj` operations, artifacts and `shared/` that all hosts store together. A newer version of Kleya can raise it. A host whose `kleya-spaced` is older than the format is **outdated**.
+
+**Update in this order:**
+
+1. The machine with the root key, with [`kleya update`](getting-started.md#6-update-kleya). It gives all others their access, so they cannot be newer than it is.
+2. Every other host. Unmount the Space there before the update, and mount it again afterwards. For a Node, run these three commands, the last one with the options that it had before:
+   ```bash
+   kleya cap update spaces --node dev
+   kleya node exec dev -- kleya space unmount work
+   kleya space attach work --node dev --ws agent-1
+   ```
+
+The first newer host that you mount or attach raises the format. You do not have to do anything for that, and it cannot be lowered again.
+
+**What happens on an outdated host.** Nothing is lost there:
+
+- Your workspaces go on. Edits are stored, leases are renewed, and your commits reach the other hosts at [`refs/space/<ws>/`](#commits-of-other-hosts).
+- Shared branches, artifacts and `shared/` stay as they were. The host takes nothing new from others and stores nothing for them. What you change there waits on the host, and is shared once it is updated. A branch that another host has moved meanwhile is [kept twice](#branches-that-all-hosts-share), as after working offline.
+- It cannot take over a workspace, restore a quarantine of another host, or take a new [claim](#claiming-tasks-in-sharedclaims).
+
+`kleya space status` shows `state=outdated` for the shared data, with the commands that help. [`kleya status`](cli-reference.md#kleya-status) shows it as a problem, for all hosts at once.
+
+**A host with `v0.1.0-rc.9` or older does not notice** that it is outdated, and can damage shared branches of newer hosts. `kleya` gives it no new access once the format was raised, but a host that is mounted at that time goes on until its grant expires. So update all hosts together, or [end the access](#removing-a-member) of one that you cannot update.
+
 ## Garbage collection, unmounting, and daemon lifecycle
 
 ```bash

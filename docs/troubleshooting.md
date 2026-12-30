@@ -9,6 +9,7 @@ These come up most often:
 | A Node does not answer | [Node did not answer](#node--did-not-answer-within-30-s-exit-74) |
 | A launch fails, or the Node is not ready | [Exit `8` and `6`](#bootstrap-readiness-timeout-exit-8-or-launch-wait-timeout-exit-6), [`secret enrollment needs`](#secret-enrollment-needs--exit-2), [no capacity or quota](#no-capacity-exit-71-or-quota-reached-exit-72) |
 | After an update, a Node has another version | [Revision mismatch](#revision-mismatch-between-kleya-and-kleya-noded-exit-74) |
+| `this host is outdated` for a Space | [A newer Kleya uses the Space](#this-host-is-outdated-the-space-is-used-with-a-newer-kleya) |
 | `the AWS login has expired` for a Space | [Nothing complete from its bucket](#nothing-complete-from-its-bucket-since-) |
 | `the file with the AWS login is damaged` | [What damages it, and what helps](#the-file-with-the-aws-login-is-damaged) |
 | `not a git repository` in a workspace, or `The target repo already exists` | [The workspace has no checkout yet](#the-target-repo-already-exists-or-not-a-git-repository) |
@@ -940,6 +941,26 @@ Your edits are not yet safely in the bucket. They are kept on this host. In a mo
 - **For a Node,** run the three commands of the message on your machine. They send the new program to the Node, unmount the Space there and attach it again. The new attach replaces the last grant, so repeat each `--ws`, or `--shared-write`. The program has to be built for the Node, so the first command fails from a Mac to a Node with Linux. [Launch such a Node again](getting-started.md#6-update-kleya) instead.
 - **If the message says that what was asked may have been done,** look before you repeat the command, for example with `kleya space status <NAME>`.
 - **If it still fails after a new mount,** your `kleya` is the older one. Run `kleya update`.
+
+### `this host is outdated: the Space is used with a newer Kleya`
+
+Another host stores shared data that the `kleya-spaced` of this host does not know. This one could damage it, so it neither stores nor takes shared branches, artifacts and `shared/` any more. Your edits and commits are kept, and [your workspaces go on](spaces.md#update-the-hosts-of-a-space).
+
+- **On your machine,** run `kleya update`, then the `kleya space unmount` of the message, and mount the Space again. If the message has `--offline`, shared changes wait on this host: a plain `unmount` fails until they are stored, and `--offline` keeps them here for the next mount. Never use `--discard` instead.
+- **For a Node,** run the commands of the message on your machine. They are those of [the entry above](#kleya-spaced-of-space--is-of-build--exit-74).
+- `kleya space ws attach` of a workspace that another host stored and `kleya space quarantine restore` end with this message and exit `2`. They work after the update.
+
+### `is older than what the Space is used with ... It got no access` (exit `2`)
+
+The Space has a newer format, and the `kleya-spaced` that you wanted to give access is of `v0.1.0-rc.9` or older. It would not notice that it is outdated, and could damage shared branches. Run the commands of the message, which update it. Nothing was changed.
+
+### `is newer than this kleya and stores data of format ...` (exit `2`)
+
+The `kleya-spaced` that you wanted to give access is newer than the `kleya` with the root key. Run `kleya update` on this machine, then repeat the command. The machine with the root key always comes first.
+
+### `this kleya is outdated: Space '...' is used with a newer one`
+
+`kleya space gc`, `recover`, `revoke` and `rotate-keys` exit `2` and change nothing, because this `kleya` cannot tell what newer data refers to. `kleya space members` and a `recover` without a repair go on, and print this as a note: what they cannot read may be newer and not damaged. Run `kleya update` and repeat the command. Delete nothing before that.
 
 ### `the local store at '...' cannot be used`
 
