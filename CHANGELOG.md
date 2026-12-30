@@ -38,8 +38,8 @@
 
 - **`kleya creds approve` says what hides a stored secret.** If a plugin `kleya-auth-<name>` or a binding in `[credentials]` supplies the credential, the message names it and where it is, and says what to do to use the stored secret. `kleya creds store` and `status` say the same. Which of them is used has not changed.
 
-- **A daemon no longer keeps your secrets.** `kleya` started `kleyad` and `kleya-spaced` with all variables of your shell or program, also with a secret from `--preset`, and they kept it after its end. They now get [a short list](docs/configuration.md#what-the-daemons-get), with your settings and your login for AWS. **After the update, run `kleya daemon stop`, and unmount and mount your Spaces once.** Two things can need a change: a `credential_process` in your AWS profile that reads another variable, which the error of the Space then names, and a provider plugin of your own that reads its login from a variable to seal an enrollment.
-- **`kleya-noded` wipes all of its memory that had a secret** when it is freed. Before, copies stayed there that it had made to start a program.
+- **A daemon no longer keeps your secrets.** `kleya` started `kleyad` and `kleya-spaced` with all variables of your shell or program, also with a secret from `--preset`, and they kept it after its end. They now get [a short list](docs/configuration.md#what-the-daemons-get), with your settings and your login for AWS. **After the update, run `kleya daemon stop`, and unmount and mount your Spaces once.** Two things can need a change: a `credential_process` in your AWS profile that reads another variable or is installed in a project, whose profile the error of the Space then names, and a provider plugin of your own that reads its login from a variable to seal an enrollment.
+- **`kleya-noded` wipes its heap memory when it is freed.** Before, copies of a secret stayed there that it had made to read it or to start a program.
 
 ### Library
 

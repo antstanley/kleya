@@ -257,11 +257,13 @@ A daemon outlives the shell, script or harness in which somebody runs `kleya`, a
 | `LANG`, and all that begin with `LC_` | Text of the programs that a daemon starts |
 | `RUST_LOG`, `MALLOC_ARENA_MAX`, `KLEYA_ALLOW_REVISION_MISMATCH` | How the daemon runs |
 | `KLEYA_AWS_ENDPOINT_URL` | `kleya-node-aws`, which `kleyad` starts for [`enrollment-seal`](nodes/specs/05-compute-provider-plugins.md#wire-protocol-node-providerv1) |
-| All that begin with `AWS_`, without those whose names have `KEY`, `PASSWORD`, `SECRET` or `TOKEN` in them | The AWS SDK in `kleya-spaced` and in `kleya-node-aws`. It gets new settings with new versions, so this is no list of names |
-| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and its other name `SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_CONTAINER_AUTHORIZATION_TOKEN`, `AWS_WEB_IDENTITY_TOKEN_FILE` | The login of the AWS SDK. `AWS_BEARER_TOKEN_BEDROCK`, for example, is not in the list |
+| All that begin with `AWS_`, without those whose names have `KEY`, `PASSPHRASE`, `PASSWORD`, `SECRET` or `TOKEN` in them | The AWS SDK in `kleya-spaced` and in `kleya-node-aws`. It gets new settings with new versions, so this is no list of names |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and its other name `SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_CONTAINER_AUTHORIZATION_TOKEN`, `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE`, `AWS_WEB_IDENTITY_TOKEN_FILE` | The login of the AWS SDK. `AWS_BEARER_TOKEN_BEDROCK`, for example, is not in the list |
+| `AWS_VAULT_KEYCHAIN_NAME` | `aws-vault` as a `credential_process`. It is the name of a keychain, and no secret |
 
 - **Credentials of AWS are passed on, also those from `--preset aws`.** `kleya-spaced` reaches the bucket with them. Without them it would say that it has no login, or silently use another one, such as that of the instance. Those of the preset are always temporary, so AWS ends them, whoever still has them. The error of the store then says that they come from the environment in which `kleya-spaced` was started, and what to do.
-- **A `credential_process` that needs another variable**, such as an address of a vault, gives no credentials. The error of the store names the profile and says that a daemon runs it without most variables of the shell.
+- **A `credential_process` that needs another variable**, such as an address of a vault, gives no credentials, and neither does one that is only in a directory that the daemon leaves out of its `PATH`. The error of the store names the profile, says what a daemon runs the program without, and repeats what the program has said.
+- **A secret inside a variable of the list is passed on**, such as the password in the URL of a proxy. The daemon cannot reach the network without it.
 - **`kleya-spaced worker`** gets the whole environment of `kleya`. It ends with the command.
 - **On a Node**, systemd starts all daemons, each with the few variables of its unit. `kleya` in a program there can still start a `kleya-spaced` for a Space that is mounted by hand, by the same rule.
 - **A restart keeps the environment.** `kleyad` replaces itself in an update by `exec`, with the environment that it was started with. A daemon that an earlier `kleya` has started therefore keeps what it got until it is stopped.
