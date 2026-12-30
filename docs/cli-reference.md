@@ -1003,8 +1003,9 @@ The rows are those of `attach`, with `this machine` or the root of the project i
 | Exit | Meaning |
 |---|---|
 | `0` | Done, or a `--dry-run` without a conflict |
-| `1` | The Library is in use, but a program is missing, or a server that needs a credential was left out |
+| `1` | The Library is in use, but a program is missing, or a server was left out because it cannot get its [credential](library.md#credentials-on-this-machine) |
 | `2` | The Library is not valid, or something is [in the way](troubleshooting.md#kleya-library-use-is-refused-exit-2). With `--project`, also if the directory cannot be a project or its history cannot be searched. Nothing was changed |
+| `10` | A server would get a stored secret, and you did not allow it or there is no terminal to ask at. Nothing was changed |
 | `74` | Another command is changing the Library, or a write failed and the earlier state is back |
 | `130` | Interrupted. Before the first write nothing was changed, and after it the change was completed |
 
@@ -1025,6 +1026,7 @@ Returns the exit code of the harness, or 128 and the number of the signal that e
 | Exit | Meaning |
 |---|---|
 | `2` | The Library or the harness [is refused](troubleshooting.md#kleya-library-run-is-refused-exit-2). Nothing was started |
+| `10` | A server would get a [credential](library.md#credentials-on-this-machine), and you did not allow it or there is no terminal to ask at. Nothing was started |
 | `74` | Another command is changing a Library, or a file cannot be written |
 | `130` | Interrupted |
 

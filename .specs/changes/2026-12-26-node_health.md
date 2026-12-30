@@ -172,7 +172,7 @@ In [`spaces/specs/canonical-types.schema.json`](../spaces/specs/canonical-types.
 - *`kleya launch` and `kleya node harness` do not warn of a full disk or an access that ends.* **`kleya status` does.** With `--detach`, the start of a task says when access ends.
 - *A Node that the provider took back is not recognised here.* **That needs the provider and its login.** The line names `kleya list --provider NAME`, which knows, and `kleya terminate`, which asks before it removes the record.
 
-- *`kleya status` also says when the credentials for the MCP servers of a [Library](2026-12-26-node_library.md) end.* **In a small pull request after pull request 3.** `kleya library creds sync` came after this proposal, and only `kleya library status` showed when its credentials end. `kleya-noded` knows the time: `NodeHealth` gets it as `library_credentials_expire_at`, and the problem `credentials-end` covers it.
+- *`kleya status` also says when the credentials for the MCP servers of a [Library](merged/2026-12-26-node_library.md) end.* **In a small pull request after pull request 3.** `kleya library creds sync` came after this proposal, and only `kleya library status` showed when its credentials end. `kleya-noded` knows the time: `NodeHealth` gets it as `library_credentials_expire_at`, and the problem `credentials-end` covers it.
 
 **Open questions**
 

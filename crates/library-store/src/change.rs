@@ -78,19 +78,43 @@ impl Leftover {
     }
 }
 
+fn load<T: for<'a> Deserialize<'a>>(state: &Tree, path: &str) -> Result<Option<T>> {
+    match state.read(path, LIBRARY_RECORD_BYTES_MAX)? {
+        Found::Absent => Ok(None),
+        Found::File { bytes, .. } => parse(&bytes).map(Some),
+        Found::Large { .. } | Found::Refused(_) => parse(b"").map(Some),
+    }
+}
+
+/// The record in the state directory `state`, if anything is attached or in use.
+pub fn record_in(state: &Tree) -> Result<Option<Record>> {
+    let record: Option<Record> = load(state, RECORD)?;
+    if record
+        .as_ref()
+        .is_some_and(|record| record.version != VERSION)
+    {
+        return Err(failure(
+            "the Library was attached by another version of Kleya",
+        ));
+    }
+    Ok(record)
+}
+
+/// Write the record of a new set for one process, which has no journal.
+pub fn write_new_record(state: &Tree, record: &Record) -> Result<()> {
+    let new = (encode(record)?, FILE_MODE);
+    if !state.write(RECORD, (&new.0, new.1), (&Found::Absent, 0))? {
+        return Err(failure(
+            "another program writes into the state directory of Kleya",
+        ));
+    }
+    Ok(())
+}
+
 impl Disk<'_> {
     /// What is attached, if anything.
     pub fn record(&self) -> Result<Option<Record>> {
-        let record: Option<Record> = self.load(RECORD)?;
-        if record
-            .as_ref()
-            .is_some_and(|record| record.version != VERSION)
-        {
-            return Err(failure(
-                "the Library was attached by another version of Kleya",
-            ));
-        }
-        Ok(record)
+        record_in(self.state)
     }
 
     /// The change that was stopped, if any.
@@ -120,11 +144,7 @@ impl Disk<'_> {
     }
 
     fn load<T: for<'a> Deserialize<'a>>(&self, path: &str) -> Result<Option<T>> {
-        match self.state.read(path, LIBRARY_RECORD_BYTES_MAX)? {
-            Found::Absent => Ok(None),
-            Found::File { bytes, .. } => parse(&bytes).map(Some),
-            Found::Large { .. } | Found::Refused(_) => parse(b"").map(Some),
-        }
+        load(self.state, path)
     }
 
     fn store<T: Serialize>(&self, path: &str, value: &T) -> Result<()> {

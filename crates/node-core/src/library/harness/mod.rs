@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+pub use launcher::{program_of, Program, ProgramSecret};
 pub use project::{
     other_project_name, project_servers, rival_files, servers_that_omp_finds, RivalFile,
     IGNORE_ALL, IGNORE_BEGIN, IGNORE_FILE, PROJECT_PLUGIN, TEMPORARY_FILE,
@@ -86,6 +87,45 @@ impl NodePaths {
     #[must_use]
     pub fn plugin_data(&self, label: &LibraryLabel) -> String {
         format!("{}/library/data/{label}", self.state_dir)
+    }
+}
+
+/// How servers on the machine of the operator get their credentials. A server that needs one and is
+/// not named here is left out.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Receivers {
+    /// Absolute path of `kleya`, as entries name it.
+    pub kleya: String,
+    /// What `kleya library start-server` calls the set.
+    pub set: String,
+    /// Servers with a program that `kleya library start-server` starts.
+    pub started: BTreeSet<LibraryServerName>,
+    /// Servers with a URL, for which the harness itself has the credentials in its environment, as
+    /// on a Node. Only for one process of a harness.
+    pub in_environment: BTreeSet<LibraryServerName>,
+}
+
+impl Receivers {
+    fn has(&self, name: &LibraryServerName) -> bool {
+        self.started.contains(name) || self.in_environment.contains(name)
+    }
+
+    /// What starts the server `name`, if that is `kleya`.
+    fn start(&self, name: &LibraryServerName) -> Result<Option<Resolved>> {
+        if !self.started.contains(name) {
+            return Ok(None);
+        }
+        if !self.kleya.starts_with('/') {
+            return Err(config_invalid("the path of kleya is not absolute"));
+        }
+        literal::check("the path of kleya", &self.kleya, Placeholders::Refused)?;
+        let args = ["library", "start-server", &self.set, name.as_str()];
+        Ok(Some(Resolved::Stdio {
+            command: self.kleya.clone(),
+            args: args.map(str::to_owned).to_vec(),
+            env: BTreeMap::new(),
+            variables: Vec::new(),
+        }))
     }
 }
 
@@ -291,8 +331,8 @@ pub fn render(library: &Library, paths: &NodePaths) -> Result<Rendered> {
 }
 
 /// Run the adapters of `harnesses` for the machine of the operator. A server that needs a
-/// credential is left out, and the shared directory for skills is written only if one of these
-/// harnesses reads it.
+/// credential is there only if `receivers` names it, and the shared directory for skills only if
+/// one of these harnesses reads it.
 ///
 /// # Errors
 ///
@@ -301,6 +341,7 @@ pub fn render_here(
     library: &Library,
     paths: &NodePaths,
     harnesses: &[HarnessId],
+    receivers: &Receivers,
 ) -> Result<Rendered> {
     let mut rendered = Rendered::default();
     if harnesses
@@ -309,7 +350,12 @@ pub fn render_here(
     {
         copy_skills(library, SHARED_SKILLS, &mut rendered);
     }
-    render_into(&mut rendered, library, paths, Reader::Here(harnesses))?;
+    render_into(
+        &mut rendered,
+        library,
+        paths,
+        Reader::Here(harnesses, receivers),
+    )?;
     Ok(rendered)
 }
 
@@ -324,10 +370,16 @@ pub fn render_project(
     library: &Library,
     paths: &NodePaths,
     harnesses: &[HarnessId],
+    receivers: &Receivers,
 ) -> Result<Rendered> {
-    project::check(library, harnesses)?;
+    project::check(library, harnesses, receivers)?;
     let mut rendered = Rendered::default();
-    render_into(&mut rendered, library, paths, Reader::Project(harnesses))?;
+    render_into(
+        &mut rendered,
+        library,
+        paths,
+        Reader::Project(harnesses, receivers),
+    )?;
     project::finish(rendered)
 }
 
@@ -337,33 +389,45 @@ enum Reader<'a> {
     /// Every harness of the Library on a Node.
     Node,
     /// These harnesses on the machine of the operator.
-    Here(&'a [HarnessId]),
+    Here(&'a [HarnessId], &'a Receivers),
     /// These harnesses in one project.
-    Project(&'a [HarnessId]),
+    Project(&'a [HarnessId], &'a Receivers),
 }
 
 impl Reader<'_> {
     fn reads(self, harness: HarnessId, name: &LibraryServerName, entry: &IndexedServer) -> bool {
         let harnesses = entry.server.harnesses.as_deref().unwrap_or_default();
-        let needs_credential = || {
+        let is_open = || {
             let credentials = entry.server.credentials(name);
-            credentials.map_or(true, |credentials| !credentials.is_empty())
+            credentials.is_ok_and(|credentials| credentials.is_empty())
         };
-        harnesses.contains(&harness) && (matches!(self, Self::Node) || !needs_credential())
+        harnesses.contains(&harness)
+            && match self.receivers() {
+                None => true,
+                Some(receivers) => receivers.has(name) || is_open(),
+            }
+    }
+
+    /// Who gets a credential. None if every server does.
+    const fn receivers(&self) -> Option<&Receivers> {
+        match self {
+            Self::Node => None,
+            Self::Here(_, receivers) | Self::Project(_, receivers) => Some(receivers),
+        }
     }
 
     const fn scope(self) -> Scope {
         match self {
-            Self::Node | Self::Here(_) => Scope::User,
-            Self::Project(_) => Scope::Project,
+            Self::Node | Self::Here(..) => Scope::User,
+            Self::Project(..) => Scope::Project,
         }
     }
 
     const fn plugin_description(self) -> &'static str {
         match self {
             Self::Node => "MCP servers of the Kleya Library of this Node",
-            Self::Here(_) => "MCP servers of the Kleya Library in use here",
-            Self::Project(_) => "MCP servers of the Kleya Library in use in this project",
+            Self::Here(..) => "MCP servers of the Kleya Library in use here",
+            Self::Project(..) => "MCP servers of the Kleya Library in use in this project",
         }
     }
 }
@@ -377,7 +441,7 @@ fn render_into(
     let index = library.index();
     let is_read = |harness: &&HarnessId| match reader {
         Reader::Node => true,
-        Reader::Here(harnesses) | Reader::Project(harnesses) => harnesses.contains(harness),
+        Reader::Here(harnesses, _) | Reader::Project(harnesses, _) => harnesses.contains(harness),
     };
     for harness in index.harnesses.iter().filter(is_read) {
         let servers = servers_of(library, *harness, paths, reader)?;
@@ -421,7 +485,11 @@ fn servers_of(
     let mut servers = BTreeMap::new();
     for (name, entry) in &library.index().servers {
         if reader.reads(harness, name, entry) {
-            let resolved = launcher::resolve(harness, name, entry, library.digest(), paths)?;
+            let start = reader.receivers().map(|to| to.start(name)).transpose()?;
+            let resolved = match start.flatten() {
+                Some(start) => start,
+                None => launcher::resolve(harness, name, entry, library.digest(), paths)?,
+            };
             servers.insert(name.clone(), resolved);
         }
     }

@@ -544,11 +544,11 @@ If the line begins with `unknown` and says that no reason is known, the machine 
 
 ### `the file with the AWS login is damaged`
 
-After `aws sso login`, the AWS CLI keeps your login in a file in `~/.aws/sso/cache`. All programs that use AWS share it and write it anew about once an hour. If two of them do that at the same moment, the file can end up damaged, and then none of them can read it.
+The AWS CLI keeps your login in a file: in `~/.aws/sso/cache` after `aws sso login`, and in `~/.aws/login/cache` after `aws login`. All programs that use AWS share it and write it anew, about once an hour or every 10 minutes. If two of them do that at the same moment, the file can end up damaged, and then the AWS CLI and other programs cannot read it.
 
 Kleya's own programs take turns. If another program has damaged the file and your login is still in it, they repair the file, and say so in one line: `repaired the file with the AWS login, which other programs had damaged`. You need to do nothing.
 
-You see the error if too little is left in the file. Run the command that it names, for example `aws sso login --sso-session corp`, which writes a new file. `kleya-spaced` then goes on by itself within a minute. Repeat any other command.
+You see the error if too little is left in the file. Run the command that it names, for example `aws sso login --sso-session corp` or `aws login --profile dev`, which writes a new file. If the message names a file outside `~/.aws`, set `AWS_LOGIN_CACHE_DIRECTORY` to its directory for this command. `kleya-spaced` then goes on by itself within a minute. Repeat any other command.
 
 The empty file `kleya.lock` in the same directory is how Kleya's programs take turns. Leave it there.
 
@@ -1110,6 +1110,29 @@ Nothing was started. If the reason is about the Library itself, see [`kleya libr
 - **`would mix the two`:** The file that is named has a server with the same name as one in the Library. Codex and OpenCode would start one server with settings of both. Rename one of them. If the message names `OPENCODE_CONFIG_CONTENT`, the server is in the value of this variable.
 - **`nobody can tell whether it has a server of the same name`:** The file or variable that is named cannot be read. Repair it.
 - **`is no program in PATH`:** Install the harness, or write its path. Kleya skips relative directories in `PATH`.
+
+## A server on this machine does not get its credential
+
+**`kleya library use` leaves the server out** and exits `1`. stderr has the reason:
+
+- **It is not stored:** Store it with the command in the message, and run `use` again.
+- **`a harness would have to keep the value of ... for a header`:** `use` gives secrets only to servers with a `command`. Start `claude` or `opencode` 1 with [`kleya library run`](library.md#credentials-on-this-machine).
+- **Another source comes first:** A preset such as `github`, a plugin or a line in `[credentials]` supplies this name anew each time, and that needs you. Use `kleya library run`, or store the secret under another name.
+
+**`use` or `run` exits `10`.** You did not allow it, or there is no terminal. Only a person at a terminal can. No option does, and an approval for Nodes does not count here.
+
+**`use` exits `74` with `nobody was asked whether the server ... may get a secret`.** Another command changed the Library while you were asked. Repeat your command.
+
+**The harness says that the server did not start.** Run `kleya library status --here`, which names the reason:
+
+- **`macOS has to ask whether this version of kleya may read ...`:** This can happen after an update. Run `kleya library status --here` in a terminal window on the Mac, and allow it.
+- **`is not stored on this machine any more`:** Store it again under the same name. You need no `use` for that.
+- **`missing-command`:** If it names a server that you have allowed, `kleya` may have moved. Run `kleya library use` again with the same Library.
+- **`drifted`:** Files of the Library were changed. Run `kleya library use` with `--force`.
+
+A harness of `kleya library run` is not in `status`. `the harness of this run has ended` on stderr of the server means that a program used an entry of an earlier run. Start the harness again with `kleya library run`.
+
+**The server starts, but does not find your project, or a program.** A server with a secret starts in an empty directory. Give it the project with an argument or a `cwd`, if it does not ask the harness. Its `PATH` lacks relative entries and `node_modules/.bin`, so install the program elsewhere.
 
 ## The record of `kleya library use` cannot be read (exit `74`)
 

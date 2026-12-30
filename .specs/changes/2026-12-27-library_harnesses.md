@@ -4,6 +4,8 @@
 
 A Library will also install its skills and MCP servers for OMP (`omp`) and Kiro CLI (`kiro`). Each gets an adapter like those that exist. For Antigravity CLI, this change settles that a header with a credential stays refused, names the alternative in the message, and adds what a session without a terminal needs. A harness that shows its behaviour only after a login will be listed with what is untested, not left out.
 
+> **State on 2026-12-30.** Everything here is built, and all blocks are applied to the canonical pages, except for one thing: `tools/library-harness-check` has no login for Antigravity CLI, so nobody has run the check with one. This document stays open until then.
+
 ---
 
 ## Motivation
@@ -16,7 +18,7 @@ Antigravity CLI has an adapter, but its spec leaves open whether a header can ca
 
 ## Affected spec pages
 
-The page `06-library.md` does not exist yet. Its text is a block of [Attach a Library of skills, MCP servers and plugins to Nodes](2026-12-26-node_library.md), which is accepted. The quotes below are from that block as it is on the branch `feat/library-attach` (commit `141f039`, pull request 107), and so is the code that this document names. The merge of that document creates the page before this one changes it.
+The page [`06-library.md`](../nodes/specs/06-library.md) did not exist when this was written. Its text was a block of [Attach a Library of skills, MCP servers and plugins to Nodes](merged/2026-12-26-node_library.md), which is accepted. The quotes below are from that block as it is on the branch `feat/library-attach` (commit `141f039`, pull request 107), and so is the code that this document names. The merge of that document creates the page before this one changes it.
 
 | Canonical page | Nature of change |
 |---|---|
@@ -202,7 +204,7 @@ All three follow pull request 107. PR 2 builds on PR 1. PR 3 changes the check a
 - [`crates/node-core/src/library/harness/launcher.rs`](../../crates/node-core/src/library/harness/launcher.rs) — for `omp`, a server with literals in `env` always goes through `launch`, also without a credential or a `cwd`. The adapter then puts `/usr/bin/env`, the literals and `/bin/sh` in front of its arguments and writes no `env`. The value of a credential for a header is always the whole value (`Bearer …` included), so a bare name is enough.
 - [`crates/node-core/src/library/server.rs`](../../crates/node-core/src/library/server.rs) — `check_harnesses` has the message for `antigravity`. It becomes: "antigravity reads only literal headers and cannot use a credential here. Leave it out with harnesses, or give it a server with a command, which gets the credential in env". The refusal of an empty literal header for `omp` is new here (PR 1).
 - `crates/node-core/src/library/machine.rs` — `moved` uses the list of variables. `kleya launch` and the Node share it.
-- `crates/library-store/src/plan.rs` (until the [move of the store](2026-12-27-library_use.md#order-of-work) `crates/node-daemon/src/library/plan.rs`) — `config_record` refuses a file that is not strict JSON if the table asks for it. An empty file stays allowed.
+- `crates/library-store/src/plan.rs` (until the [move of the store](merged/2026-12-27-library_use.md#order-of-work) `crates/node-daemon/src/library/plan.rs`) — `config_record` refuses a file that is not strict JSON if the table asks for it. An empty file stays allowed.
 - `crates/node-core/src/library/harness/omp.rs` — the adapter, and the notes on servers that OMP leaves out, which need the rendered entries. [`show.rs`](../../crates/kleya-cli/src/library/show.rs) in `kleya-cli` adds them to the others. The names and patterns are `BROWSER_MCP_NAMES`, `BROWSER_MCP_PKG_PATTERN`, `BROWSER_MCP_URL_PATTERN` and `isExaMCPServer` in [config.ts][omp-config], `isSameMCPConnection` in [mcp.ts][omp-connection], and `CODEX_NODE_REPL` in [transforms.ts][omp-transforms]. `kleya` copies them, so a later OMP can differ.
 
 ### Check with real harnesses
@@ -280,11 +282,11 @@ A login comes from a [stored secret](../11-credentials-and-sso.md), for example 
 
 ## Merge plan
 
-The changes to `08-testing.md` and to the Nodes schema are applied to their pages with the pull request for each harness. The other blocks wait for `06-library.md`. That a Library from the release before gets no credentials until the next `attach` can be tested only when `creds sync` exists.
+The changes to `08-testing.md` and to the Nodes schema are applied to their pages with the pull request for each harness. The other blocks were applied when `06-library.md` was created, on 2026-12-30. That a Library from the release before gets no credentials until the next `attach` can be tested only when `creds sync` exists.
 
-Of the third pull request, the message for Antigravity CLI and the sessions without a terminal in `docs/library.md` came with the second one. So did `--login` in `library-harness-check` for Kiro. A run of Kiro with a login followed on 2026-12-28. Left is a login for Antigravity CLI, and a run with it.
+Of the third pull request, the message for Antigravity CLI and the sessions without a terminal in `docs/library.md` came with the second one. So did `--login` in `library-harness-check` for Kiro. A run of Kiro with a login followed on 2026-12-28. Left is a login for Antigravity CLI, and a run with it. Steps 1 to 5 are done. When the run has been made, correct the tables in `06-library.md` and `docs/library.md` with what it finds, and then take steps 6 and 7.
 
-1. Merge [Attach a Library of skills, MCP servers and plugins to Nodes](2026-12-26-node_library.md) first. It creates `06-library.md`.
+1. Merge [Attach a Library of skills, MCP servers and plugins to Nodes](merged/2026-12-26-node_library.md) first. It creates `06-library.md`.
 2. Apply each block to its page and set the date of the page to the merge date.
 3. Fold `HarnessId` into the Nodes schema, without its `$comment`.
 4. Remove the open question on HTTP servers with a credential in Antigravity CLI from `06-library.md`, if the first merge moved it there. The new Decision answers it.

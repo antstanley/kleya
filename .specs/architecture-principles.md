@@ -180,7 +180,7 @@ Each binary crate (`kleya-cli`, `kleya-daemon`, `node-daemon`, `space-daemon`, `
 | `error` | One `Error` enum; `Result<T, E = Error>` alias; `adapter(provider, source)` constructor |
 | `limits` | Shared bounds, wire/IPC/timing constants, and compile-time assertions |
 | `config` | `serde(deny_unknown_fields)` provider-neutral `Config` and `CapabilitiesCfg` + `Config::validate()` |
-| `aws_login` | The file in which the AWS tools keep a login of IAM Identity Center: its path, the lock, the check and the [repair](11-credentials-and-sso.md#the-file-with-the-aws-login), and which login a profile depends on. It asks nobody itself and knows no SDK |
+| `aws_login` | The files in which the AWS tools keep a login of `aws sso login` or `aws login`: their paths, the lock, the check and the [repair](11-credentials-and-sso.md#the-file-with-the-aws-login), and which login a profile depends on. It asks nobody itself and knows no SDK |
 | `sources` | `Provider`, `SessionSource`, `SessionSources`, and duplicate-free source map validation |
 | `remote` | `RemoteMachine`, `RemoteJob`, `TerminalAdapter`, and shared wire frame/document bounds |
 | `parsed_config` | Validated config view and path expansion |
