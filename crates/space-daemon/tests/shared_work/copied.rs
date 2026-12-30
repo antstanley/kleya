@@ -139,15 +139,60 @@ async fn refs_whose_names_differ_only_in_case_come_to_a_copy() {
     }
     b.sh("git -C repo/.git fsck --connectivity-only").await;
 
-    // Every commit goes on to the next host.
+    // They have their names on the next hosts, on one that had them and on one that did not.
     b.store("agent-1").await;
     b.release("agent-1").await;
     a.attach("agent-1", false).await;
-    assert_eq!(a.shared().await.last_error, None);
-    let back = a.sh(moves::OWN_REFS).await;
-    assert!(by_commit(&back).keys().eq(wanted.keys()), "{back}\n{refs}");
+    a.prints(moves::OWN_REFS, &refs).await;
+    a.publish("agent-1").await;
+    a.release("agent-1").await;
+    let c = lab.host().await;
+    c.attach("agent-1", false).await;
+    c.prints(moves::OWN_REFS, &refs).await;
+    for host in [&a, &c] {
+        let shared = host.shared().await;
+        assert_eq!((shared.last_error, shared.diverged_refs), (None, vec![]));
+    }
     b.0.stop().await;
     a.stop().await;
+    c.stop().await;
+}
+
+/// `jj` takes a ref that one of its operations names and Git does not have for deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn names_that_differ_only_in_case_go_through_a_copy_to_jj() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0xF7);
+    let (owner, a) = jj_files::owner_and_limited(&lab).await;
+    a.in_workspace(
+        "git init -q --bare \"$HOME/origin.git\"
+         jj git remote add origin \"$HOME/origin.git\"
+         jj commit --quiet -m work; jj bookmark create --quiet feat Feat -r @-
+         commit=$(git rev-parse HEAD)
+         for name in tags/v1 tags/V1 remotes/origin/feat remotes/origin/Feat; do
+             git update-ref refs/$name $commit
+         done
+         jj git import --quiet",
+    )
+    .await;
+    let names = a.jj_names().await;
+    for name in ["Feat origin ", "feat origin ", "V1 ", "v1 "] {
+        assert!(names.contains(name), "{names}");
+    }
+    a.release("agent-1").await;
+
+    let b = Copied::new(&lab, "agent-1").await;
+    b.store("agent-1").await;
+    b.release("agent-1").await;
+    let c = lab.host_for(&["agent-1"]).await;
+    c.attach("agent-1", false).await;
+    assert_eq!(c.jj_names().await, names);
+    b.0.stop().await;
+    for host in [owner, a, c] {
+        host.stop().await;
+    }
 }
 
 /// One such pair would otherwise keep the refs of all hosts from this one.

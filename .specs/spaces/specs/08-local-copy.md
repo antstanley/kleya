@@ -341,13 +341,20 @@ If the directory of a copy is gone, or nothing but its own empty directories is 
 
 A mount tells all names apart. A disk may not: XFS that was made with `-n version=ci` ignores the case of ASCII letters, and ext4 ignores case and Unicode form in a directory with the attribute `casefold`. The daemon does not go by the system or the kind of the file system. It creates two files in `.kleya/` for a moment, once for each copy that it has in use, and looks for them under another spelling.
 
-Git keeps each ref as a file. On such a disk it refuses `refs/heads/foo` beside `refs/heads/Foo`, and all other changes of the same transaction with it. If `foo` is only in `packed-refs`, a new `Foo` would hide it without an error, and `Foo/bar` would become `foo/bar` in a directory of that name. So a ref has **no room** if the disk has another spelling of its name, or of a directory above it. That includes the directories of the daemon, such as `refs/remotes/space/`. Letters are compared by a rule that takes more names for one than a disk does, and never fewer.
+Git keeps each ref as a file. On such a disk it refuses `refs/heads/foo` beside `refs/heads/Foo`, and all other changes of the same transaction with it. If `foo` is only in `packed-refs`, a new `Foo` would hide it without an error, and `Foo/bar` would become `foo/bar` in a directory of that name. So a ref has **no room** if the disk has another spelling of its name, or of a directory above it. That includes the directories of the daemon, such as `refs/remotes/space/`. Letters are compared by a rule that takes more names for one than a disk does, and never fewer: without case, `ß` is `ss`, and without form, `ﬁ` is `fi`.
 
 | Ref without room | What happens |
 |---|---|
 | Branch or tag that comes with a workspace | It gets the name of a copy, like one that has [diverged](02-namespace-and-vcs.md#contributions), and `status` names it under `diverged_refs`. If a directory of that name has no room either, the copy has `-` in place of each `/` |
 | Remote-tracking ref that comes with a workspace | It is left out, and the log of the daemon names it. The remote still has it |
 | Ref that shows the work of another host | It is not written until there is room. The first in the order of their names is, and `space/<ws>/head` before any branch. The store has all of them |
+
+**The refs keep their names for the others.** A ref that came with a workspace and has no room is contributed under its own name. Otherwise the next holder of the workspace would take it for deleted, and so would `jj`, whose operations name it. The host notes in its store, for each workspace, which refs these are, in the transaction that takes the workspace over.
+
+- A copy stands for its branch or tag. Whoever commits to it moves the branch for the next holder, and whoever deletes it deletes the branch there. Tags are never deleted by a move. The copy itself is not contributed.
+- A remote-tracking ref that is left out goes on at the commit that it had, as long as this host has that commit.
+- If the last holder has moved or deleted the branch when the workspace comes back, the old copy goes, unless a worktree is on the disk already.
+- If this host has made a ref of that name itself since, or one that Git cannot keep beside it, the copy is contributed under the name that it has here.
 
 This holds for refs only. If the store has two files in one workspace whose names the disk takes for one, or two such branches from a time when the Space was mounted, copying in fails and names the file.
 

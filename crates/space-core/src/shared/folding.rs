@@ -22,7 +22,7 @@ pub struct Folding {
 
 /// Characters that show nothing, first and last of each range. A disk that ignores the form of
 /// names can ignore these too.
-const IGNORABLE: [(char, char); 15] = [
+const IGNORABLE: [(char, char); 17] = [
     ('\u{ad}', '\u{ad}'),
     ('\u{34f}', '\u{34f}'),
     ('\u{61c}', '\u{61c}'),
@@ -36,6 +36,8 @@ const IGNORABLE: [(char, char); 15] = [
     ('\u{fe00}', '\u{fe0f}'),
     ('\u{feff}', '\u{feff}'),
     ('\u{ffa0}', '\u{ffa0}'),
+    ('\u{fff0}', '\u{fff8}'),
+    ('\u{1bca0}', '\u{1bca3}'),
     ('\u{1d173}', '\u{1d17a}'),
     ('\u{e0000}', '\u{e0fff}'),
 ];
@@ -46,14 +48,20 @@ fn is_ignorable(letter: char) -> bool {
 }
 
 fn without_case(text: &str) -> String {
-    // Upper case first: `ß` and `ss` are one name for some disks, and so are `ſ` and `s`.
-    let upper = text.chars().flat_map(char::to_uppercase);
-    upper.flat_map(char::to_lowercase).collect()
+    let mut text = text.to_owned();
+    // Twice, because the capital `ẞ` first becomes `ß`, and only that becomes `ss`.
+    for _ in 0..2 {
+        // Upper case first: `ß` and `ss` are one name for some disks, and so are `ſ` and `s`.
+        let upper = text.chars().flat_map(char::to_uppercase);
+        text = upper.flat_map(char::to_lowercase).collect();
+    }
+    text
 }
 
 fn without_form(text: &str) -> String {
     let seen: String = text.chars().filter(|it| !is_ignorable(*it)).collect();
-    DecomposingNormalizerBorrowed::new_nfd()
+    // The form that takes the most names for equal, also `ﬁ` and `fi`. Some disks use it.
+    DecomposingNormalizerBorrowed::new_nfkd()
         .normalize(&seen)
         .into_owned()
 }
@@ -202,6 +210,10 @@ mod tests {
             ("\u{3c2}", "\u{3c3}", [true, false, true]),
             ("a\u{200d}b", "ab", [false, true, true]),
             ("\u{345}", "\u{3b9}", [true, false, true]),
+            ("\u{1e9e}", "\u{df}", [true, false, true]),
+            ("\u{1e9e}", "SS", [true, false, true]),
+            ("\u{fb01}", "fi", [true, true, true]),
+            ("\u{ff21}", "a", [false, false, true]),
         ] {
             for (folding, is_one) in [CASE, FORM, ALL].into_iter().zip(is_one) {
                 let keys = [one, other].map(|name| folding.key(name));
@@ -211,6 +223,31 @@ mod tests {
         let exact = Folding::default();
         assert!(exact.is_exact() && ![CASE, FORM, ALL].iter().any(|it| it.is_exact()));
         assert_eq!(exact.key("\u{c9}"), "\u{c9}");
+    }
+
+    /// Otherwise two names could be one file and have different keys.
+    #[test]
+    fn every_letter_has_the_key_of_its_other_cases_and_forms() {
+        let decomposed = DecomposingNormalizerBorrowed::new_nfd();
+        for letter in (0..=u32::from(char::MAX)).filter_map(char::from_u32) {
+            let name = letter.to_string();
+            let cased = [name.to_uppercase(), name.to_lowercase()];
+            let nfd = decomposed.normalize(&name);
+            if nfd == name && cased.iter().all(|other| *other == name) {
+                continue;
+            }
+            for folding in [CASE, ALL] {
+                let key = folding.key(&name);
+                for other in cased.iter().chain([&key]) {
+                    assert_eq!(folding.key(other), key, "{letter:?} {other:?} {folding:?}");
+                }
+            }
+            for folding in [FORM, ALL] {
+                let key = folding.key(&name);
+                assert_eq!(folding.key(&nfd), key, "{letter:?} {folding:?}");
+                assert_eq!(folding.key(&key), key, "{letter:?} {folding:?}");
+            }
+        }
     }
 
     #[test]

@@ -18,7 +18,7 @@ use super::{
     carried::{carried_name, is_carried, last_refs, Carried},
     tools::{Before, RefEdit},
     trial::Trial,
-    Copies, Unrestored,
+    without_room, without_room_name, Copies, Unrestored,
 };
 use crate::{
     limits::{ANCESTRY_QUESTIONS_AT_ONCE, CONTRIBUTION_TOOL_TIMEOUT, JJ_HEADS_MAX},
@@ -33,8 +33,8 @@ use space_core::{
     shared::{
         classify_repo_path, conflict_copy, contributed_branches, encode_branches, read_refs,
         resolve, shown_refs, take_over, take_passed_on, Ancestry, AncestryQuestion, Branches,
-        Folding, HeldRefs, LinkedFiles, Oid, PassedOn, PassedOnInput, RefFiles, RefName, RefValue,
-        RepoPath, TakeOver, TakeOverInput, LINKED_REPO, MANAGED_REMOTE,
+        Folding, HeldRefs, LinkedFiles, Oid, PassedOn, PassedOnInput, Placed, RefFiles, RefName,
+        RefValue, RepoPath, TakeOver, TakeOverInput, WithoutRoom, LINKED_REPO, MANAGED_REMOTE,
     },
     slices::CONTRIBUTED_ARTIFACTS,
     vcs::{canonical_worktree_backpointer, CANONICAL_WORKTREE_COMMONDIR, JJ_GIT_TARGET_POINTER},
@@ -91,6 +91,8 @@ struct Plan {
     offered: CompleteRefs,
     /// Branches, tags and remote-tracking refs that this host had with the workspace last.
     bases: Branches,
+    /// Those that came with the workspace before, and that the disk had no room for.
+    without: WithoutRoom,
     /// Other workspaces of this host.
     held: BTreeSet<WorkspaceName>,
     /// The `HEAD` of the worktree.
@@ -118,6 +120,9 @@ struct NewHeads {
 /// The refs of a contribution whose commits are here.
 #[derive(Default)]
 struct CompleteRefs {
+    /// Whether the contribution has a list of them. Without one, another workspace had them, and
+    /// nothing is known about them.
+    has_list: bool,
     head: Option<Oid>,
     branches: Branches,
     /// Marks of `jj` that keep commits.
@@ -136,6 +141,18 @@ enum Operations {
     Taken(Option<NewHeads>),
     /// They are not used, for this reason.
     Aside(String),
+}
+
+impl Operations {
+    /// Whether nothing else than a ref can lead to the current commit of `linked`, the new heads,
+    /// and why the operations are not used.
+    fn split(self, linked: &LinkedFiles<'_>) -> (bool, Option<NewHeads>, Option<String>) {
+        match self {
+            Self::None => (linked.worktree.is_none(), None, None),
+            Self::Taken(heads) => (false, heads, None),
+            Self::Aside(reason) => (true, None, Some(reason)),
+        }
+    }
 }
 
 /// Result of one attempt.
@@ -197,9 +214,6 @@ impl Applier {
         self.held_packs.forget(linked);
         let mut offered = self.install(bundle, linked, Large::Fetch).await?;
         let mut problem = offered.problem.take();
-        // Without a list of branches, another workspace of the last holder had them. Then nothing
-        // is known about them, and none was deleted.
-        let has_branches = offered.branches.is_some();
         let offered = self.complete_refs(offered).await?;
         let missing = offered.missing.first();
         let lacks_commits = problem.is_none() && missing.is_some();
@@ -222,7 +236,8 @@ impl Applier {
         } else {
             Fate::Shown
         };
-        let bases = if has_branches {
+        // Without a list, none was deleted.
+        let bases = if offered.has_list {
             own_bases(self.vfs().store(), workspace)?
         } else {
             Branches::new()
@@ -233,16 +248,7 @@ impl Applier {
         } else {
             BTreeMap::new()
         };
-        let needs_name = match operations {
-            Operations::None => linked.worktree.is_none(),
-            Operations::Taken(_) => false,
-            Operations::Aside(_) => true,
-        };
-        let (heads, aside) = match operations {
-            Operations::None => (None, None),
-            Operations::Taken(heads) => (heads, None),
-            Operations::Aside(reason) => (None, Some(reason)),
-        };
+        let (needs_name, heads, aside) = operations.split(linked);
         let plan = Arc::new(Plan {
             workspace: workspace.clone(),
             fate,
@@ -250,6 +256,7 @@ impl Applier {
             author: bundle.header.author_endpoint.short_hex(),
             offered,
             bases,
+            without: without_room(self.vfs().store(), workspace)?,
             held: others,
             checked_out: worktree_head(bundle, linked)?,
             is_jj: !linked.operation_heads.is_empty(),
@@ -268,6 +275,7 @@ impl Applier {
 
     /// Leave out the refs of `offered` with commits that are missing.
     async fn complete_refs(&self, offered: Offered) -> Result<CompleteRefs> {
+        let has_list = offered.branches.is_some();
         let offered_refs = offered.branches.unwrap_or_default();
         let others = offered_refs.for_next_holder();
         let mut branches = offered_refs.branches;
@@ -283,6 +291,7 @@ impl Applier {
             .into_iter()
             .partition(|(name, _)| offered_refs.kept.contains_key(name));
         Ok(CompleteRefs {
+            has_list,
             head,
             branches,
             kept,
@@ -646,6 +655,8 @@ fn choose_refs(
     }
     let (workspace, offered) = (&plan.workspace, &plan.offered);
     let mut bases = plan.bases.clone();
+    let without = &plan.without;
+    bases.extend(without.outdated(&bases, &offered.branches, &offered.missing));
     let shared = CoordRefs::read(change)?;
     for (name, oid) in local {
         // What this host only has from the shared slices is no value of its own.
@@ -770,7 +781,8 @@ fn change_all(
     let copies = copies_of(&taken, &passed_on, known, conflicts);
     Copies::add(change, store, copies)?;
     let has_linked = SnapshotRoots::from(&bundle.header).has_linked();
-    note_restored(change, plan, has_linked)?;
+    let without = still_without_room(plan, &refs, (&taken, &passed_on), known);
+    note_restored(change, plan, &without, has_linked)?;
     if let Some(heads) = &plan.heads {
         replace_heads(change, heads)?;
     }
@@ -816,9 +828,38 @@ fn moves(taken: &TakeOver, listed: &Branches, local: &RefFiles) -> Moves {
     }
 }
 
-/// Note that the contribution is taken over.
-fn note_restored(change: &mut SharedChange<'_>, plan: &Plan, has_linked: bool) -> Result<()> {
+/// The refs of the contribution that the disk has no room for, now that this host has the `refs`.
+fn still_without_room(
+    plan: &Plan,
+    refs: &RefFiles,
+    (taken, passed_on): (&TakeOver, &PassedOn),
+    known: &Known,
+) -> WithoutRoom {
+    if plan.fate != Fate::Own {
+        return WithoutRoom::default();
+    }
+    if !plan.offered.has_list {
+        return plan.without.clone();
+    }
+    plan.without.after(Placed {
+        refs,
+        contributed: &plan.offered.for_carrying(),
+        missing: &plan.offered.missing,
+        taken,
+        passed_on,
+        folding: known.folding,
+    })
+}
+
+/// Note that the contribution is taken over, and which of its refs are `without` room.
+fn note_restored(
+    change: &mut SharedChange<'_>,
+    plan: &Plan,
+    without: &WithoutRoom,
+    has_linked: bool,
+) -> Result<()> {
     let (workspace, offered) = (&plan.workspace, &plan.offered);
+    change.put_meta(&without_room_name(workspace), without.encode().as_bytes())?;
     change.put_meta(&applied_name(workspace), b"")?;
     change.put_meta(&Unrestored::name(workspace), b"")?;
     let carried: &[u8] = if plan.fate == Fate::Carried {

@@ -46,6 +46,7 @@ mod refs;
 mod repo_paths;
 mod take_over;
 mod union;
+mod without_room;
 
 pub use bases::{Agreed, Bases, RootPosition, SharedBases, SliceBases};
 pub use config::{
@@ -75,6 +76,7 @@ pub use refs::{
 pub use repo_paths::{classify_repo_path, repository_blocker, PackPart, RepoPath};
 pub use take_over::{take_over, Branches, TakeOver, TakeOverInput};
 pub use union::{merge_packs, merge_union, UnionMerge};
+pub use without_room::{Placed, WithoutRoom};
 
 use crate::limits::FILE_NAME_BYTES_MAX;
 
