@@ -1,10 +1,11 @@
-//! `kleya library use`, and the part of `kleya library status` for this machine.
+//! `kleya library use`, and the part of `kleya library status` for this machine and its projects.
 //!
 //! Neither needs a Node, a daemon or a cloud account.
 
 use super::{
-    home, load_from, locate, mounts,
+    advice, home, load_from, locate, mounts,
     nodes::INTERRUPTED,
+    project::{self, Done, Seen, Wanted},
     status::{At, Here, LibraryNodeStatus, State},
 };
 use crate::{caller::Kleya, clap_args::LibraryUseArgs, envelope, output};
@@ -18,21 +19,21 @@ use std::{
     ffi::OsString,
     io,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
 
 const LOCK_WAIT: Duration = Duration::from_secs(LIBRARY_LOCK_WAIT_SECONDS);
-/// State of the set of the user, below the home directory.
-const STATE: &str = ".config/kleya/in-use/user";
+/// State of all sets, below the home directory.
+const SETS: &str = ".config/kleya/in-use";
 
 /// This machine as the store needs to know it.
-struct Machine {
-    home: PathBuf,
-    state: PathBuf,
+pub(super) struct Machine {
+    pub home: PathBuf,
     variables: BTreeMap<String, OsString>,
-    spaces: Vec<PathBuf>,
-    search_path: String,
+    pub spaces: Vec<PathBuf>,
+    pub search_path: String,
 }
 
 impl Machine {
@@ -45,7 +46,6 @@ impl Machine {
             variables.filter_map(|name| Some(((*name).to_owned(), std::env::var_os(name)?)));
         let search_path = std::env::var_os("PATH").unwrap_or_default();
         Ok(Self {
-            state: home.join(STATE),
             home,
             variables: variables.collect(),
             spaces: mounts::of_spaces()?,
@@ -53,44 +53,73 @@ impl Machine {
         })
     }
 
-    fn name(&self) -> String {
-        self.home.display().to_string()
+    /// The directory for all sets.
+    pub fn sets(&self) -> PathBuf {
+        self.home.join(SETS)
     }
 
-    /// Open the set and work with it while nobody else changes a Library in this home directory.
+    /// The state of the set of the user.
+    fn state(&self) -> PathBuf {
+        self.sets().join("user")
+    }
+
+    /// Wait until nobody else changes a Library in this home directory.
+    pub fn lock(&self, cancel: &CancellationToken) -> Result<HomeLock> {
+        lock_directory(&self.home, "this home directory", cancel)
+    }
+
+    pub fn with_surroundings<T>(&self, work: impl FnOnce(&Surroundings<'_>) -> T) -> T {
+        let is_in_space = |path: &Path| {
+            let mut spaces = self.spaces.iter();
+            spaces.any(|space| mounts::is_below(path, space))
+        };
+        work(&Surroundings {
+            variables: &self.variables,
+            is_in_space: &is_in_space,
+            search_path: &self.search_path,
+        })
+    }
+
+    /// Open the set of the user and work with it while nobody else changes a Library.
     fn with_set(
         &self,
         cancel: &CancellationToken,
         work: impl FnOnce(&mut UserSet<'_>, &Surroundings<'_>) -> Result<Used>,
     ) -> Result<Used> {
-        let is_in_space = |path: &Path| {
-            let mut spaces = self.spaces.iter();
-            spaces.any(|space| mounts::is_below(path, space))
-        };
-        let around = Surroundings {
-            variables: &self.variables,
-            is_in_space: &is_in_space,
-            search_path: &self.search_path,
-        };
-        let failure = |reason: &str| Err(Error::Io(io::Error::other(reason)));
-        let locking = HomeLock::wait_unless(&self.home, LOCK_WAIT, &|| cancel.is_cancelled())?;
-        let _lock =
-            match locking {
-                Locking::Held(lock) => lock,
-                Locking::Taken if cancel.is_cancelled() => return Err(Error::UserAborted),
-                Locking::Taken => {
-                    return failure(
-                        "another program is changing a Library in this home directory; try again",
-                    )
-                }
-                Locking::Unsupported => return failure(
-                    "the file system of the home directory has no locks, so two commands could \
-                     change a Library at once",
-                ),
-            };
-        let mut set = UserSet::open(&self.home, &self.state, &around)?;
-        work(&mut set, &around)
+        let _lock = self.lock(cancel)?;
+        let state = self.state();
+        self.with_surroundings(|around| {
+            let mut set = UserSet::open(&self.home, &state, around)?;
+            work(&mut set, around)
+        })
     }
+}
+
+/// Lock a directory in which a Library is changed. `what` says which one, for a person.
+pub(super) fn lock_directory(
+    directory: &Path,
+    what: &str,
+    cancel: &CancellationToken,
+) -> Result<HomeLock> {
+    let reason = match HomeLock::wait_unless(directory, LOCK_WAIT, &|| cancel.is_cancelled())? {
+        Locking::Held(lock) => return Ok(lock),
+        Locking::Taken if cancel.is_cancelled() => return Err(Error::UserAborted),
+        Locking::Taken => {
+            format!("another program is changing a Library in {what}; try again")
+        }
+        Locking::Unsupported => format!(
+            "the file system of {what} has no locks, so two commands could change a Library at once"
+        ),
+    };
+    Err(Error::Io(io::Error::other(reason)))
+}
+
+/// From the first write on, an interrupt has to wait until the change is complete.
+pub(super) fn refuse_cancelled(cancel: &CancellationToken) -> Result<()> {
+    if cancel.is_cancelled() {
+        return Err(Error::UserAborted);
+    }
+    Ok(())
 }
 
 /// What `kleya library use` was asked for, for a thread of its own.
@@ -99,6 +128,8 @@ struct Asked {
     library: Option<(Library, PathBuf)>,
     harnesses: Vec<HarnessId>,
     follow_links: bool,
+    /// Where the project is, or none for the user.
+    project: Option<PathBuf>,
     options: Options,
 }
 
@@ -113,6 +144,7 @@ impl Asked {
             library: args.library.as_deref().map(read).transpose()?,
             harnesses: args.harnesses.clone(),
             follow_links: args.follow_links,
+            project: args.project.clone(),
             options: Options {
                 dry_run: args.dry_run,
                 force: args.force,
@@ -120,23 +152,35 @@ impl Asked {
         })
     }
 
-    fn change(&self, machine: &Machine, cancel: &CancellationToken) -> Result<Used> {
-        // From the first write on, an interrupt has to wait until the change is complete.
-        let begin = || {
-            if cancel.is_cancelled() {
-                return Err(Error::UserAborted);
-            }
-            Ok(())
+    fn harnesses(&self) -> Option<&[HarnessId]> {
+        Some(self.harnesses.as_slice()).filter(|names| !names.is_empty())
+    }
+
+    fn change(&self, machine: &Machine, cancel: &CancellationToken) -> Result<Done> {
+        let Some(directory) = &self.project else {
+            return self.change_user(machine, cancel).map(Done::for_user);
         };
+        let Some((library, source)) = &self.library else {
+            return project::remove(machine, directory, self.options, cancel);
+        };
+        let wanted = Wanted {
+            library,
+            source,
+            harnesses: self.harnesses(),
+        };
+        project::install(machine, directory, &wanted, self.options, cancel)
+    }
+
+    fn change_user(&self, machine: &Machine, cancel: &CancellationToken) -> Result<Used> {
+        let begin = || refuse_cancelled(cancel);
         machine.with_set(cancel, |set, around| {
             let Some((library, source)) = &self.library else {
                 return set.remove(self.options, &begin);
             };
-            let harnesses = Some(self.harnesses.as_slice()).filter(|names| !names.is_empty());
             let request = Request {
                 library,
                 source,
-                harnesses,
+                harnesses: self.harnesses(),
                 follow_links: self.follow_links,
                 options: self.options,
             };
@@ -146,7 +190,9 @@ impl Asked {
 }
 
 /// Do blocking work beside the runtime, which notices an interrupt meanwhile.
-async fn beside<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+pub(super) async fn beside<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T> {
     let done = tokio::task::spawn_blocking(work).await;
     done.map_err(|error| Error::Io(io::Error::other(error)))
 }
@@ -155,35 +201,39 @@ async fn beside<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) ->
 pub(super) async fn change(args: &LibraryUseArgs, cancel: &CancellationToken) -> Result<i32> {
     let asked = Asked::new(args)?;
     let machine = Machine::new()?;
-    let name = machine.name();
     let token = cancel.clone();
     let done = beside(move || {
         let done = asked.change(&machine, &token);
         (done, machine)
     });
     let (done, machine) = done.await?;
-    let (result, used) = match done {
-        Ok(used) => {
-            let report = used.report.clone();
-            (
-                LibraryNodeStatus::changed(At::Machine(&name), report),
-                Some(used),
-            )
+    let (result, done) = match done {
+        Ok(done) => {
+            let report = done.used.report.clone();
+            let path = done.path.as_ref().unwrap_or(&machine.home);
+            let at = at(args.project.is_some(), path);
+            (LibraryNodeStatus::changed(at, report), Some(done))
         }
         // Nothing was written, or the operator has to correct the command.
         Err(error @ (Error::UserAborted | Error::ConfigInvalid { .. })) => return Err(error),
-        Err(error) => (
-            LibraryNodeStatus::failed(At::Machine(&name), None, &error),
-            None,
-        ),
+        Err(error) => {
+            let path = match &args.project {
+                Some(directory) => &project::name_of(directory, &machine)?,
+                None => &machine.home,
+            };
+            let at = at(args.project.is_some(), path);
+            (LibraryNodeStatus::failed(at, None, &error), None)
+        }
     };
     if args.json {
         envelope::print_json_list(std::slice::from_ref(&result))?;
     } else {
         result.print_change()?;
     }
-    if let Some(used) = &used {
-        advise(used, &machine, args);
+    match &done {
+        Some(done) if done.path.is_some() => advice::on_project(done, args.none),
+        Some(done) => advise(&done.used, &machine, args),
+        None => {}
     }
     if cancel.is_cancelled() {
         return Ok(INTERRUPTED);
@@ -191,40 +241,54 @@ pub(super) async fn change(args: &LibraryUseArgs, cancel: &CancellationToken) ->
     Ok(result.code_of_change())
 }
 
-/// Compare the set of the user with its files and with `named`, or else with the Library from which
-/// it was made.
+fn at(is_project: bool, path: &Path) -> At<'_> {
+    if is_project {
+        At::Project(path)
+    } else {
+        At::Machine(path)
+    }
+}
+
+/// Compare the set of the user and those of projects with their files and with `named`, or else
+/// with the Library from which each was made. `is_every` asks for the sets of all projects, and not
+/// only for that of the current directory.
 pub(super) async fn status(
     named: Option<&Library>,
+    is_every: bool,
     cancel: &CancellationToken,
-) -> Result<LibraryNodeStatus> {
-    let machine = Machine::new()?;
-    let name = machine.name();
-    let token = cancel.clone();
+) -> Result<Vec<LibraryNodeStatus>> {
+    let machine = Arc::new(Machine::new()?);
+    let (own, token) = (Arc::clone(&machine), cancel.clone());
     let answer = beside(move || {
-        if !machine.state.try_exists()? {
+        if !own.state().try_exists()? {
             // Neither a lock nor a daemon is needed to know that.
-            return Ok(None);
+            return Ok(Used::none());
         }
         let look = |set: &mut UserSet<'_>, around: &Surroundings<'_>| set.status(around);
-        machine.with_set(&token, look).map(Some)
+        own.with_set(&token, look)
     });
-    let at = At::Machine(&name);
-    let used = match answer.await? {
-        Ok(Some(used)) => used,
-        Ok(None) => {
-            return Ok(LibraryNodeStatus::reported(
-                at,
-                Used::none().report,
-                Here::Unknown,
-            ))
+    let mut all = vec![compared(At::Machine(&machine.home), answer.await?, named)?];
+    // A set that cannot be found must not hide the one of the user.
+    let sets = machine.sets();
+    match project::status(&machine, is_every, cancel).await {
+        Ok(seen) => {
+            for Seen { path, used } in seen {
+                all.push(compared(At::Project(&path), used, named)?);
+            }
         }
+        Err(error) => all.push(compared(At::Project(&sets), Err(error), named)?),
+    }
+    Ok(all)
+}
+
+/// What `used` means for the operator.
+fn compared(at: At<'_>, used: Result<Used>, named: Option<&Library>) -> Result<LibraryNodeStatus> {
+    let used = match used {
+        Ok(used) => used,
         Err(Error::UserAborted) => return Err(Error::UserAborted),
         Err(error) => {
-            return Ok(LibraryNodeStatus::failed(
-                at,
-                Some(State::Unreachable),
-                &error,
-            ))
+            let state = Some(State::Unreachable);
+            return Ok(LibraryNodeStatus::failed(at, state, &error));
         }
     };
     let source = used.source.as_deref().filter(|_| named.is_none());
@@ -246,7 +310,7 @@ pub(super) async fn status(
     Ok(LibraryNodeStatus::reported(at, used.report, here))
 }
 
-fn tell_left_out(used: &Used) {
+pub(super) fn tell_left_out(used: &Used) {
     for server in &used.left_out {
         output::hint(format_args!(
             "the server '{server}' is left out, because it needs a credential, which this version \

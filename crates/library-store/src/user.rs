@@ -3,25 +3,23 @@
 use crate::{
     failure, invalid, is_rendered,
     items::{Finding, Items},
-    needed_variables, outcome_of, plan, private_dir,
+    needed_variables, outcome_of, outcome_of_removal, plan, private_dir,
     record::{Record, SetRecord},
     report,
     resolve::{leads_elsewhere, path_of, resolve, HomeDirectory, Resolved},
-    tree::{Found, Tree},
-    Home, LibraryStore, Link, Options, Stored, Surroundings, FILE_MODE,
+    state::State,
+    tree::Tree,
+    Home, LibraryStore, Link, Options, Stored, Surroundings, Told,
 };
 use kleya_core::Result;
 use node_core::library::{
-    harness::render_here, limits::LIBRARY_CONFIG_BYTES_MAX, HarnessId, Library, LibraryCause,
-    LibraryOutcome, LibraryReport, LibraryServerName,
+    harness::render_here, HarnessId, Library, LibraryCause, LibraryOutcome, LibraryReport,
+    LibraryServerName,
 };
 use std::{
-    collections::BTreeSet,
-    fs,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
-
-const IGNORE_FILE: &str = ".gitignore";
 
 /// The set of the user, in a home directory whose lock the caller holds.
 pub struct UserSet<'a> {
@@ -78,6 +76,13 @@ pub struct Used {
     pub moved: Vec<Moved>,
     /// Servers that are left out, because they need a credential.
     pub left_out: Vec<LibraryServerName>,
+    /// Directories in which an ignore file of Kleya stays, because it hides something.
+    pub kept_ignores: Vec<PathBuf>,
+    /// Files that Kleya leaves to the repository of the project, which has them now.
+    pub given_up: Vec<PathBuf>,
+    /// Files of Kleya that were removed, although a commit of the repository has one there. The
+    /// next commit would delete that.
+    pub removed_from_commit: Vec<PathBuf>,
 }
 
 impl Used {
@@ -87,7 +92,28 @@ impl Used {
         Self::new(report(LibraryOutcome::Status, None, &Items::default()))
     }
 
-    fn new(report: LibraryReport) -> Self {
+    /// The answer to a request to remove a set that is not there.
+    #[must_use]
+    pub fn nothing_to_remove(options: Options) -> Self {
+        let outcome = if options.dry_run {
+            LibraryOutcome::Planned
+        } else {
+            LibraryOutcome::Unchanged
+        };
+        Self::new(report(outcome, None, &Items::default()))
+    }
+
+    /// The answer to a request to remove a set whose project is gone.
+    #[must_use]
+    pub fn forgotten(options: Options) -> Self {
+        let mut used = Self::nothing_to_remove(options);
+        if !options.dry_run {
+            used.report.outcome = LibraryOutcome::Changed;
+        }
+        used
+    }
+
+    pub(crate) fn new(report: LibraryReport) -> Self {
         Self {
             report,
             source: None,
@@ -98,14 +124,11 @@ impl Used {
             outdated: Vec::new(),
             moved: Vec::new(),
             left_out: Vec::new(),
+            kept_ignores: Vec::new(),
+            given_up: Vec::new(),
+            removed_from_commit: Vec::new(),
         }
     }
-}
-
-/// The directories of all sets, and of that of the user.
-struct State<'a> {
-    all: PathBuf,
-    user: &'a Path,
 }
 
 impl<'a> UserSet<'a> {
@@ -131,6 +154,7 @@ impl<'a> UserSet<'a> {
             state_path: state,
             home: Home::new(Tree::open(home)?, true),
             state: tree,
+            nursery: None,
         };
         Ok(Self {
             store,
@@ -152,78 +176,20 @@ impl<'a> UserSet<'a> {
         }
     }
 
-    /// Create the state directory. Everything in the directory of all sets is ignored by Git, and
-    /// that is so before anything else is in it. Returns the directories above it that are new,
-    /// which belong to the set until it is removed.
-    fn create_state(&mut self) -> Result<BTreeSet<String>> {
-        if self.is_present {
-            return Ok(BTreeSet::new());
-        }
-        let created = self.directories_above(|path| fs::symlink_metadata(path).is_err());
-        let state = State {
+    fn state(&self) -> Result<State<'a>> {
+        Ok(State {
+            home: self.store.home_path,
             all: parent(self.store.state_path)?.to_path_buf(),
-            user: self.store.state_path,
-        };
-        private_dir(&state.all)?;
-        let all = Tree::open(&state.all)?;
-        if all.read(IGNORE_FILE, 0)? == Found::Absent {
-            all.write(IGNORE_FILE, (b"*\n", FILE_MODE), (&Found::Absent, 0))?;
-            all.sync()?;
-        }
-        private_dir(state.user)?;
-        #[allow(unused_mut)] // Only a test gives it a hook.
-        let mut tree = Tree::open(state.user)?;
-        #[cfg(test)]
-        {
-            tree.hook = self.store.state.hook.take();
-        }
-        self.store.state = tree;
-        self.is_present = true;
-        Ok(created)
+            own: self.store.state_path,
+        })
     }
 
-    /// The directories between the home directory and that of all sets for which `is_wanted` holds.
-    fn directories_above(&self, is_wanted: impl Fn(&Path) -> bool) -> BTreeSet<String> {
-        let home = self.store.home_path;
-        let above = self.store.state_path.ancestors().skip(2);
-        let above = above.take_while(|path| *path != home && path.starts_with(home));
-        let keys = above.filter(|path| is_wanted(path)).filter_map(|path| {
-            let key = path.strip_prefix(home).ok()?;
-            key.to_str().map(str::to_owned)
-        });
-        keys.collect()
-    }
-
-    /// Remove the state directory if nothing is in it, and the one for all sets likewise. The
-    /// directories above go too if they are among those that Kleya `created`.
-    fn remove_state(&self, created: &BTreeSet<String>) -> Result<()> {
-        let all = parent(self.store.state_path)?;
-        let name = self
-            .store
-            .state_path
-            .file_name()
-            .and_then(|name| name.to_str());
-        let tree = Tree::open(all)?;
-        tree.remove_leftover(IGNORE_FILE)?;
-        let is_gone = tree.remove_empty_directory(name.unwrap_or_default())?;
-        // A removal that was stopped can have taken this file already.
-        if is_gone && tree.names("")?.iter().all(|name| name == IGNORE_FILE) {
-            let before = tree.read(IGNORE_FILE, LIBRARY_CONFIG_BYTES_MAX)?;
-            if before != Found::Absent {
-                tree.remove(IGNORE_FILE, (&before, LIBRARY_CONFIG_BYTES_MAX))?;
-            }
-            let name = all.file_name().and_then(|name| name.to_str());
-            Tree::open(parent(all)?)?.remove_empty_directory(name.unwrap_or_default())?;
-            // The deepest first.
-            for path in self.directories_above(|_| true).iter().rev() {
-                if created.contains(path) {
-                    // One above it can be a link of the operator.
-                    let path = self.store.home_path.join(path);
-                    let name = path.file_name().and_then(|name| name.to_str());
-                    let above = Tree::open(parent(&path)?)?;
-                    above.remove_empty_directory(name.unwrap_or_default())?;
-                }
-            }
+    /// Create the state directory if it is not there.
+    fn create_state(&mut self) -> Result<()> {
+        if !self.is_present {
+            self.state()?.create()?;
+            self.store.open_state()?;
+            self.is_present = true;
         }
         Ok(())
     }
@@ -246,40 +212,24 @@ impl<'a> UserSet<'a> {
         Ok(())
     }
 
-    /// Say where the record is, because nobody can bring the files back without it.
-    fn in_state<T>(&self, result: Result<T>) -> Result<T> {
-        result.map_err(|error| {
-            tracing::debug!(%error, "the state of the set cannot be read");
-            failure(&format!(
-                "the record in {} cannot be read: it is damaged, or another version of Kleya wrote \
-                 it. Copies of your settings are in originals/ there, so keep it",
-                self.store.state_path.display()
-            ))
-        })
-    }
-
     /// End a change that was stopped, and read the record.
     fn settled(&mut self) -> Result<Option<Record>> {
         let (record, journal) = {
             let disk = self.store.disk();
             (
-                self.in_state(disk.record())?,
-                self.in_state(disk.journal())?,
+                self.store.in_state(disk.record())?,
+                self.store.in_state(disk.journal())?,
             )
         };
         if let Some(journal) = journal {
-            let exchanged = self.in_state(self.store.disk().exchanged())?;
+            let exchanged = self.store.in_state(self.store.disk().exchanged())?;
             let records: Vec<_> = record.iter().chain(&journal.next).collect();
             self.reach(&records, exchanged.as_deref())?;
             self.store.recover()?;
         } else if self.is_present {
             let records: Vec<_> = record.iter().collect();
             self.reach(&records, None)?;
-            // A change that ended before its journal was there can have left copies. They are in
-            // the way of nothing.
-            if let Err(error) = self.store.disk().clean(record.as_ref()) {
-                tracing::warn!(%error, "old copies in the state directory are not removed");
-            }
+            self.store.tidy(record.as_ref());
         }
         self.store.attached()
     }
@@ -316,42 +266,45 @@ impl<'a> UserSet<'a> {
             source: text(request.source)?,
             harnesses: harnesses.clone(),
             places: resolved.to_places(),
-            originals: std::collections::BTreeMap::new(),
+            originals: BTreeMap::new(),
+            ignores: BTreeMap::new(),
+            given_up: BTreeSet::new(),
         };
         for (_, real) in set.places.iter() {
             let created = old.as_ref().map(|old| old.directories.clone());
             self.store.home.add(real, &created.unwrap_or_default())?;
         }
         let store = &self.store;
-        let (mut next, conflicts) =
+        let (next, conflicts) =
             plan::next_record(&store.home, library, &rendered, old.as_ref(), Some(set))?;
         let mut plan = store.compare(old.as_ref(), Some(&next), request.options.force)?;
         let files: BTreeSet<String> = next.paths().map(str::to_owned).collect();
         plan.items.extend(conflicts);
         let outcome = outcome_of(old.as_ref(), &next, &plan, request.options.dry_run);
-        let (mut attached, mut outdated) = (old.clone(), BTreeSet::new());
+        let (mut attached, mut told) = (old.clone(), Told::default());
         if has_moved && outcome == LibraryOutcome::Unchanged {
             self.store.disk().save(old.as_ref())?;
         }
         if outcome == LibraryOutcome::Changed {
             begin()?;
-            let created = self.create_state()?;
-            next.directories.extend(created.iter().cloned());
+            self.create_state()?;
             if has_moved {
                 // The way back leads through the directories as they are now.
                 self.store.disk().save(old.as_ref())?;
             }
-            let installed = self.store.install(library, old.as_ref(), next, plan.seen);
+            let next = (next, plan.seen);
+            let installed = self.store.install(library, old.as_ref(), next, &|| Ok(()));
             if installed.is_err() && old.is_none() {
                 // Nothing is in it, unless the change has to be completed later.
-                let _ = self.remove_state(&created);
+                let _ = self.state()?.remove();
             }
-            (attached, outdated) = installed?;
+            (attached, told) = installed?;
         }
         let mut report = report(outcome, attached.as_ref(), &plan.items);
-        self.add_needs(&mut report, library, &harnesses, around.search_path);
+        self.store
+            .add_needs_here(&mut report, library, &harnesses, around.search_path);
         let mut used = self.used(report, library, &harnesses, &resolved);
-        used.outdated = self.paths(&outdated);
+        used.outdated = self.paths(&told.outdated);
         used.files = self.paths(&files);
         Ok(used)
     }
@@ -365,45 +318,29 @@ impl<'a> UserSet<'a> {
     pub fn remove(&mut self, options: Options, begin: &dyn Fn() -> Result<()>) -> Result<Used> {
         let old = self.settled()?;
         let Some(old) = old else {
-            let all = parent(self.store.state_path)?;
-            if !options.dry_run && all.try_exists()? {
-                self.remove_state(&BTreeSet::new())?;
+            if !options.dry_run {
+                self.state()?.remove()?;
             }
-            let outcome = if options.dry_run {
-                LibraryOutcome::Planned
-            } else {
-                LibraryOutcome::Unchanged
-            };
-            return Ok(Used::new(report(outcome, None, &Items::default())));
+            return Ok(Used::nothing_to_remove(options));
         };
         let store = &self.store;
         let mut plan = plan::Plan::new(&store.home, Some(&old), None, options.force)?;
-        for plugin in store.contents().data()? {
-            let path = store.contents().data_path(&plugin);
-            let item = path.strip_prefix(store.home_path).unwrap_or(&path);
-            let item = item.to_string_lossy();
-            plan.items
-                .add(old.places().shown(&item, ""), Finding::Remove);
-        }
-        let outcome = if plan.items.is_refused() {
-            LibraryOutcome::Refused
-        } else if options.dry_run {
-            LibraryOutcome::Planned
-        } else {
-            LibraryOutcome::Changed
-        };
-        let (mut attached, mut outdated) = (Some(&old), BTreeSet::new());
+        store.add_data(&mut plan, &old)?;
+        let outcome = outcome_of_removal(&plan, options.dry_run);
+        let (mut attached, mut told) = (Some(&old), Told::default());
         if outcome == LibraryOutcome::Changed {
             begin()?;
-            outdated = store.disk().change(Some(&old), None, plan.seen)?;
+            told = store
+                .disk()
+                .change(Some(&old), None, plan.seen, &|| Ok(()))?;
             attached = None;
-            if let Err(error) = self.remove_state(&old.directories) {
+            if let Err(error) = self.state()?.remove() {
                 tracing::warn!(%error, "the state directory of the set is not removed");
             }
         }
         let mut used = Used::new(report(outcome, attached, &plan.items));
         used.harnesses = old.set.map_or_default(|set| set.harnesses);
-        used.outdated = self.paths(&outdated);
+        used.outdated = self.paths(&told.outdated);
         Ok(used)
     }
 
@@ -442,7 +379,7 @@ impl<'a> UserSet<'a> {
                 .and_then(|paths| render_here(&library, &paths, &set.harnesses))
                 .and_then(|rendered| is_rendered(&library, &rendered, &record))
                 .map_or(true, |is_rendered| !is_rendered);
-            self.add_needs(&mut report, &library, &set.harnesses, around.search_path);
+            store.add_needs_here(&mut report, &library, &set.harnesses, around.search_path);
             left_out = servers_left_out(&library, &set.harnesses);
         }
         let mut used = Used::new(report);
@@ -544,16 +481,62 @@ impl<'a> UserSet<'a> {
         used.left_out = servers_left_out(library, harnesses);
         used
     }
+}
+
+impl LibraryStore<'_> {
+    /// Open the state directory, which was created since.
+    pub(crate) fn open_state(&mut self) -> Result<()> {
+        #[allow(unused_mut)] // Only a test gives it a hook.
+        let mut tree = Tree::open(self.state_path)?;
+        #[cfg(test)]
+        {
+            tree.hook = self.state.hook.take();
+        }
+        self.state = tree;
+        Ok(())
+    }
+
+    /// Say where the record is, because nobody can bring the files back without it.
+    pub(crate) fn in_state<T>(&self, result: Result<T>) -> Result<T> {
+        result.map_err(|error| {
+            tracing::debug!(%error, "the state of the set cannot be read");
+            failure(&format!(
+                "the record in {} cannot be read: it is damaged, or another version of Kleya wrote \
+                 it. Copies of your settings are in originals/ there, so keep it",
+                self.state_path.display()
+            ))
+        })
+    }
+
+    /// Remove copies of a change that ended before its journal was there. They are in the way of
+    /// nothing.
+    pub(crate) fn tidy(&self, record: Option<&Record>) {
+        if let Err(error) = self.disk().clean(record) {
+            tracing::warn!(%error, "old copies in the state directory are not removed");
+        }
+    }
+
+    /// Name the data directories of plugins, which go with the set.
+    pub(crate) fn add_data(&self, plan: &mut plan::Plan, old: &Record) -> Result<()> {
+        for plugin in self.contents().data()? {
+            let path = self.contents().data_path(&plugin);
+            let item = path.strip_prefix(self.home_path).unwrap_or(&path);
+            let item = item.to_string_lossy();
+            plan.items
+                .add(old.places().shown(&item, ""), Finding::Remove);
+        }
+        Ok(())
+    }
 
     /// Add the programs that the installed servers lack, and the credentials of those left out.
-    fn add_needs(
+    pub(crate) fn add_needs_here(
         &self,
         report: &mut LibraryReport,
         library: &Library,
         harnesses: &[HarnessId],
         search_path: &str,
     ) {
-        self.store.add_needs(report, library, search_path);
+        self.add_needs(report, library, search_path);
         let left_out = servers_left_out(library, harnesses);
         report
             .missing_commands
@@ -568,14 +551,14 @@ fn parent(path: &Path) -> Result<&Path> {
         .ok_or_else(|| invalid("the state directory has no parent"))
 }
 
-fn text(path: &Path) -> Result<String> {
+pub(crate) fn text(path: &Path) -> Result<String> {
     let text = path.to_str().filter(|_| path.is_absolute());
     text.map(str::to_owned)
         .ok_or_else(|| invalid("the path of the Library is not UTF-8"))
 }
 
 /// Every host of a Space would get the record and the copies of configuration files.
-fn refuse_state_in_space(
+pub(crate) fn refuse_state_in_space(
     home: &Path,
     real_home: &Path,
     state: &Path,
@@ -595,7 +578,7 @@ fn refuse_state_in_space(
 }
 
 /// The harnesses of the set, sorted. One that the Library leaves out is refused.
-fn chosen(library: &Library, wanted: Option<&[HarnessId]>) -> Result<Vec<HarnessId>> {
+pub(crate) fn chosen(library: &Library, wanted: Option<&[HarnessId]>) -> Result<Vec<HarnessId>> {
     let all = &library.index().harnesses;
     let Some(wanted) = wanted else {
         return Ok(all.clone());
@@ -620,7 +603,10 @@ fn is_for(library: &Library, name: &LibraryServerName, harnesses: &[HarnessId]) 
 }
 
 /// Servers that these harnesses would get if they did not need a credential.
-fn servers_left_out(library: &Library, harnesses: &[HarnessId]) -> Vec<LibraryServerName> {
+pub(crate) fn servers_left_out(
+    library: &Library,
+    harnesses: &[HarnessId],
+) -> Vec<LibraryServerName> {
     let servers = library.index().servers.iter().filter(|(name, entry)| {
         let credentials = entry.server.credentials(name);
         is_for(library, name, harnesses) && credentials.is_ok_and(|all| !all.is_empty())

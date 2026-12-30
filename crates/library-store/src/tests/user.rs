@@ -372,6 +372,22 @@ fn a_directory_with_the_name_of_a_skill_is_refused_if_it_is_not_a_cache() {
 }
 
 #[test]
+fn a_directory_that_a_cache_kept_goes_with_the_next_set() {
+    let machine = Machine::new();
+    machine.install(&one());
+    let cache = machine.home(".agents/skills/review/bin/__pycache__");
+    fs::create_dir(&cache).unwrap();
+    machine.remove();
+    assert!(cache.exists());
+    machine.install(&one());
+    fs::remove_dir(&cache).unwrap();
+    machine.remove();
+    // An empty one would be taken for a directory of the user, and stop the next use.
+    assert!(!machine.home(".agents/skills/review").exists());
+    machine.install(&one());
+}
+
+#[test]
 fn a_plugin_of_the_user_is_not_replaced() {
     let machine = Machine::new();
     machine

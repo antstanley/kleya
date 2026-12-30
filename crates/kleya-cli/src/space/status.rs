@@ -2,6 +2,7 @@
 
 use super::{
     ask_local_space,
+    checkout::Checkouts,
     grants::describe_access,
     host_files, load_space_config,
     local_copy::{self, left_copy},
@@ -104,7 +105,17 @@ pub(super) async fn run_status(
             };
             let places = Places::find(cfg, space, told)?;
             let unrestored = Unrestored::of(&status).filter(|_| !json);
-            print_status(space, status, &places, json)?;
+            let checkouts = Checkouts::here(space, cancel).await;
+            print_status(
+                space,
+                status,
+                &places,
+                checkouts.as_ref().filter(|_| json),
+                json,
+            )?;
+            if let Some(checkouts) = checkouts.filter(|_| !json) {
+                checkouts.warn_of_own_repositories();
+            }
             if let Some(unrestored) = unrestored {
                 unrestored.hint(space, None);
             }
@@ -178,6 +189,7 @@ fn print_kept(
             "copy": copy,
             "quarantines": null,
             "manifest_missing": null,
+            "checkouts": null,
         }))?;
         return Ok(());
     }
@@ -217,6 +229,7 @@ fn print_status(
     space: &SpaceName,
     status: SpaceIpcResponse,
     places: &Places,
+    checkouts: Option<&Checkouts>,
     json: bool,
 ) -> Result<()> {
     let SpaceIpcResponse::Status {
@@ -272,6 +285,7 @@ fn print_status(
             "quarantines": quarantines,
             "host_files": outside,
             "manifest_missing": manifest_missing,
+            "checkouts": checkouts,
         }))?;
         return Ok(());
     }

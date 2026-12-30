@@ -3,6 +3,7 @@
 
 pub mod apply;
 pub mod carried;
+pub(crate) mod checkouts;
 pub(crate) mod jj_setting;
 pub mod objects;
 pub mod reader;

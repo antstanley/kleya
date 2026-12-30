@@ -8,16 +8,17 @@ use super::{
     contents::Contents,
     merge::Sides,
     originals::{Originals, Whole},
-    plan::follow_names,
+    plan::{follow_names, is_ignore_file},
     record::{
         digest, parse, ConfigRecord, Exchange, FileRecord, Journal, Record, Seen, SeenFile, VERSION,
     },
-    tree::{Found, Tree},
+    tree::{Found, Tree, TEMPORARY},
     FILE_MODE,
 };
-use crate::{failure, home::Home, invalid};
+use crate::{failure, home::Home, ignore::IgnoreRecord, invalid};
 use kleya_core::{Blake3Digest, Error, Result};
 use node_core::library::{
+    harness::IGNORE_FILE,
     limits::{
         LIBRARY_BUNDLE_BYTES_MAX, LIBRARY_CONFIG_BYTES_MAX, LIBRARY_MERGE_ATTEMPTS_MAX,
         LIBRARY_RECORD_BYTES_MAX,
@@ -37,6 +38,20 @@ pub struct Disk<'a> {
     pub home: &'a Home,
     pub state: &'a Tree,
     pub contents: Contents<'a>,
+    /// Where new ignore files are written, if a program could record a part of one in its place.
+    pub nursery: Option<&'a Tree>,
+}
+
+/// A last look after everything is written, which can still refuse the change.
+pub type LastLook<'a> = &'a dyn Fn() -> Result<()>;
+
+/// What a change left that somebody should know about.
+#[derive(Debug, Default)]
+pub struct Told {
+    /// Configuration files that did not get their original bytes, or will not.
+    pub outdated: BTreeSet<String>,
+    /// Ignore files that stay, because they hide what somebody else has left beside them.
+    pub kept_ignores: BTreeSet<String>,
 }
 
 /// The way from one state to another.
@@ -54,8 +69,7 @@ struct Way<'a> {
 struct Leftover {
     files: BTreeMap<String, FileRecord>,
     configs: BTreeMap<String, ConfigRecord>,
-    /// Configuration files that somebody else has changed, so that their original is out of date.
-    outdated: BTreeSet<String>,
+    told: Told,
 }
 
 impl Leftover {
@@ -145,14 +159,15 @@ impl Disk<'_> {
         Originals(self.state)
     }
 
-    /// Change from one state to the other. If that fails, the state before is put back. Returns the
-    /// configuration files that did not get their original bytes, or will not.
+    /// Change from one state to the other. If that fails or `last_look` refuses it, the state
+    /// before is put back.
     pub fn change(
         &self,
         old: Option<&Record>,
         next: Option<Record>,
         seen: Seen,
-    ) -> Result<BTreeSet<String>> {
+        last_look: LastLook<'_>,
+    ) -> Result<Told> {
         let journal = Journal {
             version: VERSION,
             next,
@@ -170,10 +185,10 @@ impl Disk<'_> {
             seen: &journal.seen,
             is_strict: true,
         };
-        match self.go(way) {
-            Ok((attached, outdated)) => {
+        match self.go(way, last_look) {
+            Ok((attached, told)) => {
                 self.finish(attached.as_ref());
-                Ok(outdated)
+                Ok(told)
             }
             Err(error) => {
                 self.undo(old, journal.next.as_ref()).map_err(|undone| {
@@ -213,13 +228,17 @@ impl Disk<'_> {
         for path in old.iter().chain(&next).flat_map(Record::paths) {
             self.home.remove_leftover(path)?;
         }
+        if let Some(nursery) = self.nursery {
+            nursery.clear()?;
+        }
         let way = Way {
             from: old.as_ref(),
             to: next.as_ref(),
             seen: &seen,
             is_strict: false,
         };
-        match self.go(way) {
+        // A look may need what is not there any more. The next request looks again.
+        match self.go(way, &|| Ok(())) {
             Ok((attached, _)) => self.finish(attached.as_ref()),
             Err(error) => {
                 tracing::warn!(%error, "a change of the Library cannot be completed and is undone");
@@ -278,9 +297,8 @@ impl Disk<'_> {
         }
     }
 
-    /// Change every item, and write the record. Returns what is attached now, and the files whose
-    /// original is out of date.
-    fn go(&self, way: Way<'_>) -> Result<(Option<Record>, BTreeSet<String>)> {
+    /// Change every item, and write the record. Returns what is attached now.
+    fn go(&self, way: Way<'_>, last_look: LastLook<'_>) -> Result<(Option<Record>, Told)> {
         let mut leftover = self.converge(way)?;
         if self.home.is_careful {
             // A harness that runs can have written its old copy back since.
@@ -290,6 +308,7 @@ impl Disk<'_> {
             };
             self.merge_configs(again, &mut leftover)?;
         }
+        last_look()?;
         let mut attached = way.to.cloned();
         let mut kept = self.remove_directories(way)?;
         self.home.sync()?;
@@ -305,29 +324,143 @@ impl Disk<'_> {
             }
             if let Some(set) = &mut record.set {
                 set.originals
-                    .retain(|path, _| !leftover.outdated.contains(path));
+                    .retain(|path, _| !leftover.told.outdated.contains(path));
             }
         } else if !leftover.is_empty() {
             return Err(failure("somebody has changed an item of the Library"));
         }
         self.save(attached.as_ref())?;
-        Ok((attached, leftover.outdated))
+        Ok((attached, leftover.told))
     }
 
+    /// Every ignore file is there before what it hides, and goes after it.
     fn converge(&self, way: Way<'_>) -> Result<Leftover> {
         let mut leftover = Leftover::default();
-        if let Some(to) = way.to {
-            for (path, file) in &to.files {
-                at(path, self.write_file(path, file, to, way))?;
+        for hides in [true, false] {
+            for (path, lines) in way.to.iter().flat_map(|to| to.ignores()).filter(|_| hides) {
+                at(path, self.add_ignore(path, lines, way))?;
+            }
+            for (path, file) in way.to.iter().flat_map(|to| &to.files) {
+                if let Some(to) = way.to.filter(|_| is_ignore_file(path) == hides) {
+                    at(path, self.write_file(path, file, to, way))?;
+                }
             }
         }
         self.merge_configs(way, &mut leftover)?;
-        for (path, file) in way.from.iter().flat_map(|from| &from.files) {
-            if way.to.is_none_or(|to| !to.files.contains_key(path)) {
-                at(path, self.remove_file(path, file, way, &mut leftover))?;
+        for hides in [false, true] {
+            for (path, file) in way.from.iter().flat_map(|from| &from.files) {
+                let is_gone = way.to.is_none_or(|to| !to.files.contains_key(path));
+                if is_gone && is_ignore_file(path) == hides {
+                    at(path, self.remove_file(path, file, way, &mut leftover))?;
+                }
+            }
+        }
+        for (path, lines) in way.from.iter().flat_map(|from| from.ignores()) {
+            if way.to.is_none_or(|to| to.ignore(path).is_none()) {
+                at(path, self.take_ignore(path, lines, way, &mut leftover.told))?;
             }
         }
         Ok(leftover)
+    }
+
+    /// The contents of an ignore file, which are none if it is not there.
+    fn ignore_file(&self, path: &str) -> Result<(Found, Vec<u8>)> {
+        let found = self.home.read(path, LIBRARY_CONFIG_BYTES_MAX)?;
+        let bytes = match &found {
+            Found::File { bytes, .. } => bytes.clone(),
+            Found::Absent => Vec::new(),
+            Found::Large { .. } => return Err(blocked(path, LibraryCause::Size)),
+            Found::Refused(cause) => return Err(blocked(path, *cause)),
+        };
+        Ok((found, bytes))
+    }
+
+    /// Add lines to an ignore file, or create it with them.
+    fn add_ignore(&self, path: &str, lines: &IgnoreRecord, way: Way<'_>) -> Result<()> {
+        let (found, now) = self.ignore_file(path)?;
+        if lines.is_in(&now) {
+            return Ok(());
+        }
+        let before = (&found, LIBRARY_CONFIG_BYTES_MAX);
+        let old = way.from.and_then(|from| from.ignore(path));
+        let is_written = match (&found, old.filter(|old| old.is_in(&now))) {
+            (Found::File { mode, .. }, Some(old)) => {
+                // Those of another version. The lines before name the temporary file too.
+                let mut next = old.removed_from(&now);
+                next.extend(lines.added());
+                self.home.write(path, (&next, *mode), before)?
+            }
+            (Found::File { .. }, None) => self.home.append(path, &lines.added(), before)?,
+            _ => self
+                .home
+                .create(path, lines.lines.as_bytes(), self.nursery)?,
+        };
+        if is_written {
+            return Ok(());
+        }
+        // Whoever wrote it meanwhile, nothing may be written that it does not hide.
+        Err(disturbed())
+    }
+
+    /// Take the lines out of an ignore file. One without anything else goes, unless it hides what
+    /// `OpenCode` has written.
+    fn take_ignore(
+        &self,
+        path: &str,
+        lines: &IgnoreRecord,
+        way: Way<'_>,
+        told: &mut Told,
+    ) -> Result<()> {
+        let (found, now) = self.ignore_file(path)?;
+        let Found::File { mode, .. } = &found else {
+            return Ok(());
+        };
+        if !lines.is_in(&now) {
+            return Ok(());
+        }
+        let left = lines.removed_from(&now);
+        let before = (&found, LIBRARY_CONFIG_BYTES_MAX);
+        let is_done = if !left.is_empty() {
+            self.home.write(path, (&left, *mode), before)?
+        } else if self.is_beside(path, way, &|name| lines.hides(name))? {
+            told.kept_ignores.insert(path.to_owned());
+            true
+        } else {
+            self.home.remove(path, before)?
+        };
+        if !is_done && way.is_strict {
+            return Err(disturbed());
+        }
+        Ok(())
+    }
+
+    /// Whether something that `is_hidden` is beside the ignore file at `path`, and does not belong
+    /// to the repository.
+    fn is_beside(
+        &self,
+        path: &str,
+        way: Way<'_>,
+        is_hidden: &dyn Fn(&str) -> bool,
+    ) -> Result<bool> {
+        let directory = path.strip_suffix(IGNORE_FILE).unwrap_or_default();
+        let given_up = |name: &str| {
+            let sets = way.from.iter().filter_map(|from| from.set.as_ref());
+            let path = format!("{directory}{name}");
+            let mut all = sets.flat_map(|set| &set.given_up);
+            all.any(|one| *one == path || one.starts_with(&format!("{path}/")))
+        };
+        for name in self.home.names(directory.trim_end_matches('/'))? {
+            let is_ours = [IGNORE_FILE, TEMPORARY].contains(&name.as_str());
+            // Empty directories go at the end, and Git does not show one.
+            if !is_ours
+                && is_hidden(&name)
+                && !given_up(&name)
+                && self.home.has_file(&format!("{directory}{name}"))?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn merge_configs(&self, way: Way<'_>, leftover: &mut Leftover) -> Result<()> {
@@ -355,8 +488,12 @@ impl Disk<'_> {
         let mut is_written = false;
         if Self::is_before(path, &found, way) {
             let bytes = self.contents.bytes(file, to)?;
-            let before = (&found, LIBRARY_BUNDLE_BYTES_MAX);
-            is_written = self.home.write(path, (&bytes, file.mode), before)?;
+            is_written = if is_ignore_file(path) && found == Found::Absent {
+                self.home.create(path, &bytes, self.nursery)?
+            } else {
+                let before = (&found, LIBRARY_BUNDLE_BYTES_MAX);
+                self.home.write(path, (&bytes, file.mode), before)?
+            };
         }
         if !is_written && way.is_strict {
             return Err(disturbed());
@@ -373,6 +510,10 @@ impl Disk<'_> {
     ) -> Result<()> {
         let found = self.home.read(path, LIBRARY_BUNDLE_BYTES_MAX)?;
         if found == Found::Absent {
+            return Ok(());
+        }
+        if is_ignore_file(path) && self.is_beside(path, way, &|_| true)? {
+            leftover.told.kept_ignores.insert(path.to_owned());
             return Ok(());
         }
         if Self::is_before(path, &found, way)
@@ -415,7 +556,7 @@ impl Disk<'_> {
                     continue;
                 }
                 Whole::Outdated => {
-                    leftover.outdated.insert(path.to_owned());
+                    leftover.told.outdated.insert(path.to_owned());
                 }
                 Whole::Unknown => {}
             }

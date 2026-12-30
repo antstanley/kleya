@@ -236,8 +236,9 @@ A key store that waits for its user, such as 1Password, is given up when the tim
 kleya library check <LIBRARY> [--json]
 kleya library attach <LIBRARY> --node HANDLE... [--dry-run] [--force] [--json]
 kleya library detach --node HANDLE... [--dry-run] [--force] [--json]
-kleya library use <LIBRARY> [--harness NAME]... [--follow-links] [--dry-run] [--force] [--json]
-kleya library use --none [--dry-run] [--force] [--json]
+kleya library use <LIBRARY> [--project[=DIR]] [--harness NAME]... [--follow-links]
+                  [--dry-run] [--force] [--json]
+kleya library use --none [--project[=DIR]] [--dry-run] [--force] [--json]
 kleya library status [<LIBRARY>] [--here] [--node HANDLE...] [--json]
 ```
 
@@ -248,8 +249,8 @@ kleya library status [<LIBRARY>] [--here] [--node HANDLE...] [--json]
 | `check` | Validate the Library and print its digest, its skills, every command, URL, header name and credential, where each harness gets them, and what deserves a look. Contacts no other host |
 | `attach` | Install or update the Library. Does nothing if the Node has it unchanged |
 | `detach` | Remove it |
-| `use` | Install, replace or remove a Library [on this machine](04-local-library.md) |
-| `status` | State of this machine and of every paired Node, or of each named Node only |
+| `use` | Install, replace or remove a Library [on this machine](04-local-library.md), for the user or for one project |
+| `status` | State of this machine, of the project of the current directory, and of every paired Node, or of each named Node only |
 
 `attach` and `detach` resolve every handle first, and then treat the Nodes one after another. A failure does not stop the next. For each Node, stdout gets one row with the outcome (`planned`, `unchanged`, `changed`, `refused` or `failed`), and one for each item that is changed or in conflict, with the reason, and for each server whose command or credential is missing. `--dry-run` prints the same and changes nothing. A report that does not fit the request, such as another digest after an attach, or a change that was made in spite of a conflict, counts as a failure of the Node.
 
@@ -257,8 +258,8 @@ kleya library status [<LIBRARY>] [--here] [--node HANDLE...] [--json]
 |---|---|
 | Done, and nothing is left to do. Also a `--dry-run` without a conflict | `0` |
 | `attach`, `use`: the Library is in force, but a command is missing, a credential has no value, or a server was left out for lack of one | `1` |
-| `status`: a Node or this machine is neither `current` nor `unreachable`, or has a missing command or credential. `none` counts only for a Node that was named, and for this machine with `--here` | `1` |
-| Invalid Library, conflict, or changed items without `--force` | `2` |
+| `status`: a Node, this machine or a project is neither `current` nor `unreachable`, or has a missing command or credential. `none` counts only for a Node that was named, and for this machine with `--here` | `1` |
+| Invalid Library, conflict, or changed items without `--force`. With `--project`, also a directory that cannot be a project, or a history that cannot be searched | `2` |
 | A Node did not answer, or a write failed there | `74` |
 | `use`: another command changes the set, or a write failed and the earlier state is back | `74` |
 

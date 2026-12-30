@@ -4,6 +4,7 @@ use super::tree::Found;
 use crate::{
     failure,
     home::Home,
+    ignore::IgnoreRecord,
     places::{moved, Places},
     plan::follow_names,
 };
@@ -52,6 +53,12 @@ pub struct SetRecord {
     pub places: Places,
     /// Copies of configuration files from before the first change, by the path of the file.
     pub originals: BTreeMap<String, OriginalRecord>,
+    /// What Kleya added to ignore files, by their path. Only in a project.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ignores: BTreeMap<String, IgnoreRecord>,
+    /// Paths that Kleya has given up, because the repository of the project has them now.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub given_up: BTreeSet<String>,
 }
 
 /// The copy of a configuration file, which is of use while the file is as Kleya wrote it.
@@ -230,11 +237,21 @@ impl Record {
         self.set.as_ref()?.originals.get(path)
     }
 
+    /// Ignore files with lines of Kleya.
+    pub fn ignores(&self) -> impl Iterator<Item = (&String, &IgnoreRecord)> {
+        self.set.iter().flat_map(|set| &set.ignores)
+    }
+
+    pub fn ignore(&self, path: &str) -> Option<&IgnoreRecord> {
+        self.set.as_ref()?.ignores.get(path)
+    }
+
     /// Every path that the record names, below the home directory.
     pub fn paths(&self) -> impl Iterator<Item = &str> {
         self.files
             .keys()
             .chain(self.configs.keys())
+            .chain(self.ignores().map(|(path, _)| path))
             .map(String::as_str)
     }
 }

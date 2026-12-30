@@ -696,7 +696,8 @@ async fn set_up_node(
         let scope = Scope::to_enter(args.ws.as_deref(), args.shared_write)?;
         let mut options = AttachOptions::to_enter(scope, args.site.clone());
         options.lease_mode = Some(mode);
-        space::attach_new_node(cfg, space_name, binding, &options, cancel).await?;
+        let node = (setup.secrets.handle, binding);
+        space::attach_new_node(cfg, space_name, node, &options, cancel).await?;
     }
     if let Some(library) = setup.library {
         library.reached(Step::Machine);
