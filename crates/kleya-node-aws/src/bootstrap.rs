@@ -8,6 +8,7 @@
 //! optional `kleya-spaced@.service`).
 
 use crate::{
+    architecture::Architecture,
     config::{ArchArtifacts, ArtifactPin, AwsProviderConfig, ReleaseArtifacts},
     AwsPluginError, Result,
 };
@@ -92,6 +93,35 @@ fn artifacts_of(spec: &NodeLaunchSpec, cfg: &AwsProviderConfig) -> Result<Releas
         validate_arch_pins(pins, secret_mode, spaces_enabled)?;
     }
     Ok(artifacts)
+}
+
+/// Check that this launch has binaries for the architecture of `instance_type`. The Node would
+/// start without them all the same, and never connect.
+///
+/// # Errors
+///
+/// Returns [`AwsPluginError::ConfigInvalid`] if it has none, or if a pin is not valid.
+pub fn check_binaries(
+    spec: &NodeLaunchSpec,
+    cfg: &AwsProviderConfig,
+    instance_type: &str,
+) -> Result<()> {
+    let artifacts = artifacts_of(spec, cfg)?;
+    let Some(architecture) = Architecture::of_instance_type(instance_type) else {
+        return Ok(());
+    };
+    let found = match architecture {
+        Architecture::Arm64 => &artifacts.arm64,
+        Architecture::X86_64 => &artifacts.x86_64,
+    };
+    if found.is_some() {
+        return Ok(());
+    }
+    let name = architecture.name();
+    Err(AwsPluginError::ConfigInvalid(format!(
+        "the instance type {instance_type} is {name}, but the launch has no binaries for {name}: \
+         add them as [providers.aws.artifacts.{name}], or choose another --instance-type"
+    )))
 }
 
 fn validate_arch_pins(arch: &ArchArtifacts, secret_mode: bool, spaces_enabled: bool) -> Result<()> {

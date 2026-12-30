@@ -891,6 +891,7 @@ mod tests {
                 market: Some(MarketKind::Spot),
                 started_at: None,
                 expires_at: None,
+                reclaimed: false,
                 summary: Some("m8g.xlarge".into()),
             }
         }

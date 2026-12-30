@@ -360,7 +360,7 @@ A record that names only a region was made without an answer about the account, 
   - `the Node is not ready: ...` comes from the Node. Read the log of its bootstrap with the command that `kleya` prints, `kleya node exec <HANDLE> --ignore-readiness -- sudo tail -n 50 /var/log/cloud-init-output.log`. `cloud-init failed in stage ...` does not pass by itself: fix the cause, terminate the Node and launch another. `SSH is not off: ...` means that `kleya-noded` refuses to work beside an SSH server.
   - `the Node did not connect within 15 min: ...` means that `kleyad` on the Node was never reached, so `kleya node exec` cannot reach it either. The log of the bootstrap is in the console output of the instance: `aws ec2 get-console-output --latest --output text --region <REGION> --instance-id <ID>`, which needs `ec2:GetConsoleOutput`. If your binaries have `s3://` URLs, look for `fatal error: An error occurred (403) when calling the HeadObject operation`. Then the role of the instance profile lacks [`s3:GetObject`](nodes.md#2-automatic-workload-enrollment---enrollment-secret-default) for them.
 
-  Check that the instance has outbound internet/S3 access to download its binaries from `https://dl.kleya.dev`, and that the instance's architecture (`arm64` vs `x86_64`) matches `ami_alias` and `instance_type`. If you name binaries in `[providers.aws.artifacts.*]`, also check that every `sha256` matches its file.
+  Check that the instance has outbound internet/S3 access to download its binaries from `https://dl.kleya.dev`, and, if you name binaries in `[providers.aws.artifacts.*]`, that every `sha256` matches its file.
 
 ### A launch did not attach the Library (exit `2` or `74`)
 
@@ -374,11 +374,11 @@ Unless nothing was started, the Node runs, so do not launch again.
 
 ### `Node '...' did not answer within 30 s` (exit `74`)
 
-`kleyad` could not reach the Node. It may still be starting, for example shortly after a reboot, or it is stopped or has no network. `kleya list` shows its state. After 3 seconds the command says `waiting for Node '...' to answer`. Repeat it when the Node runs; only `kleya launch` waits for longer.
+`kleyad` could not reach the Node. It may still be starting, for example shortly after a reboot, or it is stopped or has no network. The `kleya list` command in the message shows its state. After 3 seconds the command says `waiting for Node '...' to answer`. Repeat it when the Node runs; only `kleya launch` waits for longer.
 
 ### `the connection to Node '...' ended before the program did` (exit `74`)
 
-The session ended without the program's exit status. Most often `kleyad` or `kleya-noded` restarted on the Node, for example during `kleya node update`, or the Node stopped or lost its network. The program was then ended too, and what it had done until then stays. `kleya status` shows whether the Node answers. If it does, read `journalctl -u kleyad -u kleya-noded` there before you start long work again: [a lack of memory](#all-programs-on-a-node-ended-at-once) can be the cause.
+The session ended without the program's exit status. If the message goes on with `aws says that the Node was terminated`, the Node is gone or stopped, and with `because the provider has taken its spot capacity back`, AWS needed the spot capacity. A terminated Node does not come back: launch another, with `--market on-demand` if the work must not be interrupted. A stopped one with `spot_type = "persistent"` is started again by AWS when there is room. Without such an addition, most often `kleyad` or `kleya-noded` restarted on the Node, for example during `kleya node update`, or the Node stopped or lost its network. The program was then ended too, and what it had done until then stays. `kleya status` shows whether the Node answers. If it does, read `journalctl -u kleyad -u kleya-noded` there before you start long work again: [a lack of memory](#all-programs-on-a-node-ended-at-once) can be the cause.
 
 `node configure`, `node copy` and `node terminal` say `ended before it answered`. The Node may have carried out the request all the same, so check that before you repeat it.
 
@@ -722,7 +722,7 @@ Edits that were not flushed stay encrypted on this host. After a new grant they 
 The keys of the Space were changed and this host was left out, for example because its record in the bucket was damaged or it was attached at the same moment. It can still read what it could read before, and keeps your edits, but cannot store them. On a machine with the root key, attach the Space again, with the options that the host had before (`kleya space members` shows its workspaces):
 
 ```bash
-kleya space attach <SPACE> --node <NODE> --ws <WS>
+kleya space attach <SPACE> --node <NODE> --ws <WS>   # repeat every --ws, or --shared-write, that the Node had
 # or, if this is that machine
 kleya space mount <SPACE>
 ```

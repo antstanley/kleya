@@ -199,6 +199,8 @@ pub const NODE_REVISION_REFUSAL_SECONDS: u64 = 3;
 pub const NODE_READY_REPLY_SECONDS_MAX: u64 = 45;
 /// CLI: wait for the reason of a Node that no longer takes or sends the data of a request.
 pub const NODE_REASON_SECONDS_MAX: u64 = 5;
+/// CLI: after a session with a Node was lost, wait for its provider to say what became of the Node.
+pub const LOST_NODE_ASKED_SECONDS: u64 = 10;
 /// CLI: after a session with a Node has failed, pass on the output of its program until none has
 /// arrived for this time.
 pub const LOST_OUTPUT_PAUSE_MILLIS: u64 = 500;
@@ -304,6 +306,7 @@ const _: () = assert!(REMOTE_REASON_CHARS_MAX * 4 < IPC_FRAME_BYTES_MAX);
 const _: () = assert!(NODE_REVISION_REFUSAL_SECONDS > 0);
 const _: () = assert!(NODE_READY_REPLY_SECONDS_MAX < CLOUD_INIT_TIMEOUT_SECONDS);
 const _: () = assert!(NODE_REASON_SECONDS_MAX > 0);
+const _: () = assert!(LOST_NODE_ASKED_SECONDS > 0);
 const _: () = assert!(LOST_OUTPUT_PAUSE_MILLIS > 0);
 const _: () = assert!(LOST_OUTPUT_PAUSE_MILLIS < NODE_REASON_SECONDS_MAX * 1_000);
 const _: () = assert!(NODE_REASON_SECONDS_MAX < NODE_READY_REPLY_SECONDS_MAX);

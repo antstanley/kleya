@@ -3,7 +3,8 @@
 
 use super::{
     approved_until, can_be_stored, files::invalid, hint_at_sources_of_spaces, is_node, missing,
-    other_source, table, utc_minutes, SecretApproval, SecretInfo, SecretStore, Standing,
+    other_source, table, utc_minutes, OtherSource, SecretApproval, SecretInfo, SecretStore,
+    Standing,
 };
 use crate::{
     dispatch::{ask_within, can_ask, Answer},
@@ -38,9 +39,10 @@ fn approvable(store: &SecretStore, name: &SecretName, cfg: &ParsedConfig) -> Res
              approved"
         )));
     }
-    if let Some(other) = other_source(name, cfg)? {
+    if let Some(OtherSource { what, way_out }) = other_source(name, cfg)? {
         return Err(invalid(format!(
-            "{other}, and only a stored secret can be approved; nothing was approved"
+            "{what}, and only a stored secret can be approved; nothing was approved. To use the \
+             stored one, {way_out}, and repeat the command"
         )));
     }
     store.info(name)?.ok_or_else(|| missing(name))
