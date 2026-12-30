@@ -32,6 +32,15 @@ const LOCK_WAIT: Duration = Duration::from_secs(LIBRARY_LOCK_WAIT_SECONDS);
 /// Longest wait for the settings before credentials are refused. The controller gets the answer.
 const CONTROL_WAIT: Duration = Duration::from_secs(LIBRARY_CONTROL_LOCK_SECONDS);
 
+/// Refuse credentials that waited too long for another request. Nobody may hear that this failed,
+/// and find the credentials here nevertheless.
+fn refuse_late(waited: Duration) -> Result<()> {
+    if waited > CONTROL_WAIT {
+        return Err(failure("another request about this Node takes long"));
+    }
+    Ok(())
+}
+
 /// Whether a request may change the files of a Library in the home directory.
 pub(super) enum HomeAccess {
     /// It may until this value is dropped. There is no lock on a file system that has none.
@@ -129,10 +138,7 @@ pub(crate) async fn keep_credentials(
     let kept = ctx.library_credentials.clone();
     let arrival = kept.arrival();
     with_machine_store(ctx, move |s| {
-        // Nobody may hear that this failed, and find the credentials here nevertheless.
-        if begin.elapsed() > CONTROL_WAIT {
-            return Err(failure("another request about this Node takes long"));
-        }
+        refuse_late(begin.elapsed())?;
         let store = LibraryStore::open(s.home, s.state)?;
         if store.attached_digest()?.as_ref() != Some(&library) {
             return Err(invalid("another Library is attached, or none"));

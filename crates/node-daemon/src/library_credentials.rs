@@ -228,10 +228,17 @@ mod tests {
     async fn a_report_names_what_is_missing_and_the_end() {
         let kept = LibraryCredentials::default();
         keep(&kept, "1", packet(u64::MAX));
-        for (library, missing, expire) in [("1", 1, Some(u64::MAX)), ("2", 2, None)] {
+        let other = "KLEYA_MCP_OTHER__TOKEN";
+        for (library, missing, expire) in [
+            ("1", &[other][..], Some(u64::MAX)),
+            ("2", &[TOKEN, other], None),
+        ] {
             let mut report = report();
             kept.add_to(&mut report, &digest(library));
-            assert_eq!(report.credentials_needed.len(), missing);
+            let needed = report.credentials_needed.iter();
+            assert!(needed
+                .map(LibraryVariable::as_str)
+                .eq(missing.iter().copied()));
             assert_eq!(report.credentials_expire, expire);
         }
         keep(&kept, "1", packet(1));

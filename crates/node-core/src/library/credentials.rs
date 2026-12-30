@@ -224,6 +224,40 @@ mod tests {
     }
 
     #[test]
+    fn a_packet_has_at_most_the_credentials_of_a_full_library() {
+        let env = (0..LIBRARY_CREDENTIAL_VALUES_MAX).map(|n| {
+            (
+                format!("T{n}_TOKEN"),
+                serde_json::json!({"credential": "docs"}),
+            )
+        });
+        let env: serde_json::Map<_, _> = env.collect();
+        let manifest = serde_json::json!({
+            "version": 1, "name": "team", "harnesses": ["codex"],
+            "mcp": {"a": {"command": "sh", "env": env}},
+        });
+        let manifest = serde_json::from_value(manifest).unwrap();
+        let library = assemble(&manifest, LibrarySources::default()).unwrap().0;
+        for (count, refused) in [
+            (LIBRARY_CREDENTIAL_VALUES_MAX - 1, None),
+            (LIBRARY_CREDENTIAL_VALUES_MAX, None),
+            (LIBRARY_CREDENTIAL_VALUES_MAX + 1, Some("too many")),
+        ] {
+            let names: Vec<_> = (0..count)
+                .map(|n| format!("KLEYA_MCP_A__T{n}_TOKEN"))
+                .collect();
+            let values: Vec<_> = names.iter().map(|it| (it.as_str(), MARKER)).collect();
+            let outcome = packet(&values)
+                .check(&library, 1)
+                .map_err(|e| e.to_string());
+            match refused {
+                None => assert_eq!(outcome, Ok(()), "{count}"),
+                Some(why) => assert!(outcome.unwrap_err().contains(why), "{count}"),
+            }
+        }
+    }
+
+    #[test]
     fn a_header_has_no_character_that_a_harness_would_expand() {
         let library = library();
         for text in ["\"", "\\", "$", "{"] {

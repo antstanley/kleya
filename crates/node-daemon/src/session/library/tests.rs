@@ -217,3 +217,15 @@ fn an_interrupted_change_waits_until_the_home_directory_is_free() {
     recover(&access);
     assert!(!node.journal().exists());
 }
+
+#[test]
+fn credentials_that_waited_too_long_are_refused() {
+    let tick = Duration::from_nanos(1);
+    for (waited, is_taken) in [
+        (CONTROL_WAIT - tick, true),
+        (CONTROL_WAIT, true),
+        (CONTROL_WAIT + tick, false),
+    ] {
+        assert_eq!(refuse_late(waited).is_ok(), is_taken, "{waited:?}");
+    }
+}
