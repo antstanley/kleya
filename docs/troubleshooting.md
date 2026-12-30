@@ -145,7 +145,7 @@ Kleya refuses to execute `kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-*`
 
 ### `the kleya-spaced worker was ended by SIGKILL` (exit `74`)
 
-`kleya` runs `kleya-spaced` for a short task, and something ended it. On a Mac, this happens if you copied a new `kleya-spaced` over the old one: macOS remembers the signature of the old file and ends the new program. Put it under a new name first, and then rename it:
+`kleya` runs `kleya-spaced` for a short task, and something ended it. On a Mac, this can happen if you copied a new `kleya-spaced` over the old one: macOS remembers the signature of the old file and ends the new program. Put it under a new name first, and then rename it:
 
 ```bash
 cp ./target/release/kleya-spaced ~/.local/bin/kleya-spaced.new
@@ -680,8 +680,8 @@ kleya space ws attach work agent-1 --from rescued
 `kleya-spaced` sets `git.abandon-unreachable-commits = false` in each `jj` repository of a Space. Without that, `jj` prints `Abandoned <n> commits that are no longer reachable` when a branch is gone, and removes the files of these commits. If `last_error` in the `shared` line of `kleya space status <SPACE>` says `jj may hide commits in ws/<ws>`, the setting is missing there. The reason follows:
 
 - **`Permission denied` or `Read-only file system`:** `kleya-spaced` cannot write to `~/.config/jj/`, or to `$XDG_CONFIG_HOME/jj/`. Correct the permissions.
-- **`jj is not installed`:** `kleya-spaced` looks on its own `PATH` and in `~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. Install `jj` in one of them. If nobody uses `jj` on this host, you can ignore the line.
-- **`<path>/jj is not used`:** other users can write to this directory or to the program, so one of them could have put it there. If you trust it, take the right away with `chmod go-w`, or start `kleya` with the directory on your `PATH`.
+- **`jj is not installed`:** `kleya-spaced` looks on its own `PATH`, but not in the Space itself, and in `~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. Install `jj` in one of them. If nobody uses `jj` on this host, you can ignore the line.
+- **`<path>/jj is not used`:** other users can write to the program, to its directory, or to one that a link on the way is in, so one of them could have put it there. If you trust it, take the right away, for example with `chmod go-w ~/.local/bin ~/.local/bin/jj`. The next flush looks again. A directory that Homebrew has made on a Mac is fine as it is.
 - **`Configuration cannot be parsed`:** correct the file that the message names.
 - **`jj has not answered within 5 seconds`:** the host is busy, or your home directory is slow. If the line stays, run `jj config list --repo` in the workspace to see what `jj` waits for.
 
