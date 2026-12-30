@@ -271,6 +271,15 @@ kleya node harness dev --pty --preset agent -- claude
 
 Kleya asks before it sends the token. Programs on the Node can read and keep it: see [Secrets for one program](credentials.md#secrets-for-one-program). To send it to new Nodes for some hours without a question, run [`kleya creds approve agent`](credentials.md#approving-secrets-in-advance).
 
+**Let it go on while your laptop sleeps.** With `--detach`, the agent takes its prompt from stdin and goes on without `kleya`:
+
+```bash
+kleya node harness dev --detach -- claude -p < prompt.md   # prints an ID, such as 3fa91c02
+kleya task log dev 3fa91c02 --follow
+```
+
+`--preset` does not work with `--detach` yet, so the agent needs a login on the Node. See [Agents that go on without you](nodes.md#agents-that-go-on-without-you).
+
 ### Give your agents a Library
 
 Without a Library, you set up skills and MCP servers again for every coding agent on every machine. With one, you write them down once. This is a small Library with one MCP server, in `~/.config/kleya/libraries/team/library.toml`:

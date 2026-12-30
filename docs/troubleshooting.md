@@ -49,6 +49,14 @@ The error also gives the exit status of a `kleyad` that stopped at once.
 
 If `journalctl -u kleya-noded` contains `Failed with result 'oom-kill'`, memory ran out and systemd stopped `kleya-noded` with every program that it had started. A Node launched with this version gives each session [a limit of its own](nodes.md#memory), so only the session that uses too much loses a process. [Add the units](nodes.md#nodes-that-you-set-up-or-launched-earlier) to an older Node or one that you set up yourself.
 
+### `the unit kleya-taskd@.service is not installed on this Node` (exit `2`)
+
+`--detach` needs a systemd unit that Nodes launched with an older version, and hosts that you set up yourself, do not have. [Install it](nodes.md#tasks-on-nodes-that-you-set-up-or-launched-earlier) once. `kleya node update` replaces programs and no units.
+
+### `the supervisor of the task does not answer` (exit `74`)
+
+`kleya task stop` cannot reach the task, for example because `kleyad.service` was stopped and started again. The message has the command that ends the task on the Node.
+
 ### `cannot accept a local client; trying again`
 
 A daemon logs this warning when it cannot accept a connection on one of its local sockets, and tries again within a second. Existing sessions are not affected. If it repeats, the process has most likely run out of file descriptors. Compare `ls /proc/<PID>/fd | wc -l` with `grep 'open files' /proc/<PID>/limits` on Linux, or `lsof -p <PID> | wc -l` with `launchctl limit maxfiles` on macOS. Then raise the limit (`LimitNOFILE=` in a systemd unit, `ulimit -n` in a shell) and restart the daemon.

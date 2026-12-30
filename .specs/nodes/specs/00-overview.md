@@ -19,6 +19,7 @@ The Nodes capability spans two cleanly separated roles backed by shared `node-co
 4. Support heterogeneous compute targets (`aws-ec2`, `aws-fargate`, `aws-microvm`, `bare-metal`, `macos`, `container`) via pluggable `NodeReadinessProbe` checks and provider-neutral `node-provider/v1` schemas.
 5. Keep pure-client operator laptops free of remote-execution attack surface by never installing `kleya-noded` unless explicitly enabled.
 6. Give every coding harness on every chosen Node the same skills and MCP servers from one definition (see [`06-library.md`](06-library.md)).
+7. Run programs, coding agents above all, that go on without the controller and whose output can be read later (see [`07-tasks.md`](07-tasks.md)).
 
 ## Non-goals
 
@@ -27,6 +28,7 @@ The Nodes capability spans two cleanly separated roles backed by shared `node-co
 - Providing OCI containers, namespaces, or privilege sandboxing beyond the configured development user's OS trust boundary.
 - Managing distributed filesystems or S3 storage (owned by `kleya-spaced`).
 - Installing coding harnesses or the runtimes of MCP servers, and managing other settings of a harness than its skills and MCP servers.
+- Scheduling and priorities, automatic restarts of tasks, and keeping their output longer than the Node.
 
 ---
 

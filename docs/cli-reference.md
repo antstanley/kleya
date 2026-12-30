@@ -23,7 +23,7 @@ You can give these to every command. They count more than environment variables 
 - **Stdout:** Result payloads only (tables, lines, child stdout, or versioned JSON envelopes).
 - **Stderr:** Diagnostics (`tracing`), confirmation prompts (`[y/N]`), session consent prompts, and progress hints.
 - **`--json` envelopes:** Every `--json` subcommand prints a single versioned JSON document on stdout (`"version": "1"`):
-  - List commands (`list --json`, `status --json`, `cap list --json`, `node provider list --json`, `space ws list --json`, `space artifact list --json`, `space quarantine list --json`, `space members --json`, `library use --json`, `library attach --json`, `library detach --json`, `library status --json`) emit `{"version": "1", "items": [...]}` (including when empty).
+  - List commands (`list --json`, `status --json`, `cap list --json`, `node provider list --json`, `space ws list --json`, `space artifact list --json`, `space quarantine list --json`, `space members --json`, `task list --json`, `library use --json`, `library attach --json`, `library detach --json`, `library status --json`) emit `{"version": "1", "items": [...]}` (including when empty).
   - Single-object commands (`node revoke --json`, `space status --json`, `space verify-commit --json`, `creds status --json`, `library check --json`, `update --check --json`) emit `{"version": "1", "data": {...}}`.
 - **Control characters are shown, not sent to your terminal.** Names, reasons and paths can come from a Node, a plugin or a bucket. In everything `kleya` prints, a line feed, carriage return or tab in such a value appears as `\n`, `\r` or `\t`, and other control characters and bidirectional controls as `\u001b` and the like. A list row therefore always has the same number of columns. Text in any language is printed as it is.
 - **Use `--json` for exact values.** Text output is for reading. JSON output escapes the same characters, and a parser restores them.
@@ -399,6 +399,22 @@ Supervises a coding harness on a Node until it exits or disconnects. Returns the
 | `--shared-write` | Off (requires `--space`) | Do not limit the Node to one workspace, but let it change [the whole Space](spaces.md#what-a-node-may-change), including the branches, artifacts and `shared/` of all hosts |
 | `--site <LABEL>` | Unset (requires `--space`) | Site of the Node for [rules about sources](spaces.md#choosing-sources-yourself) |
 
+### `--detach`
+
+```text
+kleya node exec <HANDLE> --detach [--memory <SIZE>] -- <ARGV>... < INPUT
+kleya node harness <HANDLE> --detach [--memory <SIZE>] -- <ARGV>... < PROMPT
+```
+
+Starts the program as a [task](nodes.md#agents-that-go-on-without-you), which goes on without `kleya`. Reads stdin to its end (at most 1 MiB; nothing from a terminal), and prints only the ID of the task on stdout, once the program runs. [`kleya task`](#kleya-task) does the rest.
+
+| Exit code | Meaning |
+|---|---|
+| `2` | `--pty`, `--ignore-readiness`, `--space` or `--preset` is there too, stdin or the command is too long, 32 tasks run already, or the Node cannot run tasks. Nothing was started |
+| `8` | The Node is not ready. Nothing was started |
+| `74` | The program cannot be started, or the connection was lost. If stderr says that the task may run, look with `kleya task list` before you repeat the command |
+| `130` | Ctrl-C. stderr names the task if it may run |
+
 ### `kleya node terminal`
 
 ```text
@@ -436,7 +452,7 @@ Stops this host trusting a Node, then tells the Node. It works when the Node is 
 
 1. `kleya` marks every local binding of that machine as revoked.
 2. The local `kleyad` stores the revocation, closes every open session with the Node, and refuses it from then on. `kleya` prints `revoked node '<HOST_ID>' (closed <N> sessions)`.
-3. `kleyad` tells the Node, for at most 30 seconds. If the Node answers, `kleya` prints `node acknowledged the revocation`. Otherwise it prints the reason.
+3. `kleyad` tells the Node, for at most 30 seconds. If the Node answers, `kleya` prints `node acknowledged the revocation`. Otherwise it prints the reason. In that case, [tasks](nodes.md#agents-that-go-on-without-you) on the Node may go on.
 4. With `--spaces`, or on a terminal without `--json`, `kleya` looks for the Node in each Space configured on this host, as [`kleya space members`](#kleya-space-members) does, for at most a minute each. Without `--spaces` it then names the Node and the Spaces in which it has access and asks once, for at most 60 seconds. After a yes it does for each what [`kleya space revoke`](#kleya-space-revoke) does, for at most five minutes each. Otherwise it only prints that the grants are still valid.
 
 Step 4 never changes the result of the steps before it. A Space that fails does not stop the others. stderr names every Space whose access did not end, with the reason and the command for it. The keys of a Space that does not list the Node are not changed. `--allow-undelivered` is never implied: a Space in which another host could not get the new keys is left as it is.
@@ -501,6 +517,46 @@ updated kleya-noded on box-1
 ```
 
 If the revisions already match, the first line reads `kleyad on box-1 already runs 6f5e4d3c2b1a`. Exit `74` means that the Node refused or rolled back a binary, or did not return on the new revision. `kleya-noded` is pushed only after `kleyad` has returned. If the message says that `kleya-noded.service` is not running, [start it on the Node](troubleshooting.md#revision-mismatch-between-kleya-and-kleya-noded-exit-74). Interrupting the wait exits `10`. Running the command again is safe in each case. Restarting `kleyad` ends open sessions on the Node, and mounted Spaces keep running.
+
+---
+
+## `kleya task`
+
+Programs that were [started with `--detach`](nodes.md#agents-that-go-on-without-you). These commands also work on a Node that is not ready. A task that the Node does not have exits `3`.
+
+### `kleya task list`
+
+```text
+kleya task list [<HANDLE>...] [--json]
+```
+
+Shows the tasks of the Nodes named, or of all paired ones. The columns, separated by tabs, are Node, ID, state, start, last output, workspace (`-` if there is none) and program. The states are `running`, `ended` with the exit status, `lost` (the Node restarted, or the supervisor of the task was killed) and `unknown` (another version of Kleya started it).
+
+`--json` has one item for each Node: `node`, `host_id`, and either `tasks` or `error`. If a Node does not answer within 15 seconds, the others are shown, stderr names it, and the exit code is `74`.
+
+### `kleya task log`
+
+```text
+kleya task log <HANDLE> <ID> [--follow]
+```
+
+Writes what the Node has kept of stdout and stderr to the same streams, unchanged. stderr says how much is missing. `--follow` goes on until the task ends, and then says how. The exit code is `0` whatever the status of the task is, and `74` if the connection is lost. Ctrl-C ends the command and not the task.
+
+### `kleya task stop`
+
+```text
+kleya task stop <HANDLE> <ID>
+```
+
+Ends a task with everything that it started: `SIGTERM`, and `SIGKILL` 10 seconds later. Exits `0` also if it had ended before.
+
+### `kleya task remove`
+
+```text
+kleya task remove <HANDLE> <ID>
+```
+
+Deletes the output and the record of a task that has ended or is lost. Exits `2` if it still runs.
 
 ---
 
@@ -1183,6 +1239,8 @@ kleya-noded serve [--config <FILE>] [--state-dir <DIR>] [--run-dir <DIR>]
                   [--readiness cloud-init|immediate] [--system-node]
 kleya-noded revision
 ```
+
+`kleya-noded task` is the supervisor of one [task](nodes.md#agents-that-go-on-without-you). `kleya-noded` starts it, and you never do.
 
 - Connects to `kleyad` and serves `kleya/node/1` sessions. Default `state_dir`: `/var/lib/kleya/nodes`; default `readiness`: `immediate` (overridden to `cloud-init` by `/etc/kleya/noded.json` on AWS EC2 Nodes); default `home_dir`: `$HOME` (fallback `/home/ec2-user`).
 

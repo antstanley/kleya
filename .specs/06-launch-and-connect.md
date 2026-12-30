@@ -116,7 +116,7 @@ A local `kleyad` of another revision than `kleya` refuses every Node of this rel
 
 ## Commands on a Node that is not ready
 
-Every command that opens a `kleya/node/1` session fails with `CloudInitFailed` (8) and `the Node is not ready: <reason>`. `kleya node exec` and `kleya connect` accept `--ignore-readiness`, which runs the program or shell all the same. stderr then begins with `the Node is not ready: <reason>`. Pairing and the check of the build revision are still required. The flag also passes over the check that SSH is off, so the line on stderr is the only sign of an open port.
+Every command that opens a `kleya/node/1` session fails with `CloudInitFailed` (8) and `the Node is not ready: <reason>`, except for [`kleya task`](nodes/specs/07-tasks.md) `list`, `log`, `stop` and `remove`, which start nothing. `kleya node exec` and `kleya connect` accept `--ignore-readiness`, which runs the program or shell all the same. stderr then begins with `the Node is not ready: <reason>`. Pairing and the check of the build revision are still required. The flag also passes over the check that SSH is off, so the line on stderr is the only sign of an open port.
 
 ---
 

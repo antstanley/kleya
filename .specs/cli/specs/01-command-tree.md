@@ -18,6 +18,7 @@ Every operator and agent workflow enters through `kleya` ([`crates/kleya-cli/src
 | **Node lifecycle** | `kleya launch`, `kleya list`, `kleya connect`, `kleya terminate` | Yes (for cloud Nodes) | Local `kleyad` + remote `kleyad` + `kleya-noded` |
 | **Status** | `kleya status [HANDLE...] [--json]` | No | Local `kleyad` if a Node is paired + remote `kleyad`; `kleya-noded` and `kleya-spaced` for their parts |
 | **Nodes execution** | `kleya node configure\|apply\|exec\|harness\|terminal\|copy\|enroll\|update` | Only if cloud lookup | Local `kleyad` + remote `kleyad` + `kleya-noded` |
+| **Tasks** | `kleya task list\|log\|stop\|remove` | Only if cloud lookup | Local `kleyad` + remote `kleyad` + `kleya-noded` |
 | **Node revocation** | `kleya node revoke HANDLE [--spaces] [--json]` | Only if cloud lookup | Local `kleyad`; the Node is told if it can be reached. Ending its access to Spaces also needs `kleya-spaced`, the root key and the bucket of each |
 | **Spaces (local)** | `kleya space init\|mount\|unmount\|status\|store\|ws\|quarantine\|scratch\|artifact\|creds\|verify-commit\|sign-commit\|exec\|gc\|recover\|members\|revoke\|rotate-keys\|daemon` | No | Local `kleya-spaced` (+ `kleyad` when mounted or copied) |
 | **Spaces (remote attach)** | `kleya space attach SPACE --node HANDLE (--ws WS... \| --shared-write [--ws WS]) [--mountpoint PATH \| --no-mount]` | Only if cloud lookup | Local `kleyad` + `kleya-spaced` with bucket access, remote `kleyad` + `kleya-spaced` |
@@ -176,7 +177,7 @@ Everything in the answer is a claim of the Node. A Node can hide a problem or in
 | A binding could not be stored, or `kleyad` did not confirm | First line only if `kleyad` confirmed | `74` (`Io`) |
 | The Node was never paired | None | `2` (`ConfigInvalid`) |
 
-For `76`, stderr gives the reason, says that this host no longer trusts the Node, and names the command to repeat. For `74`, stderr says which step failed. If `kleyad` did not confirm, it also says that sessions may still be open and that `kleya daemon stop` closes them. With `--json`, stdout carries one `NodeRevocation` in a `data` envelope for the first two outcomes and nothing otherwise. It is printed at the end, and the lines of the text form go to stderr.
+For `76`, stderr gives the reason, says that this host no longer trusts the Node, that [tasks](../../nodes/specs/07-tasks.md) there may go on with the secrets that they have, and names the command to repeat. For `74`, stderr says which step failed. If `kleyad` did not confirm, it also says that sessions may still be open and that `kleya daemon stop` closes them. With `--json`, stdout carries one `NodeRevocation` in a `data` envelope for the first two outcomes and nothing otherwise. It is printed at the end, and the lines of the text form go to stderr.
 
 If a binding could not be stored, the notice is not sent. The operator repeats the command, which does what is still missing.
 

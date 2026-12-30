@@ -1,6 +1,6 @@
 # 02 — Capability, Plugin Management and Multi-Binary Updates
 
-**Status:** Draft · **Date:** 2026-12-27 · **Owner:** Ant Stanley · **Scope:** cli
+**Status:** Draft · **Date:** 2026-12-30 · **Owner:** Ant Stanley · **Scope:** cli
 
 `kleya cap` and `kleya node provider` give users explicit control over which Tier 1 capabilities (`kleya-noded`, `kleya-spaced`) and Tier 2 plugins (`kleya-node-<provider>`, `kleya-auth-<name>`) are installed and enabled on their workstation or on paired Nodes.
 
@@ -78,7 +78,7 @@ A launched Node downloads its binaries on first boot and checks them with `sha25
    - `kleya-noded` then travels as `CoreFrame::InstallCapability` with `restart-unit`.
    - Success prints `updated kleyad on <host_id> from <old> to <new>`, or `kleyad on <host_id> already runs <revision>`, then `updated kleya-noded on <host_id>`.
    - Interrupting the wait returns `UserAborted` (10). The Node restores its previous `kleyad` unless a controller command reaches it before the probation ends. Running the command again is safe.
-   - Restarting `kleyad` ends open sessions on the Node. Mounted Spaces keep running.
+   - Restarting `kleyad` ends open sessions on the Node. Mounted Spaces and [tasks](../../nodes/specs/07-tasks.md) keep running. A task keeps the supervisor of the revision that started it.
 
 ---
 

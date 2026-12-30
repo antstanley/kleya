@@ -88,6 +88,19 @@
         }
       }
     },
+    "NodeTasks": {
+      "description": "items of kleya task list --json. node is the name of the Node on this host, or its host ID. tasks is missing and error is set if the Node could not be asked.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["node", "host_id"],
+      "properties": {
+        "node": { "type": "string" },
+        "host_id": { "type": "string" },
+        "tasks": { "type": "array", "maxItems": 96, "items": { "$ref": "https://kleya.dev/schemas/nodes-canonical-types.schema.json#/$defs/TaskStatus" } },
+        "error": { "type": "string" }
+      },
+      "oneOf": [{ "required": ["tasks"] }, { "required": ["error"] }]
+    },
     "NodeRevocation": {
       "type": "object",
       "description": "Result of kleya node revoke --json. Emitted only when the local revocation is complete.",
@@ -438,6 +451,7 @@
                 { "items": { "$ref": "#/$defs/CapabilityStatus" } },
                 { "items": { "$ref": "#/$defs/ProviderPluginStatus" } },
                 { "items": { "$ref": "#/$defs/HostStatus" } },
+                { "items": { "$ref": "#/$defs/NodeTasks" } },
                 { "items": { "$ref": "#/$defs/LibraryNodeStatus" } },
                 { "items": { "type": "object" } }
               ]

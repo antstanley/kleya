@@ -408,6 +408,64 @@ kleya connect dev
 - PTY sessions and interactive shells are not compressed and require a local TTY. Disconnecting stops attached foreground programs.
 - Ctrl-C ends `connect`, `node exec`, `node harness`, `node apply`, `node configure` and `node copy` at once with exit code `130`, also while they wait for a Node that does not answer. A program that already runs on the Node gets `SIGTERM`, and `SIGKILL` 5 seconds later if it is still there. `kleya` does not wait for that, and does not show what the program still writes. In a PTY session, Ctrl-C goes to the program as soon as it runs.
 
+## Agents that go on without you
+
+A program that you start with `kleya node exec` or `kleya node harness` ends with the connection, for example when your laptop sleeps. With `--detach` it becomes a **task**, which goes on without `kleya`:
+
+```bash
+kleya node harness dev --detach -- claude -p < prompt.md
+```
+
+The Node gets what is on stdin, `kleya` prints the ID of the task on stdout, for example `3fa91c02`, and returns. Then:
+
+```bash
+kleya task list                        # the tasks of all your Nodes
+kleya task log dev 3fa91c02            # what the program has written until now
+kleya task log dev 3fa91c02 --follow   # the same, and what comes until it ends
+kleya task stop dev 3fa91c02           # end it, with everything that it started
+kleya task remove dev 3fa91c02         # delete its output, once it has ended
+```
+
+- **Put the prompt on stdin.** Every user of the Node can read the arguments of a program, and Kleya keeps them with the task. stdin can have 1 MiB. A program that asks questions gets no answers.
+- **What the program gets.** The same as without `--detach`: directory, environment, [memory limit](#memory), and with `node harness` the credentials for the MCP servers of the Library. `--space`, `--preset`, `--pty` and `--ignore-readiness` cannot be combined with `--detach`.
+- **What a task survives.** Your machine can sleep, and `kleyad` and `kleya-noded` can restart or be updated. A restart of the Node ends it: `kleya task list` then shows `lost`, and nothing starts it again. If the Node is terminated, the output is gone too.
+- **How long the output is kept.** Seven days after the end, and for at most 64 tasks that have ended. Of each stream, the Node keeps the first MiB and at least the last 8 MiB. `log` says how much is missing.
+- **Who can read the output.** Every program of the same user on the Node, also another task. Give tasks that must not see each other Nodes of their own.
+- **At most 32 tasks run at once** on a Node.
+- **`kleya node revoke` ends the tasks** of the Node, if it reaches the Node. If it exits `76`, they may go on with the secrets that they have.
+- **If the connection is lost during the start**, the exit is `74`, and stderr names the ID of the task that may run. Look with `kleya task list` before you start it again.
+
+### Tasks on Nodes that you set up or launched earlier
+
+A Node that Kleya launches has what tasks need. If `kleya-noded` is a systemd service on another host or an older Node, `--detach` says that the unit `kleya-taskd@.service` is not installed. Install it there once. Use the account and the path of `kleya-noded.service`:
+
+```bash
+account=ec2-user                        # User= of kleya-noded.service
+program=/opt/kleya/bin/kleya-noded      # the program in its ExecStart=
+sudo tee /etc/systemd/system/kleya-taskd@.service >/dev/null <<UNIT
+[Unit]
+Description=Program on the Kleya Node that goes on without the caller (%i)
+CollectMode=inactive-or-failed
+
+[Service]
+User=$account
+WorkingDirectory=~
+ExecStart=$program task --system-node %i
+KillMode=mixed
+TimeoutStopSec=15s
+Slice=kleya.slice
+Delegate=memory
+OOMPolicy=continue
+UNIT
+sudo systemctl daemon-reload
+```
+
+- **The right to start it.** `kleya-noded` needs [the same rule as `kleyad`](#letting-kleyad-restart-services), unless its account may use sudo without a password.
+- **The memory limit** needs [`kleya.slice`](#nodes-that-you-set-up-or-launched-earlier).
+- **`--system-node`** has to be there exactly if `kleya-noded.service` has it too. If that names another `--run-dir`, add the same one.
+- **Without systemd**, on a Mac and in a container, nothing has to be installed. `kleya-noded` then starts each task itself. In a container, process 1 has to clean up after processes that have ended, as [`tini`](https://github.com/krallin/tini) does.
+- **If you stop `kleyad.service` and start it later**, instead of restarting it, `kleya task stop` no longer reaches the tasks that run. It exits `74` and names the command that ends the task on the Node.
+
 ## Memory
 
 On a launched Node, a program that uses too much memory does not take the others down with it:
@@ -590,7 +648,7 @@ sudo -n -l /usr/bin/systemctl restart -- kleya-noded.service
 
 ### Revoking a Node
 
-`kleya node revoke HANDLE` takes effect on your host first. It closes every open session with the Node, and your `kleyad` refuses the Node from then on, also after a restart. `kleya` then tells the Node, which drops its own binding. If the Node is offline or does not answer, the command exits `76`. The revocation still holds, and you can repeat the command later to tell the Node.
+`kleya node revoke HANDLE` takes effect on your host first. It closes every open session with the Node, and your `kleyad` refuses the Node from then on, also after a restart. `kleya` then tells the Node, which drops its own binding. If the Node is offline or does not answer, the command exits `76`, and [tasks](#agents-that-go-on-without-you) there may go on. The revocation still holds, and you can repeat the command later to tell the Node.
 
 - **All handles of a machine.** Revoking one handle revokes every handle that belongs to the same machine.
 - **Pairing again.** A revoked pairing never comes back. Terminate a cloud Node and launch another. Give a manual Node a new handle, with a new `binding.json` on the Node for that handle, and enroll it again.

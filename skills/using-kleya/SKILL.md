@@ -103,6 +103,26 @@ kleya node apply dev job.json
 
 If the connection ends without a result, `kleya` exits `74` and says `the connection to Node '...' ended before the program did`. The program was ended too. If the message says that the Node was terminated or stopped, and perhaps that its spot capacity was taken back, tell the user: a terminated Node does not come back, and a stopped one only starts again by itself if its spot request is `persistent`. Otherwise, do not simply start the program again: run `kleya status`, and read `journalctl -u kleyad -u kleya-noded` on the Node, because a lack of memory can be the cause. With `ended before it answered` (`node configure`, `copy`, `terminal`), the Node may have carried out the request, so check that first.
 
+### Work that goes on without the connection
+
+For anything that takes longer than a few minutes, use `--detach` with `kleya node exec` or `harness`. The program becomes a task and goes on if this machine sleeps or the connection is lost:
+
+```bash
+kleya node exec dev --detach -- cargo test       # stdout has only the ID, such as 3fa91c02
+kleya node harness dev --detach -- claude -p < prompt.md
+kleya task list --json                            # the tasks of all paired Nodes
+kleya task log dev 3fa91c02                       # output until now; --follow goes on until the end
+kleya task stop dev 3fa91c02                      # end it. Ask first if you did not start it
+kleya task remove dev 3fa91c02                    # delete the output of one that has ended
+```
+
+- The exit status is in `status` of `kleya task list --json`, once `state` is `ended`. `task log` exits `0` whatever it is. `lost` means that nobody saw the program end, for example because the Node restarted. Look at what it has done before you start it again.
+- Put a prompt on stdin (at most 1 MiB) and never among the arguments, which other programs on the Node can read. The program cannot ask anything later.
+- `--detach` refuses `--space`, `--preset`, `--pty` and `--ignore-readiness` (`2`). If the program needs one of them, run it without `--detach`.
+- Exit `74` with `task ... may run`: run `kleya task list` before you repeat the start. Never repeat it blindly.
+- `the unit kleya-taskd@.service is not installed`: the Node is older or set up by hand. The user installs the unit once, see `docs/nodes.md#tasks-on-nodes-that-you-set-up-or-launched-earlier` in the repository.
+- Exit `77` does not exist for tasks: `memory` in `kleya task list --json` says if the task ran out of memory.
+
 ### Memory on a Node
 
 On a launched Node, each session may use 68 % of the memory, and all programs together 85 %. At the limit the kernel ends the largest process of the session with `SIGKILL`, usually a compiler or linker, and the others go on. If a program of `kleya node exec`, `harness` or `apply` fails after that, `kleya` exits `77` and stderr says `memory ran out: …` with the limit. Do not repeat the command unchanged: use fewer parallel jobs (for example `cargo build -j 4`) or ask the user about a larger Node. With the same line and exit `0`, the program coped with the loss. For several agents on one Node, give each a limit with `--memory` or set `memory` in the machine config, so that all of them stay below the 85 %. `this Node cannot limit memory` (exit `2`) means that nothing was started: leave out `--memory`, or `memory` in the machine config if that has it, or see below. If you run on a Node yourself, the sign is a command that ends with `signal: 9` or status `137`. Put large temporary files on the disk with `TMPDIR=/var/tmp`: where `/tmp` is a `tmpfs`, as on Amazon Linux 2023, its files count as memory until they are deleted.
