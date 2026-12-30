@@ -312,7 +312,9 @@ jj git import                          # only in a workspace without a Git workt
 jj new main feature-1 -m "merge"
 ```
 
-Up to `v0.1.0-rc.9`, these commits were at `refs/remotes/space/`, and `jj` had them as `agent-1/feature@space`. Kleya moves them when you mount the Space with a newer version. Update all your hosts. A host with access to the whole Space must not go back to an older version, because that would share `refs/space/` as if it were your own work.
+The branch does not follow the other host. For its newer commits, run `git branch -f feature-1 space/agent-1/feature`, and `jj git import` again where you need it.
+
+Up to `v0.1.0-rc.9`, these commits were at `refs/remotes/space/`, and `jj` had them as `agent-1/feature@space`. Kleya copies them when you mount the Space with a newer version, and deletes the old ones after you have attached a workspace that uses `jj`. Update all your hosts. A host with access to the whole Space must not go back to an older version, because that would share `refs/space/` as if it were your own work.
 
 - **It usually takes less than a minute.** The commit is stored with the next [flush of the workspace](#when-edits-are-stored), at the latest after about 30 seconds. Other hosts hear of it at once if they are connected, and otherwise look every 30 seconds. Large objects take as long as they need to download. If a Git command is changing branches on the other host at that moment, the commit appears there only after the next look, which can take more than a minute and a half in all.
 - **Such a host needs a workspace to share its commits.** One that has the Space mounted without a workspace sees the commits of others. Its own go out with the next workspace that it attaches.

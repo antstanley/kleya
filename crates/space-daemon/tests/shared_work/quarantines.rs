@@ -160,7 +160,14 @@ async fn programs_find_the_files_and_commits_of_a_quarantine() {
         .await;
 
     merge_what_is_lost(&b, &listed).await;
+    // An earlier version has shown them at another place, where they can still be.
+    let left = format!("refs/remotes/space/{}/topic", listed.id.name);
+    b.sh(&format!("git -C repo/.git update-ref {left} {place}topic"))
+        .await;
     delete_beside_git(&b, listed).await;
+    b.prints(&format!("git -C repo/.git for-each-ref {left}"), "")
+        .await;
+    b.follow().await;
     b.prints(REFS, "").await;
     b.prints("ls artifacts/.ws", "").await;
     b.prints("git -C repo/.git show rescued:two.txt", "two")

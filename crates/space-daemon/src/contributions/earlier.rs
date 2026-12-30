@@ -64,11 +64,31 @@ pub fn copy_earlier_refs(vfs: &SpaceVfs) -> Result<()> {
     copied.map(drop)
 }
 
-/// Remove everything at the earlier place, after it was copied. Returns whether there was
-/// something. Nothing changes while Git has locked one of the refs.
+/// Bring to the new place what only the earlier one has, before that is emptied.
 ///
 /// If this host went back to an earlier version for a while, that one has shown newer contributions
-/// there, and has noted them as applied. Those that differ are therefore looked at again.
+/// there, and has noted them as applied. Those that differ are therefore looked at again. Nothing
+/// shows a restored quarantine again, so its refs are copied if the new place has none of them.
+/// The new place also counts if the first copy has failed, because contributions are shown there
+/// since.
+fn keep_what_differs(change: &mut SharedChange<'_>) -> Result<()> {
+    let is_copied = is_copied(change)?;
+    for (place, refs) in earlier_places(change)? {
+        let new = format!("{CONTRIBUTED_REFS}/{place}");
+        let shown = own_refs_at(change, &new)?;
+        let workspace = WorkspaceName::new(place).ok();
+        if shown.is_empty() && (workspace.is_none() || !is_copied) {
+            replace_refs(change, &new, &refs)?;
+        }
+        if let Some(workspace) = workspace.filter(|_| shown != refs) {
+            change.put_meta(&applied_name(&workspace), b"")?;
+        }
+    }
+    Ok(())
+}
+
+/// Remove everything at the earlier place, after it was copied. Returns whether there was
+/// something. Nothing changes while Git has locked one of the refs.
 pub fn drop_earlier_refs(vfs: &SpaceVfs) -> Result<bool> {
     let dropped = vfs.change_shared(|change| {
         let files = refs_at(change, EARLIER_CONTRIBUTED_REFS)?;
@@ -82,16 +102,8 @@ pub fn drop_earlier_refs(vfs: &SpaceVfs) -> Result<bool> {
         if files.keys().any(is_lock) || is_locked(change, names)? {
             return Ok(None);
         }
-        if !is_copied(change)? {
-            copy(change)?;
-        }
-        for (place, refs) in earlier_places(change)? {
-            let shown = own_refs_at(change, &format!("{CONTRIBUTED_REFS}/{place}"))?;
-            let workspace = WorkspaceName::new(place).ok();
-            if let Some(workspace) = workspace.filter(|_| shown != refs) {
-                change.put_meta(&applied_name(&workspace), b"")?;
-            }
-        }
+        keep_what_differs(change)?;
+        change.put_meta(COPIED, b"1")?;
         unpack_own_refs(change, EARLIER_CONTRIBUTED_REFS)?;
         change.remove(&format!("{GIT_DIR}/{EARLIER_CONTRIBUTED_REFS}"))?;
         Ok(Some(()))
@@ -101,11 +113,18 @@ pub fn drop_earlier_refs(vfs: &SpaceVfs) -> Result<bool> {
 
 impl Applier {
     /// Drop the refs at the earlier place. They stay for the next pass if that is not possible.
-    pub async fn drop_earlier_refs(&self) {
+    /// Returns whether there were any. Contributions then have to be looked at again.
+    pub async fn drop_earlier_refs(&self) -> bool {
         match self.blocking(drop_earlier_refs).await {
-            Ok(true) => info!("contributions are shown at refs/space/ only"),
-            Ok(false) => {}
-            Err(error) => debug!(%error, "refs/remotes/space/ was not removed"),
+            Ok(true) => {
+                info!("contributions are shown at refs/space/ only");
+                true
+            }
+            Ok(false) => false,
+            Err(error) => {
+                debug!(%error, "refs/remotes/space/ was not removed");
+                false
+            }
         }
     }
 }

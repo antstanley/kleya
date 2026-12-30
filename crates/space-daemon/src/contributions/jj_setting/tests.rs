@@ -91,6 +91,18 @@ fn what_cannot_be_looked_at_is_an_error_and_not_missing() {
     assert!(entry_on_disk(dir.path(), &name).is_err());
 }
 
+#[test]
+fn the_repository_of_the_space_counts_also_if_no_workspace_uses_it() {
+    let (none, shared) = (BTreeSet::new(), BTreeSet::from([SHARED.to_owned()]));
+    let own = BTreeSet::from(["ws/a/.jj/repo".to_owned()]);
+    assert!(!is_unknown(&none, None) && !is_unknown(&own, None));
+    let store = Entry::File(b"git".to_vec());
+    assert!(is_unknown(&none, Some(&store)));
+    assert!(is_unknown(&own, Some(&store)));
+    assert!(!is_unknown(&shared, Some(&store)));
+    assert!(!is_unknown(&none, Some(&Entry::Dir)));
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_repository_is_looked_at_again_when_it_is_another_or_after_a_while() {
     let now = Instant::now();

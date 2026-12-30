@@ -18,7 +18,7 @@ use space_nfs::{proto::FType3, storage::StoreView, SpaceVfs};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
-    path::{Component, Path, PathBuf},
+    path::{Component, Path},
     sync::Arc,
 };
 use tokio::time::Instant;
@@ -36,7 +36,8 @@ pub(crate) enum Files {
 #[derive(Default)]
 pub(crate) struct JjSettings {
     known: BTreeMap<String, Known>,
-    /// Whether the last look found that `jj` hides no commits in any of the workspaces.
+    /// Whether the last look found that `jj` hides no commits in any of the workspaces, nor in the
+    /// repository of the Space.
     keeps_commits: bool,
 }
 
@@ -64,6 +65,8 @@ struct JjRepository {
 
 /// The repository of the Space.
 const SHARED: &str = "repo/.jj/repo";
+/// A file that `jj` writes into it. The directory itself is in every Space.
+const SHARED_STORE: &str = "repo/.jj/repo/store/type";
 
 /// What is at a path.
 enum Entry {
@@ -235,20 +238,43 @@ impl Files {
         root: &Path,
         workspace: &WorkspaceName,
     ) -> Result<Option<JjRepository>> {
+        let workspace = workspace.clone();
+        let look = move |reader: &Reader<'_>, root: &Path| repository_of(reader, root, &workspace);
+        self.read(root, look).await
+    }
+
+    /// What says that the Space has a repository of `jj`.
+    async fn shared_store(&self, root: &Path) -> Result<Option<Entry>> {
+        self.read(root, |reader, _| reader.entry(SHARED_STORE))
+            .await
+    }
+
+    async fn read<T: Send + 'static>(
+        &self,
+        root: &Path,
+        look: impl FnOnce(&Reader<'_>, &Path) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
         let vfs = match self {
             Self::Store(vfs) => Some(Arc::clone(vfs)),
             Self::Disk => None,
         };
-        let (root, workspace): (PathBuf, _) = (root.to_path_buf(), workspace.clone());
+        let root = root.to_path_buf();
         let looked = tokio::task::spawn_blocking(move || {
             let reader = match &vfs {
                 Some(vfs) => Reader::Store(vfs, vfs.store().view()?),
                 None => Reader::Disk(&root),
             };
-            repository_of(&reader, &root, &workspace)
+            look(&reader, &root)
         });
         looked.await.map_err(io::Error::other)?
     }
+}
+
+/// Whether `jj` may hide commits in the repository of the Space because none of the workspaces that
+/// were looked at uses it. Its setting is only known through one of them, and a workspace that is
+/// attached later can be built on refs that would be gone by then.
+fn is_unknown(seen: &BTreeSet<String>, store: Option<&Entry>) -> bool {
+    matches!(store, Some(Entry::File(_))) && !seen.contains(SHARED)
 }
 
 impl JjSettings {
@@ -309,7 +335,9 @@ impl JjSettings {
             }
         }
         self.known.retain(|path, _| seen.contains(path));
-        self.keeps_commits = keeps_commits;
+        let store = files.shared_store(tools.mountpoint()).await;
+        let is_known = store.is_ok_and(|store| !is_unknown(&seen, store.as_ref()));
+        self.keeps_commits = keeps_commits && is_known;
         first
     }
 

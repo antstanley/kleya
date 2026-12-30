@@ -366,8 +366,9 @@ impl SpaceDaemon {
                 return Ok(());
             };
             job.applier.correct_config().await;
-            if self.contributions.settings.lock().await.keeps_commits() {
-                job.applier.drop_earlier_refs().await;
+            let keeps_commits = self.contributions.settings.lock().await.keeps_commits();
+            if keeps_commits && job.applier.drop_earlier_refs().await {
+                seen.clear();
             }
             self.restore_all(&job).await?;
             self.apply_all(&job, &mut seen).await

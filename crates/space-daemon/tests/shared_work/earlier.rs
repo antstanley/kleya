@@ -11,6 +11,9 @@ use space_daemon::contributions::earlier::COPIED;
 
 const REFS: &str = "git -C repo/.git for-each-ref --format='%(refname) %(objectname)' \
                     refs/space refs/remotes";
+/// The same without the work of the workspace that this host releases itself.
+const OF_AGENT_1: &str = "git -C repo/.git for-each-ref --format='%(refname) %(objectname)' \
+                          refs/space/agent-1 refs/remotes";
 const EARLIER: &str = "git -C repo/.git for-each-ref refs/remotes/space";
 /// Bookmarks that `jj` has from the earlier place.
 const IMPORTED: &str = "jj bookmark list --all --quiet | grep -A1 agent-1/ || true";
@@ -125,20 +128,24 @@ async fn the_earlier_refs_stay_while_jj_would_hide_their_commits() {
         ))
         .await;
     owner.attach("agent-2", false).await;
+    // Nobody asks for the setting of a repository that no held workspace uses.
+    owner.release("agent-2").await;
     // They are at the new place as soon as the Space is mounted, before anything else is done.
     let owner = owner.restart(&lab, &[]).await;
     let both = format!("{}\n{refs}", earlier(&refs));
-    owner.prints(REFS, &both).await;
+    owner.prints(OF_AGENT_1, &both).await;
+    owner.follow().await;
+    owner.prints(OF_AGENT_1, &both).await;
     owner.attach("agent-2", false).await;
     owner.follow().await;
-    owner.prints(REFS, &both).await;
+    owner.prints(OF_AGENT_1, &both).await;
 
     limited.work(&["two"]).await;
     limited.publish("agent-1").await;
     owner.follow().await;
     let newer = format!("refs/space/agent-1/head {}", limited.current().await);
     owner
-        .prints(REFS, &format!("{}\n{newer}", earlier(&refs)))
+        .prints(OF_AGENT_1, &format!("{}\n{newer}", earlier(&refs)))
         .await;
     forget_attributes().await;
     let said = owner.sh("cd ws/agent-2; jj status 2>&1; cat one").await;
@@ -152,7 +159,7 @@ async fn the_earlier_refs_stay_while_jj_would_hide_their_commits() {
         .await;
     owner.attach("agent-2", false).await;
     owner.follow().await;
-    owner.prints(REFS, &newer).await;
+    owner.prints(OF_AGENT_1, &newer).await;
     forget_attributes().await;
     let said = owner.sh("cd ws/agent-2; jj status 2>&1; cat one").await;
     assert!(!said.contains("Abandoned"), "{said}");
@@ -192,9 +199,55 @@ async fn what_an_earlier_version_has_shown_meanwhile_is_not_lost() {
     });
     let back = back.collect::<Vec<_>>().join("\n");
     b.sh(&format!("cd repo/.git\n{back}")).await;
+    // It has also restored a quarantine, which nothing shows again. This version has shown another.
+    let (restored, other) = ("agent-1@epoch-3/topic", "agent-1@epoch-4/topic");
+    b.sh(&format!(
+        "cd repo/.git; new=$(git rev-parse refs/remotes/space/agent-1/main)
+         git update-ref refs/remotes/space/{restored} $new
+         git update-ref refs/remotes/space/{other} $new~1
+         git update-ref refs/space/{other} $new"
+    ))
+    .await;
     let b = b.restart(&lab, &["agent-1", "agent-2"]).await;
     b.follow().await;
-    b.prints(REFS, &new).await;
+    let commit = new.lines().next().unwrap().split_once(' ').unwrap().1;
+    let quarantines = format!("refs/space/{restored} {commit}\nrefs/space/{other} {commit}");
+    // Git sorts `@` behind `/`.
+    b.prints(REFS, &format!("{new}\n{quarantines}")).await;
+    a.stop().await;
+    b.stop().await;
+}
+
+/// The refs could not be copied when the Space was mounted, and newer ones are shown since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn older_refs_do_not_replace_newer_ones_if_the_first_copy_has_failed() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0xaa);
+    let (a, b) = (lab.host().await, lab.host().await);
+    a.attach("agent-1", false).await;
+    a.sh(GIT_REPOSITORY).await;
+    a.publish("agent-1").await;
+    b.follow().await;
+    let old = rev(&a, "main").await;
+    a.sh("cd ws/agent-1; echo two > two.txt; git add .; git commit -qm two")
+        .await;
+    a.publish("agent-1").await;
+    b.follow().await;
+    let new = b.sh(REFS).await;
+    b.sh(&format!(
+        "cd repo/.git; for name in agent-1/main agent-1/head agent-1@epoch-3/topic; do
+           git update-ref refs/remotes/space/$name {old}
+         done"
+    ))
+    .await;
+    let vfs = b.daemon.daemon().vfs().await.unwrap();
+    let forgotten = vfs.change_shared(|change| change.put_meta(COPIED, b"").map(Some));
+    assert!(forgotten.unwrap().is_some());
+    b.follow().await;
+    let expected = format!("{new}\nrefs/space/agent-1@epoch-3/topic {old}");
+    b.prints(REFS, &expected).await;
     a.stop().await;
     b.stop().await;
 }

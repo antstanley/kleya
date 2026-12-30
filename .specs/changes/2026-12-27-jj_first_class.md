@@ -423,7 +423,9 @@ The names that a snapshot has do not change, so hosts of both versions read each
 
 ### Moving existing repositories
 
-A daemon with J1 copies all old refs to the new place when it mounts the Space or prepares a local copy for the first time, and notes that in the local store. Its passes over the contributions delete what is at the old place. It needs no `jj git import`: with J0's setting, `jj` drops the remote bookmarks `<ws>/<branch>@space` at its next import and hides no commit. If the setting could not be made, or if the user has set it to `true`, the old refs stay until it is `false`.
+A daemon with J1 copies all old refs to the new place when it mounts the Space or prepares a local copy for the first time, and notes that in the local store. Its passes over the contributions delete what is at the old place. It needs no `jj git import`: with J0's setting, `jj` drops the remote bookmarks `<ws>/<branch>@space` at its next import and hides no commit. If the setting could not be made, or if the user has set it to `true`, the old refs stay until it is `false`. They also stay until a workspace that uses the `jj` repository of the Space is held, because the setting is only made and known then: a pass right after the mount would otherwise delete them before `ws attach`.
+
+What an earlier version has shown in between is not lost. When the old refs go, workspaces that differ are looked at again in the same pass, also if their lease has not changed, and a restored quarantine that is only at the old place is copied.
 
 An earlier draft moved the refs in one transaction when a contribution is shown. That would leave most of them behind: a daemon does not show again what has not changed since the last time, nor what a restored quarantine shows. And with a setting that is missing, nothing would say later which of the two places is the newer one.
 

@@ -15,7 +15,7 @@ use space_core::{
     shared::{
         contributed_branches, is_managed, pack_objects, read_refs, shown_refs, Branches,
         ContributedBranches, ContributedPack, LinkedFiles, Oid, RefName, RefValue, SharedEntry,
-        CONTRIBUTED_REFS,
+        CONTRIBUTED_REFS, EARLIER_CONTRIBUTED_REFS,
     },
     slices::CONTRIBUTED_ARTIFACTS,
     vcs::{ensure_managed_git_config, is_repository_config},
@@ -884,33 +884,36 @@ pub(crate) fn is_locked<'a>(
     Ok(false)
 }
 
+/// Where the refs of `place` can be: now, and before they are moved.
+fn places_of(place: &str) -> [String; 2] {
+    [CONTRIBUTED_REFS, EARLIER_CONTRIBUTED_REFS].map(|dir| format!("{dir}/{place}"))
+}
+
 /// Remove everything that is shown below `place`. Returns `false`, and changes nothing, if Git has
 /// locked one of the refs.
 pub(crate) fn hide(change: &mut SharedChange<'_>, place: &str) -> Result<bool> {
-    let refs = refs_at(change, &format!("{CONTRIBUTED_REFS}/{place}"))?;
-    if is_locked(change, refs.keys().map(String::as_str))? {
-        return Ok(false);
+    let dirs = places_of(place);
+    for dir in &dirs {
+        let refs = refs_at(change, dir)?;
+        if is_locked(change, refs.keys().map(String::as_str))? {
+            return Ok(false);
+        }
     }
-    replace_refs(
-        change,
-        &format!("{CONTRIBUTED_REFS}/{place}"),
-        &Branches::new(),
-    )?;
+    for dir in &dirs {
+        replace_refs(change, dir, &Branches::new())?;
+    }
     change.remove(&format!("{CONTRIBUTED_ARTIFACTS}/{place}"))?;
     Ok(true)
 }
 
 /// Whether something is shown below `place`.
 pub(crate) fn is_shown(change: &SharedChange<'_>, place: &str) -> Result<bool> {
-    let refs = format!("{CONTRIBUTED_REFS}/{place}");
-    let packed = change.read(&format!("{GIT_DIR}/packed-refs"))?;
-    let is_packed = String::from_utf8_lossy(&packed.unwrap_or_default())
-        .lines()
-        .filter_map(|line| line.split_once(' '))
-        .any(|(_, name)| name.starts_with(&format!("{refs}/")));
-    Ok(is_packed && !change.is_copied()?
-        || change.exists(&format!("{GIT_DIR}/{refs}"))?
-        || change.exists(&format!("{CONTRIBUTED_ARTIFACTS}/{place}"))?)
+    for dir in places_of(place) {
+        if change.exists(&format!("{GIT_DIR}/{dir}"))? || !own_refs_at(change, &dir)?.is_empty() {
+            return Ok(true);
+        }
+    }
+    change.exists(&format!("{CONTRIBUTED_ARTIFACTS}/{place}"))
 }
 
 /// Replace the refs below `refs/space/<place>/`, except the `incomplete` ones. Returns
