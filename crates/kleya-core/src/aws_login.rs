@@ -21,7 +21,7 @@ use serde::{de::IgnoredAny, Deserialize};
 use sha1::{Digest as _, Sha1};
 use std::{
     fmt::{self, Write as _},
-    fs::{File, OpenOptions},
+    fs::{File, Metadata, OpenOptions},
     future::Future,
     io::{self, Read as _, Write as _},
     os::unix::fs::{MetadataExt as _, OpenOptionsExt as _},
@@ -71,7 +71,7 @@ impl Look {
         let Some(end) = first_object(&text) else {
             return Self::Damaged(text);
         };
-        if !text[end..].iter().all(is_json_space) {
+        if !text[end..].iter().all(|byte| is_json_space(*byte)) {
             return Self::Damaged(text);
         }
         let until = Fields::of(&text[..end]).and_then(|fields| fields.until());
@@ -116,13 +116,13 @@ impl Fields {
 }
 
 /// Whether `byte` may stand beside a JSON object. Others do not, such as a form feed.
-const fn is_json_space(byte: &u8) -> bool {
+const fn is_json_space(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
 }
 
 /// Where the JSON object ends with which `text` begins.
 fn first_object(text: &[u8]) -> Option<usize> {
-    let start = text.iter().position(|byte| !is_json_space(byte))?;
+    let start = text.iter().position(|byte| !is_json_space(*byte))?;
     if text[start] != b'{' {
         return None;
     }
@@ -324,13 +324,16 @@ fn careful() -> i32 {
     (OFlags::NOFOLLOW | OFlags::NONBLOCK).bits().cast_signed()
 }
 
+/// Whether this is a file of `user` that is not too large.
+fn is_for_kleya(found: &Metadata, user: u32) -> bool {
+    found.is_file() && found.uid() == user && found.len() <= AWS_LOGIN_BYTES_MAX
+}
+
 /// What the file holds, if it is one of this user and not too large.
 fn read(path: &Path) -> Option<Text> {
     let mut options = OpenOptions::new();
     let file = options.read(true).custom_flags(careful()).open(path).ok()?;
-    let found = file.metadata().ok()?;
-    let is_own = found.is_file() && found.uid() == geteuid().as_raw();
-    if !is_own || found.len() > AWS_LOGIN_BYTES_MAX {
+    if !is_for_kleya(&file.metadata().ok()?, geteuid().as_raw()) {
         return None;
     }
     // Room for all of it at once, so that no copy stays behind in memory.

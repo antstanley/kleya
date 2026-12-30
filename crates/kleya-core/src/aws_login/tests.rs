@@ -409,3 +409,35 @@ async fn aws_is_asked_again_if_another_program_was_writing() {
     answer.await.unwrap();
     assert_eq!((asked.get(), home.text().as_str()), (2, OTHER));
 }
+
+#[tokio::test]
+async fn the_lock_is_held_while_a_login_is_renewed() {
+    for text in [OVER.to_owned(), format!("{OVER}}}")] {
+        let home = Home::with(text);
+        let ask = || {
+            let other = open_lock(&home.lock()).unwrap();
+            let is_free = other.try_lock().is_ok();
+            async move { Ok::<_, &str>(is_free) }
+        };
+        assert!(!home.file.guard(ask, |_| ()).await.unwrap());
+        assert_eq!(home.text(), OVER);
+    }
+}
+
+#[test]
+fn the_home_directory_is_that_of_the_environment() {
+    let home = std::env::var("HOME").unwrap();
+    let expected = LoginFile::in_home(Path::new(&home), "corp");
+    assert_eq!(LoginFile::of_session("corp"), Some(expected));
+}
+
+#[test]
+fn only_a_file_of_the_same_user_is_for_kleya() {
+    let home = Home::with(WHOLE);
+    let found = fs::metadata(home.file.path()).unwrap();
+    let user = geteuid().as_raw();
+    assert!(is_for_kleya(&found, user));
+    assert!(!is_for_kleya(&found, user + 1));
+    let dir = fs::metadata(home.file.path().parent().unwrap()).unwrap();
+    assert!(!is_for_kleya(&dir, user));
+}

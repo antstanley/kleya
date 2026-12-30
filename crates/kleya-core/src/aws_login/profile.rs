@@ -15,7 +15,11 @@ pub struct BaseProfile<'a> {
 /// Whether the environment of this process has keys, which the SDK prefers to every profile.
 #[must_use]
 pub fn has_environment_keys() -> bool {
-    let is_set = |name| std::env::var(name).is_ok_and(|value| !value.trim().is_empty());
+    has_keys(|name| std::env::var(name).ok())
+}
+
+fn has_keys(variable: impl Fn(&str) -> Option<String>) -> bool {
+    let is_set = |name| variable(name).is_some_and(|value| !value.trim().is_empty());
     // The SDK goes on to the profile if one of the two is missing.
     is_set("AWS_ACCESS_KEY_ID") && (is_set("AWS_SECRET_ACCESS_KEY") || is_set("SECRET_ACCESS_KEY"))
 }
@@ -127,6 +131,32 @@ mod tests {
         }
         assert_eq!(base_profile("far", key).unwrap().name, "session");
         assert_eq!(base_profile("absent", key).unwrap().name, "absent");
+    }
+
+    #[test]
+    fn keys_of_the_environment_count_only_together() {
+        const ID: &str = "AWS_ACCESS_KEY_ID";
+        const SECRET: &str = "AWS_SECRET_ACCESS_KEY";
+        let with = |set: &[(&str, &str)]| {
+            has_keys(|name| {
+                let found = set.iter().find(|(key, _)| *key == name);
+                found.map(|(_, value)| (*value).to_owned())
+            })
+        };
+        assert!(with(&[(ID, "example-id"), (SECRET, "example-key")]));
+        assert!(with(&[
+            (ID, "example-id"),
+            ("SECRET_ACCESS_KEY", "example-key")
+        ]));
+        for without in [
+            &[][..],
+            &[(ID, "example-id")],
+            &[(SECRET, "example-key")],
+            &[(ID, "example-id"), (SECRET, " ")],
+            &[(ID, ""), (SECRET, "example-key")],
+        ] {
+            assert!(!with(without), "{without:?}");
+        }
     }
 
     #[test]
