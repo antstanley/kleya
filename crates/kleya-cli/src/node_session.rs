@@ -222,6 +222,17 @@ pub(crate) async fn open_verified_node_session(
     opened.map_err(Error::from)
 }
 
+/// Open a session for a request about tasks that starts nothing, which a Node also carries out
+/// when it is not ready.
+pub(crate) async fn open_session_for_tasks(
+    cfg: &ParsedConfig,
+    binding: &HostBinding,
+) -> Result<NodeSession> {
+    let bus = KleyadBus::connect_or_start(cfg, &resolve_runtime_paths()?).await?;
+    let opened = Box::pin(open_node_session(bus, binding)).await?;
+    Ok(opened.session)
+}
+
 /// Open a session for a program or shell that may examine a Node which is not ready.
 pub(crate) async fn open_session_to_run(
     cfg: &ParsedConfig,

@@ -108,6 +108,12 @@ pub async fn run_within(
         }),
         Err(err) => Some(show_failure(err)),
     };
+    if revoked.as_ref().is_ok_and(|it| it.reason.is_some()) {
+        output::hint(
+            "programs that were started there with --detach may go on with the secrets that they \
+             have",
+        );
+    }
     creds::warn_of_deliveries(&node.host_id, &same_machine(&node), Parting::Revoked);
     let report = see_to_spaces(cfg, &node, options, cancel, limits).await;
     let is_left = report.as_ref().is_some_and(Report::is_left);

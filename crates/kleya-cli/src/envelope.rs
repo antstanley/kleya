@@ -5,8 +5,7 @@ use kleya_core::{
     remote::Enrollment, AlpnName, Blake3Digest, CapabilityName, Error, IrohEndpointId, JsonData,
     JsonList, PluginName, Result,
 };
-use node_core::NodeBackendInfo;
-use node_core::{SetupDirection, SetupPlan, SetupStepOutcome};
+use node_core::{NodeBackendInfo, SetupDirection, SetupPlan, SetupStepOutcome, TaskStatus};
 use serde::{Deserialize, Serialize};
 use space_core::model::SpaceName;
 
@@ -67,6 +66,20 @@ pub struct UpdatePlan {
     pub current_version: String,
     pub target_version: String,
     pub entries: Vec<BinaryUpdateEntry>,
+}
+
+/// The tasks of one Node in `kleya task list --json`. It has either `tasks` or `error`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeTasks {
+    /// Its name on this host, or its host ID.
+    pub node: String,
+    pub host_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tasks: Option<Vec<TaskStatus>>,
+    /// Why nobody knows its tasks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Result of `kleya node revoke --json`, emitted only when the local revocation is complete.

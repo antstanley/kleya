@@ -37,6 +37,7 @@ use crate::{
     session::{ForRun, Named},
     setup::{self, Asked},
     space::{self, AttachOptions, Scope},
+    task::NewTask,
     update,
 };
 use async_compression::{
@@ -820,6 +821,32 @@ async fn run_exec(
     wait_or_cancel(handle, cancel, run).await?.of_command()
 }
 
+/// Dispatch `kleya node exec|harness HANDLE --detach -- ARGV...`.
+async fn run_detached(
+    caller: Caller<'_>,
+    handle: &str,
+    mode: RunMode,
+    secrets: &ProgramSecrets,
+    argv: Vec<String>,
+) -> Result<i32> {
+    // Not an error of `clap`, which names no option beside one that can hold a secret.
+    if !secrets.presets.is_empty() {
+        return Err(Error::ConfigInvalid {
+            reason: "--detach cannot be combined with --preset".into(),
+        });
+    }
+    assert!(!mode.pty && !mode.ignore_readiness);
+    let task = NewTask {
+        argv: RemoteArgv::new(argv)?,
+        memory: mode.memory,
+        harness: mode.library_env,
+    };
+    let task = task.check()?;
+    let binding = caller.resolve(handle).await?;
+    task.start(caller.cfg, (handle, &binding), caller.cancel)
+        .await
+}
+
 /// Where a harness starts: in the home directory, or in a workspace of `space`.
 struct Place {
     space: Option<String>,
@@ -930,6 +957,7 @@ pub async fn run_node(
             limit,
             secrets,
             ignore_readiness,
+            detach,
             argv,
         } => {
             let mode = RunMode {
@@ -937,6 +965,9 @@ pub async fn run_node(
                 memory: limit.memory,
                 ..RunMode::default()
             };
+            if detach {
+                return run_detached(caller, &handle, mode, &secrets, argv).await;
+            }
             run_exec(caller, &handle, mode, &secrets, argv).await
         }
         NodeCommand::Harness {
@@ -948,6 +979,7 @@ pub async fn run_node(
             ws,
             shared_write,
             site,
+            detach,
             argv,
         } => {
             let mode = RunMode {
@@ -956,6 +988,9 @@ pub async fn run_node(
                 library_env: true,
                 ..RunMode::default()
             };
+            if detach {
+                return run_detached(caller, &handle, mode, &secrets, argv).await;
+            }
             let place = Place {
                 space,
                 ws,
@@ -2071,7 +2106,7 @@ pub async fn resolve_binding_for_handle(
 }
 
 /// [`resolve_binding_for_handle`] for a command that opens a session with the Node.
-async fn resolve_for_session(
+pub(crate) async fn resolve_for_session(
     handle: &str,
     cli: &Cli,
     cfg: &ParsedConfig,

@@ -233,7 +233,7 @@ async fn answer_check(mut stream: UnixStream, script: &Mutex<Script>, stdout: &P
 }
 
 enum Answer {
-    Frame(NodeFrame),
+    Frame(Box<NodeFrame>),
     Close,
     Silence,
 }
@@ -241,9 +241,9 @@ enum Answer {
 /// What this Node says to `request`, once it has the whole Library that belongs to it.
 async fn answer_start(request: &NodeRequest, script: &Mutex<Script>) -> Answer {
     match request {
-        NodeRequest::Apply { .. } => Answer::Frame(NodeFrame::finished(0)),
+        NodeRequest::Apply { .. } => Answer::Frame(Box::new(NodeFrame::finished(0))),
         NodeRequest::Configure { .. } if script.lock().unwrap().configures => {
-            Answer::Frame(NodeFrame::finished(0))
+            Answer::Frame(Box::new(NodeFrame::finished(0)))
         }
         NodeRequest::LibraryAttach { bundle, .. } => {
             let is_whole = |bytes: &Vec<u8>| {
@@ -253,7 +253,9 @@ async fn answer_start(request: &NodeRequest, script: &Mutex<Script>) -> Answer {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             let says = script.lock().unwrap().library_says;
-            says.map_or(Answer::Silence, |says| Answer::Frame(says(&bundle.blake3)))
+            says.map_or(Answer::Silence, |says| {
+                Answer::Frame(Box::new(says(&bundle.blake3)))
+            })
         }
         _ => Answer::Close,
     }

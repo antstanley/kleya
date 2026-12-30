@@ -6,7 +6,7 @@ use clap::{
     ArgMatches, Args, CommandFactory as _, FromArgMatches as _, Parser, Subcommand, ValueEnum,
 };
 use kleya_core::{remote::MemorySize, Error};
-use node_core::{library::HarnessId, BackendName, NODE_DISK_GIB_MAX};
+use node_core::{library::HarnessId, BackendName, TaskId, NODE_DISK_GIB_MAX};
 use space_core::model::{
     IrohEndpointId, LeaseMark, NamedRootMark, QuarantineName, RemovedMember, SiteLabel,
 };
@@ -155,6 +155,14 @@ pub enum Cmd {
     Node {
         #[command(subcommand)]
         action: NodeCommand,
+    },
+    /// List, read, stop and remove programs that were started on Nodes with --detach
+    ///
+    /// Such a program, a task, goes on without kleya: also if this machine sleeps, or kleyad or
+    /// kleya-noded restart on the Node.
+    Task {
+        #[command(subcommand)]
+        action: TaskCommand,
     },
     /// Manage encrypted Spaces, workspaces, artifacts, and commit signing
     Space {
@@ -581,6 +589,56 @@ pub struct ListArgs {
     pub json: bool,
 }
 
+/// Names one task.
+#[derive(Args, Debug)]
+pub struct TaskName {
+    /// Paired Node name or host ID
+    pub handle: String,
+    /// ID of the task, as --detach and kleya task list print it
+    #[arg(value_name = "ID", value_parser = parse_task)]
+    pub id: TaskId,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum TaskCommand {
+    /// Show the tasks of Nodes, also those that have ended
+    ///
+    /// Exits with 74 if a Node could not be asked. The others are shown all the same.
+    List {
+        /// Paired Node names or host IDs [default: all paired Nodes]
+        #[arg(value_name = "HANDLE")]
+        handles: Vec<String>,
+        /// Print a versioned JSON envelope instead of rows
+        #[arg(long)]
+        json: bool,
+    },
+    /// Write the output of a task to stdout and stderr, as its program wrote it
+    ///
+    /// Of long output, the Node keeps the beginning and the end. Ctrl-C ends this command and not
+    /// the task.
+    Log {
+        #[command(flatten)]
+        node: TaskName,
+        /// Go on until the task ends, and then say how it ended
+        #[arg(long)]
+        follow: bool,
+    },
+    /// End a task with everything that it started: SIGTERM, and SIGKILL after 10 seconds
+    Stop {
+        #[command(flatten)]
+        node: TaskName,
+    },
+    /// Delete the output and the record of a task that has ended
+    Remove {
+        #[command(flatten)]
+        node: TaskName,
+    },
+}
+
+fn parse_task(text: &str) -> Result<TaskId, String> {
+    text.parse().map_err(reason_of)
+}
+
 /// Limit of one session on a Node.
 #[derive(Args, Debug)]
 pub struct SessionLimit {
@@ -599,10 +657,14 @@ pub struct ProgramSecrets {
 }
 
 fn parse_memory(text: &str) -> Result<MemorySize, String> {
-    text.parse().map_err(|error| match error {
+    text.parse().map_err(reason_of)
+}
+
+fn reason_of(error: Error) -> String {
+    match error {
         Error::ConfigInvalid { reason } => reason,
         other => other.to_string(),
-    })
+    }
 }
 
 #[derive(Args, Debug)]
@@ -666,6 +728,9 @@ pub enum NodeCommand {
         /// Run it although the Node is not ready, to examine a failed or unfinished bootstrap
         #[arg(long)]
         ignore_readiness: bool,
+        /// Let it go on without kleya as a task: send stdin, print the ID of the task and return
+        #[arg(long, conflicts_with = "ignore_readiness")]
+        detach: bool,
         /// Remote executable and literal arguments
         #[arg(last = true, required = true)]
         argv: Vec<String>,
@@ -699,6 +764,9 @@ pub enum NodeCommand {
             value_parser = SiteLabel::from_str
         )]
         site: Option<SiteLabel>,
+        /// Let it go on without kleya as a task: send stdin, print the ID of the task and return
+        #[arg(long, conflicts_with_all = ["pty", "space"])]
+        detach: bool,
         /// Remote executable and literal arguments
         #[arg(last = true, required = true)]
         argv: Vec<String>,

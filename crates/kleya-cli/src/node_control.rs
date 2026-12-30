@@ -32,11 +32,25 @@ pub(crate) struct Control {
     unsaid: Unsaid,
     host_id: String,
     runs_program: bool,
+    /// Whether the Node has said that it did not do what it was asked for.
+    was_refused: bool,
 }
 
 impl Control {
     /// Ask the Node `host_id`, which is ready, for `request`.
     pub async fn start(
+        stream: UnixStream,
+        host_id: &str,
+        request: NodeRequest,
+        ignore_readiness: bool,
+    ) -> Result<Self> {
+        let op_id = random_digest()?;
+        Self::start_as(op_id.as_str(), stream, host_id, request, ignore_readiness).await
+    }
+
+    /// [`Self::start`] with an operation ID that the caller has to know: 64 hexadecimal digits.
+    pub async fn start_as(
+        op_id: &str,
         stream: UnixStream,
         host_id: &str,
         request: NodeRequest,
@@ -48,7 +62,7 @@ impl Control {
         );
         let mut control = Self::new(stream, host_id, runs_program);
         let start = NodeFrame::Start {
-            id: random_digest()?.as_str().to_owned(),
+            id: op_id.to_owned(),
             request,
             ignore_readiness,
         };
@@ -64,7 +78,14 @@ impl Control {
             unsaid: Unsaid::default(),
             host_id: host_id.to_owned(),
             runs_program,
+            was_refused: false,
         }
+    }
+
+    /// Whether the Node itself has refused the request or said that it failed. After any other
+    /// error, it can have done what it was asked for.
+    pub const fn was_refused(&self) -> bool {
+        self.was_refused
     }
 
     /// Send a frame, or return why the Node no longer takes it.
@@ -90,7 +111,12 @@ impl Control {
             self.unsaid.release();
             return Ok(frame);
         }
-        match read_next_node_frame(&mut self.frames, &mut self.stream).await {
+        let received = read_next_node_frame(&mut self.frames, &mut self.stream).await;
+        self.was_refused |= matches!(
+            received,
+            Ok(NodeFrame::Invalid { .. } | NodeFrame::Failed { .. })
+        );
+        match received {
             Ok(NodeFrame::Invalid { reason }) => Err(Error::ConfigInvalid { reason }),
             Ok(NodeFrame::Failed { reason }) => Err(Error::Io(io::Error::other(reason))),
             Err(error) if is_hang_up(&error) => Err(self.lost()),

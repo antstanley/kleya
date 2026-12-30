@@ -44,7 +44,7 @@ const REASON_TIMEOUT: Duration = Duration::from_secs(5);
 const _: () = assert!(REASON_TIMEOUT.as_secs() < CHANGE_TIMEOUT.as_secs());
 
 /// The Nodes of one command, each once and with the name to show.
-pub(super) struct Nodes {
+pub(crate) struct Nodes {
     nodes: Vec<(String, HostBinding)>,
     is_named: bool,
 }
@@ -69,6 +69,11 @@ impl Nodes {
             nodes,
             is_named: true,
         })
+    }
+
+    /// The Nodes with the names to show.
+    pub fn into_vec(self) -> Vec<(String, HostBinding)> {
+        self.nodes
     }
 
     /// Every Node that is paired with this machine.

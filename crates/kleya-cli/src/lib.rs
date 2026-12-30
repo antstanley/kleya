@@ -40,5 +40,6 @@ pub mod session;
 pub mod setup;
 pub mod space;
 mod status;
+mod task;
 pub mod terminate;
 pub mod update;

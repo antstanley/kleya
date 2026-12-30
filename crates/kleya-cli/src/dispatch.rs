@@ -118,6 +118,7 @@ async fn run_command(cli: Cli, cfg: &ParsedConfig, cancel: &CancellationToken) -
             };
             Box::pin(crate::node::run_node(action, &cli_ctx, cfg, cancel)).await
         }
+        Cmd::Task { ref action } => crate::task::run(action, &cli, cfg, cancel).await,
         Cmd::Space { action } => crate::space::run_space(action, cfg, cancel).await,
         Cmd::Creds { action } => crate::creds::run(action, cfg, cancel).await,
         Cmd::Library { ref action } => crate::library::run(action, &cli, cfg, cancel).await,

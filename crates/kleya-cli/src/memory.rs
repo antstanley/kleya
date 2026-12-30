@@ -97,7 +97,8 @@ impl Drop for Unsaid {
     }
 }
 
-fn exhausted(memory: &MemoryShortage, status: i32) -> Error {
+/// What a session lost whose program ended with `status`.
+pub(crate) fn exhausted(memory: &MemoryShortage, status: i32) -> Error {
     let ended = memory.ended;
     let processes = if ended == 1 { "process" } else { "processes" };
     let limit = memory.limit_bytes.map(size);

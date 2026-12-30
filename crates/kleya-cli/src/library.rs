@@ -25,6 +25,7 @@ pub(crate) use launch::LaunchLibrary;
 use node_core::library::{
     assemble, limits::LIBRARY_MANIFEST_BYTES_MAX, Library, LibraryManifest, LibrarySources, Note,
 };
+pub(crate) use nodes::Nodes;
 pub(crate) use start::start_server;
 use status::{combined, LibraryNodeStatus, REFUSED};
 use std::path::{Path, PathBuf};

@@ -15,7 +15,7 @@ use kleya_ipc::{
 use nix::sys::termios::LocalFlags;
 use node_core::{
     library::{LibraryOutcome, LibraryReport},
-    MemoryShortage, NodeFrame, NodeRequest, ShortageScope, StreamRole, Sum,
+    MemoryShortage, NodeFrame, NodeRequest, ShortageScope, StreamRole, Sum, TaskId, TaskStatus,
 };
 use rustix::process::{kill_process, Pid, Signal};
 use serde_json::{json, Value};
@@ -295,6 +295,14 @@ impl Fake {
             NodeRequest::LibraryDetach { .. } => self.report(&mut client, None).await,
             // Asks every Node at once, and begins with a connection of its own.
             NodeRequest::LibraryStatus => panic!("no command of this test asks for it"),
+            NodeRequest::TaskLog { task, .. } => self.log(&mut client, task).await,
+            NodeRequest::TaskStop { .. } | NodeRequest::TaskRemove { .. } => {
+                self.finished(&mut client).await;
+            }
+            // See the tests of tasks.
+            NodeRequest::TaskList {} | NodeRequest::TaskStart { .. } => {
+                panic!("no command of this test asks for it")
+            }
             NodeRequest::Apply { .. } => self.apply(&mut client).await,
             NodeRequest::Store { .. } => self.store(&mut client).await,
             NodeRequest::Fetch { .. } => self.fetch(&mut client).await,
@@ -378,6 +386,18 @@ impl Fake {
         self.finished(client).await;
         self.step().await;
         drop((output, errors));
+    }
+
+    async fn log(&mut self, client: &mut Client, task: TaskId) {
+        let task = TaskStatus::unknown(task);
+        let frame = NodeFrame::Task { task };
+        self.say(&mut client.control, frame.clone()).await;
+        let output = self.sent_by_node(&mut client.bus, StreamRole::Output).await;
+        let errors = self.sent_by_node(&mut client.bus, StreamRole::Stderr).await;
+        self.step().await;
+        drop((output, errors));
+        self.say(&mut client.control, frame).await;
+        self.finished(client).await;
     }
 
     async fn apply(&mut self, client: &mut Client) {
@@ -714,6 +734,20 @@ async fn an_interrupt_ends_configure_and_apply() {
     assert_eq!(interrupt_everywhere(&user, &configure, |_| {}).await, 10);
     let apply = ["node", "apply", NODE, "job.json"];
     assert_eq!(interrupt_everywhere(&user, &apply, |_| {}).await, 19);
+}
+
+#[tokio::test]
+async fn an_interrupt_ends_what_is_asked_about_a_task() {
+    let user = User::new();
+    // Six of the session, seven of the streams, two about the task, and two of the end.
+    for follow in [&["--follow"][..], &[]] {
+        let log = [&["task", "log", NODE, "3fa91c02"][..], follow].concat();
+        assert_eq!(interrupt_everywhere(&user, &log, |_| {}).await, 17);
+    }
+    for change in ["stop", "remove"] {
+        let change = ["task", change, NODE, "3fa91c02"];
+        assert_eq!(interrupt_everywhere(&user, &change, |_| {}).await, 8);
+    }
 }
 
 #[tokio::test]
