@@ -994,13 +994,25 @@ With `--project`, there are more reasons:
 - **`the history of the repository ... cannot be searched`:** The message ends with the reason. A clone that was made with `--filter=tree:0` lacks what Kleya has to look at: run `git fetch --refetch --filter=blob:none`, or make a full clone. `takes longer than 60 seconds` means that the repository is too large.
 - **`is a repository of its own, such as a submodule`:** Kleya would have to put files into another repository, for example a submodule at `.agents`. Name the harnesses that do not use this directory with `--harness`. If the submodule is not checked out, the message is `is or was in the repository of the project`.
 - **`git is needed` or `jj is needed`:** The project is a repository, and the program is not in your `PATH`.
-- **`is your home directory or above it`,** **`is in the Space`** and **`is in the local copy`:** This directory cannot be a project. Go to another one, or name it with `--project=DIR`.
+- **`is your home directory or above it`,** **`is in the Space`** and **`is in the local copy`:** This directory cannot be a project. Go to another one, or name it with `--project=DIR`. In a Space, start your agent with [`kleya library run`](library.md#use-it-for-one-session).
 
 If it exits `74` with `another program has added ... to the repository meanwhile`, a program such as `jj` has recorded a file while Kleya wrote it. The files are gone again. Do what the message says, and repeat your command. `jj` also keeps the files in its history of operations, and `use` refuses them as long as they are there. The two commands in the message delete that history, so you cannot `jj undo` anything from before. Your commits stay.
 
 If a command exits `74` with `another program is changing a Library in this home directory`, nothing was changed. Wait for the other `kleya` and repeat it. If the reason is `the file system of the home directory has no locks`, Kleya cannot work there, because two commands at once could damage your settings.
 
 If the reason is `... must be a directory of your own user with mode 0700`, somebody has changed the directory in which Kleya keeps its record. Look at who owns it, and take the rights of others away with `chmod 700`.
+
+## `kleya library run` is refused (exit `2`)
+
+Nothing was started. If the reason is about the Library itself, see [`kleya library check`](#kleya-library-check-refuses-a-library-exit-2). Otherwise:
+
+- **`cannot get a Library for one process`,** **`is no harness that can get a Library`** and **`this is version 2 of opencode`:** Only `claude`, `opencode` 1 and `codex` can. For the others, use the Library on [this machine](library.md#use-it-on-this-machine) or in [the project](library.md#use-it-in-one-project).
+- **`does not say which version of opencode it is`:** `opencode --version` failed, took longer than 10 seconds or printed something else. Run it in the same directory.
+- **`OPENCODE_CONFIG_DIR is set`:** OpenCode takes only one such directory, and Kleya needs it. Unset the variable for this command: `env -u OPENCODE_CONFIG_DIR kleya library run ...`.
+- **`codex cannot get the skills`:** Add `--without-skills`, or use the Library on this machine, which gives Codex the skills too.
+- **`would mix the two`:** The file that is named has a server with the same name as one in the Library. Codex and OpenCode would start one server with settings of both. Rename one of them. If the message names `OPENCODE_CONFIG_CONTENT`, the server is in the value of this variable.
+- **`nobody can tell whether it has a server of the same name`:** The file or variable that is named cannot be read. Repair it.
+- **`is no program in PATH`:** Install the harness, or write its path. Kleya skips relative directories in `PATH`.
 
 ## The record of `kleya library use` cannot be read (exit `74`)
 

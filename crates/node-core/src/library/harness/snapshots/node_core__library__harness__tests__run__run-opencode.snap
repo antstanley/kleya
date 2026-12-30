@@ -1,0 +1,57 @@
+---
+source: crates/node-core/src/library/harness/run_tests.rs
+expression: "text.replace(&digest, \"<digest>\")"
+---
+OPENCODE_CONFIG_DIR=/home/dev/.config/kleya/in-use/run/0/opencode
+== opencode/opencode.json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "deploy-log": {
+        "command": [
+          "/bin/sh",
+          "-c",
+          "cd \"$1\" && shift && exec \"$@\"",
+          "sh",
+          "/home/dev/.config/kleya/in-use/run/0/library/<digest>/plugins/deploy",
+          "deploy-log"
+        ],
+        "environment": {
+          "PLUGIN_DATA": "/home/dev/.config/kleya/in-use/run/0/library/data/deploy",
+          "PLUGIN_ROOT": "/home/dev/.config/kleya/in-use/run/0/library/<digest>/plugins/deploy"
+        },
+        "type": "local"
+      },
+      "local": {
+        "headers": {
+          "X-Tenant": "public"
+        },
+        "type": "remote",
+        "url": "http://localhost:8080/mcp"
+      },
+      "notes": {
+        "command": [
+          "/bin/sh",
+          "-c",
+          "cd \"$1\" && shift && exec \"$@\"",
+          "sh",
+          "/home/dev/my notes",
+          "/opt/notes"
+        ],
+        "environment": {},
+        "type": "local"
+      },
+      "plain": {
+        "command": [
+          "plain-mcp"
+        ],
+        "environment": {},
+        "type": "local"
+      }
+    }
+  }
+}
+== opencode/skills/deploy/SKILL.md from plugins/deploy/skills/deploy/SKILL.md
+== opencode/skills/review/SKILL.md from skills/review/SKILL.md
+== opencode/skills/review/scripts/run.sh from skills/review/scripts/run.sh

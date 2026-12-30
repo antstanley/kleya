@@ -92,7 +92,7 @@ pub(super) struct Program {
     path: PathBuf,
 }
 
-fn is_program(path: &Path) -> bool {
+pub(in crate::library) fn is_program(path: &Path) -> bool {
     let found = path.metadata();
     found.is_ok_and(|found| found.is_file() && found.permissions().mode() & 0o111 != 0)
 }
