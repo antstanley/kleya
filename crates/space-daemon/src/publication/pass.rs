@@ -7,14 +7,14 @@ use super::{
         UnionBases, OPERATION_HEADS,
     },
     coord::{CoordLocal, CoordOutcome, LocalRepo},
-    heads::{HeadsMemory, HeadsOutcome},
+    heads::{HeadsMemory, HeadsOutcome, WaitingHeads},
     local::LocalShared,
     slice::{forget_adopted, CoordTurn, Place, Progress, SliceCache, SliceJob},
     union::{check_not_shared, Source, UnionOutcome},
 };
 use crate::{
     contributions::{
-        apply::missing_commits,
+        apply::{locked_ref, missing_commits},
         reader::Tips,
         repository::{find, Repository},
         tools::config_entries,
@@ -50,9 +50,8 @@ pub struct Memory {
     heads: HeadsMemory,
     union_progress: Progress,
     coord_progress: Progress,
-    /// Heads among the operations of `jj` that wait until the workspaces are flushed as they were
-    /// at that time.
-    waiting: Option<(u64, BTreeSet<String>)>,
+    /// Heads among the operations of `jj` that wait for a flush of the workspaces.
+    waiting: Option<WaitingHeads>,
     /// `ETag` of the root of `union-cas` whose files were looked for again, because some that this
     /// host had were deleted here.
     refilled: Option<String>,
@@ -181,7 +180,7 @@ impl SliceJob {
         let mut heads = self.stored_heads(&mut memory.heads).await?;
         if self.may_publish() && self.is_flushed_as_waiting(memory).await? {
             // This attempt reads newer ones, for which the workspaces have to be flushed again.
-            self.merge_operations(memory, &heads).await?;
+            self.merge_operations(memory).await?;
             heads = self.stored_heads(&mut memory.heads).await?;
         }
         // An older root must not come after one that a request has written.
@@ -214,7 +213,11 @@ impl SliceJob {
                 None => return Ok(None),
             }
         };
-        let merged = self.merge_operations(memory, &heads).await?;
+        if let Some(waiting) = &mut memory.waiting {
+            waiting.stored = heads;
+            waiting.note_refs(&report.coord);
+        }
+        let merged = self.merge_operations(memory).await?;
         report.problem = report.problem.or(merged.problem);
         let took = self.listing_upload.load(Ordering::Relaxed);
         report.listing_upload = Duration::from_nanos(took);
@@ -327,7 +330,7 @@ impl SliceJob {
         };
         self.confirm(capture.until_ns, limited_by_area(&left_out))
             .await?;
-        memory.waiting = heads.map(|heads| (capture.until_ns, heads));
+        memory.waiting = heads.map(|local| WaitingHeads::new(capture.until_ns, local));
         self.keep_content(memory).await?;
         let had_work = objects.is_published || names.is_published;
         let mut report = report_of(&objects, names, left_out, had_work, memory);
@@ -474,7 +477,7 @@ impl SliceJob {
         let names = self.follow_coord(files, &mut turn, &mut memory.ancestry);
         let names = names.await?;
         drop(turn);
-        memory.waiting = has_repo.then_some((0, local.repository.heads));
+        memory.waiting = has_repo.then(|| WaitingHeads::new(0, local.repository.heads));
         self.keep_content(memory).await?;
         let unpublished = limited_by_area(&names.unpublished);
         let mut report = report_of(&objects, names, unpublished, false, memory);
@@ -601,20 +604,17 @@ impl SliceJob {
     /// Merge the heads among the operations of `jj`, once the workspaces are stored as they were
     /// when these heads were read. Another host that takes one over would otherwise find
     /// operations that are newer than its files.
-    async fn merge_operations(
-        &self,
-        memory: &mut Memory,
-        stored: &BTreeSet<String>,
-    ) -> Result<HeadsOutcome> {
-        let Some((until_ns, local)) = memory.waiting.clone() else {
+    async fn merge_operations(&self, memory: &mut Memory) -> Result<HeadsOutcome> {
+        let Some(waiting) = memory.waiting.clone() else {
             return Ok(HeadsOutcome::default());
         };
+        let WaitingHeads { local, stored, .. } = &waiting;
         if local.is_empty() && stored.is_empty() {
             memory.waiting = None;
             return Ok(HeadsOutcome::default());
         }
         let view = self.blocking(|vfs| vfs.store().view()).await?;
-        let is_ready = self.is_flushed_until(until_ns).await?;
+        let is_ready = self.is_flushed_until(waiting.until_ns).await?;
         let is_new = local.iter().any(|head| !stored.contains(head));
         let waits = self.may_publish() && is_new && !is_ready;
         self.blocking(move |vfs| vfs.set_operations_wait(waits))
@@ -622,12 +622,14 @@ impl SliceJob {
         if waits {
             return Ok(HeadsOutcome::default());
         }
-        let heads = self.merge_heads(&view, &local, stored, &mut memory.heads);
+        let heads = self.merge_heads(&view, &waiting, &mut memory.heads);
         let merged = heads.await?;
         memory.waiting = None;
         if let Some(id) = merged.missing.first() {
             debug!(id, "an operation of jj is not here");
-            // It may have been here before. If not, looking again for each root is enough.
+        }
+        if !merged.missing.is_empty() || merged.lacks_commits {
+            // They may have been here before. If not, looking again for each root is enough.
             if memory.look_again() {
                 self.blocking(forget_adopted).await?;
             }
@@ -637,8 +639,8 @@ impl SliceJob {
 
     /// Whether nothing but a pass is missing for the heads that wait.
     async fn is_flushed_as_waiting(&self, memory: &Memory) -> Result<bool> {
-        match memory.waiting {
-            Some((until_ns, _)) => self.is_flushed_until(until_ns).await,
+        match &memory.waiting {
+            Some(waiting) => self.is_flushed_until(waiting.until_ns).await,
             None => Ok(false),
         }
     }
@@ -710,6 +712,7 @@ fn report_of(
         problem.or_else(|| stopped_at.map(|path| format!("'shared/{path}' has changed meanwhile")));
     let missing = names.incomplete.first().filter(|_| names.lacks_commits);
     let missing = missing.map(missing_commits);
+    let locked = names.locked.as_ref().map(locked_ref);
     let objects = memory.union.stored.as_ref();
     let objects = objects.and_then(|stored| stored.root.as_ref());
     PassReport {
@@ -718,7 +721,7 @@ fn report_of(
         objects: objects.map(|root| root.etag().to_owned()),
         had_work: had_work || stopped.is_some(),
         left_out,
-        problem: problem.or(missing),
+        problem: problem.or(missing).or(locked),
         parts: memory.union.stored.as_ref().map_or(0, |it| it.parts.len()),
         coord: names,
         listing_upload: Duration::ZERO,

@@ -53,9 +53,16 @@ read -r _ && exit 0
 [ "${group:-0}" -gt 1 ] || exit 0
 seconds=3600
 while :; do
-    groups=$(ps -A -o pgid=) || exit 0
-    if echo "$groups" | awk -v group="$group" '$1 == group { left = 1 } END { exit left }'; then
-        break
+    # Without the folder of the test there is no mount in it. A group can outlive its test by far, for
+    # example that of a shell.
+    [ -d "${1%/*}" ] || exit 0
+    # A test can have hundreds of watchers, so this starts no program as long as somebody is left.
+    if ! kill -s 0 -- "-$group" 2> /dev/null; then
+        # It also fails if those who are left belong to another user.
+        groups=$(ps -A -o pgid=) || exit 0
+        if echo "$groups" | awk -v group="$group" '$1 == group { left = 1 } END { exit left }'; then
+            break
+        fi
     fi
     [ "$seconds" -gt 0 ] || exit 0
     seconds=$((seconds - 1))
