@@ -45,16 +45,17 @@ const fn judge(daemon: Option<u32>, space: u32) -> Verdict {
 /// Raise the format of the Space to that of the daemon that is about to get a grant, and refuse the
 /// grant if the daemon could do harm with it. `node` is where the daemon runs, or this host.
 ///
-/// Nothing is signed if this fails.
+/// Nothing is signed if this fails. Returns whether the format has to be raised once more after the
+/// attach, because the bucket has nothing of the Space yet.
 pub(super) async fn prepare_grant(
     owner: &Owner,
     enrolled: &SpaceIpcResponse,
     node: Option<&HostBinding>,
     cancel: &CancellationToken,
-) -> Result<()> {
+) -> Result<Option<u32>> {
     let SpaceIpcResponse::EnrollInfo { format: daemon, .. } = enrolled else {
         // The caller says what is wrong with the answer.
-        return Ok(());
+        return Ok(None);
     };
     let space = &owner.config.space_name;
     let update = Update::of(space, node);
@@ -70,7 +71,6 @@ pub(super) async fn prepare_grant(
         });
     }
     let format = owner.raise_format(*daemon, cancel).await?;
-    assert!(format >= daemon.unwrap_or(SPACE_FORMAT_FIRST));
     match (judge(*daemon, format), daemon) {
         (Verdict::Unaware, _) => Err(Error::ConfigInvalid {
             reason: format!(
@@ -82,9 +82,9 @@ pub(super) async fn prepare_grant(
         }),
         (Verdict::Outdated, Some(known)) => {
             hint_outdated(space, node, format, *known);
-            Ok(())
+            Ok(None)
         }
-        _ => Ok(()),
+        _ => Ok(daemon.filter(|daemon| *daemon > format)),
     }
 }
 
@@ -102,8 +102,9 @@ fn hint_outdated(space: &SpaceName, node: Option<&HostBinding>, format: u32, kno
 }
 
 impl Owner {
-    /// Have the store say at least the format `wanted`, and return what it says then. `None` changes
-    /// nothing, and so does format 1, which has no record.
+    /// Have the store say at least the format `wanted`, and return what it says then. That is lower
+    /// if nothing at all is where the Space should be, because nothing is stored there then. `None`
+    /// changes nothing, and so does format 1, which has no record.
     pub(super) async fn raise_format(
         &self,
         wanted: Option<u32>,
@@ -118,11 +119,7 @@ impl Owner {
             record,
         };
         match self.invoke(&request, Some(cancel)).await? {
-            WorkerResponse::FormatState { format }
-                if format >= wanted.unwrap_or(SPACE_FORMAT_FIRST) =>
-            {
-                Ok(format)
-            }
+            WorkerResponse::FormatState { format } if format >= SPACE_FORMAT_FIRST => Ok(format),
             _ => Err(unexpected("raise-format")),
         }
     }
@@ -131,7 +128,7 @@ impl Owner {
     /// the Space has a newer one.
     pub(super) async fn raise_own_format(&self, cancel: &CancellationToken) -> Result<()> {
         let format = self.raise_format(Some(SPACE_FORMAT), cancel).await?;
-        if format == SPACE_FORMAT {
+        if format <= SPACE_FORMAT {
             return Ok(());
         }
         Err(map_space_err(SpaceError::OutdatedCommand {

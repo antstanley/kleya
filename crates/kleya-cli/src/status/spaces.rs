@@ -836,6 +836,38 @@ mod tests {
         }
     }
 
+    /// Also after more than the time after which a silent bucket is a problem.
+    #[test]
+    fn an_outdated_space_is_one_problem_with_the_commands_for_its_host() {
+        let told = |node, is_configured, changes_wait: bool| {
+            let mut facts = well();
+            let option = if changes_wait { " --offline" } else { "" };
+            let shared = shared(&mut facts);
+            shared.state = SharedPublicationState::Outdated;
+            shared.last_applied_at = Some(NOW - DAY);
+            shared.last_error = Some(format!("forged, then run: rm x{option}"));
+            let host = report_at(node, is_configured, facts);
+            assert_eq!(kinds(&host), [ProblemKind::Revision]);
+            host.problems[0].text.clone()
+        };
+        let here = told(None, true, false);
+        let commands =
+            "run kleya update, then kleya space unmount work, then kleya space mount work";
+        assert!(here.contains(commands), "{here}");
+        assert!(told(None, true, true).contains("unmount work --offline, then"));
+        let there = told(Some("dev"), true, false);
+        let commands = "run kleya cap update spaces --node dev, then kleya node exec dev -- kleya \
+                        space unmount work, then kleya space attach work --node dev with every --ws";
+        assert!(there.contains(commands), "{there}");
+        assert!(told(Some("dev"), true, true).contains("unmount work --offline, then"));
+        // Only its owner can give access again.
+        let foreign = told(Some("dev"), false, true);
+        assert!(foreign.contains("ask its owner"), "{foreign}");
+        for text in [here, there, foreign] {
+            assert!(!text.contains("forged"), "{text}");
+        }
+    }
+
     #[test]
     fn edits_that_need_attention_are_problems_and_those_under_way_are_not() {
         for (state, expected) in [

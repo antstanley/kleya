@@ -662,6 +662,17 @@
         "signature": { "$ref": "#/$defs/HybridSignature" }
       }
     },
+    "SpaceFormat": {
+      "description": "Root-signed format.signed, record tag space-format. These fields never change.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["space_id", "format", "signature"],
+      "properties": {
+        "space_id": { "$ref": "#/$defs/SpaceId" },
+        "format": { "type": "integer", "minimum": 2, "maximum": 4294967295 },
+        "signature": { "$ref": "#/$defs/HybridSignature" }
+      }
+    },
     "RemovedMember": {
       "type": "object",
       "description": "A lost revocation that the owner restates with kleya space recover --lost-record --revoked.",
@@ -1789,7 +1800,7 @@
       "additionalProperties": false,
       "required": ["state", "scope", "diverged_refs", "conflict_paths", "unpublished"],
       "properties": {
-        "state": { "enum": ["clean", "pending", "publishing", "failing", "incomplete"] },
+        "state": { "enum": ["clean", "pending", "publishing", "failing", "incomplete", "outdated"] },
         "scope": { "enum": ["shared", "contribution"] },
         "last_published_at": { "type": "integer", "minimum": 0 },
         "last_applied_at": {
@@ -1846,7 +1857,13 @@
             "endpoint_id": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" },
             "member_public_key": { "$ref": "#/$defs/HybridSigningPublicKey" },
             "mlkem768_encaps_key_b64": { "type": "string", "minLength": 1580, "maxLength": 1580 },
-            "mount_support": { "$ref": "#/$defs/MountSupport" }
+            "mount_support": { "$ref": "#/$defs/MountSupport" },
+            "format": {
+              "description": "The highest format of the shared data that this daemon can use. A daemon from before format 2 does not send it.",
+              "type": "integer",
+              "minimum": 2,
+              "maximum": 4294967295
+            }
           }
         },
         {
@@ -2373,6 +2390,20 @@
               "type": "boolean"
             }
           }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "config", "subkeys", "record"],
+          "properties": {
+            "kind": { "const": "raise-format" },
+            "config": { "$ref": "#/$defs/SpaceConfig" },
+            "subkeys": { "$ref": "#/$defs/AttachSubkeys" },
+            "record": {
+              "description": "The record to store, or null to only read. One that is not higher than the stored one changes nothing, and nothing is stored in an empty prefix.",
+              "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/SpaceFormat" }]
+            }
+          }
         }
       ]
     },
@@ -2390,7 +2421,7 @@
             "state": { "enum": ["empty", "complete", "unfinished", "keys-changed", "occupied"] },
             "found": {
               "enum": [
-                null, "manifest.sealed", "access.signed", "access-held/", "roots/", "peers/", "leases/",
+                null, "manifest.sealed", "access.signed", "format.signed", "access-held/", "roots/", "peers/", "leases/",
                 "refs/", "grants/", "commits/", "quarantine/", "snapshots/", "packlets/"
               ]
             }
@@ -2760,6 +2791,20 @@
               "type": "array",
               "maxItems": 8,
               "items": { "$ref": "#/$defs/SpaceAccess" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "format"],
+          "properties": {
+            "kind": { "const": "format-state" },
+            "format": {
+              "description": "The format of the Space after the request.",
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4294967295
             }
           }
         }

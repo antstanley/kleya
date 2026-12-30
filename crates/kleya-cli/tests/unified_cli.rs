@@ -1415,6 +1415,7 @@ impl RecoverHost {
                 r#"request=$(cat)
 case "$request" in
   '{{"kind":"access-read"'*) cat '{dir}/access'; exit ;;
+  '{{"kind":"raise-format"'*) cat '{dir}/format'; exit ;;
 esac
 printf '%s\n' "$request" >> '{dir}/requests'
 case "$request" in
@@ -1447,6 +1448,7 @@ esac"#
             manifest: *manifest,
         };
         host.reply("access", &first_generation());
+        host.reply("format", &WorkerResponse::FormatState { format: 1 });
         host
     }
 

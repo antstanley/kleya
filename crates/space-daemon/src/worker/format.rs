@@ -6,6 +6,7 @@
 use crate::{
     access::in_time,
     format::{put_format, saved_format_path},
+    prefix::first_in_use,
 };
 use space_core::{
     crypto::s3_keys,
@@ -73,6 +74,10 @@ impl FormatRule {
 
     /// Answer `raise-format`: have the store say `record` if that is higher than what it says, and
     /// return the format afterwards. Without a `record`, only read.
+    ///
+    /// Nothing is stored in an empty prefix, and the answer is lower than `record` then. The
+    /// configuration may name a wrong place, and what attaches a Space refuses one of which
+    /// nothing is there.
     pub(super) async fn raise(
         &self,
         store: &dyn ObjectStore,
@@ -90,6 +95,9 @@ impl FormatRule {
             let Some(raised) = raised else {
                 return Ok(WorkerResponse::FormatState { format });
             };
+            if stored.etag.is_none() && in_time(first_in_use(store)).await?.is_none() {
+                return Ok(WorkerResponse::FormatState { format: now });
+            }
             match put_format(store, raised, &stored).await {
                 Ok(_) => return Ok(WorkerResponse::FormatState { format }),
                 // Another `kleya` was faster, and may have raised it further.

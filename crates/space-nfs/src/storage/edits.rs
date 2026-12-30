@@ -710,6 +710,88 @@ mod tests {
         assert_eq!(ledger.unflushed().count(), 0);
     }
 
+    /// Every order of seven events around an outdated host. What it has stored with a workspace does
+    /// not count for the roots, also after the daemon was started again.
+    #[test]
+    fn what_an_outdated_host_changes_waits_for_the_roots() {
+        const EVENTS: u32 = 7;
+        const AREAS: [UnpublishedArea; 2] = [UnpublishedArea::Repo, UnpublishedArea::Shared];
+        let name = ws();
+        for order in 0..6_u32.pow(EVENTS) {
+            let mut ledger = EditLedger::default();
+            let (mut changed, mut stored, mut captured) = ([0; 2], [0; 2], (0, [0; 2]));
+            let mut rest = order;
+            for at in 1..=EVENTS {
+                let ns = u64::from(at);
+                match rest % 6 {
+                    area @ 0..=1 => {
+                        ledger.mark(&EditMark::Area(AREAS[area as usize]));
+                        changed[area as usize] = at;
+                    }
+                    2 if !ledger.holds_back() => {
+                        ledger.capture_for_roots(ns);
+                        captured = (ns, changed);
+                    }
+                    // A pass that began before the host knew may still end afterwards.
+                    3 => {
+                        ledger.confirm_for_roots(captured.0, BTreeSet::new());
+                        stored = [0, 1].map(|area| captured.1[area].max(stored[area]));
+                    }
+                    4 if ledger.holds_back() => {
+                        ledger.capture_areas(&name, ns);
+                        ledger.confirm_areas(&name, ns, BTreeSet::new());
+                    }
+                    5 if ledger.holds_back() => {
+                        ledger.change_keeper(true);
+                        assert!(!ledger.holds_back() && !ledger.has_held_back());
+                    }
+                    5 => {
+                        assert!(ledger.hold_back() && !ledger.hold_back());
+                        let mut saved = Vec::new();
+                        ciborium::into_writer(&ledger, &mut saved).unwrap();
+                        ledger = ciborium::from_reader(saved.as_slice()).unwrap();
+                    }
+                    _ => {}
+                }
+                rest /= 6;
+                let waiting = ledger.unpublished();
+                for (area, (changed, stored)) in AREAS.iter().zip(changed.iter().zip(stored)) {
+                    let is_safe = waiting.contains(area) || *changed == stored;
+                    assert!(is_safe, "{order}: {area:?}");
+                }
+            }
+        }
+    }
+
+    /// Local data is never published, so it does not wait for anything.
+    #[test]
+    fn a_host_without_shared_changes_holds_nothing_back() {
+        let mut ledger = EditLedger::default();
+        ledger.mark(&EditMark::Area(UnpublishedArea::Quarantine));
+        assert!(ledger.hold_back());
+        assert!(ledger.holds_back() && !ledger.has_held_back());
+        ledger.mark(&EditMark::Area(UnpublishedArea::Quarantine));
+        assert!(!ledger.has_held_back());
+        assert!(ledger.mark(&EditMark::Area(UnpublishedArea::Artifacts)));
+        assert!(ledger.has_held_back());
+        ledger.change_keeper(true);
+        assert!(ledger.unpublished().contains(&UnpublishedArea::Artifacts));
+
+        // Operations of `jj` that waited for a flush go on waiting.
+        let mut ledger = EditLedger::default();
+        ledger.set_operations_wait(true);
+        ledger.hold_back();
+        assert_eq!(ledger.unpublished(), [UnpublishedArea::Repo].into());
+        // The ledger of an earlier version has no such field.
+        let mut earlier = ciborium::Value::serialized(&EditLedger::default()).unwrap();
+        let fields = earlier.as_map_mut().unwrap();
+        let before = fields.len();
+        fields.retain(|(name, _)| name.as_text() != Some("held_back"));
+        assert_eq!(fields.len() + 1, before);
+        let read: EditLedger = earlier.deserialized().unwrap();
+        assert!(!read.holds_back());
+    }
+
     /// Every order of seven events on an area that the shared roots and a workspace take turns to
     /// store, because the grant changes.
     #[test]

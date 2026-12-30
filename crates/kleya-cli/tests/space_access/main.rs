@@ -9,6 +9,7 @@ mod bench;
 mod builds;
 #[cfg(target_os = "linux")]
 mod copies;
+mod formats;
 mod grants;
 mod hints;
 mod hosts;

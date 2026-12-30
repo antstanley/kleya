@@ -53,6 +53,7 @@
 s3://<bucket>/<prefix>/
 ├── manifest.sealed                           # SealedEnvelope<SpaceManifest> (If-None-Match "*")
 ├── access.signed                             # SpaceAccess, signed but not sealed (If-None-Match "*", then If-Match)
+├── format.signed                            # SpaceFormat, signed but not sealed (If-None-Match "*", then If-Match)
 ├── access-held/
 │   └── <key_id>.signed                       # SpaceAccess that access.signed neither equals nor replaces
 ├── roots/
@@ -73,7 +74,7 @@ s3://<bucket>/<prefix>/
 └── packlets/<blake3>.spack                   # Immutable encrypted 4–16 MiB chunk bundles
 ```
 
-**Empty prefix.** A prefix is empty if no object has a name of the layout above directly below it: `manifest.sealed`, `access.signed`, or anything under `access-held/`, `roots/`, `peers/`, `leases/`, `refs/`, `grants/`, `commits/`, `quarantine/`, `snapshots/` or `packlets/`. These names are the constant `SPACE_LAYOUT_NAMES`. Other objects do not count, so a prefix can hold a `README`, the empty object with which the S3 console shows a folder, or other Spaces under prefixes of their own. Deleted objects and earlier versions do not count either.
+**Empty prefix.** A prefix is empty if no object has a name of the layout above directly below it: `manifest.sealed`, `access.signed`, `format.signed`, or anything under `access-held/`, `roots/`, `peers/`, `leases/`, `refs/`, `grants/`, `commits/`, `quarantine/`, `snapshots/` or `packlets/`. These names are the constant `SPACE_LAYOUT_NAMES`. Other objects do not count, so a prefix can hold a `README`, the empty object with which the S3 console shows a folder, or other Spaces under prefixes of their own. Deleted objects and earlier versions do not count either.
 
 `kleya-spaced` asks for each name with one `ListObjectsV2` for `<prefix>/<name>` that returns at most one key, and stops at the first name in use. A page with fewer keys than were asked for that says that there are more is followed, because a bucket with versions can answer so where many objects were deleted. It needs `s3:ListBucket` for this prefix only, and never asks for the bucket as a whole. A name that cannot be listed makes the answer unknown, not empty.
 
@@ -102,7 +103,7 @@ The domain keys that seal control records are shared by every grantee, so decryp
 | `PeerPresence` | `updated_at` | Any role. To connect to the peer, the grant must also be live now |
 | `CommitAttestation` | `created_at` | Signed by the certificate's key. `created_at` lies within the certificate's validity. In place of rule 2: `created_at - RECORD_TIME_SKEW_SECONDS <= stored_at <= expires_at + RECORD_TIME_SKEW_SECONDS`, because an attestation may wait in the offline journal |
 
-Four objects are not judged by storage time. `SpaceAccess` is signed by the root key and ordered by its `replaces` list. `SpaceManifest` is signed by the root key and does not expire. `SealedCredentials` is signed by the root key and checked against the present. `GitRefLock` blocks other writers by its age alone (see [`02-namespace-and-vcs.md`](02-namespace-and-vcs.md#git-git-worktree-mechanics)).
+Five objects are not judged by storage time. `SpaceAccess` is signed by the root key and ordered by its `replaces` list. `SpaceFormat` is signed by the root key, and the highest number counts. `SpaceManifest` is signed by the root key and does not expire. `SealedCredentials` is signed by the root key and checked against the present. `GitRefLock` blocks other writers by its age alone (see [`02-namespace-and-vcs.md`](02-namespace-and-vcs.md#git-git-worktree-mechanics)).
 
 **Snapshots.** An object under `snapshots/` is named by its digest and gets its authority from the accepted record that names it, not from its own storage time. After the digest matches, the `SnapshotHeader` must have a valid signature, a grant that was live at `created_at`, and the same Space, slice and workspace as the naming record. Its `epoch` must not exceed the lease's `epoch`, or the `fenced_epoch` of a `QuarantineRecord`. It may be lower, because attaching or releasing a workspace raises the epoch and keeps the snapshot. The empty-workspace digest names no object and needs no header. The access record is applied to the record that names the snapshot, not to the header. `kleya space recover` can also take a snapshot from a lease mark or find one without a record. If the access record ends the grant in the header of such a snapshot, the store must have received the snapshot itself by `revoked_at`. The mark's `epoch` counts in any case.
 
@@ -321,6 +322,37 @@ A host with an unlimited grant publishes the [shared slices](02-namespace-and-vc
 **Changes of names in `shared/`** replace the `coord` root in the same way, but one call at a time and without a merge, as described in [Coordination in `shared/`](02-namespace-and-vcs.md#coordination-in-shared). A pass gives way to them: it holds the turn to replace the root only while it does so. If a call has changed `shared/` since the pass has read it, the pass begins again, and the second time it keeps the turn.
 
 **Failure.** A pass that fails is repeated after the waits of a failed [flush](#flush). `unmount` publishes before it releases workspaces, and fails if that does. The [teardown](05-loopback-nfs-and-recovery.md#teardown-and-grant-expiry) at the end of a grant publishes as well if there is time.
+
+### Format of the shared data
+
+`format.signed` holds one `SpaceFormat`: the highest format that a host with access to the Space may store. Without it, that is format 1. It is signed by the root key and, like `access.signed`, not sealed, so that a host can read it whatever keys it has. The number only goes up. A `kleya-spaced` reads the data of every format up to its own `SPACE_FORMAT`. It is **outdated** for a Space with a higher one.
+
+**Raising it.** A `kleya-spaced` can store nothing without a grant, and needs a new one after each start. So `kleya` raises the record before it hands out a grant, and the record is there before the first object of a new format is. `EnrollInfo` has the `format` of the daemon, and one that does not send it is from before format 2.
+
+| Format of the daemon | What `kleya` does before it signs the grant |
+|---|---|
+| Higher than the record, and not higher than that of this `kleya` | Raises the record to it |
+| Not higher than the record | Leaves the record. If the daemon is outdated, the grant is signed all the same, because edits wait there, and stderr says what [`status`](06-ipc-and-daemon.md#kleya-space-command-mapping) says |
+| Higher than that of this `kleya` | Signs no grant and exits `2`: this `kleya` has to be updated first. Otherwise a Node could name any number and stop all other hosts |
+| None, and the Space has a record | Signs no grant and exits `2`, with the command that updates that daemon. It would not notice that it is outdated |
+
+The same is done for `kleya` itself before a worker command that stores signed records, which are `recover` with a repair, `revoke` and `rotate-keys`. The worker reads the record and writes it with `If-Match` or `If-None-Match: "*"`, reads it back as [every other](#authority-of-stored-records), and after a `412` begins again. If that fails, the command ends with `Io` (74), and nothing was signed.
+
+In an [empty prefix](#s3-prefix-layout) the worker stores nothing and answers with format 1, because the settings may name a wrong place. The attach then [refuses a Space of which nothing is there](06-ipc-and-daemon.md#kleya-space-command-mapping). If it succeeds, because the host still has the Space, `kleya` raises the record right after it.
+
+**Reading it.** Data first, then the format. Whoever has read what another host has stored reads this record afterwards, and only then uses the data:
+
+- Each pass over the shared slices reads the roots and lists what else it needs, then reads this record, with `If-None-Match`, so an unchanged one costs one small request. After a `412` for a root both are read again. A call in `shared/` that replaces the `coord` root does the same if the root is not the one of the last pass.
+- An attach of a workspace that this host does not hold, a takeover and the restore of a quarantine read it after the lease or the record.
+- Whoever meets a record or snapshot that is missing, cannot be read or does not verify reads it before anything is repaired, replaced or deleted for that reason. This holds for a root, for a claim that would be written over, and for `gc` and `recover`. If the Space has a higher format, the object is newer and not damaged.
+
+A host without a mount and one with a local copy follow the same rules.
+
+**Why that is enough.** The record is stored before the first object of the new format. A host that has read such an object therefore finds the record. One that has read the state before it, and writes afterwards, writes with a condition: its `PUT` of a root fails with `412`, or it was first, and the newer host merges with data of a format that it knows. Operation heads have no condition. One that an outdated host was writing at that moment is one more head, which `jj` merges.
+
+**A record that is lost or put back.** A host keeps its copy at `<state_dir>/<space>/format.signed`, beside that of `access.signed` and by the same rules. If the store has a lower one, none, or one that does not verify, the host goes by its copy and stores that again. A host without a copy takes a record that does not verify for none, and logs a warning.
+
+**Worker commands.** `gc`, `recover`, `revoke` and `rotate-keys` of an outdated `kleya` store and delete nothing and exit `2`, because `kleya` cannot tell what newer data refers to. `recover` without a repair and `members` say on stderr that what they report as unreadable may be newer.
 
 ### Garbage collection
 

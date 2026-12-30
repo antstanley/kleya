@@ -767,7 +767,8 @@ async fn attach_space(
             continue;
         }
         let enrolled = enrolled?;
-        formats::prepare_grant(owner, &enrolled, host.binding(), cancel).await?;
+        let asked = formats::prepare_grant(owner, &enrolled, host.binding(), cancel);
+        let raised_later = asked.await?;
         let (grant, request) = build_attach_grant_request(owner, &current, enrolled, options)?;
         if current.state.revocations().names(&grant.member) && !has_warned {
             let member = &grant.member;
@@ -797,6 +798,9 @@ async fn attach_space(
         );
         if !refused {
             expect_space_ok(name.as_str(), workspace, reply)?;
+            if raised_later.is_some() {
+                owner.raise_format(raised_later, cancel).await?;
+            }
             return Ok((grant, current.state));
         }
         let now = owner.current(cancel).await?;

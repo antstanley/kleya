@@ -12,6 +12,7 @@ mod copied;
 mod divided;
 mod earlier;
 mod following;
+mod formats;
 mod ignored;
 mod jj_files;
 mod jj_setting;
@@ -37,7 +38,8 @@ use space_core::{
     crypto::{sign_space_grant, AttachSubkeys, HybridSigningKeyPair},
     fakes::{FakeClock, InMemoryObjectStore},
     limits::{
-        CONTRIBUTED_OBJECT_MEMORY_BYTES, GC_GRANT_TTL_SECONDS, GC_RETENTION_SECONDS, IPC_VERSION_V1,
+        CONTRIBUTED_OBJECT_MEMORY_BYTES, GC_GRANT_TTL_SECONDS, GC_RETENTION_SECONDS,
+        IPC_VERSION_V1, SPACE_FORMAT,
     },
     model::{
         worker::{WorkerLockAuthority, WorkerRequest, WorkerResponse},
@@ -77,6 +79,8 @@ struct Lab {
     store: Arc<dyn ObjectStore>,
     /// How long the mounts of its hosts may last.
     limit: Duration,
+    /// Newest format of the shared data that the daemons know which start from now on.
+    format: u32,
 }
 
 /// A host with a mounted Space.
@@ -107,6 +111,7 @@ impl Lab {
             clock,
             store: Arc::new(store),
             limit: 4 * STEP_LIMIT,
+            format: SPACE_FORMAT,
         }
     }
 
@@ -164,6 +169,7 @@ impl Lab {
         options.home_dir = Some(node.tmp.path().join("home"));
         options.config_home.clone_from(&options.home_dir);
         options.follows_contributions = follows;
+        options.space_format = self.format;
         options.heartbeats_on_request = !follows;
         run::start(options, CancellationToken::new()).unwrap()
     }

@@ -12,7 +12,7 @@ use kleya_core::{
 };
 use node_core::health::NodeHealth;
 use serde::Serialize;
-use space_core::model::WorkspaceDurability;
+use space_core::model::{SharedPublicationState, WorkspaceDurability};
 
 const MINUTE: u64 = 60;
 const HOUR: u64 = 60 * MINUTE;
@@ -101,15 +101,24 @@ fn access(space: &SpaceReport, now: u64) -> String {
     }
 }
 
-/// The workspaces that the host holds, and which have edits that are not stored.
+/// The workspaces that the host holds, and which have edits that are not stored. After them,
+/// whether the host is outdated for the shared data.
 fn workspaces(space: &SpaceReport) -> String {
-    let durability = space.durability.as_ref();
-    let held = durability.map_or(&[][..], |durability| &durability.workspaces);
-    if held.is_empty() {
+    let Some(durability) = &space.durability else {
+        return NOT_KNOWN.to_owned();
+    };
+    let held: Vec<String> = durability.workspaces.iter().map(workspace).collect();
+    let mut parts = Vec::new();
+    if !held.is_empty() {
+        parts.push(list_names(&held, STATUS_WORKSPACES_SHOWN));
+    }
+    if durability.shared.state == SharedPublicationState::Outdated {
+        parts.push(format!("shared data {}", durability.shared.state));
+    }
+    if parts.is_empty() {
         return NOT_KNOWN.to_owned();
     }
-    let held: Vec<String> = held.iter().map(workspace).collect();
-    list_names(&held, STATUS_WORKSPACES_SHOWN)
+    parts.join(", ")
 }
 
 fn workspace(held: &WorkspaceDurability) -> String {
@@ -214,5 +223,15 @@ mod tests {
             workspaces(&space),
             "api pending 3 files, one flushing 1 file, web clean"
         );
+        let durability = space.durability.as_mut().unwrap();
+        durability.shared.state = SharedPublicationState::Outdated;
+        assert_eq!(
+            workspaces(&space),
+            "api pending 3 files, one flushing 1 file, web clean, shared data outdated"
+        );
+        space.durability.as_mut().unwrap().workspaces.clear();
+        assert_eq!(workspaces(&space), "shared data outdated");
+        space.durability = Some(DurabilityStatus::default());
+        assert_eq!(workspaces(&space), "-");
     }
 }
