@@ -1,7 +1,7 @@
 //! Writing back what programs have written, and telling who asked for it what was refused.
 //!
-//! The system says only that something was refused, and says it once. The server knows the files, so
-//! they make a command fail, as "Refused writes" in `05-loopback-nfs-and-recovery.md` specifies.
+//! The system says only that something was refused, and says it once. The server knows the files,
+//! so they make a command fail, as "Refused writes" in `05-loopback-nfs-and-recovery.md` specifies.
 
 use super::teardown::UNMOUNT_LIMIT;
 use super::SpaceDaemon;

@@ -570,30 +570,35 @@ async fn run_space_ws(
             flush_workspace(&parse_space_name(&name)?, &parse_ws_name(&ws)?, cancel).await
         }
         SpaceWsCommand::Release { name, ws } => {
-            let space_name = parse_space_name(&name)?;
-            let ws_name = parse_ws_name(&ws)?;
-            let request = SpaceIpcRequest::WsRelease {
-                ipc_version: IPC_VERSION_V1,
-                workspace: ws_name.clone(),
-            };
-            let answer = send_local_space_ipc(space_name.as_str(), &request);
-            let goes_on =
-                format!("workspace '{ws_name}' of space '{space_name}' is still being released");
-            let resp = unless_interrupted(answer, goes_on, cancel).await?;
-            expect_space_ok(space_name.as_str(), Some(ws_name.as_str()), resp)?;
-            output::line(format_args!(
-                "released workspace '{ws_name}' in space '{space_name}'"
-            ))?;
-            if let Some(status) = status::after_command(&space_name, cancel).await {
-                status::warn_of_local_commits(&space_name, &ws_name, &status);
-                refused::hint_others(&space_name, &ws_name, &status);
-            }
-            Ok(0)
+            release_workspace(&parse_space_name(&name)?, &parse_ws_name(&ws)?, cancel).await
         }
         SpaceWsCommand::List { name, json } => {
             list_workspaces(&parse_space_name(&name)?, json, cancel).await
         }
     }
+}
+
+async fn release_workspace(
+    space_name: &SpaceName,
+    ws_name: &WorkspaceName,
+    cancel: &CancellationToken,
+) -> Result<i32> {
+    let request = SpaceIpcRequest::WsRelease {
+        ipc_version: IPC_VERSION_V1,
+        workspace: ws_name.clone(),
+    };
+    let answer = send_local_space_ipc(space_name.as_str(), &request);
+    let goes_on = format!("workspace '{ws_name}' of space '{space_name}' is still being released");
+    let resp = unless_interrupted(answer, goes_on, cancel).await?;
+    expect_space_ok(space_name.as_str(), Some(ws_name.as_str()), resp)?;
+    output::line(format_args!(
+        "released workspace '{ws_name}' in space '{space_name}'"
+    ))?;
+    if let Some(status) = status::after_command(space_name, cancel).await {
+        status::warn_of_local_commits(space_name, ws_name, &status);
+        refused::hint_others(space_name, ws_name, &status);
+    }
+    Ok(0)
 }
 
 async fn list_workspaces(

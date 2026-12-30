@@ -124,8 +124,8 @@ impl RefusedFiles {
         }
     }
 
-    /// The system has said that something was refused. Returns whether the server has refused a write
-    /// since it last said so.
+    /// The system has said that something was refused. Returns whether the server has refused a
+    /// write since it last said so.
     #[must_use]
     pub fn take_refused(&self) -> bool {
         std::mem::take(&mut self.lock().has_refused)
