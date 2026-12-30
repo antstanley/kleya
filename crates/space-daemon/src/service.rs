@@ -978,6 +978,7 @@ impl SpaceDaemon {
             // The grant has ended, or was never here.
             SpaceState::Suspended(_) | SpaceState::Detached => (None, None),
         };
+        let refused = state.space.refused_writes();
         let manifest_missing =
             matches!(&state.space, SpaceState::Attached(space) if space.manifest_missing);
         Ok(SpaceIpcResponse::Status {
@@ -993,6 +994,8 @@ impl SpaceDaemon {
             grant,
             stuck_mount: self.stuck_mount(),
             lost_writes: self.noted_lost_writes().clone(),
+            refused_writes: refused.writes,
+            refused_writes_left_out: refused.left_out,
             copy: copy.map(Box::new).or_else(|| self.left_copy_status()),
             store_dir: Some(self.shown_place()),
             quarantines,
@@ -1025,6 +1028,8 @@ impl SpaceDaemon {
             grant: None,
             stuck_mount: self.stuck_mount(),
             lost_writes: self.noted_lost_writes().clone(),
+            refused_writes: Vec::new(),
+            refused_writes_left_out: 0,
             copy: self.left_copy_status(),
             store_dir: Some(self.shown_place()),
             quarantines: None,

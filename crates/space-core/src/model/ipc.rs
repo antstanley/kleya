@@ -23,6 +23,7 @@ use crate::{
             UnrestoredQuarantines,
         },
         records::{HybridSigningPublicKey, SealedCredentials, SpaceConfig, SpaceGrant},
+        refused_writes::{RefusedWrite, RefusedWrites},
     },
 };
 use kleya_core::limits::STORE_PATH_BYTES_MAX;
@@ -528,6 +529,13 @@ pub enum SpaceIpcResponse {
         /// What programs have written before the end of a grant, and could not be stored.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lost_writes: Option<String>,
+        /// Files that may lack something that a program has written to them, the latest first.
+        /// Absent if there are none, because an older `kleya` does not know it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        refused_writes: Vec<RefusedWrite>,
+        /// Number of such files that are not listed.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        refused_writes_left_out: u64,
         /// The local copy, if this host has the Space as one or has files of one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         copy: Option<Box<LocalCopyStatus>>,
@@ -594,6 +602,13 @@ pub enum SpaceIpcResponse {
         /// What programs have written before the end of a grant, and could not be stored.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lost_writes: Option<String>,
+        /// Files that may lack something that a program has written to them, the latest first.
+        /// Absent if there are none, because an older `kleya` does not know it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        refused_writes: Vec<RefusedWrite>,
+        /// Number of such files that are not listed.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        refused_writes_left_out: u64,
         /// Directory of the Space in which host files are left that could not be deleted.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host_files_left: Option<String>,
@@ -692,6 +707,12 @@ pub enum SpaceIpcResponse {
         /// Non-secret human-readable reason.
         reason: String,
     },
+}
+
+/// How `serde` asks whether a count is left out.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero(count: &u64) -> bool {
+    *count == 0
 }
 
 impl SpaceIpcResponse {
@@ -797,9 +818,20 @@ impl SpaceIpcResponse {
 
     /// The same for an answer that says what this host has.
     fn validate_state(&self) -> Result<()> {
-        let (Self::Status { durability, .. } | Self::Unmounted { durability, .. }) = self else {
+        let (Self::Status {
+            durability,
+            refused_writes,
+            ..
+        }
+        | Self::Unmounted {
+            durability,
+            refused_writes,
+            ..
+        }) = self
+        else {
             return Ok(());
         };
+        RefusedWrites::validate(refused_writes)?;
         let durability = durability.as_ref();
         durability.map_or(Ok(()), DurabilityStatus::validate)?;
         match self {

@@ -11,7 +11,10 @@ use crate::{
 };
 use space_core::{
     crypto::s3_keys,
-    model::{Blake3Digest, DurabilityStatus, SpaceIpcResponse, WorkspaceFlushState, WorkspaceName},
+    model::{
+        Blake3Digest, DurabilityStatus, RefusedWrites, SpaceIpcResponse, WorkspaceFlushState,
+        WorkspaceName,
+    },
     Result, SpaceError,
 };
 use space_nfs::{
@@ -61,6 +64,14 @@ struct LastWrites {
     lost: Option<String>,
     /// The local copy, whose last passes come next.
     copy: Option<Arc<LocalCopy>>,
+}
+
+/// What the user has to know of a Space that has ended here.
+struct Ended {
+    /// What exists on this host only, if this daemon can tell.
+    durability: Option<DurabilityStatus>,
+    /// Files that lack a write that the server has refused.
+    refused: RefusedWrites,
 }
 
 /// Server of a mount that had to be forced.
@@ -274,6 +285,7 @@ impl SpaceDaemon {
             settled: settled.into_iter().collect(),
             copy,
             writes_until: Instant::now() + self.options.last_write_back_timeout,
+            refused: RefusedWrites::default(),
         }));
     }
 
@@ -312,6 +324,7 @@ impl SpaceDaemon {
             warn!(path = %copy.path().display(), %why, "files of the local copy stay");
         }
         if let Some(vfs) = suspended.vfs.take() {
+            suspended.refused = vfs.refused_writes();
             // Programs may have written since the grant ended.
             let local = &suspended.local;
             let is_settled =
@@ -359,13 +372,15 @@ impl SpaceDaemon {
 
     pub(super) async fn handle_unmount(&self, teardown: Teardown) -> Result<SpaceIpcResponse> {
         let since = std::time::Instant::now();
-        let durability = self.tear_down(teardown, false).await?;
+        let ended = self.tear_down(teardown, false).await?;
         let host_files_left = self.delete_after_unmount(since).await;
         Ok(SpaceIpcResponse::Unmounted {
             store_retained: self.store_dir.has_store(),
-            durability,
+            durability: ended.durability,
             stuck_mount: self.stuck_mount(),
             lost_writes: self.noted_lost_writes().clone(),
+            refused_writes: ended.refused.writes,
+            refused_writes_left_out: ended.refused.left_out,
             host_files_left,
         })
     }
@@ -382,15 +397,11 @@ impl SpaceDaemon {
         self.tear_down(teardown, true).await.map(drop)
     }
 
-    /// End the Space on this host. Returns what then exists here only, if this daemon can tell.
+    /// End the Space on this host. Returns what the user has to know of it.
     ///
     /// While workspaces are flushed, the state is not locked. The grant may end meanwhile. If the
     /// daemon is `exiting`, it ends the Space even if files of a local copy are left.
-    async fn tear_down(
-        &self,
-        teardown: Teardown,
-        exiting: bool,
-    ) -> Result<Option<DurabilityStatus>> {
+    async fn tear_down(&self, teardown: Teardown, exiting: bool) -> Result<Ended> {
         let _alone = self.teardown.lock().await;
         let goes_on = teardown.force || teardown.discard;
         self.store_before_unmount(teardown).await?;
@@ -470,7 +481,7 @@ impl SpaceDaemon {
         state: &mut DaemonState,
         teardown: Teardown,
         revoked: Option<RevokedServer>,
-    ) -> Result<Option<DurabilityStatus>> {
+    ) -> Result<Ended> {
         let durability = match &mut state.space {
             SpaceState::Detached => {
                 self.leave_store(teardown).await?;
@@ -481,11 +492,16 @@ impl SpaceDaemon {
             }
             SpaceState::Suspended(suspended) => self.close_suspended(suspended, teardown).await?,
         };
+        // Also what was refused during the unmount.
+        let refused = state.space.refused_writes();
         self.forget_shared_keys();
         self.mesh.unregister().await;
         state.space = SpaceState::Detached;
         state.ended = true;
-        Ok(durability.map(|durability| durability.status))
+        Ok(Ended {
+            durability: durability.map(|durability| durability.status),
+            refused,
+        })
     }
 
     /// End without having had a key for the local store that an earlier run may have left.

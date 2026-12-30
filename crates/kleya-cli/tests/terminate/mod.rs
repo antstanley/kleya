@@ -56,6 +56,8 @@ fn unmounted(store_retained: bool, durability: Option<DurabilityStatus>) -> Spac
         durability,
         stuck_mount: None,
         lost_writes: None,
+        refused_writes: Vec::new(),
+        refused_writes_left_out: 0,
         host_files_left: None,
     }
 }
@@ -772,6 +774,8 @@ async fn writes_that_were_lost_when_a_grant_ended_are_named() {
         durability: Some(DurabilityStatus::default()),
         stuck_mount: None,
         lost_writes: Some("not all was stored when the grant ended".into()),
+        refused_writes: Vec::new(),
+        refused_writes_left_out: 0,
         host_files_left: None,
     };
     let lab = Lab::new(&[("docs", &[Reply::Space(Box::new(answer))])]);

@@ -44,6 +44,7 @@ struct LateWrite {
 #[derive(Debug, Clone)]
 struct DirtyPages {
     file: Vec<u8>,
+    offset: u64,
     content: Vec<u8>,
 }
 
@@ -131,16 +132,41 @@ impl FakeMounts {
         std::mem::take(&mut self.host().answers)
     }
 
-    async fn send_pages(&self) {
+    /// Send what programs have written to open files. Linux then says whether some of it was
+    /// refused, and macOS never does.
+    async fn send_pages(&self) -> WrittenBack {
         let pages = std::mem::take(&mut self.host().pages);
         if pages.is_empty() {
-            return;
+            return WrittenBack::Stored;
         }
+        let mut is_refused = false;
         let (mut client, _) = self.client().await;
         for page in pages {
-            let (stat, _) = client.write_file(&page.file, 0, &page.content).await;
+            let sent = client.write_file(&page.file, page.offset, &page.content);
+            let (stat, _) = sent.await;
+            is_refused |= stat != 0;
             self.host().answers.push(stat);
         }
+        if is_refused && cfg!(target_os = "linux") {
+            WrittenBack::PartlyRefused
+        } else {
+            WrittenBack::Stored
+        }
+    }
+
+    /// Let a program write to the file at `path`, from the root of the Space, whose pages stay in
+    /// the kernel's cache.
+    pub async fn write_open(&self, path: &str, offset: u64, content: &[u8]) {
+        let (mut client, mut file) = self.client().await;
+        for name in path.split('/') {
+            file = client.lookup(&file, name).await.1.unwrap();
+        }
+        let content = content.to_vec();
+        self.host().pages.push(DirtyPages {
+            file,
+            offset,
+            content,
+        });
     }
 
     /// Do the late writes that are due. A program has their files open since before.
@@ -153,13 +179,8 @@ impl FakeMounts {
         self.host().late = later;
         let due: Vec<LateWrite> = due;
         for write in due {
-            let (mut client, root) = self.client().await;
-            let mut file = client.lookup(&root, "ws").await.1.unwrap();
-            for name in write.path.split('/') {
-                file = client.lookup(&file, name).await.1.unwrap();
-            }
-            let content = write.content;
-            self.host().pages.push(DirtyPages { file, content });
+            let path = format!("ws/{}", write.path);
+            self.write_open(&path, 0, &write.content).await;
         }
     }
 
@@ -263,13 +284,13 @@ impl OsMounts for FakeMounts {
     async fn write_back(&self, _mountpoint: &Path) -> Result<WrittenBack> {
         self.host().log.push("write back");
         let _begun = self.writing_back.lock().await;
-        self.send_pages().await;
+        let sent = self.send_pages().await;
         self.write_to_open_files().await;
         let dirty = std::mem::take(&mut self.host().dirty);
         let written = if self.refuse_pages.load(Ordering::SeqCst) {
             WrittenBack::PartlyRefused
         } else {
-            WrittenBack::Stored
+            sent
         };
         if dirty.is_empty() {
             return Ok(written);

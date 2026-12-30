@@ -61,6 +61,8 @@ fn status(store_retained: bool, durability: Option<DurabilityStatus>) -> SpaceIp
         grant: None,
         stuck_mount: None,
         lost_writes: None,
+        refused_writes: Vec::new(),
+        refused_writes_left_out: 0,
         copy: None,
         store_dir: None,
         quarantines: None,
@@ -74,6 +76,8 @@ fn unmounted(store_retained: bool, durability: Option<DurabilityStatus>) -> Spac
         durability,
         stuck_mount: None,
         lost_writes: None,
+        refused_writes: Vec::new(),
+        refused_writes_left_out: 0,
         host_files_left: None,
     }
 }

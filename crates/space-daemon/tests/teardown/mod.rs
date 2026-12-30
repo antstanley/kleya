@@ -402,6 +402,8 @@ async fn an_expired_grant_unmounts_the_space_and_keeps_only_encrypted_edits() {
         }),
         stuck_mount: None,
         lost_writes: None,
+        refused_writes: Vec::new(),
+        refused_writes_left_out: 0,
         host_files_left: None,
     };
     assert_eq!(unmount(&daemon, false, true).await, kept);

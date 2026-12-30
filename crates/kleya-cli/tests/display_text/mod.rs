@@ -470,6 +470,8 @@ async fn what_a_space_reports_is_escaped_and_exact_in_json() {
         grant: None,
         stuck_mount: None,
         lost_writes: None,
+        refused_writes: Vec::new(),
+        refused_writes_left_out: 0,
         copy: None,
         store_dir: None,
         quarantines: None,

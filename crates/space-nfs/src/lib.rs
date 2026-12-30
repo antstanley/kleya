@@ -25,6 +25,7 @@ pub mod names;
 pub mod peer;
 pub mod proto;
 mod readahead;
+mod refused;
 mod reserve;
 pub mod rpc;
 pub mod server;
@@ -52,12 +53,13 @@ pub use mount::{
     unmount_space, MountRequest, OwnMount, StuckMount,
 };
 pub use names::{CheckedCall, Decided, NameAt, NameCall, NamePaths, NameReply, NameStore};
+pub use refused::{Answered, RefusedFiles};
 pub use server::{NfsServer, NfsServerHandle};
 pub use storage::{DiskTree, EncryptedLocalStore, OnDisk, Room, StoreTx, SyncStats};
 pub use tasks::beside_tasks;
 pub use vfs::{
     Capture, Carrier, DiskContent, DiskFile, EditTimes, FlushedFile, HeldFile, Kept, NewFile,
     NewObject, OnDiskAs, Reclaimed, RemoteFile, Returned, SharedChange, SpaceVfs, Staged,
-    StoredFile, TakeOver, TakenOver, UnflushedContent, WrittenFile, QUARANTINE_PATH,
+    StoredFile, TakeOver, TakenOver, UnflushedContent, Unreported, WrittenFile, QUARANTINE_PATH,
 };
 pub use volume::{is_out_of_space, measure_volume, VolumeSpace};

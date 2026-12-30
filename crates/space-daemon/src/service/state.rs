@@ -21,8 +21,8 @@ use space_core::{
     crypto::{verify_space_grant, AttachSubkeys},
     leases::WorkspaceLeaseManager,
     model::{
-        Blake3Digest, CommitSigningCert, IrohEndpointId, KeyId, LeaseMode, SpaceConfig, SpaceGrant,
-        SpaceName, StoreCopyWindow, VcsMode, WorkspaceName,
+        Blake3Digest, CommitSigningCert, IrohEndpointId, KeyId, LeaseMode, RefusedWrites,
+        SpaceConfig, SpaceGrant, SpaceName, StoreCopyWindow, VcsMode, WorkspaceName,
     },
     ports::ObjectStore,
     slices::SpaceIgnore,
@@ -67,6 +67,18 @@ impl SpaceState {
             Self::Attached(space) => space.copy.as_ref(),
             Self::Suspended(space) => space.copy.as_ref(),
             Self::Detached => None,
+        }
+    }
+
+    /// Files that lack a write that the server has refused.
+    pub(super) fn refused_writes(&self) -> RefusedWrites {
+        match self {
+            Self::Attached(space) => space.vfs.refused_writes(),
+            Self::Suspended(space) => match &space.vfs {
+                Some(vfs) => vfs.refused_writes(),
+                None => space.refused.clone(),
+            },
+            Self::Detached => RefusedWrites::default(),
         }
     }
 }
@@ -196,6 +208,8 @@ pub(super) struct SuspendedSpace {
     pub(super) settled: BTreeSet<WorkspaceName>,
     /// Until when the kernel may send what programs have written.
     pub(super) writes_until: Instant,
+    /// Files that lacked a refused write when the store was locked.
+    pub(super) refused: RefusedWrites,
 }
 
 impl SuspendedSpace {

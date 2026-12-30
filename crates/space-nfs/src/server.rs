@@ -413,6 +413,10 @@ async fn handle_authorized_nfs(
     };
     // This is no wait that `run` may give up, because the change has been made.
     let kept = promise.after(touched).keep(vfs.store()).await;
+    if kept.is_err() && matches!(call.proc_num, nfs_proc::WRITE | nfs_proc::COMMIT) {
+        // The file has the data, or the store takes no change any more, which is said elsewhere.
+        vfs.refused_files().note_harmless();
+    }
     kept.map_or_else(refused, |()| reply)
 }
 

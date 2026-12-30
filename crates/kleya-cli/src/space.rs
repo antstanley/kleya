@@ -39,7 +39,7 @@ use space_core::{
     model::{
         worker::{WorkerLockAuthority, WorkerRequest, WorkerResponse},
         AuthorIdentity, Blake3Digest, GrantRole, IrohEndpointId as SpaceEndpointId, KeyEnvelope,
-        KeyStoreKind, LeaseMode, MountSupport, SiteLabel, SpaceConfig, SpaceGrant,
+        KeyStoreKind, LeaseMode, MountSupport, RefusedWrites, SiteLabel, SpaceConfig, SpaceGrant,
         SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, SpaceName, WorkspaceName,
     },
 };
@@ -79,6 +79,7 @@ mod owner;
 mod place;
 mod quarantine;
 mod recover;
+mod refused;
 mod sign_commit;
 mod silence;
 mod start;
@@ -1122,7 +1123,7 @@ pub(crate) async fn unmount_remote_space(
     };
     let unconfirmed = |reason: String, reachable| RemoteUnmount::Unconfirmed { reason, reachable };
     Some(match answer {
-        Ok(Ok(answer)) => read_unmount_answer(answer),
+        Ok(Ok(answer)) => read_unmount_answer(space, answer),
         // An answer that breaks the protocol is one. The next request may be understood.
         Ok(Err(err)) => unconfirmed(err.to_string(), is_invalid_reply(&err)),
         Err(_) => unconfirmed(format!("no answer within {} s", limit.as_secs()), true),
@@ -1191,7 +1192,7 @@ fn read_node_answer(frame: CoreFrame) -> NodeAnswer {
 }
 
 /// Only `unmounted` from the Space, without unflushed edits, confirms anything.
-fn read_unmount_answer(answer: NodeAnswer) -> RemoteUnmount {
+fn read_unmount_answer(space: &SpaceName, answer: NodeAnswer) -> RemoteUnmount {
     let reason = match answer {
         NodeAnswer::Space(answer) => match *answer {
             SpaceIpcResponse::Unmounted {
@@ -1199,9 +1200,19 @@ fn read_unmount_answer(answer: NodeAnswer) -> RemoteUnmount {
                 durability,
                 stuck_mount: _,
                 lost_writes,
+                refused_writes,
+                refused_writes_left_out,
                 host_files_left,
             } => {
-                unmount::hint_each([lost_writes, host_files::left_note(host_files_left)]);
+                let refused = RefusedWrites {
+                    writes: refused_writes,
+                    left_out: refused_writes_left_out,
+                };
+                unmount::hint_each([
+                    lost_writes,
+                    refused::note(space.as_str(), &refused),
+                    host_files::left_note(host_files_left),
+                ]);
                 match unmount::Kept::new(store_retained, durability) {
                     None => return RemoteUnmount::Confirmed { left: None },
                     Some(kept) if kept.has_every_edit_stored() => {
@@ -1781,12 +1792,18 @@ mod tests {
         DurabilityStatus, UnpublishedArea, WorkspaceDurability, WorkspaceFlushState,
     };
 
+    fn demo() -> SpaceName {
+        SpaceName::new("demo").unwrap()
+    }
+
     fn unmounted(store_retained: bool, status: Option<DurabilityStatus>) -> SpaceIpcResponse {
         SpaceIpcResponse::Unmounted {
             store_retained,
             durability: status,
             stuck_mount: None,
             lost_writes: None,
+            refused_writes: Vec::new(),
+            refused_writes_left_out: 0,
             host_files_left: None,
         }
     }
@@ -1809,7 +1826,7 @@ mod tests {
 
     #[test]
     fn an_unmount_is_confirmed_only_if_every_edit_is_stored() {
-        let read = |answer| read_unmount_answer(NodeAnswer::Space(Box::new(answer)));
+        let read = |answer| read_unmount_answer(&demo(), NodeAnswer::Space(Box::new(answer)));
         let all = read(unmounted(false, Some(DurabilityStatus::default())));
         assert_eq!(all, RemoteUnmount::Confirmed { left: None });
 
@@ -1870,7 +1887,7 @@ mod tests {
             reason: reason.into(),
             reachable: true,
         };
-        let read_unmount_reply = |frame| read_unmount_answer(read_node_answer(frame));
+        let read_unmount_reply = |frame| read_unmount_answer(&demo(), read_node_answer(frame));
         let missing = read_unmount_reply(refused(CoreErrorCode::NotFound));
         assert_eq!(missing, RemoteUnmount::NotAttached);
         // An object that the flush did not find is no sign that the Space is not attached.
