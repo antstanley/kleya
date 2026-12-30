@@ -6,16 +6,17 @@
 
 #[cfg(target_os = "linux")]
 mod attributes;
-mod checkouts;
 mod conflicts;
 #[cfg(target_os = "linux")]
 mod copied;
 mod divided;
 mod earlier;
 mod following;
+mod ignored;
 mod jj_files;
 mod jj_setting;
 pub(super) mod killed;
+mod marks;
 mod moves;
 mod narrow;
 mod parts;

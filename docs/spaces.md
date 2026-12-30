@@ -210,7 +210,7 @@ macOS keeps extended attributes, such as Finder tags, in files named `._<name>`,
 - If it has the format of these files (AppleDouble), as in some archives from a Mac, it is never stored in the bucket, and `kleya space status` does not say so.
 - Several hosts can each create the same `._<name>` in `shared/` exclusively, so it does not work as a lock.
 
-**Git and `jj` do not add these files**, because `repo/.git/info/exclude` of a new Space repository names them. If you replace that file with your own, add the line `._*`. `git add -f` adds them all the same. In `repo/`, and in each `.git` and `.jj` in a workspace, `ls` does not show them, and you can remove a directory that has nothing else. In a bare repository of your own in a workspace, `git fsck` complains about them.
+**Git and `jj` do not add these files**, because `repo/.git/info/exclude` of a new Space repository names them. If you replace that file with your own, add the line `._*`. What you add there counts for Git and `jj` in every workspace on this host. `git add -f` adds the files all the same. If a commit of an earlier version has some, [take them out](troubleshooting.md#files-_name-are-in-a-commit). In `repo/`, and in each `.git` and `.jj` in a workspace, `ls` does not show them, and you can remove a directory that has nothing else. In a bare repository of your own in a workspace, `git fsck` complains about them.
 
 **If a command fails because of them:**
 
@@ -397,6 +397,7 @@ If the main branch of your project has another name, such as `master`, use that 
 - **Commits of deleted branches stay visible** in `jj log`. Remove those that you no longer need with `jj abandon`.
 - **If `jj` says that the working copy is stale**, another host has rewritten a commit that your work is built on. Run `jj workspace update-stale`. Your edits stay. Until the other host's operations arrive, both versions of the commit can show as divergent.
 - **If you set the value to `true` yourself** in a repository, with `jj config set --repo`, Kleya leaves it, and `jj` can remove files again. A `true` in your own `config.toml` has no effect in a Space.
+- **`jj util gc` cleans up on one host only.** Other hosts keep the commits, because their workspaces can need them. To free space on another host, run it there too. What it has cleaned up can come back when another host has used `jj` meanwhile, because the new operations may need it.
 - **Setting up a new repository:** the setting is there after the next flush, usually within seconds, and always before anything of another host arrives. In a repository that you make in a subdirectory of a workspace with the Git repository of the Space, run `jj config set --repo git.abandon-unreachable-commits false` yourself.
 - **If the setting cannot be made**, `kleya space status` says [`jj may hide commits`](troubleshooting.md#jj-may-hide-commits-or-files-disappeared-after-a-jj-command).
 

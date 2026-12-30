@@ -268,7 +268,7 @@ Becomes:
 2. **`format.signed`, `outdated` and `SPACE_FORMAT` 2.** The record, `raise-format` and the four cases before a grant, the check wherever data of others is used, and both rows of `kleya status`. The test on field names and the rule for reviews.
 3. **`revision` and `format` in the presence**, and `members`. In the same release as pull request 2, because an older `kleya` cannot read the new presence, and format 2 stands for both.
 
-- Format 2 stands for everything that was merged before pull request 2 since v0.1.0-rc.9, such as [the work of other hosts at `refs/space/`](2026-12-27-jj_first_class.md), which is on `main`. Pull request 2 should be in the first release that has it, so that hosts are updated together once and not twice.
+- Format 2 stands for everything that was merged before pull request 2 since v0.1.0-rc.9, such as [the work of other hosts at `refs/space/`](merged/2026-12-27-jj_first_class.md), which is on `main`. Pull request 2 should be in the first release that has it, so that hosts are updated together once and not twice.
 - The canonical CBOR of a presence leaves out the two new fields if they are absent, so that signatures of older hosts still verify.
 - A host of an earlier version ignores a presence with the new fields. It then does not dial that host and reads from the bucket. An earlier `kleya` cannot read an `EnrollInfo` with `format`, or the state `outdated`, shows a member with a new presence as `unreadable`, and refuses to change the keys. So the machine with the root key is updated first. The changelog says all of this.
 - `SPACE_FORMAT` is in `limits.rs` of `space-core`, with a table in its comment: the number, the change that raised it, and what an older host would do.
@@ -294,7 +294,7 @@ Becomes:
 2. Fold the Type changes into the schema of the spaces.
 3. Set the status here to `Merged`, add the date, move this file to `merged/`, adjust its links, and move its entry in `.specs/README.md`.
 
-- **[Make `jj` safe and complete in a Space](2026-12-27-jj_first_class.md)** changes which refs a host shares. Format 2 covers it.
+- **[Make `jj` safe and complete in a Space](merged/2026-12-27-jj_first_class.md)** changes which refs a host shares. Format 2 covers it.
 - **[See the state of all Nodes at once](2026-12-26-node_health.md)** owns `kleya status`. The problem `revision` is there already. That change spec quotes the same table and does not change the rows `revision` and `bucket`, so the order of the two does not matter.
 
 ---
@@ -318,6 +318,8 @@ Becomes:
 - *The format is never lowered.* **A Space that was used with a newer Kleya stays with it.** Going back would need a translation too.
 - *No comparison before each request.* **Only after a failure.** Most requests work between neighbouring builds, and a mounted Space must stay usable after `kleya update`.
 
+- *`kleya node update` is to update all of Kleya on a Node.* **It will also bring `kleya` and `kleya-spaced` to the new build, in a change of its own.** Today it updates `kleyad` and `kleya-noded` only, and from a Mac the binaries for a Linux Node have to be named by hand. Until then the messages here name the commands that exist.
+
 **Open questions**
 
-- *Should `kleya node update` also bring `kleya` and `kleya-spaced` of a Node to the new build?* It updates `kleyad` and `kleya-noded` only, and from a Mac the binaries for a Linux Node have to be named by hand. **Recommendation:** yes, in a change of its own. Until then the messages here name the commands that exist.
+- None.

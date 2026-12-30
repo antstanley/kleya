@@ -5,7 +5,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr)]
 
 #[cfg(target_os = "linux")]
+mod support;
+
+#[cfg(target_os = "linux")]
 mod linux_e2e {
+    use crate::support::kernel::MountGuard;
     use space_core::{
         crypto::{
             random_bytes, sign_commit_signing_cert, sign_commit_sshsig_and_attest,
@@ -19,28 +23,9 @@ mod linux_e2e {
         EncryptedLocalStore, MountRequest, NfsEndpoint, NfsServer, NfsServerHandle,
         OfflineChunkHydrator, SpaceVfs,
     };
-    use std::{
-        fs,
-        path::{Path, PathBuf},
-        process::Command,
-        sync::Arc,
-        time::Duration,
-    };
+    use std::{fs, path::Path, process::Command, sync::Arc, time::Duration};
 
     const UNMOUNT_LIMIT: Duration = Duration::from_secs(OS_UNMOUNT_TIMEOUT_SECONDS);
-
-    struct MountGuard {
-        mountpoint: PathBuf,
-    }
-
-    impl Drop for MountGuard {
-        fn drop(&mut self) {
-            let _ = Command::new("sudo")
-                .args(["-n", "umount", "-f", "-l"])
-                .arg(&self.mountpoint)
-                .status();
-        }
-    }
 
     fn can_mount_nfs() -> bool {
         let sudo_ok = Command::new("sudo")
@@ -93,10 +78,10 @@ mod linux_e2e {
             token: server.export_token(),
             mountpoint,
         };
+        let guard = MountGuard::new(mountpoint);
         mount_space(server.address(), request).await.unwrap();
         server.activate().await.unwrap();
-        let mountpoint = mountpoint.to_path_buf();
-        (server, MountGuard { mountpoint })
+        (server, guard)
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

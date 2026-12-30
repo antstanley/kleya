@@ -1,7 +1,10 @@
 //! Typed error model for `kleya-node-aws` mapped onto `node-provider/v1` error codes.
 
-use kleya_core::error::BoxError;
+use kleya_core::{error::BoxError, util::abridged};
 use node_core::ProviderErrorCode;
+
+/// Characters of a message to the operator.
+const MESSAGE_CHARS_MAX: usize = 512;
 
 /// Result alias for `kleya-node-aws`.
 pub type Result<T, E = AwsPluginError> = std::result::Result<T, E>;
@@ -128,12 +131,11 @@ impl AwsPluginError {
         let cleaned: String = raw
             .chars()
             .map(|c| if c.is_control() { ' ' } else { c })
-            .take(512)
             .collect();
         if cleaned.trim().is_empty() {
             "aws provider error".into()
         } else {
-            cleaned
+            abridged(&cleaned, MESSAGE_CHARS_MAX)
         }
     }
 }

@@ -508,7 +508,9 @@ impl Flight<'_> {
                         // Whoever waited behind this flight may have a place now.
                         self.selection.places.send_replace(());
                     }
-                    self.ask(id);
+                    if !self.rides_instead(id) {
+                        self.ask(id);
+                    }
                 }
                 Step::Locate => {
                     let search = store.map(|store| in_time(store.locate(self.digest)));
@@ -539,8 +541,31 @@ impl Flight<'_> {
         }
     }
 
+    /// Whether the request of another flight has taken the chunk along just before `id` is to be
+    /// asked for it. Then `id` is not asked. The ride would end that request together with its
+    /// flight, and leave every chunk that it was to bring as well to a request of its own.
+    fn rides_instead(&mut self, id: ChunkSourceId) -> bool {
+        let Some((source, began)) = self.intent.note_asked() else {
+            return false;
+        };
+        if self.plan.is_riding() {
+            // The ride is slow, and a read waits for the chunk.
+            return false;
+        }
+        let began = began.saturating_duration_since(self.selection.origin);
+        let now = self.selection.now();
+        let mut selector = self.selection.selector();
+        let is_riding = self
+            .plan
+            .ride_instead(now, &mut selector, id, source, began);
+        drop(selector);
+        if is_riding {
+            self.selection.places.send_replace(());
+        }
+        is_riding
+    }
+
     fn ask(&mut self, id: ChunkSourceId) {
-        self.intent.note_asked();
         let is_foreground = self.intent.is_foreground();
         let may_carry = self.selection.selector().may_carry(&id, is_foreground);
         let request = Request::new(id, may_carry.then(|| self.intent.clone()));
@@ -565,6 +590,7 @@ impl Flight<'_> {
         };
         let mut beside = lock(self.beside);
         if !beside.is_allowed || !self.selection.selector().carry(&request.source) {
+            debug!(source = %request.source, "a request may not go on for the chunks it took along");
             return;
         }
         let carrier = Carrier {

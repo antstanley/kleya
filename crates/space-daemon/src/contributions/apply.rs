@@ -44,6 +44,8 @@ const BATCH_BYTES: u64 = CONTRIBUTED_OBJECT_MEMORY_BYTES;
 /// Chunks of a large object that are asked for ahead of the one that is needed.
 const CHUNKS_AHEAD: usize = 8;
 const OBJECT_MODE: u32 = 0o444;
+/// Name of the tree without entries, which the first commit of a `jj` repository has.
+const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const FILE_MODE: u32 = 0o644;
 pub(super) const DIR_MODE: u32 = 0o755;
 pub(crate) const GIT_DIR: &str = "repo/.git";
@@ -164,6 +166,15 @@ pub(crate) fn missing_commits(name: &RefName) -> String {
     format!(
         "commits of '{name}' are missing here and in the shared data. Update kleya on a host \
          that has them, and mount the Space there: it publishes them"
+    )
+}
+
+/// Says that the shared ref `name` waits, because Git has locked it or the list of refs.
+pub(crate) fn locked_ref(name: &RefName) -> String {
+    format!(
+        "the shared '{name}' is not applied, because a Git command has locked it, and new \
+         operations of jj wait for it. If no such command is running, delete \
+         'repo/.git/{name}.lock' and 'repo/.git/packed-refs.lock'"
     )
 }
 
@@ -361,7 +372,10 @@ impl Applier {
         if has_objects {
             self.blocking(create_repository).await?;
             let wanted = linked.objects.keys().copied().collect();
-            let missing = self.tools.missing_objects(&wanted).await?;
+            let mut missing = self.tools.missing_objects(&wanted).await?;
+            // Git always says that it has this one, and `git fsck` that it is missing. If it is
+            // here, it is not installed again.
+            missing.extend(wanted.get(&Oid::new(EMPTY_TREE)?));
             let mut objects = Vec::with_capacity(missing.len());
             for oid in missing {
                 let entry = linked.objects.get(&oid);
@@ -1088,7 +1102,7 @@ pub(crate) fn change_refs(
 /// names there. Thousands of files would take longer to write and to read.
 ///
 /// `peeled` has what each object leads to that a tag can be.
-pub(super) fn pack_refs(
+pub(crate) fn pack_refs(
     change: &mut SharedChange<'_>,
     refs: &Branches,
     peeled: &BTreeMap<Oid, Oid>,

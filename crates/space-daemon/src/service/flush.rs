@@ -512,6 +512,7 @@ impl SpaceDaemon {
         let tools = |at| {
             RepoTools::new(at, CONTRIBUTION_TOOL_TIMEOUT, in_use)
                 .with_jj_config(self.scratch_dir(JJ_CONFIG))
+                .with_home(self.options.home_dir.clone())
                 .until(until)
         };
         LinkedJob {

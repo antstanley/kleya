@@ -1,6 +1,6 @@
 # Change: Make `jj` safe and complete in a Space
 
-**Status:** Proposed · **Date:** 2026-12-27 · **Owner:** Kleya maintainers · **Target:** spaces, with additions to nodes bootstrap and testing
+**Status:** Merged · **Merged:** 2026-12-30 · **Date:** 2026-12-27 · **Owner:** Kleya maintainers · **Target:** spaces, with additions to nodes bootstrap and testing
 
 Files can disappear from a workspace of a Space today when `jj` is used there. `jj` hides the commits of a Git ref that is gone, and in a Space refs come, go and stay behind for reasons that `jj` cannot know. `kleya-spaced` will first switch that behavior off in each repository, then take remote-tracking refs and tags along when a workspace moves, and then show contributions at `refs/space/`, where `jj` does not import them. After that, `kleya space exec` will give `jj` the settings to sign commits, and Nodes will get a tested version of `jj`.
 
@@ -22,13 +22,14 @@ The other gaps cost work and not data: a new Space has no `jj` repository, commi
 
 | Canonical page | Nature of change |
 |---|---|
-| [`spaces/specs/02-namespace-and-vcs.md`](../spaces/specs/02-namespace-and-vcs.md) | The setting of `jj` that the daemon keeps; remote-tracking refs and tags in a contribution; place of contributions; signing with `jj`; commands for merging; Decisions |
-| [`spaces/specs/01-domain-model.md`](../spaces/specs/01-domain-model.md) | Place of contributions |
-| [`spaces/specs/04-mesh-and-credentials.md`](../spaces/specs/04-mesh-and-credentials.md) | `JJ_CONFIG` in `kleya space exec` |
-| [`spaces/specs/05-loopback-nfs-and-recovery.md`](../spaces/specs/05-loopback-nfs-and-recovery.md) | Place of the contribution of a quarantine |
-| [`spaces/specs/08-local-copy.md`](../spaces/specs/08-local-copy.md) | Place of contributions; tags among what is lost |
-| [`05-bootstrap-rendering.md`](../05-bootstrap-rendering.md) | Version of `jj` |
-| [`08-testing.md`](../08-testing.md) | `jj` beside a Git worktree |
+| [`spaces/specs/02-namespace-and-vcs.md`](../../spaces/specs/02-namespace-and-vcs.md) | The setting of `jj` that the daemon keeps; remote-tracking refs and tags in a contribution; place of contributions; signing with `jj`; commands for merging; Decisions |
+| [`spaces/specs/01-domain-model.md`](../../spaces/specs/01-domain-model.md) | Place of contributions |
+| [`spaces/specs/03-sparse-storage-and-s3.md`](../../spaces/specs/03-sparse-storage-and-s3.md) | Operation heads wait for refs |
+| [`spaces/specs/04-mesh-and-credentials.md`](../../spaces/specs/04-mesh-and-credentials.md) | `JJ_CONFIG` in `kleya space exec` |
+| [`spaces/specs/05-loopback-nfs-and-recovery.md`](../../spaces/specs/05-loopback-nfs-and-recovery.md) | Place of the contribution of a quarantine |
+| [`spaces/specs/08-local-copy.md`](../../spaces/specs/08-local-copy.md) | Place of contributions; tags among what is lost |
+| [`05-bootstrap-rendering.md`](../../05-bootstrap-rendering.md) | Version of `jj` |
+| [`08-testing.md`](../../08-testing.md) | `jj` beside a Git worktree |
 
 The user documentation and the messages that change with each pull request are listed under [Guides and messages](#guides-and-messages).
 
@@ -101,7 +102,19 @@ With J5, current text:
 
 Becomes:
 
-> If that fails, or the daemon finds no recent `jj`, the operations of the other host are not used here, and `status` names the reason. Operation heads also wait for the next pass if this one could not apply a shared ref because Git had locked it or a commit was missing.
+> If that fails, or the daemon finds no recent `jj`, the operations of the other host are not used here, and `status` names the reason. Operation heads of other hosts also wait for the next pass if this one could not apply a shared ref, because Git had locked it, a commit was missing, or the ref had changed meanwhile. Otherwise `jj` would take the bookmark of that ref for one that was deleted or moved back. A ref in `refs/jj/keep/` whose commit is missing holds them up only if `jj` cannot load them without it: nobody can delete such a ref from the shared data, and no operation may need it any more. They do not wait for a branch that is in use here, which can take any time. The heads of this host are published all the same. `status` names a ref that is locked, and the lock file to delete if a Git command has left it.
+
+At the end of the paragraph "**Git refs.**", as a paragraph of its own [J5]:
+
+> **Marks of `jj`.** Refs in `refs/jj/keep/` are an exception to the table: they are only added, like objects. A ref in `refs/jj/keep/` that is deleted on one host, as `jj util gc` does, stays in the shared data and on the others, because their workspaces can need its commit. On the host that has deleted it, it comes back when new operation heads of other hosts arrive there, because these can name its commit, or when that host reads all shared data anew. If the commit is gone too, `jj` first tries to load the new heads in a copy. Only if it cannot, the host looks for all shared files again, and the heads wait until the commit is there. If a daemon of an earlier version has deleted one from the shared data, a host with full access that has it publishes it again, and a limited one contributes it. A list of refs takes at most `SHARED_REFS_BYTES_MAX`, which is enough for about 700,000 marks. The [listing of `union-cas`](03-sparse-storage-and-s3.md#shared-slice-publication), which keeps the commits, ends at about 800,000.
+
+In the table of what is published, in the row of `.git/refs/`, with J5, current text:
+
+> | Per ref, [below](#shared-slices); the stored value of a symbolic ref wins |
+
+Becomes:
+
+> | Per ref, [below](#shared-slices); the stored value of a symbolic ref wins, and refs in `refs/jj/keep/` are only added |
 
 ### `.specs/spaces/specs/02-namespace-and-vcs.md` → Contributions (Modify) [J2]
 
@@ -189,11 +202,15 @@ Becomes:
 
 > shows them at `refs/space/<ws>@epoch-<E>/`
 
-### `.specs/spaces/specs/02-namespace-and-vcs.md` → Contributions (Add) [J5]
+### `.specs/spaces/specs/03-sparse-storage-and-s3.md` → Shared slice publication (Modify) [J5]
 
-At the end of the bullet "**`jj`.**" in the list below the table of parts:
+Current text:
 
-> A ref in `refs/jj/keep/` that is deleted on one host, as `jj util gc` does, stays on the others, because their workspaces can need its commit.
+> A ref or operation head whose objects are missing is not applied and is reported, and the others are applied all the same.
+
+Becomes:
+
+> A ref or operation head whose objects are missing is not applied and is reported. Other refs are applied all the same, but operation heads [wait](02-namespace-and-vcs.md#shared-slices) for one that is missing. A pass that begins by publishing heads of the last one applies only heads that the bucket had before the last one looked at the refs.
 
 ### `.specs/spaces/specs/02-namespace-and-vcs.md` → Merging Nodes (Modify) [J1]
 
@@ -365,14 +382,14 @@ Also found:
 | Contributions at `refs/space/` in case 1, without the setting | Nothing lost in 4 of 4, and no imports in the operation log |
 | Tags and `refs/remotes/` written on the next host if missing, without the setting | Cases 2, 3 and 8 lose nothing. Case 4 does |
 | O rewrites a commit below L's work, with the setting | No file lost. L sees a divergent commit until the operations of O arrive, and then has to run `jj workspace update-stale` |
-| A new Space with `--vcs both` | No `jj` command works, because nothing makes the repository ([`space_repository`](2026-12-26-space_repository.md)) |
+| A new Space with `--vcs both` | No `jj` command works, because nothing makes the repository ([`space_repository`](../2026-12-26-space_repository.md)) |
 | `jj` in `kleya space exec` on a Node | It has the author from `JJ_USER` and `JJ_EMAIL`, no signature, and no setting of the operator |
 | `jj git fetch` and `push` in mounts, with a local remote | Work on both kinds of hosts |
 | This repository (about 1,000 files) in a mount and on the disk | `jj workspace add` 4.0 s and 0.16 s; `jj status` 0.09 s and 0.01 s |
 
 Other ways to set J0's setting were tried and do not hold. A file `config.toml` in `repo/.jj/repo/` is moved away by the first `jj` that sees it, also by the daemon's own, and it is ignored once there is a `config-id`.
 
-The failures of [`jj` in mounts on macOS](2026-12-26-macos_mount_files.md) were not repeated here.
+The failures of [`jj` in mounts on macOS](../2026-12-26-macos_mount_files.md) were not repeated here.
 
 ### Pull requests
 
@@ -383,40 +400,46 @@ In this order. J0 ends every loss of files that was found, and J2 the loss of bo
 | J0 | The managed setting, and a private configuration directory for the daemon's `jj` | — | Cases 1 to 8, each of which has to fail without the setting; a repository with a `config-id`, also one from another host, with `true` set by the user, and in the workspace itself; a pointer that leads out of the Space; `jj` made after the attach; a home directory that cannot be written, and no `jj`: the reason in `status`, and everything else works |
 | J2 | Tags and remote-tracking refs go to the next holder, and operation heads come last | J0 | The bookmark in case 2 and the tag in case 3 are there, also with `--vcs git`; a remote-tracking ref that is older, newer or unrelated, and a tag that differs; a tag object; a workspace that is taken over by a host with full access publishes none of them; a ref that Git holds locked; a daemon that is killed before the heads; contributions between hosts of both versions |
 | J1 | Contributions at `refs/space/`, with the [move](#moving-existing-repositories) | J0 | Case 1 without the setting; the move, with an old ref that `jj` has imported, and with one host of the old version; an old ref is never published; a branch or workspace named `space`; loose refs in `refs/space-diverged/`; `space/<ws>/<branch>` in `git log`, `git merge` and `git branch`; a program's own refs in `refs/space/` are replaced |
-| — | Pull request 3 of [`space_repository`](2026-12-26-space_repository.md): the `jj` repository and checkouts | J0 | There |
-| — | Pull request C5c of [`space_without_mount`](2026-12-26-space_without_mount.md#jj-in-a-copy-c5c): `jj` in a local copy | J0, J2, C5 | There |
+| — | Pull request 3 of [`space_repository`](../2026-12-26-space_repository.md): the `jj` repository and checkouts | J0 | There |
+| — | Pull request C5c of [`space_without_mount`](../2026-12-26-space_without_mount.md#jj-in-a-copy-c5c): `jj` in a local copy | J0, J2, C5 | There |
 | J3 | Signing through `JJ_CONFIG`, with the guides | — | A commit pushed by `jj` in `space exec` passes `kleya space verify-commit` and `git verify-commit`; `jj sign`; aliases of the user, `conf.d` and `/etc/jj` still work, with and without a `JJ_CONFIG` of the user; `jj config set --user` with and without a file; no `jj` on the `PATH`; `jj status` and `jj git push` while the daemon cannot sign; `jj` 0.39.0 signs at the push too |
 | J4 | One version of `jj` in the bootstrap and in CI | — | The snapshot of the bootstrap; a test that the installed version is the tested one |
 | J5 | `refs/jj/keep/` refs are only added to other hosts, and heads wait for refs that could not be applied | J0 | The two commands of the table above; a ref that Git holds locked during a pass with a new head |
 
-J3 and J4 depend on nothing and can start at once. The attribute files of macOS (dogfooding 65 and 67) stay with [`macos_mount_files`](2026-12-26-macos_mount_files.md), whose tests on macOS should include `jj` with a Git worktree.
+J3 and J4 depend on nothing and can start at once. The attribute files of macOS (dogfooding 65 and 67) stay with [`macos_mount_files`](../2026-12-26-macos_mount_files.md), whose tests on macOS should include `jj` with a Git worktree.
 
-**J0.** The daemon already runs `jj` on its own mount in [`tools.rs`](../../crates/space-daemon/src/contributions/tools.rs). `plain_command` there gets `HOME` and `XDG_CONFIG_HOME` in a directory of mode `0700` that ends with the local store. The command for the setting is the one exception that needs the real `HOME` and, if set, `XDG_CONFIG_HOME`, and no other variable but `PATH`. Ask for the value first, with `config list --repo`. A user who runs `jj` with another `XDG_CONFIG_HOME` than the daemon is not covered. J3 covers that in `kleya space exec`.
+**J0.** The daemon already runs `jj` on its own mount in [`tools.rs`](../../../crates/space-daemon/src/contributions/tools.rs). `plain_command` there gets `HOME` and `XDG_CONFIG_HOME` in a directory of mode `0700` that ends with the local store. The command for the setting is the one exception that needs the real `HOME` and, if set, `XDG_CONFIG_HOME`, and no other variable but `PATH`. Ask for the value first, with `config list --repo`. A user who runs `jj` with another `XDG_CONFIG_HOME` than the daemon is not covered. J3 covers that in `kleya space exec`.
 
-**J2.** `contributed_branches` in [`contribution.rs`](../../crates/space-core/src/shared/contribution.rs) chooses the refs, and `shown_refs` there must go on to ignore the new ones. Their tips count as needed objects in [`repository.rs`](../../crates/space-daemon/src/contributions/repository.rs). Objects that were fetched on this host are contributed today, so the contribution should grow by the refs only. Measured with a remote of 5,000 branches: the first flush uploads 125 KB more and later ones nothing more, a flush takes 25 ms longer, and a new holder needs 1.5 seconds. Each remote-tracking ref that differs on the new holder costs one question to Git, 7 to 12 ms. `ANCESTRY_QUESTIONS_AT_ONCE` of them run at the same time, so a move with 500 such refs takes 2 seconds and not 6. In [`restore.rs`](../../crates/space-daemon/src/contributions/restore.rs), `restore` calls `restore_operations` before `change_until_done`. Split it: the files of operations and tables first, then the refs and the heads in one transaction. An earlier text had the heads in a transaction of their own after the refs. A daemon that is killed between the two would then have noted the contribution as taken without its operations. The transaction of Git in a local copy fails as a whole if the disk takes the names of two refs for one. The refs without room are therefore found first, as [`08-local-copy.md`](../spaces/specs/08-local-copy.md#names-that-the-disk-takes-for-one) says. The next holder must not take them for deleted, so [`without_room.rs`](../../crates/space-core/src/shared/without_room.rs) gives them their names back in the contribution.
+**J2.** `contributed_branches` in [`contribution.rs`](../../../crates/space-core/src/shared/contribution.rs) chooses the refs, and `shown_refs` there must go on to ignore the new ones. Their tips count as needed objects in [`repository.rs`](../../../crates/space-daemon/src/contributions/repository.rs). Objects that were fetched on this host are contributed today, so the contribution should grow by the refs only. Measured with a remote of 5,000 branches: the first flush uploads 125 KB more and later ones nothing more, a flush takes 25 ms longer, and a new holder needs 1.5 seconds. Each remote-tracking ref that differs on the new holder costs one question to Git, 7 to 12 ms. `ANCESTRY_QUESTIONS_AT_ONCE` of them run at the same time, so a move with 500 such refs takes 2 seconds and not 6. In [`restore.rs`](../../../crates/space-daemon/src/contributions/restore.rs), `restore` calls `restore_operations` before `change_until_done`. Split it: the files of operations and tables first, then the refs and the heads in one transaction. An earlier text had the heads in a transaction of their own after the refs. A daemon that is killed between the two would then have noted the contribution as taken without its operations. The transaction of Git in a local copy fails as a whole if the disk takes the names of two refs for one. The refs without room are therefore found first, as [`08-local-copy.md`](../../spaces/specs/08-local-copy.md#names-that-the-disk-takes-for-one) says. The next holder must not take them for deleted, so [`without_room.rs`](../../../crates/space-core/src/shared/without_room.rs) gives them their names back in the contribution.
 
-**J1.** `MANAGED_REMOTE` in [`refs.rs`](../../crates/space-core/src/shared/refs.rs) has the place. Changing the constant alone breaks four things:
+**J1.** `MANAGED_REMOTE` in [`refs.rs`](../../../crates/space-core/src/shared/refs.rs) has the place. Changing the constant alone breaks four things:
 
 - `class` must know three managed places, of which `MANAGED_REFS` is the list: `refs/space`, `refs/remotes/space-shared` and the old `refs/remotes/space`.
-- `repository.rs` (twice), `restore.rs` and [`contribute.rs`](../../crates/space-daemon/src/service/contribute.rs) test names with `starts_with(MANAGED_REMOTE)`, without a slash. That includes `space-shared` today and would include `refs/space-diverged/` afterwards. They need `class` or the list of the three.
+- `repository.rs` (twice), `restore.rs` and [`contribute.rs`](../../../crates/space-daemon/src/service/contribute.rs) test names with `starts_with(MANAGED_REMOTE)`, without a slash. That includes `space-shared` today and would include `refs/space-diverged/` afterwards. They need `class` or the list of the three.
 - A ref named `refs/space` itself, which any program can make, is in the way of the directory, as a file or in `packed-refs`. It is removed when something is shown.
 - `local_copy/rules.rs` in `space-core`, `OWN_REFS` in `local_copy/refs.rs` of `space-daemon`, `slices.rs` and tests name the place as text.
 
 The names that a snapshot has do not change, so hosts of both versions read each other's contributions (found by reading).
 
-**J3.** `git_signing_env` in [`service.rs`](../../crates/space-daemon/src/service.rs) gives the settings. `kleya` writes the file and builds the list, because only it runs with the environment of the user. `jj config path --user` prints one path for each line. It is only asked without a `JJ_CONFIG`. It then fails only if `jj` cannot read the settings of the user, and no other command of `jj` works either: say so, and leave `JJ_CONFIG` alone. The settings need no new field in `exec-env`, since `kleya` reads them from the `GIT_CONFIG_*` variables there. An older daemon therefore works too. A directory is used and not a file, because `jj config set --user` writes to the first file of the list that it can use, and was seen to write into a file of mode `0400`. Two versions of `jj` can run in one workspace at the same time, so each form of the file has a directory of its own. `jj` 0.39.0 makes no repository beside a Git worktree, so its test has none. With two files in the list, it asks on a terminal which one `jj config set --user` is to write, and proposes that of the user.
+**J3.** `git_signing_env` in [`service.rs`](../../../crates/space-daemon/src/service.rs) gives the settings. `kleya` writes the file and builds the list, because only it runs with the environment of the user. `jj config path --user` prints one path for each line. It is only asked without a `JJ_CONFIG`. It then fails only if `jj` cannot read the settings of the user, and no other command of `jj` works either: say so, and leave `JJ_CONFIG` alone. The settings need no new field in `exec-env`, since `kleya` reads them from the `GIT_CONFIG_*` variables there. An older daemon therefore works too. A directory is used and not a file, because `jj config set --user` writes to the first file of the list that it can use, and was seen to write into a file of mode `0400`. Two versions of `jj` can run in one workspace at the same time, so each form of the file has a directory of its own. `jj` 0.39.0 makes no repository beside a Git worktree, so its test has none. With two files in the list, it asks on a terminal which one `jj config set --user` is to write, and proposes that of the user.
 
-**J4.** Line 40 of [`setup_devbox.sh.j2`](../../crates/kleya-bootstrap-assets/assets/setup_devbox.sh.j2) becomes `jj-cli@<version>`, and `cargo install jj-cli` in [`ci.yml`](../../.github/workflows/ci.yml) gets `--version`. The macOS jobs go on with `brew install jj`, which cannot install an older version, and so show early what a new one breaks.
+**J4.** Line 40 of [`setup_devbox.sh.j2`](../../../crates/kleya-bootstrap-assets/assets/setup_devbox.sh.j2) becomes `jj-cli@<version>`, and `cargo install jj-cli` in [`ci.yml`](../../../.github/workflows/ci.yml) gets `--version`. The macOS jobs go on with `brew install jj`, which cannot install an older version, and so show early what a new one breaks.
 
-**J5.** `try_heads` in [`heads.rs`](../../crates/space-daemon/src/publication/heads.rs) returns early for fewer than two heads, so the rule cannot be a part of the trial: most new heads just follow the last one.
+**J5.** `try_heads` in [`heads.rs`](../../../crates/space-daemon/src/publication/heads.rs) returns early for fewer than two heads, so the rule cannot be a part of the trial: most new heads just follow the last one. Four things that an earlier text did not say:
+
+- The rule for `refs/jj/keep/` belongs to the shared slices and not to contributions, where a missing ref never deletes one. The shared data keeps the ref too. If it did not, a host that mounts the Space later would lack it. The list of refs therefore only grows, by about 100 bytes for each commit of `jj`, less than the commit itself takes in `union-cas`, which only grows as well.
+- A host with full access publishes heads that have waited for a flush at the start of the next pass, before that pass looks at the refs. It took the heads of others from the bucket at the same moment, so these came before their refs. It now uses the heads that it had read before the last look at the refs.
+- `jj util gc` on a host deletes the marks that the operations there do not need. An operation that comes later can need one of them, and `git gc --prune=now` would then delete its commit: `jj` stopped with `Object … not found` in every command. So new heads bring these marks back.
+- A lock that a killed Git command has left would hold up the operations of other hosts for good without a word. So `status` names it.
 
 ### Guides and messages
 
 | PR | What changes |
 |---|---|
-| J0 | [`docs/spaces.md`](../../docs/spaces.md): with `jj`, commits of deleted branches stay until `jj abandon`, and when to run `jj workspace update-stale`. [`docs/troubleshooting.md`](../../docs/troubleshooting.md): the new line of `status`, and how to get commits back that `jj` has hidden before this change (`jj op log`, `jj op restore`) |
-| J2 | `docs/spaces.md`, "Some things stay on their host": no tags. "Merging the work of several agents": `git switch main` stays for a Space with Git only. In one with `jj` as well, the example is `jj new main <name> -m "merge"` and `jj bookmark set main`, and says that `git switch` would keep the branch from following others. [`docs/cli-reference.md`](../../docs/cli-reference.md): another example than `refs/tags/v1` for `local_only`. The [skill](../../skills/using-kleya/SKILL.md) where it says that tags stay |
+| J0 | [`docs/spaces.md`](../../../docs/spaces.md): with `jj`, commits of deleted branches stay until `jj abandon`, and when to run `jj workspace update-stale`. [`docs/troubleshooting.md`](../../../docs/troubleshooting.md): the new line of `status`, and how to get commits back that `jj` has hidden before this change (`jj op log`, `jj bookmark create rescued -r <commit>`, `jj rebase -s @ -d rescued`) |
+| J2 | `docs/spaces.md`, "Some things stay on their host": no tags. "Merging the work of several agents": `git switch main` stays for a Space with Git only. In one with `jj` as well, the example is `jj new main <name> -m "merge"` and `jj bookmark set main`, and says that `git switch` would keep the branch from following others. [`docs/cli-reference.md`](../../../docs/cli-reference.md): another example than `refs/tags/v1` for `local_only`. The [skill](../../../skills/using-kleya/SKILL.md) where it says that tags stay |
 | J1 | `docs/spaces.md`, "Commits of other hosts" and "Merging the work of several agents": `git for-each-ref refs/space` for `git branch -r --list 'space/*'`, and `git branch <name> space/agent-1/feature` for `agent-1/feature@space`. The skill and `docs/troubleshooting.md`: `refs/remotes/space/<ws>@epoch-<E>/`. The messages in `service/quarantine/commits.rs` build the name from the constant, and the one in `contributions/restore.rs` names `space/<ws>/head`, which Git resolves in both places |
+| J5 | `docs/spaces.md`, "Using `jj` in a Space": `jj util gc` cleans up on its own host only. `docs/troubleshooting.md`: the line of `status` about a lock, with a pointer from the skill |
 | J3 | `docs/spaces.md` on signing: when `jj` signs, what is not signed, and that commit IDs change at the push |
 
 **What users of Git see with J1:** `git log --all` shows the commits of others as before. `git log` does not print their ref names unless it gets `--clear-decorations`. `git clone` and `git fetch` from a mount bring neither the old nor the new refs, and `git clone --mirror` brings both. `git merge`, `git log`, `git branch <name>` and `git switch --detach` accept `space/<ws>/<branch>`. All of this was tried with Git 2.50.1.
@@ -450,10 +473,10 @@ jj status; ls; jj bookmark list --all
 
 | Change spec | What it means here |
 |---|---|
-| [`space_repository`](2026-12-26-space_repository.md) | Its pull request 3 makes checkouts with a Git worktree, and with them the losses above. So it needs J0, and sets the managed setting itself when it makes the repository |
-| [`space_without_mount`](2026-12-26-space_without_mount.md) | C5c needs J0 and J2, and works with contributions at both places. C5b rewrites the line of `08-local-copy.md` that J1 changes too: whichever is merged second uses the new name |
-| [`node_agents`](2026-12-26-node_agents.md) | J3 answers its open question on signatures of `jj` commits. The variables of `exec` get `JJ_CONFIG` |
-| [`macos_mount_files`](2026-12-26-macos_mount_files.md) | Stays the place for `._` files in the index of `jj` |
+| [`space_repository`](../2026-12-26-space_repository.md) | Its pull request 3 makes checkouts with a Git worktree, and with them the losses above. So it needs J0, and sets the managed setting itself when it makes the repository |
+| [`space_without_mount`](../2026-12-26-space_without_mount.md) | C5c needs J0 and J2, and works with contributions at both places. C5b rewrites the line of `08-local-copy.md` that J1 changes too: whichever is merged second uses the new name |
+| [`node_agents`](../2026-12-26-node_agents.md) | J3 answers its open question on signatures of `jj` commits. The variables of `exec` get `JJ_CONFIG` |
+| [`macos_mount_files`](../2026-12-26-macos_mount_files.md) | Stays the place for `._` files in the index of `jj` |
 | Native Spaces (pull request 120, not merged) | Its Spaces have no Git repository and no `jj` program, so nothing here applies to them. It leaves Spaces with `--vcs git`, `jj` and `both` as they are, so everything here is needed in any case |
 
 ---
@@ -462,7 +485,7 @@ jj status; ls; jj bookmark list --all
 
 1. After each pull request, apply the blocks with its name to the canonical pages, and the Decisions with its name without that name, and set the `**Date:**` of the pages.
 2. There are no type changes.
-3. After J5, set `**Status:**` here to `Merged`, add `**Merged:**`, move this file to `.specs/changes/merged/`, and add one `../` to each of its relative links.
+3. When all of J0 to J5 are in `main`, whichever is the last, set `**Status:**` here to `Merged`, add `**Merged:**`, move this file to `.specs/changes/merged/`, and add one `../` to each of its relative links.
 4. Remove this file from the list in `.specs/README.md`, and add it under "Merged".
 
 ---

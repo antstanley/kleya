@@ -57,7 +57,6 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 - [Show Nodes that have ended in one line, and remove their records together](changes/2026-12-30-ended_nodes.md)
 - [Serve OMP and Kiro from a Library, and complete Antigravity](changes/2026-12-27-library_harnesses.md)
 - [Use a Library on the operator's own machine and in one project](changes/2026-12-27-library_use.md)
-- [Make `jj` safe and complete in a Space](changes/2026-12-27-jj_first_class.md)
 - [Notice hosts of a Space with an older Kleya, and keep them from harming the others](changes/2026-12-30-space_versions.md)
 
 ### Merged
@@ -66,6 +65,7 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 - [Say how to begin in an empty workspace, and make its worktree](changes/merged/2026-12-29-space_begin.md)
 - [Check with a logged-in Kiro CLI that it understands a Library](changes/merged/2026-12-28-library_kiro_checks.md)
 - [New Nodes get Node.js from mise](changes/merged/2026-12-28-node_mise.md)
+- [Make `jj` safe and complete in a Space](changes/merged/2026-12-27-jj_first_class.md)
 - [One name, one Node, and an end for the record of a machine that is gone](changes/merged/2026-12-27-node_names.md)
 - [Choose where the local store of a Space lies, and move it](changes/merged/2026-12-26-local_store_location.md)
 - [`kleya space init` never makes a second Space in a prefix](changes/merged/2026-12-26-space_init_prefix.md)

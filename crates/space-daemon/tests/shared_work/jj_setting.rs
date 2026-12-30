@@ -13,7 +13,7 @@ const SETTINGS: &str =
 const OWN_REPOSITORY: &str = "cd ws/agent-1; jj git init --quiet --colocate 2> /dev/null";
 
 impl Host {
-    fn home(&self) -> PathBuf {
+    pub(super) fn home(&self) -> PathBuf {
         self.node.tmp.path().join("home")
     }
 
@@ -458,6 +458,59 @@ async fn an_attach_makes_a_setting_again_that_was_deleted() {
     a.stop().await;
 }
 
+/// Have the `jj` that this process finds run `script` before a command about settings. It is gone
+/// with the directory that this returns.
+fn replace_jj(script: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let jj = std::env::split_paths(&path).map(|dir| dir.join("jj"));
+    let jj = jj.into_iter().find(|jj| jj.is_file()).unwrap();
+    let script = format!(
+        "#!/bin/sh\ncase \" $* \" in *' config '*) {script};; esac\nexec '{}' \"$@\"\n",
+        jj.display()
+    );
+    fs::write(dir.path().join("jj"), script).unwrap();
+    fs::set_permissions(dir.path().join("jj"), fs::Permissions::from_mode(0o755)).unwrap();
+    let dirs = std::iter::once(dir.path().to_owned()).chain(std::env::split_paths(&path));
+    // Nextest runs each test in a process of its own.
+    std::env::set_var("PATH", std::env::join_paths(dirs).unwrap());
+    dir
+}
+
+/// On a Mac, the kernel can say for a moment that a file of a workspace is not there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_error_that_jj_reports_once_is_not_shown() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0xa2);
+    let a = lab.host().await;
+    a.attach("agent-1", false).await;
+    a.sh(JJ_REPOSITORY).await;
+    let left = tempfile::tempdir().unwrap();
+    let left = left.path().join("left");
+    let fails = |times: usize| {
+        fs::write(&left, "x".repeat(times)).unwrap();
+        format!(
+            "f='{}'; if test -s \"$f\"; then n=$(cat \"$f\"); printf %s \"${{n#x}}\" > \"$f\"; \
+             echo 'Error: not now' >&2; exit 1; fi",
+            left.display()
+        )
+    };
+    let _dir = replace_jj(&fails(1));
+    a.attach("agent-1", false).await;
+    assert_eq!(a.problem().await, None);
+    assert_eq!(fs::read_to_string(&left).unwrap(), "", "it was asked twice");
+    a.sh(&format!("test \"$({VALUE})\" = '{KEPT}'")).await;
+
+    fails(2);
+    a.sh("rm -rf \"$HOME/jj/repos\"").await;
+    a.attach("agent-1", false).await;
+    let problem = "jj may hide commits in ws/agent-1: Error: not now";
+    assert_eq!(a.problem().await.as_deref(), Some(problem));
+    a.stop().await;
+}
+
 /// A `jj` that does not answer about settings, and is the usual one otherwise.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_jj_that_hangs_holds_up_neither_an_attach_nor_a_release() {
@@ -468,19 +521,7 @@ async fn a_jj_that_hangs_holds_up_neither_an_attach_nor_a_release() {
     let a = lab.host().await;
     a.attach("agent-1", false).await;
     a.sh(JJ_REPOSITORY).await;
-    let dir = tempfile::tempdir().unwrap();
-    let path = std::env::var_os("PATH").unwrap();
-    let jj = std::env::split_paths(&path).map(|dir| dir.join("jj"));
-    let jj = jj.into_iter().find(|jj| jj.is_file()).unwrap();
-    let script = format!(
-        "#!/bin/sh\ncase \" $* \" in *' config '*) exec sleep 600;; esac\nexec '{}' \"$@\"\n",
-        jj.display()
-    );
-    fs::write(dir.path().join("jj"), script).unwrap();
-    fs::set_permissions(dir.path().join("jj"), fs::Permissions::from_mode(0o755)).unwrap();
-    let dirs = std::iter::once(dir.path().to_owned()).chain(std::env::split_paths(&path));
-    // Nextest runs each test in a process of its own.
-    std::env::set_var("PATH", std::env::join_paths(dirs).unwrap());
+    let _dir = replace_jj("exec sleep 600");
     let since = Instant::now();
     a.attach("agent-1", false).await;
     let problem = "jj may hide commits in ws/agent-1: jj has not answered within 5 seconds";
