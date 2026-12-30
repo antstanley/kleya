@@ -372,11 +372,7 @@ impl SpaceDaemon {
              check the files that were written last",
             mountpoint.display()
         );
-        // As a string literal, so that the name of a file cannot make up a line of the log.
-        warn!(
-            ?lost,
-            "some of what programs had written before the end of the grant is lost"
-        );
+        warn!("{lost}");
         *self.noted_lost_writes() = Some(lost);
     }
 
