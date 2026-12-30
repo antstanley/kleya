@@ -125,6 +125,8 @@ A new section after "Shared slice publication":
 >
 > The same is done for `kleya` itself before a worker command that stores signed records, which are `recover` with a repair, `revoke` and `rotate-keys`. The worker reads the record and writes it with `If-Match` or `If-None-Match: "*"`, reads it back as [every other](../spaces/specs/03-sparse-storage-and-s3.md#authority-of-stored-records), and after a `412` begins again. If that fails, the command ends with `Io` (74), and nothing was signed.
 >
+> In an [empty prefix](../spaces/specs/03-sparse-storage-and-s3.md#s3-prefix-layout) the worker stores nothing and answers with format 1, because the settings may name a wrong place. The attach then [refuses a Space of which nothing is there](../spaces/specs/06-ipc-and-daemon.md#kleya-space-command-mapping). If it succeeds, because the host still has the Space, `kleya` raises the record right after it.
+>
 > **Reading it.** Data first, then the format. Whoever has read what another host has stored reads this record afterwards, and only then uses the data:
 >
 > - Each pass over the shared slices reads the roots and lists what else it needs, then reads this record, with `If-None-Match`, so an unchanged one costs one small request. After a `412` for a root both are read again. A call in `shared/` that replaces the `coord` root does the same if the root is not the one of the last pass.
@@ -155,7 +157,7 @@ After the paragraph on the states of the shared data:
 > this host is outdated: the Space is used with a newer Kleya, whose shared branches and files this one could damage (format 3, this host has 2). Your edits and commits here are kept. Update Kleya here, then run: kleya space unmount work, and mount it again
 > ```
 >
-> - If shared changes wait, the command in the message is `kleya space unmount work --offline`. A plain `unmount` fails with `FlushIncomplete` as long as they cannot be stored, and names `--offline` too. The local store is then kept with everything in it, and the next mount goes on with it.
+> - If shared changes wait, the command in the message is `kleya space unmount work --offline`. A plain `unmount` fails with `PublicationIncomplete` as long as they cannot be stored, and names `--offline` too. The local store is then kept with everything in it, and the next mount goes on with it.
 > - For a Node, `kleya` puts `kleya cap update spaces --node <node>`, `kleya node exec <node> -- kleya space unmount work` and the command that attaches the Space again in place of the last sentence. `kleya terminate` counts a Space with waiting shared changes as unconfirmed, as before.
 > - `outdated` wins over every other state of the shared data. `last_applied` does not move. `ws flush` and `ws release` treat it like `failing`: they store the workspace and name what is left.
 > - `ws attach` of a workspace that exists and that this host does not hold, and a `quarantine restore` of another host's, are refused with the same message and exit `2`.
@@ -246,6 +248,7 @@ At the end of the paragraph on a `kleya-spaced` of another build:
 - **Records refuse fields that they do not know.** `PeerPresence`, `SliceRoot` and `SnapshotHeader` in [`records.rs`](../../crates/space-core/src/model/records.rs) have `deny_unknown_fields`, and the signature covers a body with all fields. An older host can therefore neither read nor verify a record with a new field, and cannot even learn that it is newer. That is why the format has a record of its own whose shape stays.
 - **An older host repairs what it cannot read.** A host with an unlimited grant, a mark and the data replaces a refused root by itself. Without the rule above, the first new field in a root would start that. `v0.1.0-rc.9` does this too, and no record can stop it. Since that release no stored record has got another field, so its hosts can read all of them, except the presence of pull request 3.
 - **Every start needs the root key.** A daemon keeps its keys in memory only, so no newer `kleya-spaced` stores anything before a `kleya` with the root key has signed a grant for it. `kleya` already asks for `EnrollInfo` and reads the access record through the worker before each grant.
+- **An empty prefix means something.** An attach refuses a Space if its prefix is empty and the host has nothing of it, and `init` goes on only in an empty one. A record that is raised before the attach would end both, and could lie in the bucket of a mistyped setting.
 - **The revision is there already.** `kleya-spaced` registers with `kleyad` under `DAEMON_REVISION` in [`limits.rs`](../../crates/space-daemon/src/limits.rs), and `ListCapabilities` returns it, also for a Node.
 
 ### Pull requests
@@ -262,7 +265,7 @@ At the end of the paragraph on a `kleya-spaced` of another build:
 ### Tests
 
 - `format` one below, equal to and one above `SPACE_FORMAT`; no record; a record that is damaged, signed by a member, of another Space, rolled back, or deleted after a host has seen it.
-- Before a grant: each row of the table, for a local mount and for a Node. A daemon that names 4,294,967,295 changes nothing. Two commands that raise the record at the same time. A store that fails: no grant is signed.
+- Before a grant: each row of the table, for a local mount and for a Node. A daemon that names 4,294,967,295 changes nothing. Two commands that raise the record at the same time. A store that fails: no grant is signed. An empty prefix stays empty.
 - Two daemons that publish at the same time, one of them newer, with a pause after each request of the older one: in no order does the older one replace a root of the newer one. The same for a rename in `shared/` and for a claim.
 - A newer host with a grant that is limited to a workspace: the owner's older mount notices it, does not take the workspace over, and shows nothing of it that it cannot read.
 - An outdated host with a root that it cannot read repairs nothing, and `gc`, `recover`, `revoke` and `rotate-keys` of an outdated `kleya` change nothing.
