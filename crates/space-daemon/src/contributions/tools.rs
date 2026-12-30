@@ -277,13 +277,11 @@ fn find_jj(home: Option<&Path>, mountpoint: &Path) -> std::result::Result<PathBu
     if let Some(jj) = on_path.find(is_program) {
         return Ok(jj);
     }
+    let home = home.unwrap_or(Path::new("/nonexistent"));
     let mut refused = None;
     for dir in JJ_DIRS.map(Path::new) {
-        let jj = match home {
-            Some(home) => home.join(dir).join("jj"),
-            None if dir.is_absolute() => dir.join("jj"),
-            None => continue,
-        };
+        // This leaves an absolute `dir` as it is.
+        let jj = home.join(dir).join("jj");
         if !is_program(&jj) {
             continue;
         }
