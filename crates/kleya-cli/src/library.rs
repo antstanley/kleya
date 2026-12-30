@@ -10,7 +10,9 @@ mod nodes;
 mod project;
 mod repository;
 mod run;
+mod secrets;
 mod show;
+mod start;
 mod status;
 
 use crate::{
@@ -23,6 +25,7 @@ pub(crate) use launch::LaunchLibrary;
 use node_core::library::{
     assemble, limits::LIBRARY_MANIFEST_BYTES_MAX, Library, LibraryManifest, LibrarySources, Note,
 };
+pub(crate) use start::start_server;
 use status::{combined, LibraryNodeStatus, REFUSED};
 use std::path::{Path, PathBuf};
 use tokio_util::sync::CancellationToken;
@@ -76,12 +79,13 @@ async fn execute(
             nodes::detach(cfg, &nodes, change, cancel).await
         }
         LibraryCommand::Creds(command) => Box::pin(creds::run(command, cli, cfg, cancel)).await,
-        LibraryCommand::Use(args) => here::change(args, cancel).await,
+        LibraryCommand::Use(args) => here::change(args, cfg, cancel).await,
         LibraryCommand::Run {
             library,
             without_skills,
             command,
-        } => run::start(library, !without_skills, command, cancel).await,
+        } => run::start((library, !without_skills), command, cfg, cancel).await,
+        LibraryCommand::StartServer { set, server } => Err(start_server(set, server)),
         LibraryCommand::Status {
             library,
             here,
@@ -99,7 +103,7 @@ async fn execute(
             };
             let mut results = Vec::new();
             if nodes.is_empty() {
-                let places = here::status(library.as_ref(), *here, cancel).await?;
+                let places = here::status(library.as_ref(), *here, cfg, cancel).await?;
                 results.extend(places.into_iter().map(|place| {
                     let code = place.code_of_status(*here);
                     (place, code)

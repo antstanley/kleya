@@ -1,8 +1,15 @@
 # Change: Use a Library on the operator's own machine and in one project
 
-**Status:** Accepted · **Date:** 2026-12-27 · **Owner:** Ant Stanley · **Target:** cli, nodes, architecture
+**Status:** Merged · **Merged:** 2026-12-30 · **Date:** 2026-12-27 · **Owner:** Ant Stanley · **Target:** cli, nodes, architecture
 
 `kleya library use NAME` will give the harnesses on the operator's own machine the skills, MCP servers and plugins of a Library, and `kleya library use --none` will take them away and bring back what was there before. With `--project`, the same will hold for one project only, so that two projects that are open at once have different sets. Neither will need a Node, a Space, `kleyad` or a cloud account. The code that applies a Library on a Node will move to a crate that `kleya` and `kleya-noded` share, so that both follow the same rules.
+
+> **As built.** The canonical pages are [Library of Skills, MCP Servers and Plugins](../../nodes/specs/06-library.md) and [Library on This Machine](../../cli/specs/04-local-library.md). Where a block below differs from them, they are right. Pull request 5 corrected four points:
+>
+> - An empty directory alone does not keep a project away from a server with a secret. If `npx` or a script of npm has started the harness, its environment has the registry and the `node-options` of the project, and `node_modules/.bin` in the `PATH`. `start-server` removes them.
+> - A server of a plugin without a `cwd` starts in the root of the plugin, not in the empty directory. That root is a part of the stored contents, which are checked.
+> - In `kleya library run`, a program with a value that is issued anew starts through `start-server` too. The harness has the value in a variable, but the program starts outside the project.
+> - `start-server` takes no lock, but for a run it looks whether the harness still has that of the run. Otherwise the permission would outlive a `kleya` that was killed.
 
 ---
 
@@ -18,23 +25,23 @@ Work on several projects makes this worse. One project needs the issue tracker o
 
 The change starts from the branch `feat/library-kiro` (commit `11ddbac`), which will be in `main` soon and has all seven harnesses. Quotes and line numbers are from there. Of that branch, `main` has the attach to Nodes and the launch with a Library, and does not have OMP and Kiro yet.
 
-The page `06-library.md` does not exist yet. Its text is a block of [Attach a Library of skills, MCP servers and plugins to Nodes](2026-12-26-node_library.md), changed by [Serve OMP and Kiro from a Library](2026-12-27-library_harnesses.md). Both are merged before this one.
+When this was written, the page `06-library.md` did not exist. Its text was a block of [Attach a Library of skills, MCP servers and plugins to Nodes](2026-12-26-node_library.md), changed by [Serve OMP and Kiro from a Library](../2026-12-27-library_harnesses.md). The first is merged together with this one. Of the second, the blocks are applied, and it stays open for a check that is left.
 
 | Canonical page | Nature of change |
 |---|---|
 | `.specs/cli/specs/04-local-library.md` | New page: use, status, projects, credentials and `run` on this machine |
 | `.specs/nodes/specs/06-library.md` | Project files are now written on request; refers to the new page |
-| [`cli/README.md`](../cli/README.md) | Row for the new page |
-| [`cli/specs/00-overview.md`](../cli/specs/00-overview.md) | Goals 3 and 5: a server of a Library can get its secret without a question, and a Library needs no daemon |
-| [`cli/specs/01-command-tree.md`](../cli/specs/01-command-tree.md) | `use`, `run`, `status --here`, their requirements and exit codes |
-| [`02-cli-surface.md`](../02-cli-surface.md) | Subcommands, output, SIGINT |
-| [`03-configuration.md`](../03-configuration.md) | `default_library` has no effect on this machine |
-| [`07-error-model.md`](../07-error-model.md) | `kleya library run` passes on the status of the harness |
-| [`08-testing.md`](../08-testing.md) | Coverage |
-| [`11-credentials-and-sso.md`](../11-credentials-and-sso.md) | A stored secret for an MCP server on this machine |
-| [`architecture-principles.md`](../architecture-principles.md) | New crate `library-store` |
-| [`cli/specs/canonical-types.schema.json`](../cli/specs/canonical-types.schema.json) | `LibraryNodeStatus` also describes this machine and a project |
-| [`nodes/specs/canonical-types.schema.json`](../nodes/specs/canonical-types.schema.json) | Two causes in `LibraryItem` |
+| [`cli/README.md`](../../cli/README.md) | Row for the new page |
+| [`cli/specs/00-overview.md`](../../cli/specs/00-overview.md) | Goals 3 and 5: a server of a Library can get its secret without a question, and a Library needs no daemon |
+| [`cli/specs/01-command-tree.md`](../../cli/specs/01-command-tree.md) | `use`, `run`, `status --here`, their requirements and exit codes |
+| [`02-cli-surface.md`](../../02-cli-surface.md) | Subcommands, output, SIGINT |
+| [`03-configuration.md`](../../03-configuration.md) | `default_library` has no effect on this machine |
+| [`07-error-model.md`](../../07-error-model.md) | `kleya library run` passes on the status of the harness |
+| [`08-testing.md`](../../08-testing.md) | Coverage |
+| [`11-credentials-and-sso.md`](../../11-credentials-and-sso.md) | A stored secret for an MCP server on this machine |
+| [`architecture-principles.md`](../../architecture-principles.md) | New crate `library-store` |
+| [`cli/specs/canonical-types.schema.json`](../../cli/specs/canonical-types.schema.json) | `LibraryNodeStatus` also describes this machine and a project |
+| [`nodes/specs/canonical-types.schema.json`](../../nodes/specs/canonical-types.schema.json) | Two causes in `LibraryItem` |
 
 ---
 
@@ -682,7 +689,7 @@ kleya library use --none --project
 kleya library use --none               # as it was before
 ```
 
-The [quick start of the Library guide](../../docs/library.md) will begin with this, before any Node. An operator needs `kleya` and one directory with a `library.toml` for it.
+The [quick start of the Library guide](../../../docs/library.md) will begin with this, before any Node. An operator needs `kleya` and one directory with a `library.toml` for it.
 
 ### Order of work
 
@@ -774,11 +781,11 @@ Read on 2026-12-27.
 
 ## Merge plan
 
-1. Merge [`node_library`](2026-12-26-node_library.md) and [`library_harnesses`](2026-12-27-library_harnesses.md) first, which create `06-library.md` and complete its harnesses. The anchor `#approval-in-advance` in the block for the credentials page comes with the approvals of [`node_agents`](2026-12-26-node_agents.md), on which pull request 5 depends too.
+1. Merge [`node_library`](2026-12-26-node_library.md) and [`library_harnesses`](../2026-12-27-library_harnesses.md) first, which create `06-library.md` and complete its harnesses. The anchor `#approval-in-advance` in the block for the credentials page comes with the approvals of [`node_agents`](../2026-12-26-node_agents.md), on which pull request 5 depends too.
 2. Add `.specs/cli/specs/04-local-library.md` from its block, with the date of the merge.
 3. Apply the other blocks. Pull requests before the merge apply the parts that they implement, as the pull requests of `node_library` do. Until `06-library.md` exists, the pages link to its block.
 4. Fold both schema fragments in, and check every `$ref`.
-5. Set the status here to `Merged`, move the file to `merged/`, and move its line in [`.specs/README.md`](../README.md).
+5. Set the status here to `Merged`, move the file to `merged/`, and move its line in [`.specs/README.md`](../../README.md).
 
 ---
 

@@ -5,6 +5,7 @@ use crate::{
     failure,
     home::Home,
     ignore::IgnoreRecord,
+    permissions::{Allowed, Permissions},
     places::{moved, Places},
     plan::follow_names,
 };
@@ -51,6 +52,12 @@ pub struct SetRecord {
     pub harnesses: Vec<HarnessId>,
     /// Where their files are. Every path of the record is a real one.
     pub places: Places,
+    /// Absolute path of `kleya` in the entries of servers that get secrets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kleya: Option<String>,
+    /// Servers that may get secrets.
+    #[serde(default, skip_serializing_if = "Permissions::is_empty")]
+    pub permissions: Permissions,
     /// Copies of configuration files from before the first change, by the path of the file.
     pub originals: BTreeMap<String, OriginalRecord>,
     /// What Kleya added to ignore files, by their path. Only in a project.
@@ -196,11 +203,19 @@ impl Record {
         set.map_or_default(|set| set.places.clone())
     }
 
+    /// Who may get secrets.
+    pub fn allowed(&self) -> Allowed {
+        self.set.as_ref().map_or_default(Allowed::of)
+    }
+
     /// Whether both are for the same Library in the same harnesses and places.
     pub fn is_same_request(&self, other: &Self) -> bool {
         let request = |record: &Self| {
             let set = record.set.clone();
-            set.map(|set| (set.source, set.harnesses, set.places))
+            set.map(|set| {
+                let allowed = Allowed::of(&set);
+                (set.source, set.harnesses, set.places, allowed)
+            })
         };
         self.digest == other.digest && request(self) == request(other)
     }
