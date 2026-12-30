@@ -16,13 +16,13 @@ const COMMIT: &str = "cd repo
     commit=$(git commit-tree -m first \"$(git hash-object -w -t tree --stdin < /dev/null)\")
     git update-ref refs/heads/main $commit";
 
-async fn live(vcs: VcsMode) -> Host {
+pub(super) async fn live(vcs: VcsMode) -> Host {
     Host::start_with(None, vcs, true).await
 }
 
 impl Host {
     /// Run a script in the root of the mount as a user types it.
-    async fn types(&self, script: &str) -> Out {
+    pub(super) async fn types(&self, script: &str) -> Out {
         let dir = self.home.path().join("typed");
         fs::create_dir_all(&dir).unwrap();
         // The user calls the program by its name.
@@ -53,7 +53,7 @@ impl Host {
         ended(shell).await
     }
 
-    async fn prints(&self, script: &str) -> String {
+    pub(super) async fn prints(&self, script: &str) -> String {
         let out = self.types(script).await;
         assert_eq!(out.code, Some(0), "{script}: {out:#?}");
         out.stdout.trim().to_owned()
@@ -118,6 +118,9 @@ async fn the_guide_can_be_typed_line_by_line() {
         host.prints(log).await,
         "docs: add notes\ndocs: begin\ndocs: begin"
     );
+    // On a Mac, `._README.md` and others are beside the files of the user.
+    let files = "git -C repo ls-tree -r --name-only main; git -C repo ls-tree -r --name-only notes";
+    assert_eq!(host.prints(files).await, "README.md\nREADME.md\nnotes.md");
     let ours = ended(host.kleya(&["space", "status", "demo"])).await;
     assert!(!ours.stderr.contains("repository of its own"), "{ours:#?}");
     host.end().await;

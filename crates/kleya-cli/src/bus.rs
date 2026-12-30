@@ -17,7 +17,7 @@ use kleya_ipc::{
     verify_trusted_bin_dir, verify_trusted_executable, write_frame, BusClientKind, BusErrorCode,
     BusHello, BusRequest, BusResponse, CapabilityDescriptor, CoreFrame, FrameReader, HostBinding,
     HostBindingState, RemoteCoreOptions, StreamClaimToken, StreamDirection, KLEYAD_SOCKET_NAME,
-    KLEYAD_STREAMS_SOCKET_NAME,
+    KLEYAD_STREAMS_SOCKET_NAME, PAIRING_NOT_PREPARED,
 };
 use rustix::process::{kill_process, Pid, Signal};
 use serde::de::DeserializeOwned;
@@ -112,6 +112,17 @@ pub(crate) fn invalid_reply(sender: &str, what: &str) -> Error {
 /// Whether the error is that of [`invalid_reply`], and not that there is no answer.
 pub(crate) fn is_invalid_reply(error: &Error) -> bool {
     matches!(error, Error::Io(e) if e.kind() == io::ErrorKind::InvalidData)
+}
+
+/// How [`invalid_reply`] names the daemon of a Space on this host, one on a Node, and its answer.
+pub(crate) const SPACED: &str = "kleya-spaced";
+pub(crate) const NODE_SPACED: &str = "the Node's kleya-spaced";
+pub(crate) const SPACE_REPLY: &str = "SpaceIpcResponse";
+
+/// Whether the error is that the daemon of a Space has sent an answer that cannot be read.
+pub(crate) fn is_invalid_space_reply(error: &Error) -> bool {
+    let is_from = |sender| error.to_string() == invalid_reply(sender, SPACE_REPLY).to_string();
+    is_invalid_reply(error) && [SPACED, NODE_SPACED].into_iter().any(is_from)
 }
 
 /// Read a frame and name its sender if it is too large or not a `what`.
@@ -593,9 +604,7 @@ impl KleyadBus {
     /// The configuration with which the provider of `binding` seals the secret of a Node that is
     /// not paired yet. `kleyad` pairs such a Node before it sends any frame.
     fn config_to_pair(&self, binding: &HostBinding) -> Option<serde_json::Value> {
-        let is_sealed =
-            binding.state == HostBindingState::Pending && binding.enrollment == Enrollment::Secret;
-        let config = self.config.as_deref().filter(|_| is_sealed)?;
+        let config = self.config.as_deref().filter(|_| is_sealed(binding))?;
         Some(build_provider_config(config, &binding.provider))
     }
 
@@ -642,6 +651,10 @@ impl KleyadBus {
                 if named && failure.code == BusErrorCode::NoAnswer {
                     failure.reason = no_answer(&name_of_node(&node), &provider, asked.elapsed());
                 }
+                let is_unprepared = failure.reason.starts_with(PAIRING_NOT_PREPARED);
+                if named && is_unprepared && failure.code == BusErrorCode::Invalid {
+                    failure.reason = not_paired(&failure.reason, &provider);
+                }
                 Ok(Err(failure))
             }
             Ok(_) => Err(Error::Io(std::io::Error::other(
@@ -671,6 +684,20 @@ pub(crate) fn name_of_node(host_id: &str) -> String {
     name.ok().flatten().unwrap_or_else(|| host_id.to_owned())
 }
 
+/// Whether the provider on this host has to seal a secret before `kleyad` can reach the Node.
+fn is_sealed(binding: &HostBinding) -> bool {
+    binding.state == HostBindingState::Pending && binding.enrollment == Enrollment::Secret
+}
+
+/// What to do if this host could not prepare the pairing with a Node that a launch left pending.
+fn not_paired(reason: &str, provider: &PluginName) -> String {
+    format!(
+        "{reason}. A launch has left this Node pending, so pairing needs access to the account of \
+         the provider: repeat the command with the --profile and --region of the launch, or set \
+         them as profile and region in [providers.{provider}]"
+    )
+}
+
 fn no_answer(node: &str, provider: &PluginName, waited: Duration) -> String {
     let seconds = waited.as_secs();
     let text = format!(
@@ -696,7 +723,7 @@ pub(crate) async fn ask_space(
 ) -> Result<SpaceIpcResponse> {
     let mut stream = connect_verified(socket).await?;
     write_frame(&mut stream, request).await?;
-    let (sender, what) = ("kleya-spaced", "SpaceIpcResponse");
+    let (sender, what) = (SPACED, SPACE_REPLY);
     let response: SpaceIpcResponse = read_frame_from(&mut stream, sender, what).await?;
     let valid = response.validate();
     valid.map_err(|_| invalid_reply(sender, what))?;

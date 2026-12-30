@@ -54,6 +54,8 @@ const POLL: Duration = Duration::from_secs(SHARED_POLL_SECONDS);
 pub(super) struct Contributions {
     /// Notified when there may be something new.
     pub(super) wanted: Arc<Notify>,
+    /// Home directory of the user, below which `jj` may be.
+    pub(super) home: Option<PathBuf>,
     /// Commands that run in the mount.
     pub(super) in_use: Arc<MountUse>,
     /// Held for a whole pass.
@@ -149,6 +151,14 @@ impl ApplyReport {
 }
 
 impl Contributions {
+    /// Without any contribution yet. The user has the home directory `home`.
+    pub(super) fn new(home: Option<PathBuf>) -> Self {
+        Self {
+            home,
+            ..Self::default()
+        }
+    }
+
     /// What changes the shared areas. Its commands work on `mountpoint`.
     pub(super) fn applier(
         &self,
@@ -158,7 +168,8 @@ impl Contributions {
         scratch: PathBuf,
     ) -> Applier {
         let tools = RepoTools::new(mountpoint, REPO_TOOL_TIMEOUT, Arc::clone(&self.in_use))
-            .with_jj_config(scratch.with_file_name(JJ_CONFIG));
+            .with_jj_config(scratch.with_file_name(JJ_CONFIG))
+            .with_home(self.home.clone());
         Applier::new(tools, Arc::clone(&self.held_packs), vfs, guard, scratch)
     }
 

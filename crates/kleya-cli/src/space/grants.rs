@@ -6,13 +6,14 @@
 
 use super::{
     access::INTERRUPTED,
-    ask_space_on_node, attach_space, check_can_run_on_node,
+    ask_space_on_node, attach_space, builds, check_can_run_on_node,
     checkout::{self, Checkouts},
     expect_space_ok,
     local_copy::{Asked, Followed},
     now_unix, parse_space_name, parse_ws_name,
     quarantine::Unrestored,
     send_remote_space_ipc, utc, AttachHost, AttachOptions, NodeAnswer, Owner, GRANT_TTL_HOURS,
+    UNREADABLE,
 };
 use crate::{
     bindings::BindingStore,
@@ -326,9 +327,16 @@ impl<'a> Attaching<'a> {
             () = self.cancel.cancelled() => return Err(Error::UserAborted),
             answer = ask_space_on_node(self.cfg, self.binding, &self.space, &request) => answer?,
         };
+        let (space, node) = (&self.space, self.binding);
+        let answer = builds::explained_by_node(space, node, answer, self.cancel).await;
+        let answer = match answer {
+            Err(Error::RevisionMismatch { reason }) => return Ok(Err(reason)),
+            answer => answer?,
+        };
         let answer = match answer {
             NodeAnswer::Space(answer) => *answer,
             NodeAnswer::Failed { reason, .. } => return Ok(Err(reason)),
+            NodeAnswer::Unreadable => return Ok(Err(UNREADABLE.to_owned())),
             NodeAnswer::NotAttached => {
                 return Ok(Err(NOT_ATTACHED.to_owned()));
             }
@@ -363,7 +371,7 @@ impl<'a> Attaching<'a> {
                 ..
             } => Err(NOT_ATTACHED.to_owned()),
             SpaceIpcResponse::Error { reason, .. } => Err(reason),
-            _ => Err("the answer cannot be read".to_owned()),
+            _ => Err(UNREADABLE.to_owned()),
         })
     }
 

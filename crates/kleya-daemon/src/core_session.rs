@@ -1050,6 +1050,10 @@ fn handshake_error_code(failure: &HandshakeFailure) -> BusErrorCode {
         HandshakeFailure::RevisionMismatch { .. } => BusErrorCode::RevisionMismatch,
         HandshakeFailure::Lost(_) => BusErrorCode::Io,
         HandshakeFailure::Refused(_) => BusErrorCode::Unauthorized,
+        HandshakeFailure::Unsealed { source, .. } => match source {
+            Error::Io(_) => BusErrorCode::Io,
+            _ => BusErrorCode::Invalid,
+        },
     }
 }
 

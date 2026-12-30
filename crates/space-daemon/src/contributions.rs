@@ -5,6 +5,7 @@ pub mod apply;
 pub mod carried;
 pub(crate) mod checkouts;
 pub mod earlier;
+pub mod excludes;
 pub(crate) mod jj_setting;
 pub mod objects;
 pub mod reader;

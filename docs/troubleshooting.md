@@ -144,6 +144,17 @@ Kleya refuses to execute `kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-*`
 | `compute provider plugin 'kleya-node-aws' is not installed` | Plugin missing from `bin_dir` | Run `kleya node provider enable aws` |
 | `kleya-spaced is not installed` | Spaces daemon missing from `bin_dir` | Run `kleya cap enable spaces` |
 
+### `the kleya-spaced worker was ended by SIGKILL` (exit `74`)
+
+`kleya` runs `kleya-spaced` for a short task, and something ended it. On a Mac, this can happen if you copied a new `kleya-spaced` over the old one: macOS remembers the signature of the old file and ends the new program. Put it under a new name first, and then rename it:
+
+```bash
+cp ./target/release/kleya-spaced ~/.local/bin/kleya-spaced.new
+mv ~/.local/bin/kleya-spaced.new ~/.local/bin/kleya-spaced
+```
+
+`kleya update` does this by itself. On Linux, look for `Out of memory` in the kernel log (`journalctl -k`).
+
 ## Stored secrets
 
 ### `NAME is not stored on this machine` (exit `2`)
@@ -200,11 +211,23 @@ The value contains a control character or a bidirectional control, and `kleya` s
 
 If the text came from a Node, treat it as a warning sign. `kleyad` and `kleya-noded` remove control characters from their messages, so look at what else that Node does before you trust it.
 
-An `invalid NodeFrame`, `CoreFrame` or `SpaceIpcResponse` (exit `74`) means that the other side broke the protocol. The message names it: update the local binary with `kleya update`, or a Node with [`kleya node update`](nodes.md#updating-revoking-and-terminating-nodes). If a current Node still sends one, do not trust it.
+An `invalid SpaceIpcResponse` (exit `74`) means that `kleya` cannot read what the `kleya-spaced` of a Space has sent. If the two are of [different builds](#kleya-spaced-of-space--is-of-build--exit-74), the message says so instead.
+
+An `invalid NodeFrame` or `CoreFrame` (exit `74`) means that the other side broke the protocol. The message names it: update the local binary with `kleya update`, or a Node with [`kleya node update`](nodes.md#updating-revoking-and-terminating-nodes). If a current Node still sends one, do not trust it.
 
 An `invalid NodeProviderResponse` comes from the provider plugin on your own host, such as `kleya-node-aws`. It is probably newer than your `kleya`, which then cannot read all of its answers. Run `kleya update`, which brings both to one version. Until then `kleya list` and `kleya terminate` can fail although the Nodes run.
 
 ## AWS EC2 & KMS enrollment errors
+
+### A Node that a launch left pending
+
+If you interrupt `kleya launch` before the Node has connected, the next command for this Node pairs with it. That needs the same access to your cloud account as the launch. Without it, the command says:
+
+```text
+this host could not prepare the pairing with Node 'i-0123456789abcdef0': plugin aws failed (enrollment-seal): ...
+```
+
+Repeat the command with the `--profile` and `--region` of the launch, for example `kleya --profile launch --region eu-west-1 node exec dev -- true`. Once this has worked, the Node is paired and you can leave them out. To always use them, set `profile` and `region` in `[providers.aws]`.
 
 ### `secret enrollment needs …` (exit `2`)
 
@@ -679,7 +702,8 @@ kleya space ws attach work agent-1 --from rescued
 `kleya-spaced` sets `git.abandon-unreachable-commits = false` in each `jj` repository of a Space. Without that, `jj` prints `Abandoned <n> commits that are no longer reachable` when a branch is gone, and removes the files of these commits. If `last_error` in the `shared` line of `kleya space status <SPACE>` says `jj may hide commits in ws/<ws>`, the setting is missing there. The reason follows:
 
 - **`Permission denied` or `Read-only file system`:** `kleya-spaced` cannot write to `~/.config/jj/`, or to `$XDG_CONFIG_HOME/jj/`. Correct the permissions.
-- **`jj is not installed`:** `kleya-spaced` looks on its own `PATH` and in `~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. Install `jj` in one of them. If nobody uses `jj` on this host, you can ignore the line.
+- **`jj is not installed`:** `kleya-spaced` looks on its own `PATH`, but not in the Space itself, and in `~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. Install `jj` in one of them. If nobody uses `jj` on this host, you can ignore the line.
+- **`<path>/jj is not used`:** other users can write to the program, to its directory, or to one that a link on the way is in, so one of them could have put it there. If you trust it, take the right away, for example with `chmod go-w ~/.local/bin ~/.local/bin/jj`. The next flush looks again. A directory that Homebrew has made on a Mac is fine as it is.
 - **`Configuration cannot be parsed`:** correct the file that the message names.
 - **`jj has not answered within 5 seconds`:** the host is busy, or your home directory is slow. If the line stays, run `jj config list --repo` in the workspace to see what `jj` waits for.
 
@@ -701,6 +725,22 @@ jj rebase -s @ -d rescued               # put your current work on top of it
 ```
 
 `jj op restore` brings them back too, but it also takes everything out of the workspace that you have done since.
+
+### Files `._<name>` are in a commit
+
+On a Mac, an earlier version of Kleya let `jj` add the files in which macOS keeps [extended attributes](spaces.md#extended-attributes-on-macos), such as `._README.md`. Git left them out. The present version leaves them out with `jj` too, but `jj` goes on with a file that a commit has already, and Kleya changes no commit of yours. To take them out, mount the Space with the present version, and run this in the workspace:
+
+```bash
+cd ~/space/work/ws/agent-1
+jj file untrack 'glob:**/._*'
+jj split -m "chore: remove attribute files of macOS" 'glob:**/._*'
+```
+
+The new commit has nothing else, and your other changes stay in the working copy. If there are none, `jj` warns that `All changes have been selected`, which is fine. Then move your bookmark to the new commit, for example with `jj bookmark set main -r @-`. Do this in each branch that has such files, or merge the commit into it.
+
+The files stay on your Mac, with the attributes. Earlier commits still have them, and if you go to such a commit and back, `jj` deletes the files with the attributes.
+
+If `jj` says that a file is `not ignored`, the Space is still mounted by the earlier version, the file is one that a `.gitignore` brings back, or `repo/.git/info/exclude` is a file of your own without the line `._*`. Add the line there, or to a `.gitignore`.
 
 ### `Ref was in a conflicted state from the last import`
 
@@ -880,6 +920,15 @@ Your edits are not yet safely in the bucket. They are kept on this host. In a mo
 ### `the kleya-spaced that serves space '...' is older than this kleya`
 
 `kleya update` replaced `kleya` while the Space was mounted, and the mount keeps the `kleya-spaced` that it was started with. `kleya space exec` needs both of the same release. End the programs that use the mount, run `kleya space unmount <NAME>`, and mount the Space again with the same `--mountpoint`.
+
+### `kleya-spaced of space '...' is of build ...` (exit `74`)
+
+`kleya` and the `kleya-spaced` of the Space are of different versions, and one of them does not know what the other has sent. Most often you have run `kleya update` while the Space was mounted: the mount goes on with the program that it was started with. Most commands work all the same, and only this one does not. Your edits are safe.
+
+- **On your machine,** end the programs that use the mount, run `kleya space unmount <NAME>`, and mount the Space again with the options that you used before.
+- **For a Node,** run the three commands of the message on your machine. They send the new program to the Node, unmount the Space there and attach it again. The new attach replaces the last grant, so repeat each `--ws`, or `--shared-write`. The program has to be built for the Node, so the first command fails from a Mac to a Node with Linux. [Launch such a Node again](getting-started.md#6-update-kleya) instead.
+- **If the message says that what was asked may have been done,** look before you repeat the command, for example with `kleya space status <NAME>`.
+- **If it still fails after a new mount,** your `kleya` is the older one. Run `kleya update`.
 
 ### `the local store at '...' cannot be used`
 

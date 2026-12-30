@@ -5,7 +5,8 @@
 # silently. Adapter mapping and CLI plumbing are excluded — they're
 # too thinly tested for mutation results to be informative today.
 #
-# Run: cargo install cargo-mutants && cargo mutants
+# Run: cargo install cargo-mutants && cargo mutants --config .mutants.toml --file <changed file>
+# Without --config, cargo-mutants does not read this file.
 
 examine_globs = [
     "crates/kleya-cli/src/backend.rs",
@@ -39,6 +40,7 @@ examine_globs = [
     "crates/kleya-cli/src/library/status.rs",
     "crates/kleya-cli/src/session/approval.rs",
     "crates/kleya-cli/src/session/servers.rs",
+    "crates/kleya-cli/src/space/builds.rs",
     "crates/kleya-cli/src/space/checkout.rs",
     "crates/kleya-cli/src/space/grants.rs",
     "crates/kleya-cli/src/space/exec/stuck.rs",

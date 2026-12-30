@@ -396,3 +396,47 @@ async fn git_is_told_to_ignore_an_environment_that_is_a_link() {
     running.shutdown().await.unwrap();
     node.kleyad.stop().await;
 }
+
+/// Those of an earlier version have no link, and one of the user may have a file there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mount_links_the_ignored_names_into_worktrees_that_lack_them() {
+    use space_nfs::proto::{CreateHow3, FType3, NfsStat3, SAttr3};
+    let node = Node::new().await;
+    let (t, daemon) = mounted(0x51, &node).await;
+    t.write(&daemon, "edit", b"x").await;
+    let vfs = daemon.daemon().vfs().await.unwrap();
+    let find = |path: &str| vfs.lookup_rel_path(path).unwrap();
+    let worktrees = find("repo/.git/worktrees").unwrap();
+    let worktree = vfs
+        .mkdir(worktrees, t.ws.as_str(), SAttr3::default())
+        .unwrap()
+        .ino;
+    let path = format!("repo/.git/worktrees/{}/info", t.ws);
+    let info = find(&path).unwrap();
+    vfs.remove(info, "exclude").await.unwrap();
+    let full = vfs.rmdir(worktrees, t.ws.as_str()).unwrap_err().0;
+    assert_eq!(full, NfsStat3::NotEmpty);
+    vfs.rmdir(worktree, "info").unwrap();
+    drop(vfs);
+
+    let mut running = daemon;
+    let link = format!("{path}/exclude");
+    for expected in [FType3::Lnk, FType3::Reg] {
+        unmount(&running, "offline").await;
+        running.shutdown().await.unwrap();
+        running = t.start(&node).await;
+        let vfs = running.daemon().vfs().await.unwrap();
+        let at = vfs.lookup_rel_path(&link).unwrap().unwrap();
+        assert_eq!(vfs.getattr(at).unwrap().ftype, expected);
+        if expected == FType3::Lnk {
+            assert_eq!(vfs.readlink(at).unwrap().0, "../../../info/exclude");
+            let info = vfs.lookup_rel_path(&path).unwrap().unwrap();
+            assert_eq!(t.attach_ws(&running, false).await, SpaceIpcResponse::Ok);
+            vfs.remove(info, "exclude").await.unwrap();
+            let how = CreateHow3::Unchecked(SAttr3::default());
+            vfs.create(info, "exclude", how).await.unwrap();
+        }
+    }
+    running.shutdown().await.unwrap();
+    node.kleyad.stop().await;
+}

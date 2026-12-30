@@ -971,6 +971,10 @@ impl BusResponse {
     }
 }
 
+/// How the reason of `kleyad` begins if the provider on this host did not seal the secret for a
+/// Node that is not paired yet. `kleya` then says what to do about it.
+pub const PAIRING_NOT_PREPARED: &str = "this host could not prepare the pairing with Node";
+
 fn validate_remote_reason(reason: &str) -> Result<()> {
     let chars = reason.chars().count();
     if chars == 0 || chars > REMOTE_REASON_CHARS_MAX || reason.chars().any(char::is_control) {

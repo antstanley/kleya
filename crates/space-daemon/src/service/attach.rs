@@ -12,6 +12,7 @@ use crate::{
     contributions::{
         apply::{correct_config, create_repository, renew_exclude},
         earlier::copy_earlier_refs,
+        excludes::link_excludes,
         Unrestored,
     },
     lease_marks::LeaseMarksFile,
@@ -769,6 +770,9 @@ impl SpaceDaemon {
         }
         if let Err(error) = renew_exclude(&attached.vfs) {
             warn!(%error, "repo/.git/info/exclude was not brought up to date");
+        }
+        if let Err(error) = link_excludes(&attached.vfs) {
+            warn!(%error, "jj may add files that Git ignores in some workspaces");
         }
         let request = MountRequest {
             space: &attached.config.space_name,

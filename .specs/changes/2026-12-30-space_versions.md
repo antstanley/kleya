@@ -2,7 +2,7 @@
 
 **Status:** Proposed · **Date:** 2026-12-30 · **Owner:** Kleya maintainers · **Target:** spaces, cli, with additions to the development guidelines
 
-A Space will record which format its shared data has. A host whose Kleya is older than that format will stop publishing and applying shared data, keep its own work, and say which command updates it. The machine with the root key raises the format when it gives a newer host access, so the older hosts notice before the newer one has stored anything. `kleya space members` will show the version of every host. If `kleya` and the `kleya-spaced` of a Space do not understand each other because one is older, the error will name both builds and what to do, and no longer an internal message.
+A Space will record which format its shared data has. A host whose Kleya is older than that format will stop publishing and applying shared data, keep its own work, and say which command updates it. The machine with the root key raises the format when it gives a newer host access, so the older hosts notice before the newer one has stored anything. `kleya space members` will show the version of every host. If `kleya` and the `kleya-spaced` of a Space do not understand each other because one is older, the error names both builds and what to do ([pull request 1](#pull-requests), done).
 
 ---
 
@@ -10,7 +10,7 @@ A Space will record which format its shared data has. A host whose Kleya is olde
 
 The hosts of a Space write to the same records, and nothing checks that they agree on what these mean. Since v0.1.0-rc.8, several changes came with the sentence "Update all hosts of a Space" in the changelog, because an older host can undo what a newer one does: it can delete refs that another host still needs, or publish the work of a third host as its own. Who overlooks the sentence finds out through lost refs. A host with full access also [repairs a shared root](../spaces/specs/01-domain-model.md#lifecycle-workspace-lease-and-partition-fencing) that it cannot read, and so could replace a newer root as if it were damaged.
 
-On one host, `kleya update` leaves mounted Spaces running with the earlier `kleya-spaced`, on purpose. A request that this one does not know fails with `invalid SpaceIpcRequest JSON: unknown variant …`, and one that it answers in an earlier form with `kleya-spaced sent an invalid SpaceIpcResponse`. Neither says that the two are of different builds. For a Node, `kleyad` and `kleya-noded` are compared and named already. This change does the same for Spaces.
+On one host, `kleya update` leaves mounted Spaces running with the earlier `kleya-spaced`, on purpose. A request that this one did not know failed with `invalid SpaceIpcRequest JSON: unknown variant …`, and one that it answered in an earlier form with `kleya-spaced sent an invalid SpaceIpcResponse`. Neither said that the two were of different builds. Pull request 1 has changed that: see [A `kleya-spaced` of another build](../spaces/specs/06-ipc-and-daemon.md#kleya-space-command-mapping).
 
 ---
 
@@ -18,13 +18,13 @@ On one host, `kleya update` leaves mounted Spaces running with the earlier `kley
 
 | Canonical page | Nature of change |
 |---|---|
-| [`spaces/specs/01-domain-model.md`](../spaces/specs/01-domain-model.md) | `SpaceFormat`; two fields of `PeerPresence`; two constants; when a root is repaired |
+| [`spaces/specs/01-domain-model.md`](../spaces/specs/01-domain-model.md) | `SpaceFormat`; two fields of `PeerPresence`; `SPACE_FORMAT`; when a root is repaired |
 | [`spaces/specs/02-namespace-and-vcs.md`](../spaces/specs/02-namespace-and-vcs.md) | What an outdated host does with the shared slices, contributions, claims and workspaces |
 | [`spaces/specs/03-sparse-storage-and-s3.md`](../spaces/specs/03-sparse-storage-and-s3.md) | `format.signed` in the layout; when it is read and written; that it is not judged by its storage time |
 | [`spaces/specs/04-mesh-and-credentials.md`](../spaces/specs/04-mesh-and-credentials.md) | `kleya` raises the format before it signs a grant |
-| [`spaces/specs/06-ipc-and-daemon.md`](../spaces/specs/06-ipc-and-daemon.md) | The state `outdated`; `members`; an answer that is not understood; worker commands of an outdated `kleya` |
+| [`spaces/specs/06-ipc-and-daemon.md`](../spaces/specs/06-ipc-and-daemon.md) | The state `outdated`; `members`; worker commands of an outdated `kleya` |
 | [`cli/specs/01-command-tree.md`](../cli/specs/01-command-tree.md) | `kleya status` reports an outdated Space, once |
-| [`07-error-model.md`](../07-error-model.md) | `RevisionMismatch` for `kleya-spaced` |
+| [`07-error-model.md`](../07-error-model.md) | The exit code of a command that an outdated host refuses |
 | [`development-guidelines.md`](../development-guidelines.md) | When the format is raised |
 | [`08-testing.md`](../08-testing.md) | The tests |
 | [`spaces/specs/canonical-types.schema.json`](../spaces/specs/canonical-types.schema.json) | Fold in [Type changes](#type-changes) |
@@ -40,7 +40,6 @@ Links in the quoted text resolve from this file and are adjusted at the merge.
 ### `.specs/spaces/specs/01-domain-model.md` → Identifiers and named limits (Add)
 
 > | `SPACE_FORMAT` | `2` | Newest format of the data that hosts of a Space store for each other which this build knows. A Space without a `SpaceFormat` record has format 1 |
-> | `REVISION_ASKED_SECONDS` | `2` | Limit on asking `kleyad` for the build of a `kleya-spaced` after a failed request (`kleya-cli`) |
 
 ### `.specs/spaces/specs/01-domain-model.md` → Entities (Add)
 
@@ -163,20 +162,6 @@ After the paragraph on the states of the shared data:
 >
 > `kleya status` has `outdated` in the line of the Space.
 
-### `.specs/spaces/specs/06-ipc-and-daemon.md` → `kleya space` command mapping (Add)
-
-> **A `kleya-spaced` of another build.** Updating `kleya` does not end a mounted Space, so a daemon may be older than the `kleya` that asks it. Most requests work all the same, and nothing is compared before them. Two failures can come from the difference: the daemon could not decode the request and answers `invalid` with a reason that begins with `invalid SpaceIpcRequest JSON:`, or `kleya` cannot decode the answer. Only then does `kleya` look up the revision of the daemon with `ListCapabilities`, for at most `REVISION_ASKED_SECONDS`. If it is another one than its own, the command fails with `RevisionMismatch` (74):
->
-> ```text
-> kleya-spaced of space 'work' is of build 33804d0e7f58 and this kleya is 1191c52c2da1, and they do not understand each other in this. The Space stays mounted. To give it the new one: kleya space unmount work, then kleya space mount work
-> ```
->
-> - On a Node it names the three commands that an outdated Space there needs.
-> - If only the answer could not be decoded, the daemon may have done what was asked, and the message says so.
-> - Every other `invalid` answer keeps its text and its exit code, whatever the builds are. So does a command that already knows what to do with an earlier daemon, such as `exec`, `store move` and `mount`: these look at the same reason first. The daemon therefore goes on to send the reason as it is.
-> - If both are of the same build, or the revision cannot be found out, the message and the exit code are those of the failure.
-> - A build is a commit, so `kleya` cannot see which of the two is older. The user documentation says to update `kleya` if a new mount does not help.
-
 ### `.specs/spaces/specs/06-ipc-and-daemon.md` → Revoking access and rotating keys (Modify)
 
 Current text:
@@ -209,7 +194,9 @@ Becomes:
 
 ### `.specs/07-error-model.md` → Exit-code mapping (Add)
 
-> `RevisionMismatch` (74) also stands for a `kleya-spaced` of another build that could not decode a request, or whose answer `kleya` could not decode. A command that is refused because `kleya` or `kleya-spaced` is outdated for a Space returns `ConfigInvalid` (2), because an update helps and a repetition does not.
+At the end of the paragraph on a `kleya-spaced` of another build:
+
+> A command that is refused because `kleya` or `kleya-spaced` is outdated for a Space returns `ConfigInvalid` (2), because an update helps and a repetition does not.
 
 ### `.specs/development-guidelines.md` → Definition of done (Add)
 
@@ -260,11 +247,10 @@ Becomes:
 - **An older host repairs what it cannot read.** A host with an unlimited grant, a mark and the data replaces a refused root by itself. Without the rule above, the first new field in a root would start that. `v0.1.0-rc.9` does this too, and no record can stop it. Since that release no stored record has got another field, so its hosts can read all of them, except the presence of pull request 3.
 - **Every start needs the root key.** A daemon keeps its keys in memory only, so no newer `kleya-spaced` stores anything before a `kleya` with the root key has signed a grant for it. `kleya` already asks for `EnrollInfo` and reads the access record through the worker before each grant.
 - **The revision is there already.** `kleya-spaced` registers with `kleyad` under `DAEMON_REVISION` in [`limits.rs`](../../crates/space-daemon/src/limits.rs), and `ListCapabilities` returns it, also for a Node.
-- **Where requests fail.** `ask_space` and `read_next_frame_from` in [`bus.rs`](../../crates/kleya-cli/src/bus.rs) for an answer that cannot be read, `map_space_ipc_error` in [`space.rs`](../../crates/kleya-cli/src/space.rs) for `invalid`, and `handle_connection` in [`ipc.rs`](../../crates/space-daemon/src/ipc.rs), which writes `invalid SpaceIpcRequest JSON:`, as rc.9 does. `exec.rs`, `place.rs`, `store.rs`, `host_files.rs` and `quarantine.rs` in `kleya-cli` look for that text, and `exec.rs` for the name of the field in it, to go on with an earlier daemon.
 
 ### Pull requests
 
-1. **Errors that name both builds.** Only `kleya`. Useful at once, also with daemons that run already.
+1. **Errors that name both builds.** Only `kleya`. Done. Useful at once, also with daemons that run already.
 2. **`format.signed`, `outdated` and `SPACE_FORMAT` 2.** The record, `raise-format` and the four cases before a grant, the check wherever data of others is used, and both rows of `kleya status`. The test on field names and the rule for reviews.
 3. **`revision` and `format` in the presence**, and `members`. In the same release as pull request 2, because an older `kleya` cannot read the new presence, and format 2 stands for both.
 
@@ -283,14 +269,13 @@ Becomes:
 - An outdated host: edits are flushed, commits arrive at a newer host as a contribution, `ws release` works, `ws attach` of a workspace of another host exits `2`, a plain unmount fails while shared changes wait, and one with `--offline` keeps them. After a start with the current format, its branches are published and a diverged one is kept beside the stored one.
 - A host that was away while the format was raised: with edits, with a workspace that was taken over, and with a claim.
 - `kleya status` with an outdated Space for longer than `STATUS_BUCKET_SILENT_SECONDS`: one problem, of kind `revision`.
-- A fake `kleya-spaced` of another build that answers `invalid` to a request that it does not know, `invalid` for another reason, which stays exit `2`, and in a form that cannot be read; the same with the same build, with no `kleyad`, and with a `kleyad` that does not answer. The same for a Node. `exec` with a daemon that does not know `host_files` still goes on.
 - `members` with a presence with and without the new fields, and the key exchange with each.
 
 ---
 
 ## Merge plan
 
-1. Apply each block to its page, and set the date of that page to that of the merge.
+1. Apply each block to its page with its pull request, and set the date of that page to that of the merge. The text of pull request 1 is there already and is not applied again.
 2. Fold the Type changes into the schema of the spaces.
 3. Set the status here to `Merged`, add the date, move this file to `merged/`, adjust its links, and move its entry in `.specs/README.md`.
 
@@ -316,7 +301,6 @@ Becomes:
 - *An outdated host does not apply shared data either.* **It keeps what it had.** Data of a later format can mean something else, and nobody can test an old program with later changes.
 - *No translation and no older format on request.* **Hosts are updated.** Kleya has no release yet that must be supported for long, and two formats at once would double the tests of every shared record.
 - *The format is never lowered.* **A Space that was used with a newer Kleya stays with it.** Going back would need a translation too.
-- *No comparison before each request.* **Only after a failure.** Most requests work between neighbouring builds, and a mounted Space must stay usable after `kleya update`.
 
 - *`kleya node update` is to update all of Kleya on a Node.* **It will also bring `kleya` and `kleya-spaced` to the new build, in a change of its own.** Today it updates `kleyad` and `kleya-noded` only, and from a Mac the binaries for a Linux Node have to be named by hand. Until then the messages here name the commands that exist.
 

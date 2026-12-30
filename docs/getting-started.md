@@ -366,7 +366,7 @@ kleya update --yes     # does not ask, for scripts
 
 - **All or nothing.** Every new program is downloaded, checked and tried before the first one is replaced. If the release lacks a program that you have installed, nothing is replaced and the command fails. Delete the program if you no longer need it, and run the command again.
 - **If it was interrupted,** run `kleya update` again. It updates what is left.
-- **Open Spaces stay open.** They go on with the old `kleya-spaced`, and use the new one after you unmount and mount them again.
+- **Open Spaces stay open.** They go on with the old `kleya-spaced`, and use the new one after you unmount and mount them again. If a command needs the new one before that, [the error says so](troubleshooting.md#kleya-spaced-of-space--is-of-build--exit-74).
 - **Plugins from others** are not updated, and neither is any `kleya-auth-*`. The command names those that it found.
 
 **Then update each Node**, before you run any other command on it. A Node and your machine need the same version:

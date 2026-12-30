@@ -10,6 +10,7 @@ use space_core::{
         Listing, Noted, NotedFiles, Part, PassPurpose, Proof, TreeRules, TreeState,
     },
     slices::SpaceIgnore,
+    vcs::{WORKTREE_EXCLUDE, WORKTREE_EXCLUDE_TARGET},
 };
 use space_nfs::{DiskFile, DiskTree, OnDiskAs, SpaceVfs, TakeOver};
 use std::{
@@ -81,6 +82,14 @@ impl Copy {
         for path in DIRS.iter().chain(&["ws/dev"]) {
             fs::create_dir_all(disk.path().join(path)).unwrap();
         }
+        // The server makes this link with the worktree. A local copy begins with the files of the
+        // store, so it has the link too.
+        let exclude = disk
+            .path()
+            .join("repo/.git/worktrees/dev")
+            .join(WORKTREE_EXCLUDE);
+        fs::create_dir(exclude.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(WORKTREE_EXCLUDE_TARGET, exclude).unwrap();
         for tree in [dev(), DiskTree::Repository] {
             for state in [TreeState::New, TreeState::Placed] {
                 vfs.set_disk_tree(&tree, Some(state)).unwrap();
@@ -95,6 +104,9 @@ impl Copy {
         assert!(copy.apply(&head(), 0));
         let first = copy.pass(PassPurpose::Awaited);
         assert!(first.contains(&"repo/.git/HEAD".to_owned()), "{first:?}");
+        // The daemon notes the files that it places in a copy. Here a pass has taken the link of
+        // the worktree over, which is an edit of the workspace that no history has made.
+        super::confirm(copy.vfs());
         copy
     }
 
