@@ -201,6 +201,32 @@ async fn keys_and_buckets_are_no_login(aws: &Aws, url: &str) {
     std::env::remove_var("AWS_ACCESS_KEY_ID");
 }
 
+/// The end of one text behind another is taken away. Anything else is named, with the file.
+async fn a_damaged_file_is_repaired_or_named(aws: &Aws, home: &Path, url: &str) {
+    let path = home.join(format!(".aws/sso/cache/{CORP}.json"));
+    std::env::set_var("AWS_ENDPOINT_URL_SSO", url);
+    std::env::set_var("AWS_PROFILE", "session");
+    *aws.refusal.lock().unwrap() = None;
+    log_in(home, CORP, "token-new", LONG);
+    let whole = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{whole}0Z\"}}")).unwrap();
+    let running = store(url, false).await;
+    assert!(running.get("manifest.sealed").await.unwrap().is_none());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), whole);
+
+    std::fs::write(&path, &whole[..whole.len() - 9]).unwrap();
+    let text = said(&store(url, false).await).await;
+    let damaged = Some(StoreBarrier::LoginDamaged);
+    assert_eq!(StoreBarrier::named_in(&text), damaged, "{text}");
+    let (path, words) = (path.display(), StoreBarrier::LoginDamaged);
+    let help = "run `aws sso login --sso-session corp`";
+    assert_eq!(
+        text,
+        format!("storage adapter s3: {words}; {help}, which replaces {path}")
+    );
+    log_in(home, CORP, "token-new", LONG);
+}
+
 /// Every case is in one test, because the SDK reads the environment of the process.
 #[tokio::test]
 async fn a_store_without_good_credentials_says_what_is_wrong_and_what_helps() {
@@ -283,6 +309,7 @@ async fn a_store_without_good_credentials_says_what_is_wrong_and_what_helps() {
         assert_eq!(StoreBarrier::named_in(&text), unreachable, "{text}");
     }
 
+    a_damaged_file_is_repaired_or_named(&aws, home, &url).await;
     keys_and_buckets_are_no_login(&aws, &url).await;
 
     // The store itself answers to credentials that came with a grant.

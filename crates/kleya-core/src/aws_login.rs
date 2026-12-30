@@ -155,7 +155,7 @@ impl fmt::Display for Repaired {
 
 /// The file is damaged, and what is in it does not allow a repair.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{DAMAGED}: {}; run `aws sso login --sso-session {}`", .path.display(), shell_word(.session))]
+#[error("{DAMAGED}; run `aws sso login --sso-session {}`, which replaces {}", shell_word(.session), .path.display())]
 pub struct DamagedLogin {
     path: PathBuf,
     session: String,

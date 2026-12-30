@@ -16,7 +16,7 @@ use aws_runtime::env_config::file::EnvConfigFiles;
 use aws_smithy_runtime_api::client::result::ConnectorError;
 use aws_types::os_shim_internal::{Env, Fs};
 use kleya_core::{
-    aws_login::{base_profile, has_environment_keys, LoginError, LoginFile},
+    aws_login::{base_profile, has_environment_keys, DamagedLogin, LoginError, LoginFile},
     util::shell_word,
 };
 use space_core::store_access::StoreBarrier;
@@ -175,6 +175,10 @@ impl Login {
 
     /// What a request that got no answer says to the operator.
     pub(crate) fn explain_failure(&self, error: &(dyn Error + 'static)) -> String {
+        // Its text names the file and what helps.
+        if let Some(damaged) = causes(error).find_map(|it| it.downcast_ref::<DamagedLogin>()) {
+            return damaged.to_string();
+        }
         // The SDK ends an error that it does not know with all its fields. One is the request ID,
         // which helps nobody.
         let said = causes(error).map(|cause| {

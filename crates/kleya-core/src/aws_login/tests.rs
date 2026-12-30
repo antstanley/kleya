@@ -161,7 +161,8 @@ async fn other_damage_stays_and_is_named() {
         let error = answer.unwrap_err();
         assert!(matches!(error, LoginError::Damaged(_)), "{text}");
         let path = home.file.path().display();
-        let expected = format!("{DAMAGED}: {path}; run `aws sso login --sso-session corp`");
+        let expected =
+            format!("{DAMAGED}; run `aws sso login --sso-session corp`, which replaces {path}");
         assert_eq!(error.to_string(), expected);
         assert!(!format!("{error:?}").contains("example-token"));
         assert_eq!((home.text().as_str(), asked, said.len()), (text, 1, 0));

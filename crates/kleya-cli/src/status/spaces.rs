@@ -749,6 +749,20 @@ mod tests {
         let there = text(expired, Some("dev"));
         assert!(there.contains(": the AWS login has expired. To"), "{there}");
         assert!(!there.contains("aws sso"), "{there}");
+        // The path is last, so that the command is there however long it is.
+        let command = "run `aws sso login --sso-session corp`";
+        let path = "/long".repeat(60);
+        let damaged = format!(
+            "{}; {command}, which replaces {path}",
+            StoreBarrier::LoginDamaged
+        );
+        let here = text(&damaged, None);
+        assert!(here.contains(command) && !here.contains("Check"), "{here}");
+        let there = text(&damaged, Some("dev"));
+        assert!(
+            there.contains(&format!(": {}. To", StoreBarrier::LoginDamaged)),
+            "{there}"
+        );
         for (error, help) in [
             ("the store cannot be reached: io error", "Check the network"),
             (
