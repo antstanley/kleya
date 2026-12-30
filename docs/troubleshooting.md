@@ -970,8 +970,8 @@ Nothing was started. If the reason is about the Library itself, see [`kleya libr
 - **`does not say which version of opencode it is`:** `opencode --version` failed, took longer than 10 seconds or printed something else. Run it in the same directory.
 - **`OPENCODE_CONFIG_DIR is set`:** OpenCode takes only one such directory, and Kleya needs it. Unset the variable for this command: `env -u OPENCODE_CONFIG_DIR kleya library run ...`.
 - **`codex cannot get the skills`:** Add `--without-skills`, or use the Library on this machine, which gives Codex the skills too.
-- **`would mix the two`:** The file that is named has a server with the same name as one in the Library. Codex and OpenCode would start one server with settings of both. Rename one of them.
-- **`nobody can tell whether it has a server of the same name`:** The file that is named cannot be read. Repair it.
+- **`would mix the two`:** The file that is named has a server with the same name as one in the Library. Codex and OpenCode would start one server with settings of both. Rename one of them. If the message names `OPENCODE_CONFIG_CONTENT`, the server is in the value of this variable.
+- **`nobody can tell whether it has a server of the same name`:** The file or variable that is named cannot be read. Repair it.
 - **`is no program in PATH`:** Install the harness, or write its path. Kleya skips relative directories in `PATH`.
 
 ## The record of `kleya library use` cannot be read (exit `74`)

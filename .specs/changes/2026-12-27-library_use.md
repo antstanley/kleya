@@ -197,9 +197,9 @@ The page `06-library.md` does not exist yet. Its text is a block of [Attach a Li
 >
 > A Library with skills is refused for `codex`, unless `--without-skills` says that this is intended. OpenCode 2 runs the servers in one background service for all projects, so a set for one process is not possible there. Each other program is added when a check has shown that it reads servers and skills from outside the project.
 >
-> Codex and OpenCode merge two servers of one name field by field. If a file of the user or the project has a server with the name of one in the Library and with a field that this one does not replace, `run` is refused (`2`).
+> Codex and OpenCode merge two servers of one name field by field. If a file of the user or the project, or one that a variable or a profile names, has a server with the name of one in the Library and with a field that this one does not replace, `run` is refused (`2`). So is every server of the same name in `OPENCODE_CONFIG_CONTENT`, which counts more than the Library.
 >
-> `kleya` stays beside the harness, passes signals on, reserves stdout for it and returns its status. What it made for the harness has a lock of its own, which `kleya`, the harness and all that the harness starts keep open. So it stays as long as one of these processes runs, also if `kleya` was killed. `kleya` removes it after the harness has ended, or else the next `use` or `run` does.
+> `kleya` stays beside the harness, passes signals on, stops and continues with it, reserves stdout for it and returns its status. What it made for the harness has a lock of its own, which `kleya`, the harness and all that the harness starts keep open. So it stays as long as one of these processes runs, also if `kleya` was killed. `kleya` removes it after the harness has ended, or else the next `use` or `run` does.
 >
 > ## Credentials for MCP servers
 >
@@ -739,6 +739,9 @@ On Linux (arm64) with Claude Code 2.1.358, Codex 0.180.0, OpenCode 1.19.6 and 2.
 | Exchange of two files on XFS | Works |
 | `kleya library run` with Claude Code, Codex and OpenCode 1 | Each starts the servers with the right values, and the first and the last find the skills. Each keeps the lock that it inherits after `kleya` was killed, and the lock is free when it has ended |
 | A server of the same name in the user's own configuration, with `-c` in Codex and `OPENCODE_CONFIG_DIR` in OpenCode 1 | Merged field by field. The user's variables reach the server of the Library. With a `url` of the user beside a `command`, Codex does not start |
+| The same in `~/.opencode/`, in the file of `OPENCODE_CONFIG`, and in a profile of Codex (`-p`) | Merged in the same way |
+| The same in `OPENCODE_CONFIG_CONTENT` | The command of the user runs in place of that of the Library |
+| Ctrl-Z in Claude Code 2.1.358 behind `kleya` | The shell gets the terminal back, as without `kleya` |
 | A skill of the same name of the user or the project, with `OPENCODE_CONFIG_DIR` | That of the Library counts |
 
 Project servers were started from the places in the table of projects for Claude Code, Codex, OpenCode 1 and 2, Grok and OMP, with a server of the same name in the user configuration. Claude Code needs another plugin name for the project than for the user, or the plugin of the user counts. Codex does not find the root of a `jj` repository without `.git`.

@@ -148,8 +148,9 @@ Everything after `--` is the program and its arguments. The exit code is that of
 OpenCode 2, Grok Build, Antigravity CLI, Kiro CLI and OMP are refused, because they cannot take a Library for one session only, or nobody has checked it yet.
 
 - **A server that needs a credential is left out,** as with `use`. stderr names it, and the harness starts.
-- **The same server name twice.** Codex and OpenCode would mix a server of yours with the one of the Library, for example its variables. If that could happen, `run` refuses to start and names the file. Rename one of the two.
+- **The same server name twice.** Codex and OpenCode would mix a server of yours with the one of the Library, for example its variables. If that could happen, `run` refuses to start and names the file. Rename one of the two. This also covers the file in `OPENCODE_CONFIG`, the settings in `OPENCODE_CONFIG_CONTENT`, and a profile that you give Codex with `-p`.
 - **Codex gets the servers as arguments.** Other users of this machine can see them in the list of processes. They hold no secret.
+- **Ctrl-Z, `fg` and `nohup`** work as without `kleya`. On macOS, `nohup` does not protect the harness: use `tmux` there.
 - **The files for the session** are in `~/.config/kleya/in-use/run/`. They go when the harness and all that it started have ended.
 
 ## Put it on Nodes

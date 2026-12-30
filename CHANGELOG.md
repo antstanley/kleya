@@ -19,6 +19,7 @@
 - **`jj` signs your commits in `kleya space exec`**, with the key of the workspace, when you push them. Until then they are unsigned. A commit gets a new ID when it is signed, and `jj sign` signs work that is never pushed. Your own settings of `jj` stay, except those for signing. See [Signing with `jj`](docs/spaces.md#signing-with-jj).
 - **`kleya space verify-commit` says that a commit is not signed.** Before, it said `instance not found: name=not found: 'gpgsig header'`. It now exits `2` for such a commit, and no longer `3`.
 - **`kleya space exec` says which signal ended your program.** It now exits with 128 and the number of the signal, as a shell does, for example `137` for `SIGKILL`. Before, it was always `1`.
+- **`kleya space exec` leaves the terminal to your shell.** If a program in the background had to be stopped, `kleya` took the terminal from the shell, which then hung. Ctrl-C in a program also no longer prints `SIGINT received; cancelling outstanding work`.
 
 ### Credentials
 
