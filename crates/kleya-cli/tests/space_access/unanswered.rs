@@ -133,8 +133,11 @@ fn lock(machine: &Machine) -> String {
     let (tools, pid) = (machine.path("tools"), machine.path("op.pid"));
     fs::create_dir(&tools).unwrap();
     let noted = pid.with_extension("new");
+    // The shell reads its own state. It blocks signals itself for a moment when it starts a
+    // program, such as `cat`.
     let script = format!(
-        "#!/bin/sh\ncat /proc/$$/status > '{2}' 2>/dev/null\necho $$ > '{0}'\nmv '{0}' '{1}'\n\
+        "#!/bin/sh\nwhile IFS= read -r line; do echo \"$line\"; done \\
+         2>/dev/null > '{2}' < /proc/$$/status\necho $$ > '{0}'\nmv '{0}' '{1}'\n\
          exec sleep 30\n",
         noted.display(),
         pid.display(),
