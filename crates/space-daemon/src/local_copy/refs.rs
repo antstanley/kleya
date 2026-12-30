@@ -15,7 +15,10 @@ use crate::contributions::apply::{unpack_refs, GIT_DIR};
 use space_core::{
     limits::SHARED_REFS_BYTES_MAX,
     local_copy::DiskKind,
-    shared::{Branches, Oid, RefName, MANAGED_REMOTE, SHOWN_REMOTE},
+    shared::{
+        is_managed, Branches, Folding, Oid, RefName, Spellings, CONTRIBUTED_REFS,
+        EARLIER_CONTRIBUTED_REFS, MANAGED_REFS,
+    },
     Result, SpaceError,
 };
 use space_nfs::{SharedChange, SpaceVfs, Staged};
@@ -24,9 +27,8 @@ use std::{
     io::{Read as _, Write as _},
     path::Path,
 };
+use tracing::debug;
 
-/// Directories of refs that only the daemon writes.
-const OWN_REFS: [&str; 2] = [MANAGED_REMOTE, SHOWN_REMOTE];
 const SIGNERS_DIR: &str = "repo/.git/kleya-space";
 const SIGNERS: &str = "repo/.git/kleya-space/allowed_signers";
 const FILE_MODE: u32 = 0o644;
@@ -36,17 +38,13 @@ const REF_BYTES_MAX: u64 = 1_024;
 /// Whether only the daemon writes the ref `name`.
 #[must_use]
 pub fn is_own_ref(name: &str) -> bool {
-    let is_in = |dir: &&str| {
-        let below = name.strip_prefix(*dir);
-        below.is_some_and(|below| below.starts_with('/'))
-    };
-    OWN_REFS.iter().any(is_in)
+    is_managed(name) && !is_in_the_way(name)
 }
 
 /// Whether a ref with this name is in the place of a directory of the daemon. Git can then write
 /// no ref below it.
 fn is_in_the_way(name: &str) -> bool {
-    OWN_REFS.contains(&name)
+    MANAGED_REFS.contains(&name)
 }
 
 /// What Git has to change so that the disk has the refs of the daemon.
@@ -80,7 +78,7 @@ fn loose_value(content: &[u8]) -> Option<Oid> {
 /// bring older ones back into the list, because the disk still has them there.
 fn stored_refs(change: &SharedChange<'_>) -> Result<Branches> {
     let mut refs = Branches::new();
-    for dir in OWN_REFS {
+    for dir in MANAGED_REFS {
         for path in change.files(&format!("{GIT_DIR}/{dir}"))? {
             let name = path.strip_prefix(&format!("{GIT_DIR}/"));
             let name = name.and_then(|name| RefName::new(name).ok());
@@ -220,10 +218,43 @@ fn check_dirs_above(disk: &Disk) -> Result<()> {
     Ok(())
 }
 
+/// Whether the ref `name` shows the current commit of a workspace.
+fn is_head(name: &str) -> bool {
+    let mut places = [CONTRIBUTED_REFS, EARLIER_CONTRIBUTED_REFS].into_iter();
+    let below = places.find_map(|place| name.strip_prefix(place)?.strip_prefix('/'));
+    let place = below.and_then(|below| below.strip_suffix("/head"));
+    place.is_some_and(|place| !place.contains('/'))
+}
+
+/// Says of one after another of the refs of the daemon whether the disk has room for it beside
+/// those before. It has none for a name that it takes for another one: Git would refuse the change
+/// of all of them for it.
+pub(super) struct RoomForRefs(Spellings);
+
+impl RoomForRefs {
+    /// For refs among which are `names`.
+    pub(super) fn new<'a>(folding: Folding, names: impl Iterator<Item = &'a str>) -> Self {
+        // A branch `Head` must not take the place of the current commit of its workspace.
+        let heads = names.filter(|name| is_head(name));
+        let heads: BTreeSet<_> = heads.filter_map(|name| RefName::new(name).ok()).collect();
+        Self(Spellings::new(folding, &heads))
+    }
+
+    /// Whether there is room for `name`, a ref or a directory of refs, which then has it.
+    pub(super) fn take(&mut self, name: &str) -> bool {
+        let has_room = self.0.add(name);
+        if !has_room {
+            debug!(%name, "not shown in the local copy: the disk takes it for another ref");
+        }
+        has_room
+    }
+}
+
 /// Compare the refs of the daemon on the disk with those of the store.
 pub fn compare_refs(
     vfs: &SpaceVfs,
     disk: &Disk,
+    folding: Folding,
     (stop, clock): (&Stop, &Clock),
 ) -> Result<RefsToBring> {
     let mut wanted = Branches::new();
@@ -231,10 +262,12 @@ pub fn compare_refs(
         wanted = stored_refs(change)?;
         Ok(None::<()>)
     })?;
+    let mut room = RoomForRefs::new(folding, wanted.keys().map(RefName::as_str));
+    wanted.retain(|name, _| room.take(name.as_str()));
     // Git moves refs from their files to the list, so the files are read first.
     let mut loose = BTreeMap::new();
     check_dirs_above(disk)?;
-    for dir in OWN_REFS {
+    for dir in MANAGED_REFS {
         clear_own_dir(disk, &format!("{GIT_DIR}/{dir}"))?;
         add_loose(disk, dir, &mut loose, &|| stop.check(clock()))?;
     }
@@ -301,8 +334,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_refs_below_both_remotes_are_those_of_the_daemon() {
+    fn only_refs_below_its_directories_are_those_of_the_daemon() {
         for (name, is_own) in [
+            ("refs/space/agent-1/main", true),
+            ("refs/space", false),
+            ("refs/space-diverged/tags/v1", false),
             ("refs/remotes/space/agent-1/main", true),
             ("refs/remotes/space-shared/main", true),
             ("refs/remotes/space/", true),
@@ -314,6 +350,44 @@ mod tests {
             ("", false),
         ] {
             assert_eq!(is_own_ref(name), is_own, "{name}");
+        }
+    }
+
+    #[test]
+    fn of_refs_that_a_disk_takes_for_one_the_first_is_shown() {
+        let names = [
+            "refs/space/agent-1/Foo",
+            "refs/space/agent-1/Head",
+            "refs/space/agent-1/foo",
+            "refs/space/agent-1/foo/x",
+            "refs/space/agent-1/head",
+            "refs/space/agent-2/foo",
+            "refs/remotes/space/agent-1/foo",
+            "refs/remotes/space-shared/foo",
+        ];
+        let shown = |folding| {
+            let mut room = RoomForRefs::new(folding, names.into_iter());
+            let shown = names.into_iter().filter(|name| room.take(name));
+            shown.collect::<Vec<_>>()
+        };
+        assert_eq!(shown(Folding::default()), names);
+        let ignores_case = Folding {
+            ignores_case: true,
+            ignores_form: false,
+        };
+        let expected = [names[0], names[4], names[5], names[6], names[7]];
+        assert_eq!(shown(ignores_case), expected);
+        for (name, expected) in [
+            ("refs/space/a/head", true),
+            ("refs/space/a/b/head", false),
+            ("refs/space/head", false),
+            ("refs/space-diverged/a/head", false),
+            ("refs/remotes/space/a/head", true),
+            ("refs/remotes/space/a/b/head", false),
+            ("refs/remotes/space/head", false),
+            ("refs/remotes/space-shared/a/head", false),
+        ] {
+            assert_eq!(is_head(name), expected, "{name}");
         }
     }
 

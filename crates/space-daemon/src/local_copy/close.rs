@@ -5,6 +5,7 @@
 use super::{
     disk::{at, is_replaced, Disk, COPY_ID_FILE, OWN_DIR},
     end::{delete_all, delete_but, keep_leaving, kept_aside},
+    names::TRIAL_FILES,
     place::with_open_dir,
 };
 use space_core::{
@@ -19,7 +20,7 @@ use std::{fs, io, os::unix::fs::PermissionsExt, path::Path};
 const SHELL_DIRS: [&str; 2] = [OWN_DIR, "ws"];
 const OWNER_ALL: u32 = 0o700;
 /// Files that a daemon can leave beside the `copy-id` if it is killed.
-const OWN_FILES: [&str; 2] = ["clock", "signers"];
+const OWN_FILES: [&str; 4] = ["clock", "signers", TRIAL_FILES[0], TRIAL_FILES[1]];
 /// Directories that are empty once all trees have ended, the inner ones first.
 const EMPTY_DIRS: [&str; 4] = [".kleya/ended/ws", ".kleya/ended", QUARANTINE_PATH, "ws"];
 

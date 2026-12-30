@@ -27,7 +27,7 @@ pub(super) fn on_project(done: &Done, is_removal: bool) {
         );
         return;
     }
-    tell_left_out(used);
+    tell_left_out(&used.left_out);
     tell_what_stays(used);
     if used.report.outcome != LibraryOutcome::Changed {
         return;

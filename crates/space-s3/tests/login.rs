@@ -180,6 +180,14 @@ async fn keys_and_buckets_are_no_login(aws: &Aws, url: &str) {
     let text = given.list("").await.unwrap_err().to_string();
     assert_eq!(StoreBarrier::named_in(&text), None, "{text}");
     assert!(text.contains("NoSuchBucket"), "{text}");
+    // Nor does it say that an object of the bucket is missing, whichever way it is read.
+    let record = given.get_record("a").await.unwrap_err().to_string();
+    let changed = given.get_if_changed("a", None).await.unwrap_err();
+    for text in [said(&given).await, record, changed.to_string()] {
+        assert!(text.contains("NoSuchBucket"), "{text}");
+    }
+    *aws.store.lock().unwrap() = None;
+    assert!(given.get("a").await.unwrap().is_none());
 
     // One variable without the other is not used, and the profile counts.
     std::env::set_var("AWS_PROFILE", "session");

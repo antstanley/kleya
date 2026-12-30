@@ -41,7 +41,8 @@ impl Volume {
             let mount = ["-n", "mount", "-t", "tmpfs", "-o", &options, "tmpfs", at];
             run("sudo", &mount).await
         };
-        assert!(made.status.success(), "{made:?}");
+        let why = why_not_attached(&made.stderr, volume.0.path());
+        assert!(made.status.success(), "{why}{made:?}");
         volume
     }
 
@@ -95,6 +96,19 @@ pub fn is_busy(stderr: &[u8]) -> bool {
     let stderr = String::from_utf8_lossy(stderr);
     let last = stderr.lines().last();
     last == Some("hdiutil: create failed - Resource busy")
+}
+
+/// What to do if macOS refuses to attach an image that is below `dir`, or nothing.
+pub fn why_not_attached(stderr: &[u8], dir: &Path) -> String {
+    let stderr = String::from_utf8_lossy(stderr);
+    if !stderr.contains("attach failed - Permission denied") {
+        return String::new();
+    }
+    format!(
+        "macOS attaches no disk image in a directory on an external volume, and this one is in \
+         {}. Set TMPDIR=$(getconf DARWIN_USER_TEMP_DIR), see CONTRIBUTING.md: ",
+        dir.display()
+    )
 }
 
 fn is_mounted(at: &Path) -> bool {

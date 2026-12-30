@@ -4,8 +4,7 @@ use super::{
     author, enter, host_env, jj_config, map_space_ipc_error, parse_space_name, parse_ws_name,
     send_local_space_ipc, sign_commit, start::is_absent,
 };
-use crate::caller::Kleya;
-use crate::output;
+use crate::{caller::Kleya, exit_code, interrupt, output};
 use kleya_core::{secrets::other_logins, Error, Result};
 use kleya_ipc::hide_memory;
 use nix::{
@@ -13,7 +12,7 @@ use nix::{
         signal::{kill, SigSet, SigmaskHow, Signal},
         termios::{tcgetattr, tcsetattr, SetArg, Termios},
     },
-    unistd::{getpgrp, tcgetpgrp, tcsetpgrp, Pid},
+    unistd::{getpgrp, getsid, tcgetpgrp, tcsetpgrp, Pid},
 };
 use space_core::{
     limits::{
@@ -25,8 +24,7 @@ use space_core::{
     },
 };
 use std::{
-    collections::BTreeMap, io, os::unix::process::CommandExt as _, path::PathBuf,
-    process::ExitStatus, time::Duration,
+    collections::BTreeMap, io, os::unix::process::CommandExt as _, path::PathBuf, time::Duration,
 };
 use tokio::process::{Child, Command};
 use tokio_util::sync::CancellationToken;
@@ -83,11 +81,11 @@ impl Lost {
 }
 
 /// The terminal as it was before the command, which cannot restore it itself if it is killed.
-pub(super) struct Terminal(Termios);
+pub(crate) struct Terminal(Termios);
 
 impl Terminal {
     /// `None` without a terminal, or in the background of its shell, which then uses it itself.
-    pub(super) fn read() -> Option<Self> {
+    pub(crate) fn read() -> Option<Self> {
         let stdin = io::stdin();
         let modes = tcgetattr(&stdin).ok()?;
         // A terminal that does not control this session has no foreground.
@@ -95,8 +93,15 @@ impl Terminal {
         (!others).then_some(Self(modes))
     }
 
-    pub(super) fn restore(&self) {
+    /// Does nothing if the shell has the terminal again, because the command went on in the
+    /// background. It would take the terminal away from the shell, which would then be stopped.
+    pub(crate) fn restore(&self) {
         let stdin = io::stdin();
+        let front = tcgetpgrp(&stdin).ok();
+        let is_shell = front.is_some() && front == getsid(None).ok();
+        if is_shell && front != Some(getpgrp()) {
+            return;
+        }
         // The command may have made another group the foreground, and changing a terminal from the
         // background stops the program that does it.
         let mut stops = SigSet::empty();
@@ -144,6 +149,7 @@ pub(super) async fn run_space_exec(
         ready = ready => ready?,
     };
     if is_watched {
+        interrupt::leave_to_program();
         return target.watch(command, builds).await;
     }
     // Whoever started this process so signals the program itself, and sees how it ended.
@@ -157,10 +163,6 @@ fn outcome(stopped: io::Result<()>) -> String {
         Ok(()) => "stopped".to_owned(),
         Err(err) => format!("not stopped and may still run ({err})"),
     }
-}
-
-fn exit_code(status: ExitStatus) -> i32 {
-    status.code().unwrap_or(1)
 }
 
 /// End the command, which gets some time to do so itself.
@@ -199,10 +201,12 @@ impl Target {
         };
         let current = std::env::current_dir().ok();
         let dir = enter::start_dir(&mountpoint, &self.space, &self.workspace, current)?;
-        if let Some(hint) = author::invented_hint(&env, &self.space, &self.workspace) {
+        let of_process = |name: &str| std::env::var(name).ok();
+        enter::keep_own(&mut env, own, of_process)?;
+        let of_program = |name: &str| env.get(name).cloned().or_else(|| of_process(name));
+        if let Some(hint) = author::invented_hint(of_program, &self.space, &self.workspace) {
             output::hint(hint);
         }
-        enter::keep_own(&mut env, own, |name| std::env::var(name).ok())?;
         let shell = if asked.is_empty() {
             enter::login_shell()
         } else {
@@ -247,7 +251,7 @@ impl Target {
         // `biased`, so that a command which has ended by itself is never reported as stopped.
         let lost = tokio::select! {
             biased;
-            status = child.wait() => return Ok(exit_code(status?)),
+            status = child.wait() => return Ok(exit_code::of_program(status?)),
             lost = self.wait_until_lost(builds) => lost,
         };
         output::hint(format_args!(

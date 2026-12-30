@@ -123,9 +123,35 @@ Some things you should know:
 - **`git add --force` and `docker build` do not care about a `.gitignore`.** The files hold no secret, but they name programs on your machine.
 - **`git clean -x` deletes the files.** `kleya library use data --project --force` puts them back.
 - **You moved the project?** Kleya finds the Library again. If you deleted it, `kleya library status --here` still lists it, and `kleya library use --none --project=<old path>` forgets it. A copy of a project has the files, but no Library in use: delete them there.
-- **Not in a Space.** A project in a mounted Space, or in a local copy of one, is refused, because the files would reach hosts that do not have what they refer to. Your home directory is no project either.
+- **Not in a Space.** A project in a mounted Space, or in a local copy of one, is refused, because the files would reach hosts that do not have what they refer to. [Start your agent with the Library](#use-it-for-one-session) instead. Your home directory is no project either.
 - **Links are not followed.** If `.codex` in the project is a symlink, `use` refuses it.
 - **Submodules get no files.** If `.agents` or another directory of a harness is a submodule or a repository of its own, `use` refuses it. Name the other harnesses with `--harness`.
+
+## Use it for one session
+
+```bash
+kleya library run data -- claude
+kleya library run data -- opencode run "review the last commit"
+kleya library run data --without-skills -- codex
+```
+
+This starts the harness in the current directory with the Library, and only this session has it. Kleya writes no file into the project or into your settings, so it also works in a Space, and where `use --project` is refused. What you already use on this machine or in the project is there too.
+
+Everything after `--` is the program and its arguments. The exit code is that of the program.
+
+| Program | Servers | Skills |
+|---|---|---|
+| `claude` | Yes | Yes, as `kleya-library-run:<name>` |
+| `opencode`, version 1 | Yes | Yes |
+| `codex` | Yes | No, so a Library with skills needs `--without-skills` |
+
+OpenCode 2, Grok Build, Antigravity CLI, Kiro CLI and OMP are refused, because they cannot take a Library for one session only, or nobody has checked it yet.
+
+- **A server that needs a credential is left out,** as with `use`. stderr names it, and the harness starts.
+- **The same server name twice.** Codex and OpenCode would mix a server of yours with the one of the Library, for example its variables. If that could happen, `run` refuses to start and names the file. Rename one of the two. This also covers the file in `OPENCODE_CONFIG`, the settings in `OPENCODE_CONFIG_CONTENT`, and a profile that you give Codex with `-p`.
+- **Codex gets the servers as arguments.** Other users of this machine can see them in the list of processes. They hold no secret.
+- **Ctrl-Z, `fg` and `nohup`** work as without `kleya`. On macOS, `nohup` does not protect the harness: use `tmux` there.
+- **The files for the session** are in `~/.config/kleya/in-use/run/`. They go when the harness and all that it started have ended.
 
 ## Put it on Nodes
 
@@ -367,7 +393,7 @@ OMP (`omp`) gets its servers in `~/.omp/agent/mcp.json` and reads the skills in 
 
 Kiro CLI (`kiro`) gets its servers in `~/.kiro/settings/mcp.json`, and its own copy of the skills in `~/.kiro/skills/`. Kiro has two engines, and they differ in what follows. Without `--v3` or `--v2`, a session in a terminal uses V3, and a run with `--no-interactive` uses V2, if you have not set `chat.agentEngine`.
 
-- **Keep `mcp.json` free of comments and trailing commas.** V3 reads such a file. V2 and the command `kiro-cli mcp` ignore all of it, and your own servers with it. A run with V2 does not say so. The same goes for a byte order mark. Kleya writes none of these and leaves yours in place.
+- **Keep `mcp.json` free of comments and trailing commas.** V3 reads such a file. V2 and the command `kiro-cli mcp` ignore all of it, and your own servers with it. A run with V2 does not say so. The same goes for a byte order mark. Kleya writes none of these and leaves yours in place. `use`, `attach` and `status` warn on stderr of such a file, and their exit code stays the same. In [one project](#use-it-in-one-project), the whole file is that of Kleya, so `status` also calls it `modified`.
 - **See what Kiro has** with `kiro-cli mcp list`, without a scope. `kiro-cli mcp list global` shows only the servers of your custom agents.
 - **V2 offers only one of several tools with the same name.** If two servers have a tool `search`, you cannot tell which one it takes. V3 offers both.
 - **A running session picks up a change** of `mcp.json` by itself. It then starts a new server with the environment that the session already has. A credential that is delivered later needs a new session.

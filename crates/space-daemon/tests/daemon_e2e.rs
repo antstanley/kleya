@@ -287,8 +287,11 @@ impl SpaceAuthority {
     }
 }
 
+/// A directory with a path that is short enough for sockets in it. Programs in the mounts sync a lot
+/// of files, so `KLEYA_SHORT_TEST_DIR` can name a directory on a faster disk than that of `/tmp`.
 fn short_tmp() -> TempDir {
-    tempfile::tempdir_in("/tmp").unwrap()
+    let other = std::env::var_os("KLEYA_SHORT_TEST_DIR").map(PathBuf::from);
+    tempfile::tempdir_in(other.unwrap_or_else(|| "/tmp".into())).unwrap()
 }
 
 fn spawn_daemon(
@@ -2714,7 +2717,16 @@ async fn commits_signed_offline_verify_once_their_attestation_is_stored_in_time(
     let (in_time, in_time_key) = t.commit(&daemon, &repo, "in time").await;
     t.store.inner.set_offline(false);
     assert!(t.store.get(&in_time_key).await.unwrap().is_none());
+    // That nothing answers says nothing about the commit.
+    t.store.inner.set_offline(true);
     assert!(t.verify(&repo, &in_time).await.is_err());
+    t.store.inner.set_offline(false);
+    let waits = t.verify(&repo, &in_time).await.unwrap();
+    assert!(
+        matches!(&waits, WorkerResponse::CommitNotVerified { reason }
+            if reason.contains("no attestation of this commit")),
+        "{waits:?}"
+    );
 
     // The certificate lasts 24 hours. An attestation is accepted until 300 s after it expires.
     let cert_expires_at = T0 + 86_400;
@@ -2740,7 +2752,11 @@ async fn commits_signed_offline_verify_once_their_attestation_is_stored_in_time(
     t.server.set(renewed_at + 86_400 + 301);
     daemon.daemon().flush_workspace(&t.ws).await.unwrap();
     assert!(t.store.get(&late_key).await.unwrap().is_none());
-    assert!(t.verify(&repo, &late).await.is_err());
+    let discarded = t.verify(&repo, &late).await.unwrap();
+    assert!(
+        matches!(discarded, WorkerResponse::CommitNotVerified { .. }),
+        "{discarded:?}"
+    );
 
     daemon.shutdown().await.unwrap();
     node.kleyad.stop().await;
@@ -2876,8 +2892,12 @@ async fn a_commit_whose_attestation_missed_its_deadline_is_not_verified_by_its_o
         let env = ipc_request(daemon.control_socket(), &exec_env).await;
         assert!(matches!(env.unwrap(), SpaceIpcResponse::ExecEnv { .. }));
         let answer = ipc_request(daemon.control_socket(), &verify).await.unwrap();
-        let verified = matches!(answer, SpaceIpcResponse::CommitVerified { .. });
-        assert_eq!(verified, verifies, "{past_expiry} s late: {answer:?}");
+        let is_expected = match &answer {
+            SpaceIpcResponse::CommitVerified { .. } => verifies,
+            SpaceIpcResponse::CommitNotVerified { .. } => !verifies,
+            _ => false,
+        };
+        assert!(is_expected, "{past_expiry} s late: {answer:?}");
     }
     daemon.shutdown().await.unwrap();
     node.kleyad.stop().await;

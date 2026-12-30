@@ -21,7 +21,7 @@ Every operator and agent workflow enters through `kleya` ([`crates/kleya-cli/src
 | **Node revocation** | `kleya node revoke HANDLE [--spaces] [--json]` | Only if cloud lookup | Local `kleyad`; the Node is told if it can be reached. Ending its access to Spaces also needs `kleya-spaced`, the root key and the bucket of each |
 | **Spaces (local)** | `kleya space init\|mount\|unmount\|status\|store\|ws\|quarantine\|scratch\|artifact\|creds\|verify-commit\|sign-commit\|exec\|gc\|recover\|members\|revoke\|rotate-keys\|daemon` | No | Local `kleya-spaced` (+ `kleyad` when mounted or copied) |
 | **Spaces (remote attach)** | `kleya space attach SPACE --node HANDLE (--ws WS... \| --shared-write [--ws WS]) [--mountpoint PATH \| --no-mount]` | Only if cloud lookup | Local `kleyad` + `kleya-spaced` with bucket access, remote `kleyad` + `kleya-spaced` |
-| **Library (local)** | `kleya library check\|use`, `kleya library status --here` | No | None |
+| **Library (local)** | `kleya library check\|use\|run`, `kleya library status --here` | No | None |
 | **Library (Nodes)** | `kleya library attach\|detach\|status` | Only if cloud lookup | Local `kleyad` + remote `kleyad` + `kleya-noded`. `status` needs none of them if no Node is paired |
 | **Self-update** | `kleya update [--check] [--yes] [--version V] [--pre] [--json]` | No | None (stops idle `kleyad`) |
 | **Stored secrets** | `kleya creds store\|remove\|approve\|status` | No | None |
@@ -239,6 +239,7 @@ kleya library detach --node HANDLE... [--dry-run] [--force] [--json]
 kleya library use <LIBRARY> [--project[=DIR]] [--harness NAME]... [--follow-links]
                   [--dry-run] [--force] [--json]
 kleya library use --none [--project[=DIR]] [--dry-run] [--force] [--json]
+kleya library run <LIBRARY> [--without-skills] -- <HARNESS> [ARG]...
 kleya library status [<LIBRARY>] [--here] [--node HANDLE...] [--json]
 kleya library creds sync <LIBRARY> --node HANDLE [--ttl-hours HOURS]
 kleya library creds revoke --node HANDLE
@@ -252,6 +253,7 @@ kleya library creds revoke --node HANDLE
 | `attach` | Install or update the Library. Does nothing if the Node has it unchanged |
 | `detach` | Remove it |
 | `use` | Install, replace or remove a Library [on this machine](04-local-library.md), for the user or for one project |
+| `run` | Start a harness here with a Library that [only this process has](04-local-library.md#starting-a-harness-without-files) |
 | `status` | State of this machine, of the project of the current directory, and of every paired Node, or of each named Node only |
 | `creds sync` | Send the [credentials of the MCP servers](../../11-credentials-and-sso.md#credentials-for-the-servers-of-a-library) to one Node |
 | `creds revoke` | Wipe them there |
@@ -273,7 +275,11 @@ If credentials are still needed, stderr of `attach` names the `creds sync` comma
 | A Node did not answer, or a write failed there. `creds`: the Node did not take or wipe the credentials | `74` |
 | `use`: another command changes the set, or a write failed and the earlier state is back | `74` |
 
+If the `mcp.json` of Kiro is not strict JSON, because of a comment, a trailing comma or a byte order mark, one engine of Kiro ignores all of it and starts none of its servers. The harness has another engine that reads it, so this is neither a conflict nor a part of the state or the exit code. The report names the file in `loose_files`. In a project, where the whole file is that of Kleya, it is `modified` as well, and only `status` warns. Otherwise `attach`, `use`, `status` and a launch with a Library warn on stderr, with the file and what to do.
+
 If Nodes end differently, the first of `74`, `2` and `1` that occurred is the exit code. SIGINT starts no further Node and exits with `130`. With `--json`, stdout then has the Nodes that were done before, if there are any. A Node that has the whole bundle completes the change on its own, and `status` shows the result.
+
+`kleya library run` returns the status of the harness. If a harness or Library is refused, it exits `2` and starts nothing.
 
 ---
 

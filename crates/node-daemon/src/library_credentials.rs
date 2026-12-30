@@ -176,6 +176,7 @@ mod tests {
 
     fn report() -> LibraryReport {
         LibraryReport {
+            loose_files: Vec::new(),
             name: None,
             digest: Some(digest("1")),
             outcome: LibraryOutcome::Status,

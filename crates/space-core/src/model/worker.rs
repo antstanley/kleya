@@ -765,6 +765,11 @@ pub enum WorkerResponse {
         /// Attested author identity.
         author: AuthorIdentity,
     },
+    /// The commit is there, and is not signed for this Space, or its signature does not count.
+    CommitNotVerified {
+        /// Which of the checks it fails, for people.
+        reason: String,
+    },
     /// Reply to `recover-check`, and to `recover-copied` when the manifest was not replaced.
     RecoverReport {
         /// Number of stored records examined.

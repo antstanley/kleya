@@ -12,6 +12,7 @@ These come up most often:
 | `the AWS login has expired` for a Space | [Nothing complete from its bucket](#nothing-complete-from-its-bucket-since-) |
 | `not a git repository` in a workspace, or `The target repo already exists` | [The workspace has no checkout yet](#the-target-repo-already-exists-or-not-a-git-repository) |
 | A Space cannot be mounted | [Mounting a Space](#mounting-a-space-macos-and-linux) |
+| `space 'NAME' is not mounted on this host` | [Exit `74`](#space-name-is-not-mounted-on-this-host-exit-74) |
 | A Space is not there any more | [A Space is no longer mounted](#a-space-is-no-longer-mounted) |
 | A workspace is read-only, or exit `75` | [Another machine has your workspace](#exit-code-75-leasefenced-recovery) |
 
@@ -421,9 +422,9 @@ KLEYA_PEER_DIRECT_ADDRS=192.168.1.50:51820 kleya connect my-box
 - If `kleya-spaced` was killed, its mount stays without a server. Close shells and editors inside `~/space/<NAME>` and run `kleya space mount` again, which removes the old mount first and can take 10 seconds longer for that. If it says that an earlier mount is still there, run `umount -f ~/space/<NAME>` and mount again.
 - **Reading a file fails with an I/O error after 15 seconds:** This machine does not have the file yet, and reaches neither the bucket nor a host that has it. Restore the connection and repeat it. Right after mounting a large Space, a read can wait for longer, because `kleya-spaced` is still [finding out where the contents are](spaces.md#where-file-contents-come-from).
 
-### `No such file or directory` for a Space (exit `74`)
+### `space 'NAME' is not mounted on this host` (exit `74`)
 
-If `kleya space status <NAME>` prints only `io: No such file or directory (os error 2)`, this machine does not know a Space of that name. Look for `<NAME>.json` in `~/.config/kleya/spaces/`, and check the name.
+No `kleya-spaced` serves the Space here. The message names the command that mounts it. If it also says that this host has no settings for the Space, check the name: the settings are in `<NAME>.json` in `~/.config/kleya/spaces/` on the machine where the Space was made. A Node has no such file, and gets the Space with `kleya space attach` from that machine.
 
 ### `this machine cannot mount a Space`
 
@@ -959,6 +960,10 @@ The message names the file or entry and the rule. The [Library Guide](library.md
 - **`omp leaves out the header …, because it is empty`:** Give the header a value, or give the server a `harnesses` list without `omp`.
 - **`antigravity reads only literal headers`:** Give the server a `harnesses` list without `antigravity`. If Antigravity CLI needs it too, add a second server with a `command` and `harnesses = ["antigravity"]`, which gets the credential in `env`.
 
+## Kiro does not start the servers of a Library
+
+If `kleya library status` warns that `mcp.json` has a comment, a trailing comma or a byte order mark, remove that from the file. The engine V2 of Kiro CLI, which it uses for `--no-interactive`, ignores all of such a file and does not say so. `--v3` reads it. See [Kiro](library.md#kiro).
+
 ## `kleya library creds sync` sends nothing
 
 - **`node 'dev' has another version of the Library` (exit `2`):** You changed the Library since you attached it, or the Node has another one. Run the `kleya library attach` of the message, then repeat `creds sync`.
@@ -1004,13 +1009,25 @@ With `--project`, there are more reasons:
 - **`the history of the repository ... cannot be searched`:** The message ends with the reason. A clone that was made with `--filter=tree:0` lacks what Kleya has to look at: run `git fetch --refetch --filter=blob:none`, or make a full clone. `takes longer than 60 seconds` means that the repository is too large.
 - **`is a repository of its own, such as a submodule`:** Kleya would have to put files into another repository, for example a submodule at `.agents`. Name the harnesses that do not use this directory with `--harness`. If the submodule is not checked out, the message is `is or was in the repository of the project`.
 - **`git is needed` or `jj is needed`:** The project is a repository, and the program is not in your `PATH`.
-- **`is your home directory or above it`,** **`is in the Space`** and **`is in the local copy`:** This directory cannot be a project. Go to another one, or name it with `--project=DIR`.
+- **`is your home directory or above it`,** **`is in the Space`** and **`is in the local copy`:** This directory cannot be a project. Go to another one, or name it with `--project=DIR`. In a Space, start your agent with [`kleya library run`](library.md#use-it-for-one-session).
 
 If it exits `74` with `another program has added ... to the repository meanwhile`, a program such as `jj` has recorded a file while Kleya wrote it. The files are gone again. Do what the message says, and repeat your command. `jj` also keeps the files in its history of operations, and `use` refuses them as long as they are there. The two commands in the message delete that history, so you cannot `jj undo` anything from before. Your commits stay.
 
 If a command exits `74` with `another program is changing a Library in this home directory`, nothing was changed. Wait for the other `kleya` and repeat it. If the reason is `the file system of the home directory has no locks`, Kleya cannot work there, because two commands at once could damage your settings.
 
 If the reason is `... must be a directory of your own user with mode 0700`, somebody has changed the directory in which Kleya keeps its record. Look at who owns it, and take the rights of others away with `chmod 700`.
+
+## `kleya library run` is refused (exit `2`)
+
+Nothing was started. If the reason is about the Library itself, see [`kleya library check`](#kleya-library-check-refuses-a-library-exit-2). Otherwise:
+
+- **`cannot get a Library for one process`,** **`is no harness that can get a Library`** and **`this is version 2 of opencode`:** Only `claude`, `opencode` 1 and `codex` can. For the others, use the Library on [this machine](library.md#use-it-on-this-machine) or in [the project](library.md#use-it-in-one-project).
+- **`does not say which version of opencode it is`:** `opencode --version` failed, took longer than 10 seconds or printed something else. Run it in the same directory.
+- **`OPENCODE_CONFIG_DIR is set`:** OpenCode takes only one such directory, and Kleya needs it. Unset the variable for this command: `env -u OPENCODE_CONFIG_DIR kleya library run ...`.
+- **`codex cannot get the skills`:** Add `--without-skills`, or use the Library on this machine, which gives Codex the skills too.
+- **`would mix the two`:** The file that is named has a server with the same name as one in the Library. Codex and OpenCode would start one server with settings of both. Rename one of them. If the message names `OPENCODE_CONFIG_CONTENT`, the server is in the value of this variable.
+- **`nobody can tell whether it has a server of the same name`:** The file or variable that is named cannot be read. Repair it.
+- **`is no program in PATH`:** Install the harness, or write its path. Kleya skips relative directories in `PATH`.
 
 ## The record of `kleya library use` cannot be read (exit `74`)
 

@@ -18,10 +18,13 @@ use crate::{
 use kleya_core::{Error, Result};
 use node_core::library::{
     config::{is_strict_json, ConfigFile, Edited, Entry, Fields},
-    harness::{rival_keys, second_file, ConfigTable, FileSource, Rendered, IGNORE_FILE},
+    harness::{
+        may_ignore_loose_json, rival_keys, second_file, ConfigFormat, ConfigTable, FileSource,
+        Rendered, RenderedFile, Scope, IGNORE_FILE,
+    },
     limits::{LIBRARY_BUNDLE_BYTES_MAX, LIBRARY_CONFIG_BYTES_MAX},
     machine::{directories_to, managed, moved, Managed},
-    Library, LibraryCause, LibraryServerName,
+    HarnessId, Library, LibraryCause, LibraryServerName,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,6 +37,29 @@ pub struct Plan {
     pub seen: Seen,
 }
 
+/// The bytes of the file that an adapter writes to `path`, and where they come from.
+pub fn contents_of<'l>(
+    library: &'l Library,
+    path: &str,
+    file: &'l RenderedFile,
+) -> Result<(&'l [u8], Source)> {
+    match &file.source {
+        FileSource::Bundle(from) => {
+            let bytes = library.contents(from);
+            let bytes = bytes.ok_or_else(|| crate::failure("a file has no contents"))?;
+            Ok((bytes, Source::Bundle(from.clone())))
+        }
+        FileSource::Generated(text) => {
+            if text.len() > LIBRARY_CONFIG_BYTES_MAX {
+                return Err(Error::ConfigInvalid {
+                    reason: format!("{path} would be larger than 1 MiB"),
+                });
+            }
+            Ok((text.as_bytes(), Source::Text(text.clone())))
+        }
+    }
+}
+
 /// The files of a Library by their real paths, before anything on the disk is known.
 pub fn files(
     library: &Library,
@@ -42,21 +68,7 @@ pub fn files(
 ) -> Result<BTreeMap<String, FileRecord>> {
     let mut files = BTreeMap::new();
     for (path, file) in &rendered.files {
-        let (bytes, source) = match &file.source {
-            FileSource::Bundle(from) => {
-                let bytes = library.contents(from);
-                let bytes = bytes.ok_or_else(|| crate::failure("a file has no contents"))?;
-                (bytes, Source::Bundle(from.clone()))
-            }
-            FileSource::Generated(text) => {
-                if text.len() > LIBRARY_CONFIG_BYTES_MAX {
-                    return Err(Error::ConfigInvalid {
-                        reason: format!("{path} would be larger than 1 MiB"),
-                    });
-                }
-                (text.as_bytes(), Source::Text(text.clone()))
-            }
-        };
+        let (bytes, source) = contents_of(library, path, file)?;
         let record = FileRecord {
             blake3: digest(bytes),
             mode: mode(file.executable),
@@ -210,6 +222,50 @@ fn config_record(
         created: known.map_or(bytes.is_none(), |known| known.created),
         entries: entries(table),
     }))
+}
+
+/// The configuration files of a Library that Kleya reads, but an engine of their harness ignores
+/// as a whole, because they are not strict JSON. A file that nobody can read is a conflict instead.
+pub fn loose_files(home: &Home, record: &Record) -> Result<Vec<String>> {
+    let places = record.places();
+    let mut loose = Vec::new();
+    for (path, config) in &record.configs {
+        let names = places.names(path).unwrap_or_default();
+        let keys: Vec<&str> = config.keys.iter().map(String::as_str).collect();
+        if names.iter().any(|name| may_ignore_loose_json(name))
+            && is_loose(home, path, config.format, &keys)?
+        {
+            loose.push(places.shown(path, ""));
+        }
+    }
+    debug_assert!(loose.len() <= record.configs.len());
+    Ok(loose)
+}
+
+/// Like [`loose_files`], for a project, whose configuration files are whole files of Kleya.
+/// Somebody can have added a comment since.
+pub fn loose_project_files(home: &Home, record: &Record) -> Result<Vec<String>> {
+    let mut loose = Vec::new();
+    for harness in HarnessId::ALL {
+        let path = harness.servers_file(Scope::Project);
+        if record.files.contains_key(path)
+            && may_ignore_loose_json(path)
+            && is_loose(home, path, ConfigFormat::Jsonc, &["mcpServers"])?
+        {
+            loose.push(path.to_owned());
+        }
+    }
+    debug_assert!(loose.len() <= record.files.len());
+    Ok(loose)
+}
+
+/// Whether Kleya reads the configuration file at `path`, although it is not strict JSON.
+fn is_loose(home: &Home, path: &str, format: ConfigFormat, keys: &[&str]) -> Result<bool> {
+    let Ok(Some(bytes)) = read_config(home, path)? else {
+        return Ok(false);
+    };
+    let is_read = ConfigFile::open(Some(&bytes), format, keys).is_ok();
+    Ok(is_read && !is_strict_json(&bytes))
 }
 
 /// Read a configuration file within its limit.

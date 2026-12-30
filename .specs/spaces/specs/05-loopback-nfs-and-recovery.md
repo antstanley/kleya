@@ -1,6 +1,6 @@
 # 05 — Loopback NFSv3 Server and Split-Brain Recovery
 
-**Status:** Draft · **Date:** 2026-12-27 · **Owner:** Ant Stanley · **Scope:** spaces
+**Status:** Draft · **Date:** 2026-12-30 · **Owner:** Ant Stanley · **Scope:** spaces
 
 `space-nfs` exposes the mounted Space to the host kernel through one local endpoint that multiplexes ONC-RPC `MOUNT` version 3 and `NFS` version 3 without contacting `rpcbind`: a TCP socket on `127.0.0.1:<ephemeral>` on Linux, and a `0600` Unix stream socket at `<run>/nfs/<space>.sock` inside a `0700` directory on macOS. It serves the slices and recovery rules from [`01-domain-model.md`](01-domain-model.md) and [`03-sparse-storage-and-s3.md`](03-sparse-storage-and-s3.md) to the user running `kleya-spaced` and to no other user. On a Linux host that cannot mount, a [local copy](08-local-copy.md) can take the place of the mount. The sections on teardown, the retained store and heartbeats hold there too, with the differences named on that page.
 
@@ -448,11 +448,12 @@ A file that was edited since the last flush, or whose upload has not been confir
 
 A crash before step 4 leaves the workspace as it was, and the objects without a name are deleted when the store is opened. A crash after it leaves all files, which are edits like any other. If the flush fails, the answer says so. The files are then on this host only until a later flush succeeds. If the flush finds that another host has taken the workspace, the restored files go to a quarantine of their own. The quarantine that was restored stays in every case.
 
-**Commits.** The files at `.git` and `.jj/` in the workspace, its index, its `HEAD` and the state of `jj` stay those of the present workspace. They say from which commit a tree was made, and the tree of the workspace is still made from its own. The commits, branches and operation heads that the quarantine has, its [contribution](02-namespace-and-vcs.md#contributions), are shown at `refs/remotes/space/<ws>@epoch-<E>/`, and the artifacts of another host's quarantine at `artifacts/.ws/<ws>@epoch-<E>/`, by the rules for a contribution. No branch is moved. The content of those artifacts is stored with them. If that fails, for example because the Space is not mounted, the report says why, and the files are restored all the same.
+**Commits.** The files at `.git` and `.jj/` in the workspace, its index, its `HEAD` and the state of `jj` stay those of the present workspace. They say from which commit a tree was made, and the tree of the workspace is still made from its own. The commits, branches and operation heads that the quarantine has, its [contribution](02-namespace-and-vcs.md#contributions), are shown at `refs/space/<ws>@epoch-<E>/`, and the artifacts of another host's quarantine at `artifacts/.ws/<ws>@epoch-<E>/`, by the rules for a contribution. No branch is moved. Tags are not shown, but their objects are installed. The content of those artifacts is stored with them. If that fails, for example because the Space is not mounted, the report says why, and the files are restored all the same.
 
-**Commits that would be lost.** What a restore shows of commits, branches and artifacts is only on this host, is no edit, and goes when the quarantine is deleted. So before a deletion the daemon looks whether this host has them elsewhere:
+**Commits that would be lost.** What a restore shows of commits, branches and artifacts is only on this host, is no edit, and goes when the quarantine is deleted. So before a deletion the daemon looks whether this host has them, and the tags, elsewhere:
 
-- the `HEAD` and each branch of the contribution has to be in the history of a ref of this host outside of `refs/remotes/space/`;
+- the `HEAD` and each branch of the contribution has to be in the history of a ref of this host outside of `refs/space/` and `refs/remotes/space/`;
+- each tag has to be a ref of this host with the same object. For a tag without a message, it is enough that the commit is in the history of such a ref. The refusal gives the object, with which `git update-ref` makes the tag again;
 - each artifact has to be in `artifacts/` with the same content, as a snapshot stores it.
 
 If one is not, or if that cannot be told, for example because the snapshot cannot be read or the Space is not mounted, the deletion is refused with the names of up to `QUARANTINE_LOST_NAMED_MAX` of them, and nothing has changed. A request with `discard_commits` skips this. A quarantine without a record is not checked, because its commits were never in question or an earlier deletion has got this far.

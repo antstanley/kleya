@@ -220,6 +220,26 @@ fn a_comment_that_comes_later_stops_only_an_attach() {
 }
 
 #[test]
+fn only_a_file_that_kiro_can_ignore_is_named() {
+    let library = docs_for(json!(["kiro", "opencode"]));
+    let node = Node::new();
+    // Every engine of OpenCode reads comments.
+    node.write(".config/opencode/opencode.jsonc", "// mine\n{}\n");
+    node.write(KIRO, "{ \"mcpServers\": {} }\n");
+    assert_eq!(node.attach(&library).loose_files, [""; 0]);
+    let strict = node.read(KIRO);
+    for loose in [format!("// mine\n{strict}"), format!("\u{feff}{strict}")] {
+        node.write(KIRO, &loose);
+        assert_eq!(node.status().loose_files, [KIRO], "{loose}");
+    }
+    // Not even V3 reads this one, which is a conflict.
+    node.write(KIRO, "{");
+    let status = node.status();
+    assert_eq!(status.loose_files, [""; 0]);
+    assert_eq!(states(&status), [(KIRO, State::Conflict)]);
+}
+
+#[test]
 fn kiro_keeps_the_comments_and_skills_of_the_user() {
     let library = docs_for(json!(["kiro"]));
     let text = "{
@@ -232,7 +252,8 @@ fn kiro_keeps_the_comments_and_skills_of_the_user() {
     let node = Node::new();
     node.write(KIRO, text);
     node.write(".kiro/skills/mine/SKILL.md", "mine");
-    node.attach(&library);
+    let report = node.attach(&library);
+    assert_eq!(report.loose_files, [KIRO]);
     let attached = node.read(KIRO);
     assert!(attached.contains("// mine") && attached.contains("example.com"));
     for skills in [".kiro/skills", ".agents/skills"] {
@@ -240,8 +261,9 @@ fn kiro_keeps_the_comments_and_skills_of_the_user() {
         assert!(skill.contains("one"), "{skill}");
     }
     assert_eq!(node.status().items, []);
-    node.detach(Options::default());
-    assert_eq!(node.read(KIRO), text);
+    assert_eq!(node.status().loose_files, [KIRO]);
+    let report = node.detach(Options::default());
+    assert_eq!((report.loose_files, node.read(KIRO)), (vec![], text.into()));
     assert_eq!(node.read(".kiro/skills/mine/SKILL.md"), "mine");
     assert!(!node.home(".kiro/skills/review").exists());
 

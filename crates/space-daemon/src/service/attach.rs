@@ -11,6 +11,7 @@ use crate::{
     claims::ClaimSource,
     contributions::{
         apply::{correct_config, create_repository, renew_exclude},
+        earlier::copy_earlier_refs,
         Unrestored,
     },
     lease_marks::LeaseMarksFile,
@@ -762,6 +763,9 @@ impl SpaceDaemon {
         create_repository(&attached.vfs)?;
         if let Err(error) = correct_config(&attached.vfs) {
             warn!(%error, "the managed settings in repo/.git/config were not checked");
+        }
+        if let Err(error) = copy_earlier_refs(&attached.vfs) {
+            warn!(%error, "the work of other hosts is not at refs/space/ yet");
         }
         if let Err(error) = renew_exclude(&attached.vfs) {
             warn!(%error, "repo/.git/info/exclude was not brought up to date");

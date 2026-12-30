@@ -9,6 +9,7 @@ pub(crate) mod mounts;
 mod nodes;
 mod project;
 mod repository;
+mod run;
 mod show;
 mod status;
 
@@ -76,6 +77,11 @@ async fn execute(
         }
         LibraryCommand::Creds(command) => Box::pin(creds::run(command, cli, cfg, cancel)).await,
         LibraryCommand::Use(args) => here::change(args, cancel).await,
+        LibraryCommand::Run {
+            library,
+            without_skills,
+            command,
+        } => run::start(library, !without_skills, command, cancel).await,
         LibraryCommand::Status {
             library,
             here,
@@ -120,6 +126,9 @@ fn show_status(results: Vec<(LibraryNodeStatus, i32)>, json: bool) -> Result<i32
             .iter()
             .try_for_each(LibraryNodeStatus::print_status)?;
     }
+    results
+        .iter()
+        .for_each(LibraryNodeStatus::warn_of_loose_files);
     let code = combined(&codes);
     debug_assert_ne!(code, REFUSED);
     Ok(code)

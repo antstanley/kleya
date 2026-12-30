@@ -11,12 +11,15 @@ mod conflicts;
 #[cfg(target_os = "linux")]
 mod copied;
 mod divided;
+mod earlier;
 mod following;
 mod jj_files;
 mod jj_setting;
+pub(super) mod killed;
 mod moves;
 mod narrow;
 mod parts;
+mod passed_on;
 mod publication;
 mod quarantines;
 mod replaced;
@@ -70,7 +73,7 @@ const MANY_COMMITS_LIMIT: Duration = if cfg!(target_os = "macos") {
 struct Lab {
     auth: SpaceAuthority,
     clock: Arc<FakeClock>,
-    store: Arc<InMemoryObjectStore>,
+    store: Arc<dyn ObjectStore>,
     /// How long the mounts of its hosts may last.
     limit: Duration,
 }
@@ -123,7 +126,10 @@ impl Lab {
 
     /// `follows` says whether it looks for contributions and claims by itself.
     async fn host_with(&self, workspaces: &[&str], follows: bool) -> Host {
-        let node = Node::new().await;
+        self.host_on(Node::new().await, workspaces, follows).await
+    }
+
+    async fn host_on(&self, node: Node, workspaces: &[&str], follows: bool) -> Host {
         let mount = node.tmp.path().join("mnt");
         let guard = MountGuard::with_limit(&mount, self.limit);
         let daemon = self.start_daemon(&node, follows);
@@ -148,7 +154,7 @@ impl Lab {
         let mut options = daemon_options(
             "alpha",
             (&node.kleyad.run_dir, &node.state_dir()),
-            Arc::clone(&self.store) as Arc<dyn ObjectStore>,
+            Arc::clone(&self.store),
             Arc::clone(&self.clock) as Arc<dyn Clock>,
             Arc::new(TappedMounts::default()),
         );
@@ -219,7 +225,7 @@ impl Lab {
             dry_run: false,
             lock: Some(Box::new(lock)),
         };
-        let store = Arc::clone(&self.store) as Arc<dyn ObjectStore>;
+        let store = Arc::clone(&self.store);
         let operator = tempfile::tempdir().unwrap();
         match execute_worker(request, Some(store), operator.path()).await {
             Ok(WorkerResponse::GcReport { deleted, .. }) => deleted,
@@ -408,9 +414,9 @@ async fn commits_reach_a_host_that_holds_nothing() {
     .await;
     a.publish("agent-1").await;
     b.follow().await;
-    let main = "git -C repo/.git rev-parse refs/remotes/space/agent-1/main";
+    let main = "git -C repo/.git rev-parse refs/space/agent-1/main";
     b.prints(main, &first).await;
-    let show = "git -C repo/.git show refs/remotes/space/agent-1/main:one.txt";
+    let show = "git -C repo/.git show refs/space/agent-1/main:one.txt";
     b.prints(show, "one").await;
     let checked = b.sh("git -C repo/.git fsck --strict --no-dangling").await;
     assert!(!checked.contains("missing"), "{checked}");
@@ -430,7 +436,7 @@ async fn commits_reach_a_host_that_holds_nothing() {
     a.publish("agent-1").await;
     b.follow().await;
     let refs = "git -C repo/.git for-each-ref --format='%(refname)'";
-    let names = "refs/remotes/space/agent-1/head\nrefs/remotes/space/agent-1/main";
+    let names = "refs/space/agent-1/head\nrefs/space/agent-1/main";
     b.prints(refs, names).await;
     a.stop().await;
     b.stop().await;
@@ -555,7 +561,8 @@ const JJ_REPOSITORY: &str = "
     cd ws/agent-1
     jj git init --quiet --git-repo ../../repo/.git
     cp -R .jj/repo/. ../../repo/.jj/repo/
-    rm -rf .jj/repo
+    # The daemon configures what is at '.jj/repo', which must not grow while 'rm' empties it.
+    mv .jj/repo .jj/made; rm -rf .jj/made
     printf ../../../repo/.jj/repo > .jj/repo
     printf ../../../.git > ../../repo/.jj/repo/store/git_target
     echo one > one.txt
@@ -583,7 +590,7 @@ async fn a_jj_workspace_moves_with_its_operations() {
         .sh("cd ws/agent-1; jj log --no-graph -r topic -T commit_id")
         .await;
     b.prints(
-        "git -C repo/.git rev-parse refs/remotes/space/agent-1/topic",
+        "git -C repo/.git rev-parse refs/space/agent-1/topic",
         &topic,
     )
     .await;
@@ -658,19 +665,20 @@ async fn work_without_a_branch_is_shown_and_what_stays_is_named() {
     a.sh(GIT_REPOSITORY).await;
     // A branch may have the name of the workspace, but not that of its current commit.
     a.sh(
-        "cd ws/agent-1; git branch agent-1; git branch head; git tag v1; git switch -q --detach
+        "cd ws/agent-1; git branch agent-1; git branch head; git tag v1; git notes add -m note
+          git switch -q --detach
           echo two > two.txt; git add two.txt; git commit -qm two",
     )
     .await;
     let detached = a.sh("git -C ws/agent-1 rev-parse HEAD").await;
     a.publish("agent-1").await;
     let left = a.shared().await.unpublished;
-    assert_eq!(left, ["refs/heads/head", "refs/tags/v1"]);
+    assert_eq!(left, ["refs/heads/head", "refs/notes/commits"]);
     b.follow().await;
-    let refs = "git -C repo/.git for-each-ref --format='%(refname:lstrip=3)'";
+    let refs = "git -C repo/.git for-each-ref --format='%(refname:lstrip=2)'";
     b.prints(refs, "agent-1/agent-1\nagent-1/head\nagent-1/main")
         .await;
-    let head = "git -C repo/.git rev-parse refs/remotes/space/agent-1/head";
+    let head = "git -C repo/.git rev-parse refs/space/agent-1/head";
     b.prints(head, &detached).await;
     a.stop().await;
     b.stop().await;

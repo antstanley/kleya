@@ -32,18 +32,21 @@
 mod bases;
 mod config;
 mod contribution;
+mod folding;
 mod git_files;
 mod heads;
 mod listing;
 mod lost;
 mod names;
 mod parts;
+mod passed_on;
 mod paths;
 mod ref_merge;
 mod refs;
 mod repo_paths;
 mod take_over;
 mod union;
+mod without_room;
 
 pub use bases::{Agreed, Bases, RootPosition, SharedBases, SliceBases};
 pub use config::{
@@ -53,24 +56,28 @@ pub use contribution::{
     contributed_branches, encode_branches, shown_refs, ContributedBranches, ContributedPack,
     LinkedFiles, LINKED_ARTIFACTS, LINKED_HEAD, LINKED_REFS, LINKED_REPO,
 };
+pub use folding::{Folding, Spellings};
 pub use git_files::{index_objects, named_objects, pack_objects};
 pub use heads::{merge_heads, Head, HeadMerge};
 pub use listing::{Listing, ListingTree};
 pub use lost::take_lost;
 pub use names::{edit_names, EditedNames, Given, NameEdit, NameEditError, SeenPaths};
 pub use parts::{ContributionListing, DividedContribution};
+pub use passed_on::{take_passed_on, PassedOn, PassedOnInput};
 pub use paths::{conflict_name, merge_paths, PathChange, PathMerge, PathMergeInput, SharedEntry};
 pub use ref_merge::{
     merge_refs, merge_refs_of_limited_writer, Ancestry, AncestryQuestion, RefBases, RefChange,
     RefMerge, RefMergeInput,
 };
 pub use refs::{
-    encode_refs, read_refs, resolve, HeldRefs, Oid, RefClass, RefFiles, RefMap, RefName, RefValue,
-    StoredRefs, MANAGED_REMOTE, SHOWN_REMOTE,
+    encode_refs, is_managed, read_refs, resolve, HeldRefs, Oid, RefClass, RefFiles, RefMap,
+    RefName, RefValue, StoredRefs, CONTRIBUTED_REFS, EARLIER_CONTRIBUTED_REFS, MANAGED_REFS,
+    SHOWN_REMOTE,
 };
 pub use repo_paths::{classify_repo_path, repository_blocker, PackPart, RepoPath};
 pub use take_over::{take_over, Branches, TakeOver, TakeOverInput};
 pub use union::{merge_packs, merge_union, UnionMerge};
+pub use without_room::{Placed, WithoutRoom};
 
 use crate::limits::FILE_NAME_BYTES_MAX;
 

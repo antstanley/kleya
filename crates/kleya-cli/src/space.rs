@@ -38,9 +38,9 @@ use space_core::{
     limits::{ACCESS_ATTEMPTS_MAX, GC_GRANT_TTL_SECONDS, IPC_VERSION_V1, RECOVER_LOST_BYTES_MAX},
     model::{
         worker::{WorkerLockAuthority, WorkerRequest, WorkerResponse},
-        GrantRole, IrohEndpointId as SpaceEndpointId, KeyEnvelope, KeyStoreKind, LeaseMode,
-        MountSupport, SiteLabel, SpaceConfig, SpaceGrant, SpaceIpcErrorCode, SpaceIpcRequest,
-        SpaceIpcResponse, SpaceName, WorkspaceName,
+        AuthorIdentity, Blake3Digest, GrantRole, IrohEndpointId as SpaceEndpointId, KeyEnvelope,
+        KeyStoreKind, LeaseMode, MountSupport, SiteLabel, SpaceConfig, SpaceGrant,
+        SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, SpaceName, WorkspaceName,
     },
 };
 use std::{
@@ -89,7 +89,7 @@ mod unmount;
 pub(crate) use access::Change;
 use access::INTERRUPTED;
 use checkout::Checkouts;
-use exec::Terminal;
+pub(crate) use exec::Terminal;
 pub(crate) use grants::{attach_new_node, enter_on_node, Scope, DEFAULT_WORKSPACE};
 pub(crate) use local_copy::left_copy;
 use local_copy::{Asked, Followed};
@@ -327,12 +327,13 @@ async fn run_verify_commit(
         ipc_version: IPC_VERSION_V1,
         rev: rev.to_owned(),
     };
-    let (verified, cert_id, author) = match ask_local_space(&space_name, &req, cancel).await {
+    let checked = match ask_local_space(&space_name, &req, cancel).await {
         Ok(SpaceIpcResponse::CommitVerified {
             verified,
             cert_id,
             author,
-        }) => (verified, cert_id, author),
+        }) => CheckedCommit::signed_by(verified, cert_id, author),
+        Ok(SpaceIpcResponse::CommitNotVerified { reason }) => CheckedCommit::refused(reason),
         Ok(SpaceIpcResponse::Error { code, reason }) => {
             return Err(map_space_ipc_error(code, space_name.as_str(), None, reason));
         }
@@ -342,48 +343,88 @@ async fn run_verify_commit(
             )));
         }
         Err(e) if is_invalid_reply(&e) || matches!(e, Error::UserAborted) => return Err(e),
-        Err(_) => {
-            let repo_path = std::env::current_dir()?.display().to_string();
-            let request = |owner: &Owner, current: CurrentAccess| {
-                Ok(WorkerRequest::VerifyCommit {
-                    config: Box::new(owner.config.clone()),
-                    subkeys: Box::new(current.subkeys),
-                    repo_path: repo_path.clone(),
-                    rev: rev.to_owned(),
-                })
-            };
-            match Owner::open(cfg, name, cancel)
-                .await?
-                .ask(request, cancel)
-                .await?
-            {
-                WorkerResponse::CommitVerified {
-                    verified,
-                    cert_id,
-                    author,
-                } => (verified, cert_id, author),
-                _ => {
-                    return Err(Error::Io(io::Error::other(
-                        "unexpected worker response to verify-commit",
-                    )));
-                }
-            }
-        }
+        Err(_) => verify_commit_unmounted(cfg, name, rev, cancel).await?,
     };
-    if json {
-        let payload = serde_json::json!({
-            "verified": verified,
-            "cert_id": cert_id,
-            "author": author,
-        });
-        print_json_data(&payload)?;
-    } else {
+    checked.print(json)?;
+    Ok(i32::from(!checked.verified))
+}
+
+/// Have a worker check a commit of the repository in the current directory.
+async fn verify_commit_unmounted(
+    cfg: &ParsedConfig,
+    name: &str,
+    rev: &str,
+    cancel: &CancellationToken,
+) -> Result<CheckedCommit> {
+    let repo_path = std::env::current_dir()?.display().to_string();
+    let request = |owner: &Owner, current: CurrentAccess| {
+        Ok(WorkerRequest::VerifyCommit {
+            config: Box::new(owner.config.clone()),
+            subkeys: Box::new(current.subkeys),
+            repo_path: repo_path.clone(),
+            rev: rev.to_owned(),
+        })
+    };
+    let mut owner = Owner::open(cfg, name, cancel).await?;
+    match owner.ask(request, cancel).await? {
+        WorkerResponse::CommitVerified {
+            verified,
+            cert_id,
+            author,
+        } => Ok(CheckedCommit::signed_by(verified, cert_id, author)),
+        WorkerResponse::CommitNotVerified { reason } => Ok(CheckedCommit::refused(reason)),
+        _ => Err(Error::Io(io::Error::other(
+            "unexpected worker response to verify-commit",
+        ))),
+    }
+}
+
+/// What `kleya space verify-commit` prints.
+#[derive(serde::Serialize)]
+struct CheckedCommit {
+    verified: bool,
+    /// `null` if the commit is not verified, like `author`.
+    cert_id: Option<Blake3Digest>,
+    author: Option<AuthorIdentity>,
+    /// Why it is not verified.
+    reason: Option<String>,
+}
+
+impl CheckedCommit {
+    fn signed_by(verified: bool, cert_id: Blake3Digest, author: AuthorIdentity) -> Self {
+        Self {
+            verified,
+            cert_id: Some(cert_id),
+            author: Some(author),
+            reason: None,
+        }
+    }
+
+    fn refused(reason: String) -> Self {
+        Self {
+            verified: false,
+            cert_id: None,
+            author: None,
+            reason: Some(reason),
+        }
+    }
+
+    fn print(&self, json: bool) -> Result<()> {
+        if json {
+            return print_json_data(self);
+        }
+        let verified = self.verified;
+        if let Some(reason) = &self.reason {
+            return output::line(format_args!("verified={verified} reason={reason}"));
+        }
+        let (Some(cert_id), Some(author)) = (&self.cert_id, &self.author) else {
+            return output::line(format_args!("verified={verified}"));
+        };
         output::line(format_args!(
             "verified={verified} cert_id={cert_id} author={} <{}>",
             author.author_name, author.author_email
-        ))?;
+        ))
     }
-    Ok(i32::from(!verified))
 }
 
 async fn run_space_gc(
@@ -1335,11 +1376,16 @@ pub(crate) async fn send_local_space_ipc(
     req.validate().map_err(map_space_err)?;
     let paths = resolve_runtime_paths()?;
     let cap = CapabilityName::new("spaces")?;
-    ask_space(
-        &capability_socket_path(&paths.runtime_dir, &cap, space_name)?,
-        req,
-    )
-    .await
+    let socket = capability_socket_path(&paths.runtime_dir, &cap, space_name)?;
+    match ask_space(&socket, req).await {
+        // The kind stays, because callers go by it.
+        Err(Error::Io(err)) if is_absent(&err) => {
+            let space = parse_space_name(space_name)?;
+            let text = enter::not_served(&space);
+            Err(Error::Io(io::Error::new(err.kind(), text)))
+        }
+        answer => answer,
+    }
 }
 
 async fn send_remote_space_ipc(

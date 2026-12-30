@@ -383,7 +383,7 @@ fn what_a_path_marks_follows_from_who_stores_it() {
         "repo/.git/objects/ab/tmp_obj_x",
         "repo/.git/worktrees/main/gitdir",
         "repo/.git/worktrees/main/index.lock",
-        "repo/.git/refs/remotes/space/two/main",
+        "repo/.git/refs/space/two/main",
         "repo/.jj/repo/index/x",
     ];
     for path in of_nobody {

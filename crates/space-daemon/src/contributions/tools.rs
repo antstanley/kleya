@@ -43,12 +43,22 @@ const CONFIG_KEY_MISSING: i32 = 5;
 const SAMPLE_OBJECTS: usize = 1_024;
 /// Longest part of an error message of a tool that is passed on.
 const STDERR_BYTES_MAX: u64 = 1_024;
-/// Prints the name of a bookmark as a JSON string, and then its commits.
-const BOOKMARKS: &str = "name.escape_json() ++ \" \" ++ \
-     added_targets.map(|c| c.commit_id()).join(\",\") ++ \"\\n\"";
+/// Prints the name of a local bookmark as a JSON string, and then its commits. `jj` also lists one
+/// that was deleted while its remote still has it, and then the one of the remote. If the first is
+/// asked for commits, it prints an error.
+const BOOKMARKS: &str = "if(!remote, name.escape_json() ++ \" \" ++ \
+     if(present, added_targets.map(|c| c.commit_id()).join(\",\")) ++ \"\\n\")";
 
 /// The setting without which `jj` hides the commits of a ref that is gone.
 const ABANDON_UNREACHABLE: &str = "git.abandon-unreachable-commits";
+/// What `jj` does with the commits of a ref that is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Unreachable {
+    Kept,
+    /// The user has set it so.
+    Hidden,
+}
+
 /// How often it is made if it is not there afterwards. When the user changes settings at the same
 /// moment, one of the two changes can be lost.
 const SETTING_ATTEMPTS: usize = 2;
@@ -727,6 +737,34 @@ impl RepoTools {
         missing.map(parse_oid).collect()
     }
 
+    /// For each of `objects` that is here, what it leads to: itself, or if it is a tag, the commit
+    /// or other object that is tagged. One without that counts as missing.
+    pub async fn peeled(&self, objects: &BTreeSet<Oid>) -> Result<BTreeMap<Oid, Oid>> {
+        if objects.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let mut command = self.git();
+        command.args(["cat-file", "--batch-check=%(objectname)", "--buffer"]);
+        let mut input = String::new();
+        for oid in objects {
+            input.extend([&oid.to_string(), "^{}\n"]);
+        }
+        let listed = self.run_with(command, input.as_bytes()).await?;
+        let listed = listed.checked("git cat-file")?;
+        let lines: Vec<&[u8]> = listed
+            .trim_ascii_end()
+            .split(|byte| *byte == b'\n')
+            .collect();
+        if lines.len() != objects.len() {
+            return Err(failed("git cat-file has not answered for each object"));
+        }
+        let there = objects.iter().zip(lines);
+        let there = there.filter(|(_, line)| !line.ends_with(b" missing"));
+        there
+            .map(|(oid, line)| Ok((*oid, parse_oid(line)?)))
+            .collect()
+    }
+
     /// Whether this repository has all of `objects`.
     ///
     /// Git looks for a file for each object that it does not have, which takes minutes for those
@@ -804,7 +842,8 @@ impl RepoTools {
     }
 
     /// Have `jj` keep the commits of refs that are gone, in the repository that `workspace` uses.
-    /// A value that the user has set there stays. The inner error says why that is not done.
+    /// A value that the user has set there stays, and is what this returns. The inner error says why
+    /// that is not done.
     ///
     /// This is the one command that finds the settings of the user. It reads only those of the
     /// repository, and commands about settings run no program that these name.
@@ -812,7 +851,7 @@ impl RepoTools {
         &self,
         workspace: &WorkspaceName,
         user: &UserConfig,
-    ) -> Result<std::result::Result<(), String>> {
+    ) -> Result<std::result::Result<Unreachable, String>> {
         let Some(home) = &user.home else {
             return Ok(Err("the home directory of the user is not known".to_owned()));
         };
@@ -822,14 +861,21 @@ impl RepoTools {
             command
         };
         // The user can have changed how values are printed, or have another one on top of it.
-        let shown = ["--include-overridden", "-T", "name ++ \"\\n\""];
+        let shown = [
+            "--include-overridden",
+            "-T",
+            "name ++ \"=\" ++ value ++ \"\\n\"",
+        ];
         for attempt in 0..=SETTING_ATTEMPTS {
             let asked = match self.run_setting(config("list", &shown)).await? {
                 Ok(printed) => printed,
                 Err(reason) => return Ok(Err(reason)),
             };
-            if !asked.trim_ascii().is_empty() {
-                return Ok(Ok(()));
+            let value = asked.trim_ascii().rsplit(|byte| *byte == b'=').next();
+            match value {
+                None | Some(b"") => {}
+                Some(b"false") => return Ok(Ok(Unreachable::Kept)),
+                Some(_) => return Ok(Ok(Unreachable::Hidden)),
             }
             if attempt < SETTING_ATTEMPTS {
                 let mut set = config("set", &[]);
@@ -1156,6 +1202,41 @@ mod tests {
         for is_strict in [false, true] {
             assert!(tools.are_complete(&oids[..1], is_strict).await.is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn a_tag_leads_to_what_it_names_if_that_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = "git init -q --bare repo/.git; cd repo/.git; tree=$(git mktree < /dev/null)
+            tagged() { printf 'object %s\\ntype %s\\ntag t\\ntagger K <k@example.com> 0 +0000\\n\\nt\\n' \
+                $1 $2 | git hash-object -t tag -w --stdin; }
+            lost=$(echo lost | git hash-object -w --stdin); one=$(tagged $tree tree)
+            echo $tree; echo $one; tagged $one tag; echo $lost; tagged $lost blob
+            rm -f objects/${lost:0:2}/${lost:2}";
+        let mut made = std::process::Command::new("bash");
+        made.args(["-ec", script]).current_dir(dir.path());
+        let made = made.output().unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let oids = String::from_utf8(made.stdout).unwrap();
+        let oids: Vec<Oid> = oids.lines().map(|oid| Oid::new(oid).unwrap()).collect();
+        let limit = Duration::from_secs(60);
+        let tools = RepoTools::new(dir.path().to_owned(), limit, Arc::default());
+        let all: BTreeSet<Oid> = oids.iter().copied().collect();
+        assert_eq!(all.len(), 5);
+        let peeled = tools.peeled(&all).await.unwrap();
+        let expected = oids[..3].iter().map(|oid| (*oid, oids[0]));
+        assert_eq!(peeled, expected.collect());
+        assert_eq!(
+            tools.peeled(&[oids[3]].into()).await.unwrap(),
+            BTreeMap::new()
+        );
+        assert_eq!(
+            tools.peeled(&BTreeSet::new()).await.unwrap(),
+            BTreeMap::new()
+        );
+        // Without a repository, nothing is known.
+        std::fs::remove_file(dir.path().join("repo/.git/HEAD")).unwrap();
+        assert!(tools.peeled(&all).await.is_err());
     }
 
     #[tokio::test]

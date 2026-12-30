@@ -73,6 +73,26 @@ AWS bills the disk while the Node exists. A disk smaller than the AMI is refused
 
 If AWS has no room, `kleya launch` exits `71`. If a quota of your account is reached, it exits `72` and names the quota. Nothing was started in either case. See [Troubleshooting](troubleshooting.md#no-capacity-exit-71-or-quota-reached-exit-72).
 
+### When AWS takes a spot Node back
+
+AWS can take a spot Node back at any time, and several within an hour if room gets short. With `spot_type = "one-time"`, the default, its disk is deleted. For work that must not be interrupted, use `--market on-demand`, which costs more.
+
+| | After the end of the Node |
+|---|---|
+| Files of a workspace, committed or not, and the commits and branches of its repository | Stored as of the last flush, which is seldom older than half a minute unless much has to be uploaded |
+| Sessions of a coding agent, such as `~/.claude/projects` | Lost |
+| Build files, stashes and everything else [outside the Space](spaces.md#what-stays-on-a-host) | Lost |
+
+To go on, take the workspace over from the lost Node, on a machine that has the Space mounted. It has everything as of the last flush, also what nobody committed. To go on on a new Node, release it there, and launch one with it:
+
+```bash
+kleya space ws attach work agent-1 --takeover
+kleya space ws release work agent-1
+kleya launch --name dev-2 --space work --ws agent-1
+```
+
+A new agent does not know what the old one did. Ask agents to commit often, and to write down in a file of the workspace what is done and what comes next.
+
 ### Binaries on first boot
 
 On first boot, a Node downloads the Linux binaries of the release that your `kleya` is, and checks each with `sha256sum`. `kleya launch` reads the digests from `SHA256SUMS` of that release, so there is nothing to configure. If the release cannot be read or lacks a binary, the launch exits `74` before anything is created.
@@ -410,6 +430,7 @@ If the program failed, `node exec`, `node harness` and `node apply` exit `77`. I
   ```
 
 - **Several large sessions.** Two sessions that both use much can reach the 85 % together. The kernel then ends the largest process of all of them. If you run several agents, give each a limit so that all of them together stay below the 85 %.
+- **Large Rust workspaces.** Linking many test programs at once needs memory more than processors. In one large workspace, 16 jobs did not fit into the 41.9 GiB that a session has on a Node with 64 GiB, and 8 jobs did. Use a type with more memory, or fewer jobs: `cargo test --jobs 8`.
 - **`/tmp` is memory.** On Amazon Linux 2023, files in `/tmp` count as memory of the session that writes them, and stay after it. Put large ones on the disk, for example with `TMPDIR=/var/tmp`.
 - **Change the 85 %.** `sudo systemctl set-property kleya.slice MemoryMax=90%` on the Node changes it at once, also for programs that run. Sessions that start later get 80 % of the new value.
 
@@ -526,7 +547,7 @@ If the machine is already gone, for example because AWS took a spot instance bac
 
 `kleya terminate` ends by naming the [stored secrets](credentials.md#stored-secrets) that the Node had got. They work on until you end them at their issuers.
 
-Commits in a Space are stored too, but stashes [stay on the Node](spaces.md#what-stays-on-a-host) and are lost, and so are tags if the Node is limited to workspaces. If a Space on the Node does not confirm that its edits are stored, `kleya terminate` keeps the Node and asks, also with `--yes`. See [`kleya terminate`](cli-reference.md#kleya-terminate).
+Commits in a Space are stored too, but stashes [stay on the Node](spaces.md#what-stays-on-a-host) and are lost. If a Space on the Node does not confirm that its edits are stored, `kleya terminate` keeps the Node and asks, also with `--yes`. See [`kleya terminate`](cli-reference.md#kleya-terminate).
 
 `kleya` requires that `kleyad` and `kleya-noded` on the Node have its own build revision. After updating or rebuilding `kleya`, run `kleya node update HANDLE` before any other command to that Node. `KLEYA_ALLOW_REVISION_MISMATCH=1` lifts the check during development and is not needed to update.
 

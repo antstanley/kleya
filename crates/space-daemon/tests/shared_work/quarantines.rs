@@ -52,7 +52,7 @@ const LOST_WORK: &str = "
     echo two > two.txt; git add two.txt; git commit -qm two
     echo mine > one.txt; echo '#!/bin/sh' > run; chmod 755 run; ln -s run link";
 
-const REFS: &str = "git -C repo/.git for-each-ref --format='%(refname)' 'refs/remotes/space/*@*'";
+const REFS: &str = "git -C repo/.git for-each-ref --format='%(refname)' 'refs/space/*@*'";
 
 /// Commits and artifacts that a host only shows go with the quarantine, so it is not deleted
 /// before they are in a branch and in `artifacts/`.
@@ -69,7 +69,7 @@ async fn merge_what_is_lost(host: &Host, listed: &QuarantineInfo) {
         assert!(reason.contains(lost), "{reason}");
     }
     let name = &listed.id.name;
-    let merge = format!("git -C repo/.git branch rescued 'refs/remotes/space/{name}/topic'");
+    let merge = format!("git -C repo/.git branch rescued 'refs/space/{name}/topic'");
     host.sh(&merge).await;
     let reason = refusal().await;
     assert!(reason.contains("has 2 commits"), "{reason}");
@@ -129,7 +129,7 @@ async fn programs_find_the_files_and_commits_of_a_quarantine() {
     let report = b.restore(&listed).await;
     assert_eq!((report.written, report.beside), (3, 1), "{report:?}");
     let commits = report.commits.expect("it has commits");
-    let place = format!("refs/remotes/space/{}/", listed.id.name);
+    let place = format!("refs/space/{}/", listed.id.name);
     assert_eq!((commits.refs, commits.problem), (place.clone(), None));
     b.prints(
         "cat ws/agent-1/one.txt; readlink ws/agent-1/link",
@@ -160,7 +160,14 @@ async fn programs_find_the_files_and_commits_of_a_quarantine() {
         .await;
 
     merge_what_is_lost(&b, &listed).await;
+    // An earlier version has shown them at another place, where they can still be.
+    let left = format!("refs/remotes/space/{}/topic", listed.id.name);
+    b.sh(&format!("git -C repo/.git update-ref {left} {place}topic"))
+        .await;
     delete_beside_git(&b, listed).await;
+    b.prints(&format!("git -C repo/.git for-each-ref {left}"), "")
+        .await;
+    b.follow().await;
     b.prints(REFS, "").await;
     b.prints("ls artifacts/.ws", "").await;
     b.prints("git -C repo/.git show rescued:two.txt", "two")
@@ -274,6 +281,56 @@ async fn a_host_without_its_store_gets_its_own_artifacts_back() {
         listed.id.name
     );
     a.prints(&shown, "mine\nbuilt").await;
+    a.stop().await;
+    b.stop().await;
+}
+
+/// The commit and the message of a tag are in no branch, and a restore shows no tags.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quarantine_is_not_deleted_with_a_tag_that_is_nowhere_else() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0xED);
+    let (a, b) = (lab.host().await, lab.publisher().await);
+    a.attach("agent-1", false).await;
+    a.sh(GIT_REPOSITORY).await;
+    a.publish("agent-1").await;
+    b.attach("agent-1", true).await;
+    a.sh("cd ws/agent-1; echo mine > one.txt; cd ../../repo/.git
+         git tag light $(git commit-tree -m light 'main^{tree}'); git tag same main
+         git tag -a noted -m noted main; git update-ref refs/remotes/origin/main light")
+        .await;
+    let (light, noted) = (a.rev("light").await, a.rev("noted").await);
+    let fenced = Box::pin(a.daemon.daemon().flush_workspace(&name("agent-1"))).await;
+    fenced.unwrap_err();
+
+    let listed = b.quarantine().await;
+    b.restore(&listed).await;
+    let shown = &listed.id.name;
+    b.sh(&format!(
+        "git -C repo/.git branch main 'refs/space/{shown}/main'"
+    ))
+    .await;
+    let SpaceIpcResponse::Error { reason, .. } = b.delete(&listed, false).await else {
+        panic!("tags were discarded without being asked for");
+    };
+    assert!(reason.contains("has 2 commits"), "{reason}");
+    for lost in [
+        format!("refs/tags/light {light}"),
+        format!("refs/tags/noted {noted}"),
+    ] {
+        assert!(reason.contains(&lost), "{reason}");
+    }
+    // What the message says is enough to keep them.
+    b.sh(&format!(
+        "cd repo/.git; git update-ref refs/tags/light {light}
+         git update-ref refs/tags/noted {noted}"
+    ))
+    .await;
+    assert_eq!(b.delete(&listed, false).await, SpaceIpcResponse::Ok);
+    b.prints("git -C repo/.git cat-file -p noted | tail -n 1", "noted")
+        .await;
     a.stop().await;
     b.stop().await;
 }

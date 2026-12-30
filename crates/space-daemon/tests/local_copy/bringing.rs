@@ -152,9 +152,10 @@ impl Kept {
     fn store_refs(&self, refs: &[(&str, &str)]) {
         let shown = self.vfs.change_shared(|change| {
             change.remove("repo/.git/refs/remotes")?;
+            change.remove("repo/.git/refs/space")?;
             for (name, oid) in refs {
                 let content = format!("{oid}\n").into_bytes();
-                let path = format!("repo/.git/refs/remotes/{name}");
+                let path = format!("repo/.git/{}", full_name(name));
                 change.put(&path, Staged::local(0o644, content))?;
             }
             Ok(Some(()))
@@ -166,18 +167,39 @@ impl Kept {
         self.copy.bring_refs(&self.tools).await.unwrap()
     }
 
-    async fn pass(&self) {
+    /// Run a pass. Returns the first edit in each tree that has any.
+    async fn pass(&self) -> Vec<String> {
         let report = self.copy.pass(LIMIT).await.unwrap();
         assert!(report.has_git_state);
         assert_eq!(report.problems.named(), []);
+        report.edited.into_values().collect()
     }
 
-    /// The refs below `refs/remotes/`, as Git sees them.
+    /// The refs of the daemon by the names that users type, as Git sees them.
     fn remotes(&self) -> Vec<String> {
-        let format = "--format=%(refname:lstrip=2) %(objectname)";
-        let listed = git(&self.repo(), &["for-each-ref", format, "refs/remotes"]);
-        listed.lines().map(str::to_owned).collect()
+        let format = "--format=%(refname) %(objectname)";
+        let places = ["refs/remotes", "refs/space"];
+        let listed = git(
+            &self.repo(),
+            &["for-each-ref", format, places[0], places[1]],
+        );
+        let short = |line: &str| {
+            let (name, oid) = line.split_once(' ').unwrap();
+            let place = if name.starts_with("refs/space/") {
+                "refs/"
+            } else {
+                "refs/remotes/"
+            };
+            format!("{} {oid}", name.strip_prefix(place).unwrap())
+        };
+        listed.lines().map(short).collect()
     }
+}
+
+/// Where the daemon has a ref that is short for users.
+fn full_name(name: &str) -> String {
+    let is_shared = name.starts_with("space-shared/");
+    format!("refs/{}{name}", if is_shared { "remotes/" } else { "" })
 }
 
 /// The same as Git lists them, in the order of their names.
@@ -211,7 +233,7 @@ async fn commits_of_others_come_to_the_disk_and_are_no_edits() {
     let age = fs::metadata(&object).unwrap().modified().unwrap().elapsed();
     assert!(age.unwrap_or_default() < Duration::from_secs(3_600));
     let edits = kept.vfs.store().edits().unwrap();
-    kept.pass().await;
+    assert_eq!(kept.pass().await, [""; 0]);
     assert_eq!(kept.vfs.objects_not_on_disk().unwrap().len(), 0);
     assert_eq!(kept.vfs.store().edits().unwrap(), edits);
 
@@ -245,21 +267,26 @@ async fn what_programs_do_to_the_refs_of_the_daemon_is_undone() {
     let run = |args: &[&str]| {
         git(&repo, args);
     };
-    let main = "refs/remotes/space/agent-1/main";
-    let changes: [&dyn Fn(); 7] = [
+    let main = "refs/space/agent-1/main";
+    let changes: [&dyn Fn(); 8] = [
         &|| run(&["update-ref", main, &second]),
-        &|| run(&["update-ref", "-d", "refs/remotes/space/agent-1/x"]),
-        &|| run(&["update-ref", "refs/remotes/space/mine", &second]),
+        &|| run(&["update-ref", "-d", "refs/space/agent-1/x"]),
+        &|| run(&["update-ref", "refs/space/mine", &second]),
         &|| run(&["pack-refs", "--all"]),
         &|| {
-            run(&["update-ref", "refs/remotes/space/more", &second]);
+            run(&["update-ref", "refs/space/more", &second]);
             run(&["pack-refs", "--all"]);
         },
-        &|| fs::remove_dir_all(repo.join("refs/remotes")).unwrap(),
         &|| {
-            fs::create_dir_all(repo.join("refs/remotes/space/agent-1")).unwrap();
+            fs::remove_dir_all(repo.join("refs/remotes")).unwrap();
+            fs::remove_dir_all(repo.join("refs/space")).unwrap();
+        },
+        // The place where contributions were shown before is not for programs either.
+        &|| run(&["update-ref", "refs/remotes/space/agent-1/main", &second]),
+        &|| {
+            fs::create_dir_all(repo.join("refs/space/agent-1")).unwrap();
             fs::write(repo.join(main), "no ref").unwrap();
-            fs::write(repo.join("refs/remotes/space/a b~c"), "nor this").unwrap();
+            fs::write(repo.join("refs/space/a b~c"), "nor this").unwrap();
         },
     ];
     for (number, change) in changes.into_iter().enumerate() {
@@ -289,7 +316,7 @@ async fn a_lock_of_git_puts_the_refs_off() {
     kept.store_objects();
     let moved = [("space/agent-1/main", &*second)];
     kept.store_refs(&moved);
-    let lock = kept.repo().join("refs/remotes/space/agent-1/main.lock");
+    let lock = kept.repo().join("refs/space/agent-1/main.lock");
     fs::write(&lock, "").unwrap();
     let failed = kept.copy.bring_refs(&kept.tools).await;
     assert!(
@@ -315,7 +342,7 @@ async fn a_ref_whose_commit_is_gone_is_named_and_holds_up_no_other() {
     ];
     kept.store_refs(&refs);
     let lost = kept.bring().await;
-    assert_eq!(lost, [name("refs/remotes/space/agent-2/main")].into());
+    assert_eq!(lost, [name("refs/space/agent-2/main")].into());
     assert_eq!(kept.remotes(), shown(&refs[..1]));
 }
 
@@ -542,17 +569,21 @@ async fn nothing_in_the_place_of_a_directory_of_the_daemon_holds_it_up_or_leads_
     let (repo, outside) = (kept.repo(), kept.dir.path().join("outside"));
     fs::create_dir(&outside).unwrap();
     let remotes = repo.join("refs/remotes");
-    let own = [remotes.join("space"), remotes.join("space-shared")];
+    let own = [
+        repo.join("refs/space"),
+        remotes.join("space-shared"),
+        remotes.join("space"),
+    ];
     let signers = repo.join("kleya-space");
     let clear = || {
-        for dir in own.iter().chain([&signers]) {
+        for dir in own.iter().chain([&signers]).filter(|dir| dir.exists()) {
             fs::remove_dir_all(dir).unwrap();
         }
     };
     let run = |args: &[&str]| {
         git(&repo, args);
     };
-    let changes: [&dyn Fn(); 5] = [
+    let changes: [&dyn Fn(); 6] = [
         &|| {
             clear();
             for path in own.iter().chain([&signers]) {
@@ -572,6 +603,11 @@ async fn nothing_in_the_place_of_a_directory_of_the_daemon_holds_it_up_or_leads_
         &|| {
             run(&["update-ref", "-d", "refs/remotes/space-shared/main"]);
             run(&["update-ref", "refs/remotes/space-shared", &first]);
+            run(&["pack-refs", "--all"]);
+        },
+        &|| {
+            run(&["update-ref", "-d", "refs/space/agent-1/main"]);
+            run(&["update-ref", "refs/space", &first]);
             run(&["pack-refs", "--all"]);
         },
         &|| {

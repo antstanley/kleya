@@ -1,6 +1,6 @@
 # 01 — Domain Model
 
-**Status:** Draft · **Date:** 2026-12-29 · **Owner:** Ant Stanley · **Scope:** spaces
+**Status:** Draft · **Date:** 2026-12-30 · **Owner:** Ant Stanley · **Scope:** spaces
 
 **Read first:** [`../../01-domain-model.md`](../../01-domain-model.md) and [`canonical-types.schema.json`](canonical-types.schema.json).
 
@@ -68,7 +68,8 @@
 | `JJ_VERSION_MIN` | `0.39.0` | Oldest `jj` whose bookmarks are contributed, and that signs commits |
 | `JJ_SYSTEM_CONFIG_VERSION` | `0.43.0` | Oldest `jj` that reads settings in `/etc/jj` |
 | `JJ_SIGN_REVSET_VERSION` | `0.47.1` | Oldest `jj` that knows `revsets.git-sign-on-push` |
-| `CONNECTIVITY_CHECKS_MAX` | `1_024` | Commands that look for the contributed branches with missing commits, by halving. Branches that are not decided by then count as incomplete (`space-daemon`) |
+| `CONNECTIVITY_CHECKS_MAX` | `1_024` | Commands that look for the contributed branches with missing commits, by halving, and again as many for the refs that only go to the next holder. Those that are not decided by then count as incomplete (`space-daemon`) |
+| `ANCESTRY_QUESTIONS_AT_ONCE` | `8` | Git processes that say at the same time which of two commits contains the other, when a workspace is taken over (`space-daemon`) |
 | `PACK_BEGIN_BYTES_MIN` | `64` | Bytes at the beginning of an unfinished Git pack that have to be the same as those of a contributed one before it is deleted (`space-nfs`) |
 | `JJ_HEADS_MAX` | `16` | Concurrent `jj` operations that a snapshot can contribute (`space-daemon`) |
 | `CONTRIBUTED_OBJECT_MEMORY_BYTES` | `10_485_760` | Largest contributed Git object that is checked in memory. A larger one, or a larger pack, is downloaded while other contributions are applied (10 MiB) |
@@ -412,7 +413,7 @@ A root that replaces a missing or refused one, whether a host or `recover` write
 | Hydrate file byte range | Local upper extent -> local NVMe chunk LRU -> shared chunk flight over ranked peers (`FETCH_CHUNKS`) and S3 (`PackletHeader` offset + `Range GET`) | `NFSPROC3_READ` |
 | List claims | S3 `LIST refs/claims/` + `GET` of changed records; announcements only start the check | `shared/claims/` lookups |
 | Reconcile `jj` operation heads | S3 `LIST refs/op_heads/` + `GET` of new records, plus local heads that are not published yet; announcements only start the check | `repo/.jj/repo/op_heads/heads/` lookups |
-| Show what other hosts contribute | S3 `LIST leases/` + `GET` of changed records and of the snapshots they name; announcements only start the check | `refs/remotes/space/` lookups |
+| Show what other hosts contribute | S3 `LIST leases/` + `GET` of changed records and of the snapshots they name; announcements only start the check | `refs/space/` lookups |
 
 ---
 

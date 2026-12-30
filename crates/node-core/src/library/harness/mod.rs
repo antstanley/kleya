@@ -11,6 +11,7 @@ mod launcher;
 mod omp;
 mod opencode;
 mod project;
+mod run;
 
 use super::{
     bundle::Library,
@@ -31,6 +32,7 @@ pub use project::{
     other_project_name, project_servers, rival_files, servers_that_omp_finds, RivalFile,
     IGNORE_ALL, IGNORE_BEGIN, IGNORE_FILE, PROJECT_PLUGIN, TEMPORARY_FILE,
 };
+pub use run::{merged_files, render_run, MergedFiles, RenderedRun, RUN_PLUGIN};
 
 /// Directory for skills that most harnesses read, below the home directory or the
 /// root of a project.
@@ -73,6 +75,11 @@ impl NodePaths {
     #[must_use]
     pub fn contents(&self, digest: &Blake3Digest) -> String {
         format!("{}/library/{digest}", self.state_dir)
+    }
+
+    /// The path of `below` in the state directory.
+    fn below_state(&self, below: &str) -> String {
+        format!("{}/{below}", self.state_dir)
     }
 
     /// The data directory of a plugin, which survives an update.
@@ -236,6 +243,15 @@ pub fn config_names(path: &str) -> Option<&'static [&'static str]> {
     all.into_iter().find(|files| files.contains(&path))
 }
 
+/// Whether an engine of the harness ignores all of the configuration file at `path` if it is not
+/// [strict JSON](super::config::is_strict_json), while another engine reads it.
+///
+/// Such a file is not refused, but it deserves a warning.
+#[must_use]
+pub fn may_ignore_loose_json(path: &str) -> bool {
+    kiro::FILES.contains(&path)
+}
+
 /// Keys of another table in the configuration file at `path` where its harness looks for servers.
 #[must_use]
 pub fn rival_keys(path: &str) -> Option<&'static [&'static str]> {
@@ -381,7 +397,8 @@ fn render_into(
                     Scope::Project => PROJECT_PLUGIN,
                 };
                 let about = (name, reader.plugin_description());
-                claude_code::plugin(&servers, about, &mut rendered.files);
+                let directory = format!("{skills}/{name}");
+                claude_code::plugin(&servers, about, &directory, &mut rendered.files);
             }
             HarnessId::Codex => rendered.tables.push(codex::table(&servers)),
             HarnessId::Grok => rendered.tables.push(grok::table(&servers)),
