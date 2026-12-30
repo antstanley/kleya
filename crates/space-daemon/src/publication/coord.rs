@@ -101,6 +101,10 @@ pub struct CoordOutcome {
     pub kept: BTreeSet<RefName>,
     /// Refs that wait for the next pass, because they have changed or are locked.
     pub waiting: BTreeSet<RefName>,
+    /// The first of them that Git has locked.
+    pub locked: Option<RefName>,
+    /// Marks of `jj` that this host has deleted and the store still has.
+    pub deleted_marks: BTreeMap<RefName, Oid>,
     /// Paths in `shared/` that this host has changed and may not publish.
     pub unpublished: BTreeSet<String>,
     /// Refs whose commits are not here, or all that change if nobody can tell.
@@ -118,6 +122,27 @@ impl CoordOutcome {
     #[must_use]
     pub fn is_waiting(&self) -> bool {
         !self.waiting.is_empty() || !self.incomplete.is_empty() || self.stopped_at.is_some()
+    }
+
+    /// Whether operations of `jj` have to wait for refs that this pass could not apply. A mark of
+    /// `jj` whose commit is missing is none of them: no operation may need it any more, and nobody
+    /// can delete it from the store.
+    #[must_use]
+    pub fn lacks_refs(&self) -> bool {
+        let names = self.waiting.union(&self.incomplete);
+        let mut names = names.filter(|name| !self.is_mark_without_commit(name));
+        names.next().is_some()
+    }
+
+    /// Whether marks of `jj` are not applied, because their commits are missing.
+    #[must_use]
+    pub fn lacks_marked_commits(&self) -> bool {
+        let mut names = self.incomplete.iter();
+        names.any(|name| self.is_mark_without_commit(name))
+    }
+
+    fn is_mark_without_commit(&self, name: &RefName) -> bool {
+        name.is_mark_of_jj() && self.incomplete.contains(name)
     }
 }
 
@@ -147,6 +172,7 @@ impl CoordMerge {
             diverged: self.refs.diverged.clone(),
             withheld: self.refs.withheld.clone(),
             kept: self.refs.kept.clone(),
+            deleted_marks: self.refs.deleted_marks.clone(),
             ..CoordOutcome::default()
         }
     }
@@ -559,7 +585,8 @@ impl SliceJob {
             let mut outcome = merge.outcome();
             if let Some(repo) = local.repo.as_ref() {
                 outcome.unreadable.clone_from(&repo.refs.unreadable);
-                outcome.waiting = apply_refs(vfs, &merge.refs, &held, &incomplete, is_published)?;
+                (outcome.waiting, outcome.locked) =
+                    apply_refs(vfs, &merge.refs, &held, &incomplete, is_published)?;
                 outcome.lacks_commits = can_tell && !incomplete.is_empty();
                 if let Some(config) = config {
                     apply_config(vfs, &merge.config, &repo.config_file, &config)?;
@@ -609,15 +636,16 @@ fn complete_shown(merge: &RefMerge, incomplete: &BTreeSet<RefName>) -> BTreeMap<
     shown.map(|(name, oid)| (name.clone(), *oid)).collect()
 }
 
-/// Change the refs of this host in one transaction. Returns those that have to wait.
+/// Change the refs of this host in one transaction. Returns those that have to wait, and the first
+/// one that Git has locked.
 fn apply_refs(
     vfs: &SpaceVfs,
     merge: &RefMerge,
     workspaces: &BTreeSet<WorkspaceName>,
     incomplete: &BTreeSet<RefName>,
     is_published: bool,
-) -> Result<BTreeSet<RefName>> {
-    let mut waiting = BTreeSet::new();
+) -> Result<(BTreeSet<RefName>, Option<RefName>)> {
+    let (mut waiting, mut locked) = (BTreeSet::new(), None);
     vfs.change_shared(|change| {
         let mut now = local_refs(change)?.refs;
         let held = held_refs(change, workspaces)?;
@@ -632,15 +660,18 @@ fn apply_refs(
                 && !waits_for_copy(merge, name, &waiting)
                 && !held.0.contains(name)
                 && (item.to.is_some() || name.as_str() != "HEAD")
-                && !(item.to.is_some() && is_blocked(&now, name))
-                && !is_locked(change, [name.as_str()])?;
-            if is_ready {
+                && !(item.to.is_some() && is_blocked(&now, name));
+            let is_free = is_ready && !is_locked(change, [name.as_str()])?;
+            if is_free {
                 match &item.to {
                     Some(value) => now.insert(name.clone(), value.clone()),
                     None => now.remove(name),
                 };
                 done.push(item);
                 continue;
+            }
+            if is_ready {
+                locked.get_or_insert_with(|| name.clone());
             }
             waiting.insert(name.clone());
         }
@@ -671,7 +702,7 @@ fn apply_refs(
         .map(Some)
     })?;
     crash_point();
-    Ok(waiting)
+    Ok((waiting, locked))
 }
 
 /// Replace the config, unless somebody has changed it since it was read. It is then merged again
@@ -796,6 +827,37 @@ mod tests {
                 !waits_for_copy(&merge, &other, &waiting),
                 "it loses nothing"
             );
+        }
+    }
+
+    #[test]
+    fn operations_wait_for_every_ref_but_a_mark_without_its_commit() {
+        let [main, mark] = ["refs/heads/main", "refs/jj/keep/0123"]
+            .map(|name| BTreeSet::from([RefName::new(name).unwrap()]));
+        let none = BTreeSet::new();
+        // The refs that wait, those of them whose commits are missing, and what follows.
+        for (waiting, incomplete, lacks_refs, lacks_marked) in [
+            (&none, &none, false, false),
+            (&main, &none, true, false),
+            (&main, &main, true, false),
+            // One that is only shown is not among those that wait.
+            (&none, &main, true, false),
+            (&mark, &none, true, false),
+            (&mark, &mark, false, true),
+            (&(&main | &mark), &mark, true, true),
+        ] {
+            let mut outcome = CoordOutcome {
+                waiting: waiting.clone(),
+                incomplete: incomplete.clone(),
+                ..CoordOutcome::default()
+            };
+            let found = (outcome.lacks_refs(), outcome.lacks_marked_commits());
+            assert_eq!(found, (lacks_refs, lacks_marked), "{outcome:?}");
+            let is_waiting = !waiting.is_empty() || !incomplete.is_empty();
+            assert_eq!(outcome.is_waiting(), is_waiting);
+            outcome.stopped_at = Some("notes.txt".into());
+            assert!(outcome.is_waiting());
+            assert_eq!(outcome.lacks_refs(), lacks_refs);
         }
     }
 
