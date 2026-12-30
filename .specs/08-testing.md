@@ -175,7 +175,7 @@ Bootstrap rendering snapshots in `crates/kleya-node-aws/` cover AL2023 Node boot
 
 ## CI matrix
 
-[ci.yml](../.github/workflows/ci.yml) has `passed`, `test`, `macos` and `floci`, [skill-package.yml](../.github/workflows/skill-package.yml) has `skill-package`, and [windows-session.yml](../.github/workflows/windows-session.yml) has `windows-session`. Documentation-only changes skip Rust CI.
+[ci.yml](../.github/workflows/ci.yml) has `passed`, `test`, `macos` and `floci`, [skill-package.yml](../.github/workflows/skill-package.yml) has `skill-package`, and [windows-session.yml](../.github/workflows/windows-session.yml) has `windows-session`. Documentation-only changes skip Rust CI. A new run of `ci.yml` cancels the one before it for the same pull request, and on `main` that of the merge before, whose files it has too. A run started by hand is never cancelled.
 
 | Job | Steps | Blocking? |
 |---|---|---|

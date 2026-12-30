@@ -35,12 +35,17 @@ on:
     paths-ignore: *not-rust
   # Runs every job. On main, this also renews the caches after a change of dependencies.
   workflow_dispatch:
-# A new push to a pull request cancels the run for the push before it. Runs
-# on main each get a group of their own, so none is cancelled or left
-# pending: the jobs that run there save the caches pull requests start from.
+# A new push to a pull request cancels the run for the push before it, and a
+# merge the run of the merge before it, because main has those files too and
+# macOS runners are scarce. The group is that of the whole run: jobs with a
+# group of their own could start in another order than their runs, and an old
+# one would then cancel a newer one. A run that somebody has started by hand
+# has a group of its own, so nothing cancels it and it cancels nothing.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: >-
+    ci-${{ github.event.pull_request.number
+    || (github.event_name == 'push' && 'main') || github.run_id }}
+  cancel-in-progress: true
 jobs:
   # Lists the jobs that need not run on main, because they passed on the pull
   # request with the same files. Commits differ after a squash merge, so this

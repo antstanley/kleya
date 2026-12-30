@@ -201,7 +201,7 @@ Body should explain the "why" — the "what" is in the diff.
 
 ## CI pipeline
 
-Five CI workflows run on pushes to `main` and on PRs, each only when a file it depends on has changed. A change to documentation alone runs `docs-ci.yml` and skips Rust CI. In each, a new push to a PR cancels the run for the push before it; runs on `main` are never cancelled.
+Five CI workflows run on pushes to `main` and on PRs, each only when a file it depends on has changed. A change to documentation alone runs `docs-ci.yml` and skips Rust CI. In each, a new push to a PR cancels the run for the push before it. On `main`, a merge cancels the run of `ci.yml` for the merge before it, if that has not ended, because macOS runners are scarce and the newer run has the older files too. The other workflows never cancel a run on `main`.
 
 | Workflow | Jobs | Runs when the change touches |
 |---|---|---|
@@ -215,7 +215,9 @@ Docs publishing runs via [`.github/workflows/docs-staging.yml`](.github/workflow
 
 `ci.yml` lists what it ignores, so a new kind of file runs the Rust jobs until someone says otherwise. Before adding a path to that list, check that no Rust code, test, build script or `cargo deny` reads it. `tools/windows-session/` is not on it: `kleya-cli` embeds the bridge script and its signature. On a PR the paths are those of the whole PR, not of the last push.
 
-After a merge, `ci.yml` skips each job that passed on the PR if `main` now has exactly the files of the PR's last commit. The `passed` job looks that up. Bring a PR up to date with `main` before you merge it, or everything runs again. macOS 15 and 27 always run on `main`, because a PR does not cover them. To run every job, for example to renew the caches after a change of dependencies, use `gh workflow run ci.yml --ref main`.
+After a merge, `ci.yml` skips each job that passed on the PR if `main` now has exactly the files of the PR's last commit. The `passed` job looks that up. Bring a PR up to date with `main` before you merge it, or everything runs again. macOS 15 and 27 always run on `main`, because a PR does not cover them. To run every job, for example to renew the caches after a change of dependencies, use `gh workflow run ci.yml --ref main`. No merge cancels such a run.
+
+A commit of `main` can therefore show `ci` as cancelled. That is no failure: look at the run of the next commit that started one. A merge of files that `ci.yml` ignores starts none, and cancels none. If the newer run fails, the cause can be in any commit since the last run that passed. PRs start from the caches that runs on `main` save, and a cancelled job saves none, so start a run by hand if several merges in a row have changed dependencies.
 
 `ci.yml` runs:
 
