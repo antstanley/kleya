@@ -64,6 +64,7 @@ pub fn check(kleya: Kleya<'_>, home: &Path, node: &Path) {
     a_node_that_is_also_the_own_machine(kleya, home, node);
     changes_on_the_node(kleya, home, node);
     errors_change_nothing(kleya, node);
+    a_file_that_kiro_can_ignore(kleya, home, node);
     a_node_that_does_not_answer(kleya, home);
     let (code, _, err) = run(kleya, &["detach", "--node", "studio", "--force"]);
     assert_eq!(code, 0, "{err}");
@@ -167,6 +168,33 @@ fn a_node_that_is_also_the_own_machine(kleya: Kleya<'_>, home: &Path, node: &Pat
     let (code, _, err) = here(&["use", "--none"]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(config(), CONFIG);
+}
+
+/// The Node says it, and `kleya` names the Node.
+fn a_file_that_kiro_can_ignore(kleya: Kleya<'_>, home: &Path, node: &Path) {
+    let manifest = home.join(".config/kleya/libraries/team/library.toml");
+    let of_codex = fs::read_to_string(&manifest).unwrap();
+    let of_kiro = of_codex.replace("\"codex\"", "\"kiro\"");
+    fs::write(&manifest, of_kiro).unwrap();
+    let file = node.join(".kiro/settings/mcp.json");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, "// mine\n{}\n").unwrap();
+    let named = "warning: ~/.kiro/settings/mcp.json on node 'studio' has a comment";
+    for (args, is_named) in [
+        (&["attach", "team", "--node", "studio", "--force"][..], true),
+        (&["status", "team", "--node", "studio"], true),
+        (&["detach", "--node", "studio"], false),
+    ] {
+        let (_, out, err) = run(kleya, args);
+        assert_eq!(
+            err.matches(named).count(),
+            usize::from(is_named),
+            "{args:?}: {out}{err}"
+        );
+    }
+    fs::write(&manifest, of_codex).unwrap();
+    let (_, out, err) = run(kleya, &["attach", "team", "--node", "studio"]);
+    assert!(out.starts_with("studio\tchanged\t"), "{out}{err}");
 }
 
 fn changes_on_the_node(kleya: Kleya<'_>, home: &Path, node: &Path) {
