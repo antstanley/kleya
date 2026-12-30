@@ -116,6 +116,16 @@ cargo nextest run -p kleya-core --lib error::tests::cancelled_display_contains_i
 KLEYA_SHORT_TEST_DIR=/Volumes/Fast/t cargo nextest run -p space-daemon
 ```
 
+A RAM disk is the fastest place for them on a Mac. It takes its size from your memory while it is full, and 1.2 GiB is enough for `space-core` and `space-daemon`. The files go when you detach it. The tests in the table below need an internal volume instead:
+
+```bash
+disk=$(hdiutil attach -nomount ram://2621440 | awk '{print $1}')
+diskutil erasevolume APFS ktest "$disk" && mkdir /Volumes/ktest/t
+TMPDIR=/Volumes/ktest/t KLEYA_SHORT_TEST_DIR=/Volumes/ktest/t \
+  cargo nextest run -j 5 -p space-daemon -E 'not test(host_files)'
+hdiutil detach "$disk"
+```
+
 ### What some tests need on a Mac
 
 Nothing is skipped on macOS, so these tests fail on a machine that lacks what they need, and say so:
@@ -123,7 +133,7 @@ Nothing is skipped on macOS, so these tests fail on a machine that lacks what th
 | Tests | Need |
 |---|---|
 | Of a full disk: `nfs_disk` in `space-nfs`, and `a_file_that_does_not_fit_on_the_disk_is_not_published` in `kleya-cli` | A temporary directory on an internal volume. macOS refuses to attach a disk image that lies on an external one (`hdiutil: attach failed - Permission denied`) |
-| `a_file_keeps_a_group_that_is_not_the_first_one_of_the_operator` in `library-store` | The same, because external volumes ignore the owner and group of a file |
+| `a_file_keeps_a_group_that_is_not_the_first_one_of_the_operator` in `library-store`, and those of `host_files` in `space-daemon` | The same, because external volumes and RAM disks ignore the owner and group of a file |
 | Of other users, in `kernel_mount` of `space-nfs`: `other_users_and_root_are_refused_through_the_kernel`, `delayed_writes_carry_the_uid_of_the_owner_whoever_causes_them`, `another_user_cannot_talk_to_the_server` and `another_user_cannot_use_the_token_before_the_owner` | `sudo` without a password, as the runners of GitHub have it |
 
 If your `TMPDIR` is on an external volume, run the first two rows with that of the system. Tests that write much are also faster there:
@@ -180,8 +190,10 @@ Validator regressions are easy to miss with normal tests — a constructor that 
 
 ```bash
 cargo install cargo-mutants
-cargo mutants
+cargo mutants --config .mutants.toml --file <path of the changed file>
 ```
+
+`cargo mutants` does not find `.mutants.toml` by itself. Each mutant builds the crate and runs its tests, so name the files that you changed.
 
 Scope and exclusions live in `.mutants.toml`. The aim is **no surviving mutants** on the listed files; if a change adds a new domain-type constructor or parser, extend `examine_globs` and add tests that kill any new mutants. Not yet wired into CI.
 

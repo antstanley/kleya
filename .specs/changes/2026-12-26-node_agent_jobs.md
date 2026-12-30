@@ -663,6 +663,8 @@ Pull requests 1 to 4 belong in the same release. An agent in a Space with a stor
 
 - *The session of a harness stays on the Node.* **It is not copied into the Space or to the operator.** It holds everything that the agent has read, which can include secrets, and a harness keeps it in a form of its own that changes. What has to outlive the Node goes into the workspace: commits, and a report that the agent writes as it goes. The documentation says so where it shows `--detach`.
 
+- *No question on `/dev/tty`.* **`--preset` asks only if stdin is a terminal, as today.** A prompt on stdin and a secret without an approval exclude each other, also in the foreground. A question on `/dev/tty` would change [Secrets for programs](../11-credentials-and-sso.md#secrets-for-programs) for every command. The approval covers Nodes that this machine has launched, and `kleya space creds sync` the others.
+
 **Open questions**
 
-- *Should `--preset` ask on the terminal of the operator if stdin is a file?* Today a question needs stdin to be a terminal, so a prompt on stdin and a secret without an approval exclude each other. This also holds in the foreground. A question on `/dev/tty` would help with Nodes that were enrolled by hand and with secrets that no approval covers, and would be a change to [Secrets for programs](../11-credentials-and-sso.md#secrets-for-programs) for every command. **Recommendation:** no, not with this change. The approval covers Nodes that this machine has launched, and `kleya space creds sync` the others.
+- None.
