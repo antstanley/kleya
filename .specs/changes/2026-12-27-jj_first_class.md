@@ -102,7 +102,7 @@ With J5, current text:
 
 Becomes:
 
-> If that fails, or the daemon finds no recent `jj`, the operations of the other host are not used here, and `status` names the reason. Operation heads of other hosts also wait for the next pass if this one could not apply a shared ref, because Git had locked it, a commit was missing, or the ref had changed meanwhile. Otherwise `jj` would take the bookmark of that ref for one that was deleted or moved back. The heads of this host are published all the same. `status` names a ref that is locked, and the lock file to delete if a Git command has left it.
+> If that fails, or the daemon finds no recent `jj`, the operations of the other host are not used here, and `status` names the reason. Operation heads of other hosts also wait for the next pass if this one could not apply a shared ref, because Git had locked it, a commit was missing, or the ref had changed meanwhile. Otherwise `jj` would take the bookmark of that ref for one that was deleted or moved back. They do not wait for a branch that is in use here, which can take any time. The heads of this host are published all the same. `status` names a ref that is locked, and the lock file to delete if a Git command has left it.
 
 At the end of the paragraph "**Git refs.**", as a paragraph of its own [J5]:
 
@@ -210,7 +210,7 @@ Current text:
 
 Becomes:
 
-> A ref or operation head whose objects are missing is not applied and is reported. Other refs are applied all the same, but operation heads [wait](02-namespace-and-vcs.md#shared-slices) until every ref is. A pass that begins by publishing heads of the last one applies only heads that the bucket had before the last one looked at the refs.
+> A ref or operation head whose objects are missing is not applied and is reported. Other refs are applied all the same, but operation heads [wait](02-namespace-and-vcs.md#shared-slices) for one that is missing. A pass that begins by publishing heads of the last one applies only heads that the bucket had before the last one looked at the refs.
 
 ### `.specs/spaces/specs/02-namespace-and-vcs.md` → Merging Nodes (Modify) [J1]
 
