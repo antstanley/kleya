@@ -79,15 +79,16 @@ AWS can take a spot Node back at any time, and several within an hour if room ge
 
 | | After the end of the Node |
 |---|---|
-| Commits in a Space | Stored |
-| Files of a workspace that are not committed | Stored as of the last flush, which is seldom older than half a minute unless much has to be uploaded. They are in the workspace |
+| Files of a workspace, committed or not, and the commits and branches of its repository | Stored as of the last flush, which is seldom older than half a minute unless much has to be uploaded |
 | Sessions of a coding agent, such as `~/.claude/projects` | Lost |
 | Build files, stashes and everything else [outside the Space](spaces.md#what-stays-on-a-host) | Lost |
 
-To go on, take the workspace over from the lost Node, on a machine that has the Space mounted. It has the files as they were, also those that nobody committed:
+To go on, take the workspace over from the lost Node, on a machine that has the Space mounted. It has everything as of the last flush, also what nobody committed. To go on on a new Node, release it there, and launch one with it:
 
 ```bash
 kleya space ws attach work agent-1 --takeover
+kleya space ws release work agent-1
+kleya launch --name dev-2 --space work --ws agent-1
 ```
 
 A new agent does not know what the old one did. Ask agents to commit often, and to write down in a file of the workspace what is done and what comes next.

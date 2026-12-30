@@ -299,7 +299,7 @@ kleya launch --name dev-2 --space work --ws agent-1
 kleya node harness dev-2 --preset agent --preset npm --space work --ws agent-1 -- claude -p "…"
 ```
 
-The workspace has all commits, and the files that were not committed as of the last flush. The session of the agent (`~/.claude/projects`) is lost with the Node, so tell agents on spot Nodes to commit often and to keep a file in the workspace that says what is done and what comes next. Put its path in the prompt of the next agent.
+The workspace has everything as of the last flush of the lost Node, seldom older than half a minute: commits, and files that were not committed. The session of the agent (`~/.claude/projects`) is lost with the Node, so tell agents on spot Nodes to commit often and to keep a file in the workspace that says what is done and what comes next. Put its path in the prompt of the next agent.
 
 Take a workspace over only from a Node that is gone. If it still runs, it loses the workspace, and edits that it has not stored go to a quarantine. If the last command exits `10`, the approval has ended: the new Node keeps running, so tell the user and do not launch again.
 
