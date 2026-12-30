@@ -361,6 +361,7 @@ impl LoginFile {
                 self.look().await
             }
         };
+        let written = self.written().await;
         let answer = ask().await;
         // Programs that do not know the lock can have written at the same time.
         let mut after = self.look().await;
@@ -379,8 +380,8 @@ impl LoginFile {
             let (path, command) = (self.path.clone(), self.command());
             return Err(DamagedLogin { path, command }.into());
         }
-        if was_damaged || after != before {
-            // The SDK can have read what was there for a moment only.
+        if was_damaged || after != before || self.written().await != written {
+            // The SDK can have read what was there for a moment only, also if the same text is back.
             return ask().await.map_err(LoginError::Other);
         }
         Err(LoginError::Other(error))
@@ -392,6 +393,16 @@ impl LoginFile {
         let looked = spawn_blocking(move || read(&path)).await;
         let text = looked.ok().flatten();
         text.map_or(Look::Nothing, |text| Look::of(text, form))
+    }
+
+    /// Which file is there, and when it was last written.
+    async fn written(&self) -> Option<(u64, SystemTime)> {
+        let path = self.path.clone();
+        let looked = spawn_blocking(move || {
+            let found = std::fs::symlink_metadata(path).ok()?;
+            Some((found.ino(), found.modified().ok()?))
+        });
+        looked.await.ok().flatten()
     }
 
     /// Take the lock, or go on without it after a while. A lock must not stop everything.

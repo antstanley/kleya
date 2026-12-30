@@ -434,6 +434,27 @@ async fn a_file_that_is_damaged_while_aws_is_asked_is_repaired_and_asked_for_aga
     assert_eq!((asked.get(), home.text().as_str()), (1, WHOLE));
 }
 
+/// The SDK can have read the moment in which the file was empty, also if the same text is back.
+#[tokio::test]
+async fn a_file_that_is_written_anew_with_the_same_text_is_asked_for_again() {
+    let home = Home::with(WHOLE);
+    let asked = Cell::new(0);
+    let ask = || {
+        asked.set(asked.get() + 1);
+        let is_first = asked.get() == 1;
+        if is_first {
+            home.write("");
+        }
+        let text = fs::read(home.file.path()).unwrap();
+        if is_first {
+            home.write(WHOLE);
+        }
+        async move { (!text.is_empty()).then_some(()).ok_or("no credentials") }
+    };
+    home.file.guard(ask, |_| ()).await.unwrap();
+    assert_eq!((asked.get(), home.text().as_str()), (2, WHOLE));
+}
+
 #[tokio::test]
 async fn a_program_that_hangs_with_the_lock_does_not_stop_the_next() {
     let home = Home::with(format!("{WHOLE}}}"));

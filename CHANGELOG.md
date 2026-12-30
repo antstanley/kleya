@@ -41,6 +41,7 @@
 ### Credentials
 
 - **Kleya's programs no longer damage your AWS login.** The AWS CLI and every AWS SDK renew the login of `aws sso login` or `aws login` in one shared file, and two at the same moment could leave it unreadable. `kleya`, `kleya-node-aws` and `kleya-spaced` now take turns, and repair the file if another program has damaged it and the login is still in it. Update them together.
+- **A login that another program writes at the same moment is read again.** If that program wrote the same text as before, Kleya did not notice it, and a command could fail with `there are no AWS credentials`.
 - **A damaged AWS login is named as such.** If the file cannot be repaired, the message is `the file with the AWS login is damaged`, with the command that helps. Before, `kleya-spaced` said `there are no AWS credentials`. See [Troubleshooting](docs/troubleshooting.md#the-file-with-the-aws-login-is-damaged).
 - **A Space says `there are no AWS credentials` after `aws logout`,** and names `aws login --profile <NAME>`. Before, it only said that a file could not be read.
 - **`kleya creds approve` says what hides a stored secret.** If a plugin `kleya-auth-<name>` or a binding in `[credentials]` supplies the credential, the message names it and where it is, and says what to do to use the stored secret. `kleya creds store` and `status` say the same. Which of them is used has not changed.
