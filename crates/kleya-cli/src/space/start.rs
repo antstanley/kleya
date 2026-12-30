@@ -4,6 +4,7 @@ use super::{find_trusted_spaced, map_space_err, send_local_space_ipc};
 use crate::{
     bus::{is_invalid_reply, resolve_runtime_paths, KleyadBus},
     output,
+    session::withhold_from,
 };
 use kleya_core::{
     limits::{MALLOC_ARENAS_VARIABLE, SPACE_MALLOC_ARENAS_MAX},
@@ -72,6 +73,7 @@ fn serve_command(spaced: &Path, name: &str, run_dir: &Path, has_arenas: bool) ->
         // Read until the daemon has answered. It drops what it cannot write after that.
         .stderr(Stdio::piped())
         .process_group(0);
+    withhold_from(&mut command);
     if cfg!(target_os = "linux") && !has_arenas {
         command.env(MALLOC_ARENAS_VARIABLE, SPACE_MALLOC_ARENAS_MAX.to_string());
     }

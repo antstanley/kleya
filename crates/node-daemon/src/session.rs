@@ -4,6 +4,7 @@ use crate::{
     channel_error, copy,
     credentials::{RunCredentials, Secrets},
     failure, invalid,
+    library_credentials::LibraryCredentials,
     process::{self, Settings},
     programs::{Programs, Session},
     protocol, readiness,
@@ -23,7 +24,7 @@ use node_core::{
     blake3_hex, validate_argv, NodeFrame, NodeReadinessProbe, NodeRequest, OpReplayRing, Payload,
     RemoteMachine, StreamRole, TerminalSize, FILE_MAX, FRAME_MAX,
 };
-mod library;
+pub(crate) mod library;
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -186,7 +187,9 @@ pub struct SessionContext {
     /// How the programs of a session are started.
     pub programs: Programs,
     /// Secrets that wait for the request that names them.
-    pub credentials: Arc<RunCredentials>,
+    pub credentials: RunCredentials,
+    /// Credentials for the servers of the attached Library.
+    pub library_credentials: LibraryCredentials,
     /// Why this Node was not ready at the last `Check`, or `None` if it was.
     pub last_refusal: Mutex<Option<String>>,
 }
@@ -623,7 +626,9 @@ async fn execute_terminal(
     })
     .await?;
     let session = ctx.programs.begin(op_id, settings.memory)?;
-    let program = session.program(&terminal::command_line(&adapter, argv), secrets)?;
+    let program = session
+        .program(&terminal::command_line(&adapter, argv), secrets)?
+        .with_library(library::secrets(ctx).await);
     let launched = terminal::launch(program, &settings, adapter.result).await;
     let reference = launched.map_err(|error| session.failed(error))?;
     Ok(NodeFrame::Created { reference })
@@ -751,6 +756,8 @@ struct ProgramStart {
     term: Option<String>,
     zstd: bool,
     memory: Option<MemorySize>,
+    /// Whether it gets the credentials for the servers of the Library.
+    library_env: bool,
     secrets: Result<Secrets>,
 }
 
@@ -764,13 +771,15 @@ impl ProgramStart {
                 term,
                 zstd,
                 memory,
-                ..
+                library_env,
+                credentials: _,
             } => Ok(Self {
                 argv: argv.into_vec(),
                 pty,
                 term,
                 zstd,
                 memory,
+                library_env,
                 secrets,
             }),
             NodeRequest::Shell {
@@ -781,6 +790,7 @@ impl ProgramStart {
                 term,
                 zstd: false,
                 memory,
+                library_env: true,
                 secrets,
             }),
             _ => Err(protocol()),
@@ -809,7 +819,11 @@ async fn execute_program(
     let session = ctx
         .programs
         .begin(op_id, start.memory.or(settings.memory))?;
-    let program = session.program(&start.argv, secrets)?;
+    let mut program = session.program(&start.argv, secrets)?;
+    // Not before, so that the wait for a stream cannot outlive them.
+    if start.library_env {
+        program = program.with_library(library::secrets(ctx).await);
+    }
     let begin = || ctx.mark_begun(op_id);
     let ended = if let Some(size) = start.pty {
         if let Some(term) = start.term {
@@ -994,6 +1008,7 @@ mod tests {
             zstd: false,
             memory: None,
             credentials: None,
+            library_env: false,
         };
         let size = TerminalSize { rows: 1, cols: 1 };
         let shell = NodeRequest::Shell {

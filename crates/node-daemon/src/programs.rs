@@ -8,6 +8,7 @@ use crate::{
     credentials::Secrets,
     failure,
     groups::{self, Groups, SessionGroup},
+    library_credentials::LibrarySecrets,
     process::{start_failure, Settings},
 };
 use kleya_core::{
@@ -188,6 +189,7 @@ impl Session {
                 name,
                 argv,
                 report: None,
+                library: None,
                 secrets,
             });
         };
@@ -211,6 +213,7 @@ impl Session {
             name,
             argv: line,
             report,
+            library: None,
             secrets,
         })
     }
@@ -222,11 +225,19 @@ pub struct Program {
     name: String,
     argv: Vec<OsString>,
     report: Option<NamedTempFile>,
+    /// Credentials for the servers of the Library. Only until the program has started.
+    library: LibrarySecrets,
     /// Only until the program has started.
     secrets: Secrets,
 }
 
 impl Program {
+    /// The same program, with the credentials for the servers of the Library in its environment.
+    #[must_use]
+    pub fn with_library(self, library: LibrarySecrets) -> Self {
+        Self { library, ..self }
+    }
+
     /// The executable to start.
     #[must_use]
     pub fn executable(&self) -> &OsStr {
@@ -239,14 +250,19 @@ impl Program {
         &self.argv[1..]
     }
 
-    /// Every variable of the program: those of `settings`, and the secrets, which win. A login of
-    /// an agent among them is the only one.
+    /// Every variable of the program: those of `settings`, the credentials for the servers of the
+    /// Library, and the secrets of the command, which win. A login of an agent among these is the
+    /// only one.
     ///
     /// It borrows all values, so that no copy of a secret is made here.
     #[must_use]
     pub fn environment<'a>(&'a self, settings: &'a Settings) -> BTreeMap<&'a str, &'a str> {
         let borrowed = |env: &'a Environment| env.iter().map(|(k, v)| (k.as_str(), v.as_str()));
         let mut env: BTreeMap<_, _> = borrowed(&settings.env).collect();
+        if let Some(library) = &self.library {
+            let values = library.values.iter();
+            env.extend(values.map(|(name, value)| (name.as_str(), value.as_str())));
+        }
         if let Some(secrets) = &self.secrets {
             for name in other_logins(&secrets.values) {
                 env.remove(name);
@@ -258,6 +274,7 @@ impl Program {
 
     /// Let go of the secrets, which the program has by now.
     pub(crate) fn forget_secrets(&mut self) {
+        self.library = None;
         self.secrets = None;
     }
 

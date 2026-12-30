@@ -1046,13 +1046,32 @@ Each Node gets a row `<node>`, `planned`, `unchanged`, `changed`, `refused` or `
 
 If Nodes end differently, the first of `74`, `2` and `1` is the exit code.
 
+### `kleya library creds`
+
+```text
+kleya library creds sync <LIBRARY> --node HANDLE [--ttl-hours HOURS]
+kleya library creds revoke --node HANDLE
+```
+
+- `sync`: sends the credentials that the MCP servers of an attached Library name to one Node. It lists the servers, asks first and always needs a terminal: an approval in advance does not cover servers. All are sent or none. The Node must have the Library as it is on your machine. See [Send credentials to a Node](library.md#send-credentials-to-a-node).
+  - `--ttl-hours` (1 to 168): when the Node wipes them. Without it, that is after 24 hours if a stored secret is among them, and otherwise when the first of them ends. A credential that ends earlier ends all of them.
+- `revoke`: wipes them on the Node. Programs that run there keep what they got.
+
+| Exit | Meaning |
+|---|---|
+| `0` | Sent or wiped. Also if the Library needs no credentials, or the Node had none |
+| `2` | The Library is not valid, the Node has another one or none, a credential has no source or a value that its place does not allow, or `--ttl-hours` is out of range. Nothing was sent |
+| `10` | You declined or interrupted a question, or there is no terminal. Nothing was sent |
+| `74` | The Node did not answer, or did not take or wipe the credentials |
+| `130` | Interrupted while it waited for the Node. If `sync` was already sending, stderr says how to wipe the credentials there |
+
 ### `kleya library status`
 
 ```text
 kleya library status [<LIBRARY>] [--here] [--node HANDLE...] [--json]
 ```
 
-Shows this machine, the project of the current directory if it has a Library, and every paired Node, or with `--here` only this machine and all its projects, or with `--node` only the named Nodes, as `current`, `outdated`, `drifted`, `unknown`, `none` or `unreachable`, with the rows of `attach` for what is wrong. See the [Library Guide](library.md#status). Exits `0` if all are `current` with nothing missing, `74` if one is `unreachable`, and otherwise `1`. A Node without a Library counts only if you name it, and this machine only with `--here`. Without a paired Node, no daemon is started.
+Shows this machine, the project of the current directory if it has a Library, and every paired Node, or with `--here` only this machine and all its projects, or with `--node` only the named Nodes, as `current`, `outdated`, `drifted`, `unknown`, `none` or `unreachable`, with the rows of `attach` for what is wrong. The row `credentials-until` says when a Node wipes the credentials of its servers. See the [Library Guide](library.md#status). Exits `0` if all are `current` with nothing missing, `74` if one is `unreachable`, and otherwise `1`. A Node without a Library counts only if you name it, and this machine only with `--here`. Without a paired Node, no daemon is started.
 
 `--json` of `use`, `attach`, `detach` and `status` emits items with `place` (`machine`, `project` or `node`), `node` (null except for a Node), `path` (the home directory of this machine or the root of the project, null for a Node), `state` (null for a change that was not made), `report` (null if there is none) and `reason`.
 
