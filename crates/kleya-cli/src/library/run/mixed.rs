@@ -279,4 +279,15 @@ mod tests {
         let empty = Others::new(HarnessId::Opencode, &[], |_| Some(OsString::new()));
         assert!(empty.named.is_empty() && empty.content.is_none());
     }
+
+    #[test]
+    fn a_file_of_the_whole_machine_is_not_below_the_home_directory() {
+        let machine = Machine::new().unwrap();
+        let system = "/etc/codex/config.toml";
+        let files = merged_files(HarnessId::Codex).user;
+        assert!(files.iter().any(|file| file.path == system));
+        assert_eq!(place_of(&machine, system), Path::new(system));
+        let own = place_of(&machine, ".opencode/opencode.json");
+        assert_eq!(own, machine.home.join(".opencode/opencode.json"));
+    }
 }
