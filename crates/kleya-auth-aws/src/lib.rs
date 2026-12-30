@@ -9,7 +9,10 @@ use aws_types::{
     os_shim_internal::{Env, Fs},
     region::Region,
 };
-use kleya_core::{Error, Result};
+use kleya_core::{
+    aws_login::{LoginError, LoginFile, Repaired},
+    Error, Result,
+};
 use std::time::SystemTime;
 
 fn denied() -> Error {
@@ -21,13 +24,15 @@ fn denied() -> Error {
 /// Read SSO credentials exclusively from the explicitly named profile.
 ///
 /// Never consults `source_profile`, `credential_process`, static keys, or ambient
-/// environment credential providers.
+/// environment credential providers. `on_repair` hears of it if the file with the login was damaged
+/// and has been repaired.
 ///
 /// # Errors
 ///
 /// Returns [`Error::ConfigInvalid`] if the profile is missing, lacks required SSO fields,
-/// or fails SSO credential retrieval.
-pub async fn sso(name: &str) -> Result<Credentials> {
+/// or fails SSO credential retrieval. If the reason for that is a damaged file, the error says so,
+/// with the words of [`kleya_core::aws_login::DAMAGED`].
+pub async fn sso(name: &str, on_repair: impl Fn(&Repaired)) -> Result<Credentials> {
     if name.is_empty() {
         return Err(denied());
     }
@@ -45,7 +50,8 @@ pub async fn sso(name: &str) -> Result<Credentials> {
     let mut auth = SsoCredentialsProvider::builder()
         .account_id(p.get("sso_account_id").ok_or_else(denied)?)
         .role_name(p.get("sso_role_name").ok_or_else(denied)?);
-    let (region, url) = if let Some(session) = p.get("sso_session") {
+    let session = p.get("sso_session");
+    let (region, url) = if let Some(session) = session {
         let fields = profiles.sso_session(session).ok_or_else(denied)?;
         auth = auth.session_name(session);
         (fields.get("sso_region"), fields.get("sso_start_url"))
@@ -55,12 +61,20 @@ pub async fn sso(name: &str) -> Result<Credentials> {
     let region = region
         .filter(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
         .ok_or_else(denied)?;
-    auth.region(Region::new(region.to_owned()))
+    let provider = auth
+        .region(Region::new(region.to_owned()))
         .start_url(url.ok_or_else(denied)?)
-        .build()
-        .provide_credentials()
-        .await
-        .map_err(|_| denied())
+        .build();
+    let Some(file) = session.and_then(LoginFile::of_session) else {
+        return provider.provide_credentials().await.map_err(|_| denied());
+    };
+    let answer = file.guard(|| provider.provide_credentials(), on_repair);
+    answer.await.map_err(|error| match error {
+        LoginError::Damaged(damaged) => Error::ConfigInvalid {
+            reason: damaged.to_string(),
+        },
+        LoginError::Other(_) => denied(),
+    })
 }
 
 fn matches_role(arn: &str, account: &str, expected: &str) -> bool {

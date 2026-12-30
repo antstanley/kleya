@@ -9,6 +9,7 @@
     clippy::non_std_lazy_statics
 )]
 
+pub mod aws_login;
 pub mod bootstrap;
 pub mod config;
 pub mod display_text;
